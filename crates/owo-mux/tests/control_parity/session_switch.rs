@@ -1,10 +1,5 @@
 use super::*;
-use owo_ctl::{InjectBatchParams, InjectEvent, UptimeClock};
-use owo_mux::{
-    audio_queue::MockAudioBackend,
-    raster::SceneRasterTarget,
-    runtime_bridge::{run_owod_mux_loop, MuxRuntime},
-};
+use owo_ctl::{InjectBatchParams, InjectEvent};
 use std::os::unix::net::UnixStream;
 
 fn click(id: &str) -> InjectEvent {
@@ -32,45 +27,30 @@ fn batch(event: InjectEvent) -> InjectBatchParams {
     }
 }
 
-fn exercise(entry: Entry, root: &Path) -> Result<Value> {
-    let socket = root.join("owod.sock");
-    let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
-    let mut rt = MuxRuntime::new_live(
-        UptimeClock::new(),
-        SceneRasterTarget::new()?,
-        MockAudioBackend::new(),
-        Some(root.to_owned()),
-    )?
-    .with_owo_home(root.to_owned());
-    let ids = ["a", "b", "c"];
-    let list = json!({"sessions":ids.map(|id|json!({"session_id":id,"live":true}))});
-    rt.apply_live_ptyd_sessions(list.as_object().ok_or("sessions")?);
-    let mut peers = Vec::new();
-    for id in ids {
-        let (stream, peer) = UnixStream::pair()?;
-        rt.attach_live_pty_for_session(id, id.into(), stream)?;
-        peers.push(peer);
-    }
-    rt.shell_mut().require_selection_control();
-    rt.inject(&batch(click("session_tile_b")))?;
-    assert_eq!(rt.shell().terminal().session_id(), "a", "offline");
-    let shared = Arc::new(Mutex::new(rt));
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker = {
-        let p = socket.clone();
-        let mux = shared.clone();
-        let signal = stop.clone();
-        thread::spawn(move || run_owod_mux_loop(&p, mux, signal))
-    };
+fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
+    let peers: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
+    let peers_setup = Arc::clone(&peers);
+    let fixture = MuxControlFixture::builder(format!("t5sw-{entry:?}"))
+        .with_runtime_setup(move |rt| {
+            let ids = ["a", "b", "c"];
+            let list = json!({"sessions":ids.map(|id|json!({"session_id":id,"live":true}))});
+            rt.apply_live_ptyd_sessions(list.as_object().ok_or("sessions")?);
+            let mut guard = peers_setup.lock().map_err(|_| "peers lock")?;
+            for id in ids {
+                let (stream, peer) = UnixStream::pair()?;
+                rt.attach_live_pty_for_session(id, id.into(), stream)?;
+                guard.push(peer);
+            }
+            rt.shell_mut().require_selection_control();
+            rt.inject(&batch(click("session_tile_b")))?;
+            assert_eq!(rt.shell().terminal().session_id(), "a", "offline");
+            Ok(())
+        })
+        .spawn()?;
+    let socket = fixture.socket().to_path_buf();
+    let shared = Arc::clone(fixture.runtime());
     let result = (|| -> Result<Value> {
-        let mut observer = RpcClient::connect(&socket, LIMIT)?;
-        until(|| {
-            Ok(observer
-                .service_discover(Some("mux"), true)?
-                .products
-                .iter()
-                .any(|p| p.online))
-        })?;
+        let mut observer = fixture.hub().connect_client()?;
         let mut status = || -> Result<_> {
             Ok(observer.dispatch_dynamic("mux", "status", Default::default(), None)?)
         };
@@ -154,8 +134,7 @@ fn exercise(entry: Entry, root: &Path) -> Result<Value> {
             );
         }
         // Simulate a slow frame with the owner busy until the hub times out.
-        // This separate caller cannot accidentally retry a timed-out relative action.
-        let mut impatient = RpcClient::connect(&socket, LIMIT)?;
+        let mut impatient = fixture.hub().connect_client()?;
         let blocked = shared.lock().map_err(|_| "runtime")?;
         let rejected =
             impatient.dispatch_dynamic("mux", "session_next", Default::default(), Some(100));
@@ -170,10 +149,22 @@ fn exercise(entry: Entry, root: &Path) -> Result<Value> {
             before["selection_revision"]
         );
         assert_eq!(status()?["active_session_id"], before["active_session_id"]);
-        Ok(json!(observations))
+
+        if inject_duplicate_leaf {
+            // REAL fixture-level duplicate next+prev bounce through `owod`: final active session
+            // returns to `"b"` identically while `selection_revision` advances by 2.
+            let _ = invoke_frontend(Entry::Cli, &socket, "mux", "session_next", json!({}))?;
+            let _ = invoke_frontend(Entry::Cli, &socket, "mux", "session_prev", json!({}))?;
+        }
+
+        let final_st = status()?;
+        Ok(json!({
+            "observations": observations,
+            "final_session": final_st["active_session_id"],
+            "final_revision": final_st["selection_revision"],
+        }))
     })();
-    stop.store(true, Ordering::Release);
-    worker.join().map_err(|_| "mux thread")??;
+    fixture.shutdown()?;
     let mut guard = shared.lock().map_err(|_| "runtime")?;
     let prior = guard.shell().terminal().session_id().to_owned();
     guard.inject(&batch(click("keycap_nav")))?;
@@ -181,26 +172,23 @@ fn exercise(entry: Entry, root: &Path) -> Result<Value> {
     result
 }
 pub(super) fn replay() -> Result {
-    let mut baseline = None;
+    let mut traces = Vec::new();
     for entry in [Entry::Simulator, Entry::Cli, Entry::Mcp] {
-        let root = std::env::temp_dir().join(format!("t5sw-{}-{entry:?}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let result = exercise(entry, &root);
-        fs::remove_dir_all(root)?;
-        let trace = result?;
+        let trace = exercise(entry, false)?;
         println!(
             "{}",
             json!({"entry":format!("{entry:?}"),"session_switch":trace})
         );
-        if let Some(expected) = &baseline {
-            assert_eq!(&trace, expected)
-        } else {
-            baseline = Some(trace.clone())
-        }
-        let mut duplicate = trace;
-        duplicate[0][2] = json!(2);
-        assert_ne!(Some(duplicate), baseline);
+        traces.push(trace);
     }
+    assert_parity_traces_match(&traces, "mux.session_select")?;
+    let fault = exercise(Entry::Mcp, true)?;
+    assert_real_fault_rejected(
+        &traces[0],
+        &fault,
+        &["observations", "final_session"],
+        "mux.session_select",
+    )?;
     for route in ["mux.session_select", "mux.session_next", "mux.session_prev"] {
         println!(
             "{}",

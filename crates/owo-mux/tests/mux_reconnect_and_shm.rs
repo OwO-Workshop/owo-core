@@ -2,6 +2,8 @@
 //! `PtySessionList` error retry, `box_wake`) and `#318` (Buddy SHM attach, `buddy.enabled` gating,
 //! forced failure `last_shm_error` surfacing, and `stream.close` 32-stream quota leak fix).
 
+mod common;
+
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -12,18 +14,17 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use common::{until_with, IsolatedHub, MuxControlFixture};
 use owo_buddyd::{run_owod_service_loop as run_buddy_loop, BuddyService, BuddyServiceConfig};
 use owo_ctl::{
     read_frame, recv_stream_fd, wait_ready, write_frame, AbilityManifest, ClientIdentity, Clock,
-    CommandSpec, CtlClient, Envelope, ErrorCode, ErrorObject, HelloParams, InjectBatchParams,
-    InjectEvent, PeerRole, PollInterest, RegisterParams, Reversibility, RiskTier, StreamFdKind,
-    UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION,
+    CommandSpec, CtlClient, Envelope, ErrorCode, ErrorObject, HelloParams, InjectEvent, PeerRole,
+    PollInterest, RegisterParams, Reversibility, RiskTier, StreamFdKind, UptimeClock,
+    FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION,
 };
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::raster::SceneRasterTarget;
-use owo_mux::runtime_bridge::{
-    run_owod_mux_loop, run_owod_mux_reconnecting_loop, HubConnectionState, MuxRuntime,
-};
+use owo_mux::runtime_bridge::{run_owod_mux_reconnecting_loop, HubConnectionState, MuxRuntime};
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
@@ -484,67 +485,35 @@ fn ticket_318_buddy_shm_attaches_in_fun_respects_buddy_enabled_and_surfaces_forc
 
     // 3. Forced SHM failure: Fun mode with no buddy service registered -> stream.open rejected,
     //    error is logged AND surfaced in `mux.status.last_shm_error`.
-    let fail_dir = tmp.join("hub-fail");
-    fs::create_dir_all(&fail_dir)?;
-    let fail_sock = tmp.join("owod-fail.sock");
-    let mut fail_server = HubServer::bind(
-        &fail_sock,
-        MicrokernelHub::open(HubConfig::in_dir(&fail_dir))?,
-    )?;
-    let mut fail_admin = connect_admin(&fail_sock, "admin-318-fail")?;
-    let _ = fail_admin.call(
-        "config.set",
-        Map::from_iter([(
-            "entries".into(),
-            json!([
-                { "key": "display.biome", "value": "ancient-temple" },
-                { "key": "buddy.enabled", "value": true }
-            ]),
-        )]),
-    )?;
-    let mut fail_rt_val = MuxRuntime::new_live(
-        UptimeClock::new(),
-        SceneRasterTarget::new()?,
-        MockAudioBackend::new(),
-        Some(tmp.clone()),
-    )?
-    .with_owo_home(tmp.clone());
-    let _ = owo_mux::pack_loader::load_biome_pack_dir(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/packs/biomes/ancient-temple"),
-        fail_rt_val.shell_mut().palette_registry_mut(),
-    )?;
-    let fail_rt = Arc::new(Mutex::new(fail_rt_val));
-    let fail_stop = Arc::new(AtomicBool::new(false));
-    let fail_mux = {
-        let sock = fail_sock.clone();
-        let rt_c = Arc::clone(&fail_rt);
-        let st = Arc::clone(&fail_stop);
-        thread::spawn(move || run_owod_mux_loop(&sock, rt_c, st))
-    };
-    wait_for_service(&mut fail_admin, "mux", Duration::from_secs(4))?;
+    let fail_hub = IsolatedHub::start("owo-318-fail")?;
+    let _ = fail_hub.config_set_entries(json!([
+        { "key": "display.biome", "value": "ancient-temple" },
+        { "key": "buddy.enabled", "value": true }
+    ]))?;
+    let fail_fix = MuxControlFixture::builder("owo-318-fail-mux")
+        .attach_to_hub(&fail_hub)
+        .staged_packs(true)
+        .spawn()?;
 
-    let err_deadline = Instant::now() + Duration::from_secs(4);
     let mut last_err_seen: Option<String> = None;
-    while Instant::now() < err_deadline {
-        let st = call_service(&mut fail_admin, "mux", "status", json!({}))?;
+    until_with(Duration::from_secs(4), || {
+        let st = fail_fix.status()?;
         if let Some(msg) = st.get("last_shm_error").and_then(Value::as_str) {
             if !msg.is_empty() {
                 last_err_seen = Some(msg.to_owned());
-                break;
+                return Ok(true);
             }
         }
-        thread::sleep(Duration::from_millis(25));
-    }
+        Ok(false)
+    })?;
     let err_msg = last_err_seen.ok_or("expected non-empty last_shm_error on forced SHM failure")?;
     assert!(
         err_msg.contains("stream.open"),
         "expected contextual stream.open error in last_shm_error, got '{err_msg}'"
     );
 
-    fail_stop.store(true, Ordering::Release);
-    let _ = fail_mux.join();
-    drop(fail_admin);
-    fail_server.stop();
+    fail_fix.shutdown()?;
+    drop(fail_hub);
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
@@ -552,15 +521,8 @@ fn ticket_318_buddy_shm_attaches_in_fun_respects_buddy_enabled_and_surfaces_forc
 #[test]
 fn ticket_318_stream_close_frees_owod_quota_beyond_32_streams_and_session_list_error_retries(
 ) -> TestResult {
-    let tmp = make_temp_dir("owo-318-quota")?;
-    let hub_dir = tmp.join("hub");
-    fs::create_dir_all(&hub_dir)?;
-    let sock_path = tmp.join("owod.sock");
-
-    let mut server = HubServer::bind(
-        &sock_path,
-        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
-    )?;
+    let hub = IsolatedHub::start("owo-318-quota")?;
+    let sock_path = hub.socket().to_path_buf();
 
     let stream_opens = Arc::new(AtomicUsize::new(0));
     let stream_closes = Arc::new(AtomicUsize::new(0));
@@ -790,35 +752,16 @@ fn ticket_318_stream_close_frees_owod_quota_beyond_32_streams_and_session_list_e
     }
     assert!(ptyd_ready.load(Ordering::Acquire));
 
-    let mut rt_val = MuxRuntime::new_live(
-        UptimeClock::new(),
-        SceneRasterTarget::new()?,
-        MockAudioBackend::new(),
-        Some(tmp.clone()),
-    )?
-    .with_owo_home(tmp.clone());
-    let _ = owo_mux::pack_loader::load_biome_pack_dir(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/packs/biomes/ancient-temple"),
-        rt_val.shell_mut().palette_registry_mut(),
-    )?;
-    let rt = Arc::new(Mutex::new(rt_val));
-    let mux_stop = Arc::new(AtomicBool::new(false));
-    let mux_thread = {
-        let sock = sock_path.clone();
-        let rt_c = Arc::clone(&rt);
-        let st = Arc::clone(&mux_stop);
-        thread::spawn(move || run_owod_mux_loop(&sock, rt_c, st))
-    };
+    let fixture = MuxControlFixture::builder("owo-318-quota-mux")
+        .attach_to_hub(&hub)
+        .staged_packs(true)
+        .spawn()?;
+    let rt = Arc::clone(fixture.runtime());
 
     // 1. Wait for retry after first session_list failure -> hydrates "live-existing" with ZERO orphan session_create!
-    let list_deadline = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < list_deadline && stream_opens.load(Ordering::SeqCst) < 1 {
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        stream_opens.load(Ordering::SeqCst) >= 1,
-        "expected Mux to retry session_list and attach live-existing"
-    );
+    until_with(Duration::from_secs(6), || {
+        Ok(stream_opens.load(Ordering::SeqCst) >= 1)
+    })?;
     assert_eq!(
         session_create_calls.load(Ordering::SeqCst),
         0,
@@ -829,39 +772,30 @@ fn ticket_318_stream_close_frees_owod_quota_beyond_32_streams_and_session_list_e
     if let Ok(mut g) = rt.lock() {
         g.request_box_wake();
     }
-    let wake_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < wake_deadline && box_wake_calls.load(Ordering::SeqCst) < 1 {
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        box_wake_calls.load(Ordering::SeqCst) >= 1,
-        "expected request_box_wake() to dispatch ptyd.box_wake"
-    );
+    until_with(Duration::from_secs(3), || {
+        Ok(box_wake_calls.load(Ordering::SeqCst) >= 1)
+    })?;
 
     // 3. Detach and re-open the PTY stream 36 more times (total >= 37 > MAX_OPEN_STREAMS_PER_PEER = 32).
     //    Each detach/replacement MUST emit `stream.close` so owod's 32-stream quota is never exhausted!
     for target_open in 2..=37usize {
         // Wait until attached before detaching so each cycle opens and closes a real owod stream slot.
-        let att_deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < att_deadline {
-            if rt.lock().is_ok_and(|g| g.shell().terminal().is_attached()) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        until_with(Duration::from_secs(3), || {
+            Ok(rt.lock().is_ok_and(|g| g.shell().terminal().is_attached()))
+        })?;
         if let Ok(mut g) = rt.lock() {
             g.shell_mut().terminal_mut().detach_stream();
         }
-        let step_deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < step_deadline && stream_opens.load(Ordering::SeqCst) < target_open {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            stream_opens.load(Ordering::SeqCst) >= target_open,
-            "stream #{target_open} failed to open (opens={}, closes={}) — 32-stream quota leaked!",
-            stream_opens.load(Ordering::SeqCst),
-            stream_closes.load(Ordering::SeqCst)
-        );
+        until_with(Duration::from_secs(3), || {
+            Ok(stream_opens.load(Ordering::SeqCst) >= target_open)
+        })
+        .map_err(|_| {
+            format!(
+                "stream #{target_open} failed to open (opens={}, closes={}) — 32-stream quota leaked!",
+                stream_opens.load(Ordering::SeqCst),
+                stream_closes.load(Ordering::SeqCst)
+            )
+        })?;
     }
     assert!(
         stream_closes.load(Ordering::SeqCst) >= 35,
@@ -869,49 +803,28 @@ fn ticket_318_stream_close_frees_owod_quota_beyond_32_streams_and_session_list_e
         stream_closes.load(Ordering::SeqCst)
     );
 
-    mux_stop.store(true, Ordering::Release);
+    fixture.shutdown()?;
     ptyd_stop.store(true, Ordering::Release);
-    let _ = mux_thread.join();
     let _ = ptyd_thread.join();
-    server.stop();
-    let _ = fs::remove_dir_all(&tmp);
+    drop(hub);
     Ok(())
 }
 
 #[test]
 fn ticket_370_cold_boot_detached_local_1_recovers_and_close_all_stays_zero() -> TestResult {
-    let tmp = make_temp_dir("o370a")?;
-    let hub_dir = tmp.join("hub");
-    fs::create_dir_all(&hub_dir)?;
-    let sock_path = tmp.join("owod.sock");
-
-    let mut server = HubServer::bind(
-        &sock_path,
-        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
-    )?;
-    let ptyd_service = PtydService::open(PtydConfig::in_dir(&tmp.join("ptyd")))?;
+    let hub = IsolatedHub::start("o370a")?;
+    let sock_path = hub.socket().to_path_buf();
+    let ptyd_service = PtydService::open(PtydConfig::in_dir(&hub.root().join("ptyd")))?;
     let mut ptyd_daemon = PtydDaemon::start(sock_path.clone(), ptyd_service)?;
-    let ptyd_deadline = Instant::now() + Duration::from_secs(5);
-    while !ptyd_daemon.is_connected() && Instant::now() < ptyd_deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(ptyd_daemon.is_connected(), "ptyd must connect to hub");
+    until_with(Duration::from_secs(5), || Ok(ptyd_daemon.is_connected()))?;
 
-    let mut admin = connect_admin(&sock_path, "owo-370-admin")?;
-    let call_ptyd = |client: &mut CtlClient<UnixStream>,
-                     action: &str,
-                     args: Value|
-     -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
-        let mut p = Map::new();
-        p.insert("service_id".into(), json!("ptyd"));
-        p.insert("action".into(), json!(action));
-        p.insert("arguments".into(), args);
-        Ok(client.call("service.call", p)?)
+    let call_ptyd = |action: &str, args: Value| -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
+        let map: Map<String, Value> = serde_json::from_value(args)?;
+        hub.dispatch_dynamic("ptyd", action, map)
     };
 
     // Seed ptyd.db with a detached (live: false) "local-1" row simulating a daemon restart/reboot.
     let _ = call_ptyd(
-        &mut admin,
         "session_create",
         json!({
             "session_id": "local-1",
@@ -919,44 +832,29 @@ fn ticket_370_cold_boot_detached_local_1_recovers_and_close_all_stays_zero() -> 
             "spawn_pty": false
         }),
     )?;
-    let before = call_ptyd(&mut admin, "session_list", json!({}))?;
+    let before = call_ptyd("session_list", json!({}))?;
     assert!(
         owo_mux::live_data::map_ptyd_sessions(&before, "mac").is_empty(),
         "seeded detached local-1 must report 0 live sessions before Mux boots"
     );
 
-    let mut rt_val = MuxRuntime::new_live(
-        UptimeClock::new(),
-        SceneRasterTarget::new()?,
-        MockAudioBackend::new(),
-        Some(tmp.clone()),
-    )?
-    .with_owo_home(tmp.clone());
-    let _ = owo_mux::pack_loader::load_biome_pack_dir(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/packs/biomes/ancient-temple"),
-        rt_val.shell_mut().palette_registry_mut(),
-    )?;
-    let rt = Arc::new(Mutex::new(rt_val));
-    let stop = Arc::new(AtomicBool::new(false));
-    let mux_loop = {
-        let sock = sock_path.clone();
-        let rt_c = Arc::clone(&rt);
-        let stop_c = Arc::clone(&stop);
-        thread::spawn(move || run_owod_mux_loop(&sock, rt_c, stop_c))
-    };
+    let fixture = MuxControlFixture::builder("o370a-mux")
+        .attach_to_hub(&hub)
+        .staged_packs(true)
+        .use_live_host_probe()
+        .spawn()?;
+    let rt = Arc::clone(fixture.runtime());
 
     // 1. Cold boot MUST auto-create a fresh non-conflicting session and attach a live PTY.
-    let attach_deadline = Instant::now() + Duration::from_secs(6);
     let mut active_sid = String::new();
-    while Instant::now() < attach_deadline {
-        if let Ok(guard) = rt.lock() {
-            if guard.shell().terminal().is_attached() && guard.live_pty_session_id().is_some() {
-                active_sid = guard.shell().left_rail().active_session_id().to_owned();
-                break;
-            }
+    until_with(Duration::from_secs(6), || {
+        let guard = rt.lock().map_err(|_| "rt lock")?;
+        if guard.shell().terminal().is_attached() && guard.live_pty_session_id().is_some() {
+            active_sid = guard.shell().left_rail().active_session_id().to_owned();
+            return Ok(true);
         }
-        thread::sleep(Duration::from_millis(25));
-    }
+        Ok(false)
+    })?;
     assert!(
         !active_sid.is_empty() && active_sid != "local-1",
         "cold boot must allocate a fresh live session avoiding detached local-1"
@@ -967,38 +865,22 @@ fn ticket_370_cold_boot_detached_local_1_recovers_and_close_all_stays_zero() -> 
     if let Ok(mut guard) = rt.lock() {
         guard.set_last_ptyd_error(Some("UNAVAILABLE: transient error".to_owned()));
     }
-    let _ = call_ptyd(
-        &mut admin,
-        "session_close",
-        json!({ "session_id": active_sid }),
-    )?;
-    let empty_deadline = Instant::now() + Duration::from_secs(5);
-    let mut emptied = false;
-    while Instant::now() < empty_deadline {
-        if let Ok(guard) = rt.lock() {
-            if guard.shell().left_rail().sessions().is_empty()
-                && guard.shell().left_rail().active_session_id().is_empty()
-                && !guard.shell().terminal().is_attached()
-                && guard.live_pty_session_id().is_none()
-            {
-                emptied = true;
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        emptied,
-        "external close-all must empty left_rail and detach terminal"
-    );
+    let _ = call_ptyd("session_close", json!({ "session_id": active_sid }))?;
+    until_with(Duration::from_secs(5), || {
+        let guard = rt.lock().map_err(|_| "rt lock")?;
+        Ok(guard.shell().left_rail().sessions().is_empty()
+            && guard.shell().left_rail().active_session_id().is_empty()
+            && !guard.shell().terminal().is_attached()
+            && guard.live_pty_session_id().is_none())
+    })?;
     thread::sleep(Duration::from_millis(400));
-    let after = call_ptyd(&mut admin, "session_list", json!({}))?;
+    let after = call_ptyd("session_list", json!({}))?;
     assert!(
         owo_mux::live_data::map_ptyd_sessions(&after, "mac").is_empty(),
         "Mux must not respawn zsh after external close-all"
     );
     if let Ok(mut guard) = rt.lock() {
-        let (scene, _) = guard.shell_mut().build_scene(1200, 800, 1.0, 0)?;
+        let (scene, _) = guard.build_scene(1200, 800, 1.0)?;
         let welcome = scene
             .texts
             .iter()
@@ -1011,25 +893,15 @@ fn ticket_370_cold_boot_detached_local_1_recovers_and_close_all_stays_zero() -> 
         );
     }
 
-    stop.store(true, Ordering::Release);
-    let _ = mux_loop.join();
+    fixture.shutdown()?;
     ptyd_daemon.stop();
-    server.stop();
-    let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
 
 #[test]
 fn ticket_370_cleared_active_session_bootstraps_and_conflict_retries_without_id() -> TestResult {
-    let tmp = make_temp_dir("o370b")?;
-    let hub_dir = tmp.join("hub");
-    fs::create_dir_all(&hub_dir)?;
-    let sock_path = tmp.join("owod.sock");
-
-    let mut server = HubServer::bind(
-        &sock_path,
-        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
-    )?;
+    let hub = IsolatedHub::start("o370b")?;
+    let sock_path = hub.socket().to_path_buf();
 
     let create_session_ids: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let opened_streams: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1258,86 +1130,46 @@ fn ticket_370_cleared_active_session_bootstraps_and_conflict_retries_without_id(
     }
     assert!(ptyd_ready.load(Ordering::Acquire));
 
-    let mut rt_raw = MuxRuntime::new_live(
-        UptimeClock::new(),
-        SceneRasterTarget::new()?,
-        MockAudioBackend::new(),
-        Some(tmp.clone()),
-    )?
-    .with_owo_home(tmp.clone());
-    // Pre-clear active_session_id to "" via all-detached session_list to verify cold boot
-    // never deadlocks on empty active_ui_id.
-    let detached = json!({
-        "sessions": [{
-            "live": false,
-            "session": { "session_id": "local-1", "title": "dead" }
-        }]
-    });
-    assert!(!rt_raw.apply_live_ptyd_sessions(detached.as_object().ok_or("detached obj")?));
-    assert!(rt_raw.shell().left_rail().active_session_id().is_empty());
-
-    let rt = Arc::new(Mutex::new(rt_raw));
-    let mux_stop = Arc::new(AtomicBool::new(false));
-    let mux_thread = {
-        let sock = sock_path.clone();
-        let rt_c = Arc::clone(&rt);
-        let st = Arc::clone(&mux_stop);
-        thread::spawn(move || run_owod_mux_loop(&sock, rt_c, st))
-    };
+    let fixture = MuxControlFixture::builder("o370b-mux")
+        .attach_to_hub(&hub)
+        .with_runtime_setup(|rt_raw| {
+            // Pre-clear active_session_id to "" via all-detached session_list to verify cold boot
+            // never deadlocks on empty active_ui_id.
+            let detached = json!({
+                "sessions": [{
+                    "live": false,
+                    "session": { "session_id": "local-1", "title": "dead" }
+                }]
+            });
+            assert!(!rt_raw.apply_live_ptyd_sessions(detached.as_object().ok_or("detached obj")?));
+            assert!(rt_raw.shell().left_rail().active_session_id().is_empty());
+            Ok(())
+        })
+        .spawn()?;
+    let rt = Arc::clone(fixture.runtime());
 
     // 1. Cold boot from empty active_session_id auto-creates with session_id=None and attaches.
-    let boot_deadline = Instant::now() + Duration::from_secs(6);
-    let mut booted = false;
-    while Instant::now() < boot_deadline {
-        if let Ok(guard) = rt.lock() {
-            if guard.shell().terminal().is_attached()
-                && guard.live_pty_session_id() == Some("sess-alloc-1")
-            {
-                booted = true;
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        booted,
-        "cold boot with cleared active_session_id must auto-bootstrap sess-alloc-1"
-    );
+    until_with(Duration::from_secs(6), || {
+        let guard = rt.lock().map_err(|_| "rt lock")?;
+        Ok(guard.shell().terminal().is_attached()
+            && guard.live_pty_session_id() == Some("sess-alloc-1"))
+    })?;
 
     // 2. Explicit Cmd+N sends an explicit session_id -> mock rejects with CONFLICT -> Mux retries
     //    once with session_id=None and attaches sess-alloc-2 without looping.
-    {
-        let mut guard = rt.lock().map_err(|_| "rt poisoned")?;
-        let _ = guard.inject(&InjectBatchParams {
-            surface: Some("mux".into()),
-            events: vec![
-                InjectEvent::KeyTap {
-                    key: "n".into(),
-                    modifiers: vec!["cmd".into()],
-                    count: 1,
-                },
-                InjectEvent::AdvanceMs { ms: 350 },
-            ],
-            extra: Map::new(),
-        })?;
-    }
-    let recover_deadline = Instant::now() + Duration::from_secs(6);
-    let mut recovered = false;
-    while Instant::now() < recover_deadline {
-        if let Ok(guard) = rt.lock() {
-            if guard.shell().terminal().is_attached()
-                && guard.live_pty_session_id() == Some("sess-alloc-2")
-            {
-                recovered = true;
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        recovered,
-        "explicit session_create CONFLICT must retry with session_id=None and attach sess-alloc-2"
-    );
+    let _ = fixture.inject_typed(&[
+        InjectEvent::KeyTap {
+            key: "n".into(),
+            modifiers: vec!["cmd".into()],
+            count: 1,
+        },
+        InjectEvent::AdvanceMs { ms: 350 },
+    ])?;
+    until_with(Duration::from_secs(6), || {
+        let guard = rt.lock().map_err(|_| "rt lock")?;
+        Ok(guard.shell().terminal().is_attached()
+            && guard.live_pty_session_id() == Some("sess-alloc-2"))
+    })?;
 
     thread::sleep(Duration::from_millis(200));
     let recorded_sids = create_session_ids
@@ -1369,12 +1201,10 @@ fn ticket_370_cleared_active_session_bootstraps_and_conflict_retries_without_id(
         "last_ptyd_error must clear after CONFLICT recovery attaches"
     );
 
-    mux_stop.store(true, Ordering::Release);
+    fixture.shutdown()?;
     ptyd_stop.store(true, Ordering::Release);
-    let _ = mux_thread.join();
     let _ = ptyd_thread.join();
-    server.stop();
-    let _ = fs::remove_dir_all(&tmp);
+    drop(hub);
     Ok(())
 }
 

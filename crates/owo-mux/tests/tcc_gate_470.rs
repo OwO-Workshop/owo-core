@@ -8,60 +8,30 @@
 //! - `owo-mux` `run_owod_mux_loop` 10s workspace poller gating, DR-blocked unlock refusal,
 //!   and full resume after verified DR + `UnlockFolderScope` + `RefreshPermissions` Re-check.
 
+mod common;
+
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use common::{until_with, FixtureTempDir as ScratchDir, IsolatedHub, MuxControlFixture};
 use owo_authd::{
     evaluate_dr_stability, AuthConfig, AuthDaemon, AuthError, AuthService, AuthStore,
     BundleAuditEntry, BundleAuditor, BundleSigningInspection, MemoryKeychainBackend,
     PermAuditRequest, PermGuideRequest, PermReportRequest, TccStatus,
 };
 use owo_ctl::{
-    Envelope, InjectBatchParams, InjectEvent, RegisterParams, SummaryState, TccGateBlockReason,
-    TccProtectedFolder, TccScopePermission, MAX_FRAME_BYTES,
-};
-use owo_mux::{
-    audio_queue::MockAudioBackend,
-    clock::UptimeClock,
-    render_target::MetalOffscreenTarget,
-    runtime_bridge::{run_owod_mux_loop, MuxRuntime},
+    Envelope, RegisterParams, SummaryState, TccGateBlockReason, TccProtectedFolder,
+    TccScopePermission, MAX_FRAME_BYTES,
 };
 use owo_ptyd::{build_ability_manifest, PtydConfig, PtydService, SERVICE_ID as PTYD_SERVICE_ID};
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct ScratchDir {
-    path: PathBuf,
-}
-
-impl ScratchDir {
-    fn new(tag: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::AcqRel);
-        let path = std::env::temp_dir().join(format!("tcc470-{tag}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(Self { path })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 struct ConfigurableDrAuditor {
     stable: Arc<AtomicBool>,
@@ -118,15 +88,8 @@ impl BundleAuditor for ConfigurableDrAuditor {
     }
 }
 
-fn until(timeout: Duration, mut pred: impl FnMut() -> bool) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if pred() {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    Err("condition timed out".to_owned())
+fn until(timeout: Duration, mut pred: impl FnMut() -> bool) -> TestResult {
+    until_with(timeout, || Ok(pred()))
 }
 
 #[test]
@@ -427,14 +390,14 @@ fn ptyd_artifact_list_gates_protected_cwd_syncs_permissions_local_and_preserves_
 #[test]
 fn mux_bridge_unlock_flow_blocks_unstable_dr_then_resumes_after_verified_dr_and_recheck()
 -> TestResult {
-    let tmp = ScratchDir::new("mux-e2e")?;
-    let fake_home = tmp.path().join("home");
+    let hub = IsolatedHub::start("tcc470-mux-e2e")?;
+    let fake_home = hub.root().join("home");
     let docs_repo = fake_home.join("Documents").join("workspace").join("repo");
     fs::create_dir_all(docs_repo.join(".git"))?;
 
-    let apps_dir = tmp.path().join("Applications");
+    let apps_dir = hub.root().join("Applications");
     let mux_app = apps_dir.join("OwO Mux.app");
-    let bare_authd = tmp.path().join("releases/current/libexec/owo-authd");
+    let bare_authd = hub.root().join("releases/current/libexec/owo-authd");
     fs::create_dir_all(&mux_app)?;
     if let Some(parent) = bare_authd.parent() {
         fs::create_dir_all(parent)?;
@@ -442,11 +405,8 @@ fn mux_bridge_unlock_flow_blocks_unstable_dr_then_resumes_after_verified_dr_and_
     fs::write(&bare_authd, b"#!/bin/sh\nexit 0\n")?;
     fs::set_permissions(&bare_authd, fs::Permissions::from_mode(0o700))?;
 
-    let socket = tmp.path().join("owod.sock");
-    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?)?;
-
-    let calls_file = tmp.path().join("calls");
-    let helper = tmp.path().join("probe");
+    let calls_file = hub.root().join("calls");
+    let helper = hub.root().join("probe");
     fs::write(
         &helper,
         format!(
@@ -457,7 +417,7 @@ fn mux_bridge_unlock_flow_blocks_unstable_dr_then_resumes_after_verified_dr_and_
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
 
     let dr_stable_flag = Arc::new(AtomicBool::new(false));
-    let (store, _) = AuthStore::open(&tmp.path().join("auth.db"))?;
+    let (store, _) = AuthStore::open(&hub.root().join("auth.db"))?;
     let mut owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
     owner.set_startup_perm_audit(false);
     owner.set_workspace_helper(helper, Duration::from_secs(2));
@@ -474,38 +434,33 @@ fn mux_bridge_unlock_flow_blocks_unstable_dr_then_resumes_after_verified_dr_and_
         ]),
         expected_team_id: None,
     })?;
-    let mut daemon = AuthDaemon::connect(&socket, Duration::from_secs(5), owner)?;
+    let mut daemon = AuthDaemon::connect(hub.socket(), Duration::from_secs(5), owner)?;
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let auth_stop = Arc::clone(&stop);
-    let auth_handle = thread::spawn(move || daemon.run_until(&auth_stop));
+    let auth_stop = Arc::new(AtomicBool::new(false));
+    let auth_sig = Arc::clone(&auth_stop);
+    let auth_handle = thread::spawn(move || daemon.run_until(&auth_sig));
 
     let opened_urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let urls_sink = Arc::clone(&opened_urls);
 
-    let mut rt = MuxRuntime::new_live(
-        UptimeClock::new(),
-        MetalOffscreenTarget::new()?,
-        MockAudioBackend::new(),
-        Some(docs_repo.clone()),
-    )?
-    .with_owo_home(tmp.path().to_owned());
-    rt.set_tcc_home_override(Some(fake_home));
-    rt.set_mux_tcc_probe_override(Vec::new());
-    rt.set_auto_perm_audit_fallback(false);
-    rt.set_permission_url_opener(Arc::new(move |url: &str| {
-        if let Ok(mut list) = urls_sink.lock() {
-            list.push(url.to_owned());
-        }
-        Ok(())
-    }));
-
-    let mux = Arc::new(Mutex::new(rt));
-    let bridge_stop = Arc::clone(&stop);
-    let bridge_rt = Arc::clone(&mux);
-    let bridge_sock = socket.clone();
-    let bridge_handle =
-        thread::spawn(move || run_owod_mux_loop(&bridge_sock, bridge_rt, bridge_stop));
+    let fixture = MuxControlFixture::builder("tcc470-mux-rt")
+        .attach_to_hub(&hub)
+        .use_live_host_probe()
+        .initial_cwd(docs_repo.clone())
+        .with_runtime_setup(move |rt| {
+            rt.set_tcc_home_override(Some(fake_home));
+            rt.set_mux_tcc_probe_override(Vec::new());
+            rt.set_auto_perm_audit_fallback(false);
+            rt.set_permission_url_opener(Arc::new(move |url: &str| {
+                if let Ok(mut list) = urls_sink.lock() {
+                    list.push(url.to_owned());
+                }
+                Ok(())
+            }));
+            Ok(())
+        })
+        .spawn()?;
+    let mux = Arc::clone(fixture.runtime());
 
     let test_res = (|| -> TestResult {
         // 1. Pauses immediately with 0 probe spawns and surfaces latched Documents row for #451 UI.
@@ -542,30 +497,9 @@ fn mux_bridge_unlock_flow_blocks_unstable_dr_then_resumes_after_verified_dr_and_
 
         // 2. Clicking Unlock Documents Access in Settings -> Auth while DR is unstable stays
         //    DR-blocked (0 spawns, 0 System Settings opens).
-        {
-            let mut guard = mux.lock().map_err(|_| "mux lock")?;
-            guard.shell_mut().settings_mut().is_open = true;
-            guard.shell_mut().settings_mut().select_category("auth");
-            let (_, rects) = guard.shell_mut().build_scene(1440, 900, 1.0, 10_000)?;
-            assert!(
-                rects
-                    .iter()
-                    .any(|r| r.id == "settings_perm_unlock_dev.owo.mux:documents_folder"),
-                "Settings must render Unlock Documents button when scope is paused"
-            );
-            let _ = guard.inject(&InjectBatchParams {
-                surface: Some("mux".into()),
-                events: vec![InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("left".into()),
-                    count: 1,
-                    target_id: Some("settings_perm_unlock_dev.owo.mux:documents_folder".into()),
-                    meta: false,
-                }],
-                extra: Map::new(),
-            })?;
-        }
+        fixture.open_settings_category("auth")?;
+        fixture.scroll(720.0, 500.0, 0.0, -300.0)?;
+        fixture.click_target("settings_perm_unlock_dev.owo.mux:documents_folder")?;
         until(Duration::from_secs(5), || {
             mux.lock().ok().is_some_and(|g| {
                 g.shell()
@@ -580,43 +514,15 @@ fn mux_bridge_unlock_flow_blocks_unstable_dr_then_resumes_after_verified_dr_and_
         assert!(opened_urls.lock().map_err(|_| "urls")?.is_empty());
 
         // 3. Flip DR stable via direct auth.perm_audit over owod.sock, then run Unlock + Re-check:
-        //    Mux verifies DR, opens System Settings deep link, reports documents_folder: granted
-        //    on Re-check, unlocks both Mux & owo-authd, and resumes workspace polling cleanly!
         dr_stable_flag.store(true, Ordering::SeqCst);
-        {
-            let mut ctl = owo_ctl::CtlClient::connect(&socket, Duration::from_secs(3))?;
-            let _ = ctl.handshake(&owo_ctl::HelloParams {
-                protocol: owo_ctl::PROTOCOL_NAME.to_owned(),
-                protocol_version: owo_ctl::PROTOCOL_VERSION,
-                min_protocol_version: owo_ctl::PROTOCOL_VERSION,
-                spec_version: None,
-                max_frame_bytes: MAX_FRAME_BYTES as u32,
-                role: owo_ctl::PeerRole::Client,
-                client: owo_ctl::ClientIdentity {
-                    instance_id: "tcc470-test".to_owned(),
-                    version: env!("CARGO_PKG_VERSION").to_owned(),
-                    pid: std::process::id(),
-                    service_id: None,
-                },
-                capabilities: Vec::new(),
-                features: Vec::new(),
-                required_features: Vec::new(),
-            })?;
-            let mut params = Map::new();
-            params.insert("service_id".into(), json!("auth"));
-            params.insert("action".into(), json!("perm_audit"));
-            params.insert(
-                "arguments".into(),
-                json!({
-                    "host_id": "local",
-                    "bundle_paths": [
-                        mux_app.to_string_lossy(),
-                        bare_authd.to_string_lossy()
-                    ]
-                }),
-            );
-            let _ = ctl.call("service.call", params)?;
-        }
+        let audit_args: Map<String, Value> = serde_json::from_value(json!({
+            "host_id": "local",
+            "bundle_paths": [
+                mux_app.to_string_lossy(),
+                bare_authd.to_string_lossy()
+            ]
+        }))?;
+        let _ = hub.dispatch_dynamic("auth", "perm_audit", audit_args)?;
 
         // Wait for permissions.local DR reconciliation to clear dr_blocked on the active guide.
         until(Duration::from_secs(5), || {
@@ -630,27 +536,12 @@ fn mux_bridge_unlock_flow_blocks_unstable_dr_then_resumes_after_verified_dr_and_
                         .is_some_and(|guide| !guide.dr_blocked)
             })
         })?;
-        // Still 0 probe spawns before user clicks Re-check (scope still unapproved).
         assert!(!calls_file.exists());
 
         // Trigger Re-check (`settings_perm_refresh`) -> unlocks Mux, probes readable docs_repo once,
         // reports `documents_folder: granted` to `owo-authd`, and auto-primes workspace tickets!
-        {
-            let mut guard = mux.lock().map_err(|_| "mux lock")?;
-            let _ = guard.shell_mut().build_scene(1440, 900, 1.0, 10_500)?;
-            let _ = guard.inject(&InjectBatchParams {
-                surface: Some("mux".into()),
-                events: vec![InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("left".into()),
-                    count: 1,
-                    target_id: Some("settings_perm_refresh".into()),
-                    meta: false,
-                }],
-                extra: Map::new(),
-            })?;
-        }
+        fixture.scroll(720.0, 500.0, 0.0, 300.0)?;
+        fixture.click_target("settings_perm_refresh")?;
 
         until(Duration::from_secs(5), || {
             mux.lock().ok().is_some_and(|g| {
@@ -672,11 +563,8 @@ fn mux_bridge_unlock_flow_blocks_unstable_dr_then_resumes_after_verified_dr_and_
         Ok(())
     })();
 
-    stop.store(true, Ordering::SeqCst);
-    bridge_handle
-        .join()
-        .map_err(|_| "bridge panic")?
-        .map_err(|e| e.to_string())?;
+    fixture.shutdown()?;
+    auth_stop.store(true, Ordering::SeqCst);
     auth_handle.join().map_err(|_| "auth panic")??;
     test_res
 }

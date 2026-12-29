@@ -330,7 +330,6 @@ fn custom_rgb_biome_renders_non_fallback_headless_capture_and_preserves_layout_r
 #[test]
 fn isolated_owod_syncs_custom_biome_display_blind_and_pack_rev_hot_reloads_mux() -> TestResult {
     use std::os::unix::fs::PermissionsExt;
-    use std::time::Duration;
 
     let tmp = TempDir::new("owod-hot-reload")?;
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
@@ -340,44 +339,9 @@ fn isolated_owod_syncs_custom_biome_display_blind_and_pack_rev_hot_reloads_mux()
     write_custom_sunset_pack(&owo_home, "rgb(28, 16, 36)", 240)?;
 
     // 1. Launch isolated display-blind `owod` and set `display.biome = "custom-sunset"`.
-    let socket_path = tmp.path().join("owod.sock");
-    let hub = owod::hub::MicrokernelHub::open(owod::hub::HubConfig::in_dir(&hub_root))?;
-    let mut server = owod::hub::HubServer::bind(&socket_path, hub)?;
-
-    let mut client = owo_ctl::CtlClient::connect_with_policy(
-        &socket_path,
-        Duration::from_secs(2),
-        &owo_ctl::PeerAuthPolicy::default(),
-    )?;
-    let pid = std::process::id().max(1);
-    let _ = client.handshake(&owo_ctl::HelloParams {
-        protocol: owo_ctl::PROTOCOL_NAME.to_owned(),
-        protocol_version: owo_ctl::PROTOCOL_VERSION,
-        min_protocol_version: owo_ctl::MIN_PROTOCOL_VERSION,
-        spec_version: Some(owo_ctl::PROTOCOL_VERSION_STR.to_owned()),
-        max_frame_bytes: owo_ctl::MAX_FRAME_BYTES as u32,
-        role: owo_ctl::PeerRole::Client,
-        client: owo_ctl::ClientIdentity {
-            service_id: None,
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-            pid,
-            instance_id: format!("tier2-biome-sync-{pid}"),
-        },
-        capabilities: vec!["commands".into(), "state".into(), "config.set".into()],
-        features: vec![owo_ctl::FEATURE_RPC_CANCEL.into()],
-        required_features: Vec::new(),
-    })?;
-
-    let mut set_params = Map::new();
-    set_params.insert(
-        "entries".into(),
-        serde_json::json!([{ "key": "display.biome", "value": "custom-sunset" }]),
-    );
-    let _ = client.call("config.set", set_params)?;
-
-    let mut get_params = Map::new();
-    get_params.insert("keys".into(), serde_json::json!(["display.biome"]));
-    let got = client.call("config.get", get_params)?;
+    let mut hub = common::IsolatedHub::start_in_dir(&hub_root)?;
+    let _ = hub.config_set("display.biome", serde_json::json!("custom-sunset"))?;
+    let got = hub.config_get()?;
     let cfg_map = got
         .get("config")
         .and_then(Value::as_object)
@@ -425,7 +389,7 @@ fn isolated_owod_syncs_custom_biome_display_blind_and_pack_rev_hot_reloads_mux()
     );
     assert_eq!(biome_poof_duration_ms(Some(&art_rev2)), 380);
 
-    server.stop();
+    hub.stop();
     Ok(())
 }
 

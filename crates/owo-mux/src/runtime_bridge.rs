@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use owo_ctl::agent_profile::{
     canonical_profile_id, normalize_agent_slug, parse_screen_quota_for_profile, profile_by_id,
@@ -26,7 +26,7 @@ use owo_ctl::agent_registry::{AgentManifest, AgentRegistry};
 use owo_ctl::is_permission_denied_io_error;
 use owo_ctl::{
     generate_idempotency_key, is_security_error, parse_hub_draining_reconnect_ms, recv_stream_fd,
-    wait_ready, write_frame, AbilityManifest, ArtifactRef, AudioCmd, BackoffConfig, CaptureRequest,
+    wait_ready, write_frame, AbilityManifest, AudioCmd, BackoffConfig, CaptureRequest,
     CaptureResult, ClientIdentity, Clock, CommandSpec, ConfigApplyTracker, ConfigSetEntry,
     ConfigSetParams, CtlClient, CtlError, DaemonSession, Envelope, ErrorCode, EventSubscribeParams,
     ForwardedServiceCall, HelloParams, IdempotencyTable, InjectBatchParams, LayoutRect,
@@ -44,22 +44,23 @@ use crate::caffeine::{Caffeine, Mode, Power, KEY as CAFFEINE};
 use crate::clock::LiveClockCatchUp;
 use crate::frame_pacing::FramePacer;
 use crate::headless::HeadlessMuxHost;
+use crate::host_probe::{HostProbePort, LiveMacOsHostProbe};
 use crate::left_rail::{SessionLinkState, SessionStatus};
 use crate::live_data::{
-    artifact_entry_from_ref, build_dr_blocked_unlock_guide, build_fallback_folder_unlock_guide,
+    build_dr_blocked_unlock_guide, build_fallback_folder_unlock_guide,
     build_perm_guide_error_state, current_unix_ms, extract_artifact_refs,
     extract_installed_commits, format_tcc_paused_status, is_placeholder_cwd,
-    map_auth_list_to_providers, map_ptyd_folders, map_ptyd_sessions,
-    map_service_health_to_daemons_with_sampler, map_speak_dictations, merge_artifacts,
-    merge_auth_providers, merge_permission_health_rows, parse_auth_permissions_local,
+    map_auth_list_to_providers, map_ptyd_folders, map_ptyd_sessions, map_speak_dictations,
     parse_perm_guide_response, parse_permissions_state_entry, parse_ptyd_link_state,
-    probe_mux_tcc_permissions, probe_process_cwd, reconcile_daemon_versions,
-    reconcile_mux_tcc_revocations, resolve_workspace_root, sample_cpu_cores, sample_memory,
-    sample_volumes, sync_tcc_gate_from_permissions, validate_system_settings_url,
-    verify_unlock_dr_audit, workspace_has_ticket_source, workspace_name_from_cwd,
-    ComponentHealthMeta, DaemonProcessSampler, IssuesRefresh, LiveDataPoller, LiveDataUpdate,
-    MetricsProbe, SessionPollTarget, DEFAULT_ARTIFACTS_DIR, DEFAULT_MAX_ARTIFACTS,
+    reconcile_daemon_versions, resolve_workspace_root_with_probe, validate_system_settings_url,
+    verify_unlock_dr_audit, workspace_has_ticket_source_with_probe, workspace_name_from_cwd,
+    ComponentHealthMeta, IssuesRefresh, LiveDataPoller, LiveDataUpdate, SessionPollTarget,
+    DEFAULT_MAX_ARTIFACTS,
 };
+use crate::workspace_data_engine::{
+    CachedSessionTickets, ProcessCwdProbe, WorkspaceDataEngine,
+};
+pub use crate::workspace_data_engine::TccFolderProbe;
 use crate::monitor_wire::{
     canonical_bundle_id_for_service, sanitize_telemetry_display, service_id_for_bundle,
     MonitorAction, MuxTccProbeEntry, PermissionGuideState, PermissionHealthRow,
@@ -596,8 +597,9 @@ const CONFIG_WRITE_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
 static CONFIG_WRITER_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone)]
-struct ArcClock<C: Clock>(Arc<C>);
+/// Shared monotonic clock handle backing [`MuxRuntime`] and [`WorkspaceDataEngine`].
+#[derive(Debug, Clone)]
+pub struct ArcClock<C: Clock>(Arc<C>);
 
 impl<C: Clock> Clock for ArcClock<C> {
     fn now_ms(&self) -> u64 {
@@ -613,32 +615,11 @@ impl<C: Clock> Clock for ArcClock<C> {
 pub type LinkOpener = Arc<dyn Fn(&str) -> io::Result<()> + Send + Sync>;
 pub type LinkRequest = Box<dyn FnOnce() -> Result<Map<String, Value>, CtlError> + Send>;
 
-#[derive(Debug, Clone, Default)]
-struct CachedSessionTickets {
-    cwd: PathBuf,
-    tickets: Vec<TicketEntry>,
-    empty_reason: Option<String>,
-    updated_unix_ms: Option<u64>,
-    scope_label: Option<String>,
-}
-
-#[derive(Debug, Clone, Default)]
-struct CachedSessionArtifacts {
-    owner_files: Vec<ArtifactEntry>,
-    workspace_files: Vec<ArtifactEntry>,
-    live_state_artifacts: BTreeMap<String, Vec<(ArtifactRef, u64)>>,
-    live_event_artifacts: Vec<(ArtifactRef, u64)>,
-}
-
 /// Empty-state hint shown when an `ExternalApp` tab has no repo CWD and no prior PTY workspace.
 const EXTERNAL_APP_NO_REPO_TICKETS_MSG: &str = "Select a repo shell to view tickets.";
 
 /// Empty-state hint shown when the active folder has neither a git repository nor local tickets.
 const NON_GIT_NO_TICKETS_MSG: &str = "No git repository or local tickets in this folder.";
-
-/// Injectable single-directory TCC folder probe seam (`std::fs::read_dir` in production; mocked
-/// in tests so unit tests never trigger real macOS TCC popups).
-pub type TccFolderProbe = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
 
 /// Complete display-layer coordinator shared identically by windowed (`--window`) and
 /// headless (`--headless`, `--headless-capture`) `owo-mux` modes.
@@ -683,21 +664,11 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     corrupt_print_shm_frames: u64,
     print_shm_closes: Vec<(u32, &'static str)>,
     minigame_active: bool,
-    prev_cpu_ticks: Option<Vec<[u32; 4]>>,
-    daemon_sampler: DaemonProcessSampler,
     caffeine: Caffeine,
     screensaver: ScreensaverState,
     screensaver_rpc_count: u64,
-    live_poller: Option<LiveDataPoller>,
-    artifacts_dir: String,
-    cli_auth_providers: Vec<AuthProviderSummary>,
-    authd_providers: Vec<AuthProviderSummary>,
-    authd_online: bool,
-    active_right_panel_session_id: String,
-    active_right_panel_cwd: PathBuf,
-    last_valid_pty_workspace_cwd: Option<PathBuf>,
-    session_tickets_cache: HashMap<String, CachedSessionTickets>,
-    session_artifacts_cache: HashMap<String, CachedSessionArtifacts>,
+    /// `Clock`-driven owner for host metrics, workspace caches, auth providers, and TCC gating.
+    workspace: WorkspaceDataEngine<Arc<dyn HostProbePort>, ArcClock<C>>,
     artifact_opens: std::collections::VecDeque<(String, PathBuf)>,
     links: Option<(PathBuf, LinkOpener)>,
     refresh_request: Option<RefreshRequest>,
@@ -706,34 +677,16 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     discovered_component_plugins: BTreeMap<String, LivePluginSlot>,
     discovered_service_plugins: BTreeMap<String, LivePluginSlot>,
     window_stage: Option<crate::external_view::WindowStageTelemetry>,
-    component_health_meta: BTreeMap<String, ComponentHealthMeta>,
-    permissions_by_service: BTreeMap<String, Vec<PermissionHealthRow>>,
-    auth_permissions_local: Vec<PermissionHealthRow>,
-    /// True once an `auth:permissions.local` snapshot or `auth.perm_list` reply has been ingested.
-    auth_permissions_local_received: bool,
-    /// When `true`, dispatches one automatic `auth.perm_audit` if `permissions.local` lacks an audited Mux DR row.
-    auto_perm_audit_fallback: bool,
-    tcc_gate: TccScopeGate,
-    local_tcc_paused_scopes: BTreeMap<TccProtectedFolder, TccGateBlockReason>,
-    /// Protected folder pauses reported by peer daemons (`owo-authd`, `owo-ptyd`) when Mux's local gate is allowed.
-    remote_tcc_paused_scopes: BTreeMap<TccProtectedFolder, TccGateBlockReason>,
-    tcc_folder_probe: TccFolderProbe,
     permission_url_opener: Option<LinkOpener>,
-    mux_tcc_probe_override: Option<Vec<MuxTccProbeEntry>>,
     ptyd_remote_hosts: BTreeMap<String, LiveRemoteHostSlot>,
     config_remote_hosts: BTreeMap<String, LiveRemoteHostSlot>,
     ptyd_box_link_states: HashMap<String, SessionLinkState>,
-    ptyd_session_targets: Vec<SessionPollTarget>,
     last_ptyd_usage_session: Option<String>,
-    process_cwd_probe: Arc<dyn Fn(u32) -> Option<PathBuf> + Send + Sync>,
-    probed_set_cwds: HashMap<String, String>,
-    pulled_artifact_paths: HashMap<String, PathBuf>,
     ptyd_refresh: bool,
     helper_agent_runner: Arc<dyn HelperAgentRunner>,
     helper_agent_pref: HelperAgentPreference,
     helper_agent_timeout: Duration,
     helper_agent_worker: Option<HelperAgentWorker>,
-    last_tickets_updated_label: Option<String>,
     host_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Set once the live host calls [`Self::poll_active_terminal`] directly (e.g. AppKit main
     /// thread + `kqueue` `PtyFdWakeup`), letting `run_owod_mux_loop` skip redundant 25ms bridge
@@ -1017,17 +970,34 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// Constructs a minimal runtime backed by [`BoringShell`]'s single [`crate::display_pack_store::DisplayPackStore`]
     /// and a disposed [`MuxAudioEngine`].
     pub fn new(clock: C, target: T, audio_backend: B) -> Result<Self, RenderError> {
-        Self::from_shell(clock, target, audio_backend, BoringShell::new())
+        Self::from_shell(
+            clock,
+            target,
+            audio_backend,
+            BoringShell::new(),
+            Arc::new(LiveMacOsHostProbe),
+        )
     }
 
     /// Constructs a runtime pre-seeded with the full Variant `#16` showcase workspace
     /// (`OWO` 5 sessions + `REMOTE` `prod-api` DISCONNECTED, demo terminal & 6-gauge telemetry).
     pub fn new_demo(clock: C, target: T, audio_backend: B) -> Result<Self, RenderError> {
+        Self::new_demo_with_probe(clock, target, audio_backend, Arc::new(LiveMacOsHostProbe))
+    }
+
+    /// Constructs a demo runtime wired to an explicit [`HostProbePort`] from line 1 (tests/sims).
+    pub fn new_demo_with_probe(
+        clock: C,
+        target: T,
+        audio_backend: B,
+        probe: Arc<dyn HostProbePort>,
+    ) -> Result<Self, RenderError> {
         Self::from_shell(
             clock,
             target,
             audio_backend,
             BoringShell::with_v16_demo_workspace(),
+            probe,
         )
     }
 
@@ -1039,11 +1009,30 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         audio_backend: B,
         cwd: Option<PathBuf>,
     ) -> Result<Self, RenderError> {
+        Self::new_live_with_probe(
+            clock,
+            target,
+            audio_backend,
+            cwd,
+            Arc::new(LiveMacOsHostProbe),
+        )
+    }
+
+    /// Constructs a live runtime bound immutably to `probe` before any startup workspace probes
+    /// or `LiveDataPoller` threads can run (prevents post-start probe mismatch and live FS leaks).
+    pub fn new_live_with_probe(
+        clock: C,
+        target: T,
+        audio_backend: B,
+        cwd: Option<PathBuf>,
+        probe: Arc<dyn HostProbePort>,
+    ) -> Result<Self, RenderError> {
         Self::from_shell(
             clock,
             target,
             audio_backend,
             BoringShell::with_v16_live_workspace(cwd, None),
+            probe,
         )
     }
 
@@ -1052,6 +1041,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         target: T,
         audio_backend: B,
         mut shell: BoringShell,
+        probe: Arc<dyn HostProbePort>,
     ) -> Result<Self, RenderError> {
         let shared_clock = Arc::new(clock);
         let clock_init_ms = shared_clock.now_ms();
@@ -1064,6 +1054,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let initial_active_cwd = shell.active_session_cwd().to_path_buf();
         let effect_outbox = Arc::new(Mutex::new(MuxOutbox::default()));
         shell.bind_effect_outbox(Arc::clone(&effect_outbox));
+        let mut workspace = WorkspaceDataEngine::new(probe, ArcClock(Arc::clone(&shared_clock)));
+        workspace.set_active_workspace(initial_active_sid.clone(), initial_active_cwd.clone());
         let mut runtime = Self {
             clock: shared_clock,
             shell,
@@ -1083,7 +1075,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             pty_id_by_session: HashMap::new(),
             detached_pty_ids: std::collections::HashSet::new(),
             session_activity: HashMap::new(),
-            last_status_active_session_id: initial_active_sid.clone(),
+            last_status_active_session_id: initial_active_sid,
             pty_idle_timeout_ms: PTY_IDLE_TIMEOUT_MS,
             pty_prompt_settle_ms: PTY_IDLE_PROMPT_SETTLE_MS,
             session_status_dirty: false,
@@ -1110,21 +1102,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             corrupt_print_shm_frames: 0,
             print_shm_closes: Vec::new(),
             minigame_active: false,
-            prev_cpu_ticks: None,
-            daemon_sampler: DaemonProcessSampler::default(),
             caffeine: Caffeine::default(),
             screensaver: ScreensaverState::new(clock_init_ms),
             screensaver_rpc_count: 0,
-            live_poller: None,
-            artifacts_dir: DEFAULT_ARTIFACTS_DIR.to_owned(),
-            cli_auth_providers: Vec::new(),
-            authd_providers: Vec::new(),
-            authd_online: false,
-            active_right_panel_session_id: initial_active_sid,
-            active_right_panel_cwd: initial_active_cwd.clone(),
-            last_valid_pty_workspace_cwd: None,
-            session_tickets_cache: HashMap::new(),
-            session_artifacts_cache: HashMap::new(),
+            workspace,
             artifact_opens: Default::default(),
             links: None,
             refresh_request: None,
@@ -1133,31 +1114,16 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             discovered_component_plugins: BTreeMap::new(),
             discovered_service_plugins: BTreeMap::new(),
             window_stage: None,
-            component_health_meta: BTreeMap::new(),
-            permissions_by_service: BTreeMap::new(),
-            auth_permissions_local: Vec::new(),
-            auth_permissions_local_received: false,
-            auto_perm_audit_fallback: true,
-            tcc_gate: TccScopeGate::new(),
-            local_tcc_paused_scopes: BTreeMap::new(),
-            remote_tcc_paused_scopes: BTreeMap::new(),
-            tcc_folder_probe: Arc::new(|path: &Path| std::fs::read_dir(path).map(|_| ())),
             permission_url_opener: None,
-            mux_tcc_probe_override: None,
             ptyd_remote_hosts: BTreeMap::new(),
             config_remote_hosts: BTreeMap::new(),
             ptyd_box_link_states: HashMap::new(),
-            ptyd_session_targets: Vec::new(),
             last_ptyd_usage_session: None,
-            process_cwd_probe: Arc::new(probe_process_cwd),
-            probed_set_cwds: HashMap::new(),
-            pulled_artifact_paths: HashMap::new(),
             ptyd_refresh: false,
             helper_agent_runner: Arc::new(ControlHelper::default()),
             helper_agent_pref: HelperAgentPreference::Auto,
             helper_agent_timeout: DEFAULT_HELPER_AGENT_TIMEOUT,
             helper_agent_worker: None,
-            last_tickets_updated_label: None,
             host_wake: None,
             host_polls_pty: false,
             pty_attachment_epoch: 0,
@@ -1207,12 +1173,22 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         Some(report)
     }
 
-    /// Overrides the local-process CWD probe seam (defaults to `proc_pidinfo`; injectable for tests).
-    pub fn set_process_cwd_probe(
+    /// Read-only view of the encapsulated [`WorkspaceDataEngine`].
+    #[must_use]
+    pub fn workspace(&self) -> &WorkspaceDataEngine<Arc<dyn HostProbePort>, ArcClock<C>> {
+        &self.workspace
+    }
+
+    /// Mutable access to the encapsulated [`WorkspaceDataEngine`].
+    pub fn workspace_mut(
         &mut self,
-        probe: Arc<dyn Fn(u32) -> Option<PathBuf> + Send + Sync>,
-    ) {
-        self.process_cwd_probe = probe;
+    ) -> &mut WorkspaceDataEngine<Arc<dyn HostProbePort>, ArcClock<C>> {
+        &mut self.workspace
+    }
+
+    /// Overrides the local-process CWD probe seam (defaults to `proc_pidinfo`; injectable for tests).
+    pub fn set_process_cwd_probe(&mut self, probe: ProcessCwdProbe) {
+        self.workspace.set_process_cwd_probe_override(probe);
     }
 
     #[must_use]
@@ -1325,25 +1301,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if let Some(replay) = self.replay_bytes.remove(old_id) {
             self.replay_bytes.insert(new_id.to_owned(), replay);
         }
-        if let Some(cwd) = self.probed_set_cwds.remove(old_id) {
-            self.probed_set_cwds.insert(new_id.to_owned(), cwd);
-        }
-        if let Some(tickets) = self.session_tickets_cache.remove(old_id) {
-            self.session_tickets_cache
-                .insert(new_id.to_owned(), tickets);
-        }
-        if let Some(artifacts) = self.session_artifacts_cache.remove(old_id) {
-            self.session_artifacts_cache
-                .insert(new_id.to_owned(), artifacts);
-        }
-        for target in &mut self.ptyd_session_targets {
-            if target.session_id == old_id {
-                target.session_id = new_id.to_owned();
-            }
-        }
-        if self.active_right_panel_session_id == old_id {
-            self.active_right_panel_session_id = new_id.to_owned();
-        }
+        self.workspace.rename_session(old_id, new_id);
         if self.live_pty_session_id.as_deref() == Some(old_id) {
             self.live_pty_session_id = Some(new_id.to_owned());
         }
@@ -1364,8 +1322,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.session_activity.remove(pty_session_id);
         self.replay_bytes.remove(ui_session_id);
         self.replay_bytes.remove(pty_session_id);
-        self.probed_set_cwds.remove(ui_session_id);
-        self.probed_set_cwds.remove(pty_session_id);
+        self.workspace.probed_set_cwds_mut().remove(ui_session_id);
+        self.workspace.probed_set_cwds_mut().remove(pty_session_id);
         if self.last_ptyd_usage_session.as_deref() == Some(ui_session_id)
             || self.last_ptyd_usage_session.as_deref() == Some(pty_session_id)
         {
@@ -2537,7 +2495,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 let cwd_changed = self.shell.active_session_cwd() != prev_cwd;
                 if cwd_changed {
                     let active_sid = self.shell.left_rail().active_session_id().to_owned();
-                    self.probed_set_cwds.remove(&active_sid);
+                    self.workspace.probed_set_cwds_mut().remove(&active_sid);
                     let _ = self.sync_active_session_scope();
                     self.session_status_dirty = true;
                 }
@@ -2566,7 +2524,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             Err(err) => {
                 let active_id = self.shell.left_rail().active_session_id().to_owned();
                 if self.shell.active_session_cwd() != prev_cwd {
-                    self.probed_set_cwds.remove(&active_id);
+                    self.workspace.probed_set_cwds_mut().remove(&active_id);
                 }
                 if let Some(act) = self.session_activity.get_mut(&active_id) {
                     act.pty_error = true;
@@ -2625,7 +2583,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 let cwd_changed = self.shell.active_session_cwd() != prev_cwd;
                 if cwd_changed {
                     let active_sid = self.shell.left_rail().active_session_id().to_owned();
-                    self.probed_set_cwds.remove(&active_sid);
+                    self.workspace.probed_set_cwds_mut().remove(&active_sid);
                     let _ = self.sync_active_session_scope();
                 }
                 let title_changed = self.shell.left_rail().title_revision() != prev_title_rev;
@@ -2655,7 +2613,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             Err(err) => {
                 let active_id = self.shell.left_rail().active_session_id().to_owned();
                 if self.shell.active_session_cwd() != prev_cwd {
-                    self.probed_set_cwds.remove(&active_id);
+                    self.workspace.probed_set_cwds_mut().remove(&active_id);
                 }
                 if let Some(act) = self.session_activity.get_mut(&active_id) {
                     act.pty_error = true;
@@ -3060,34 +3018,51 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     /// Starts the non-blocking background [`LiveDataPoller`] thread for live host metrics and
-    /// local agent telemetry. Owner services supply artifacts, auth, and tickets via `owod`.
-    pub fn start_live_poller(&mut self) {
-        if self.live_poller.is_none() {
+    /// local agent telemetry, wired to this runtime's [`HostProbePort`] and [`Clock`].
+    pub fn start_live_poller(&mut self)
+    where
+        C: Send + Sync + 'static,
+    {
+        if !self.workspace.has_live_poller() {
             let cwd = self.shell.active_session_cwd().to_path_buf();
             let active_sid = self.shell.left_rail().active_session_id().to_owned();
-            let poller = LiveDataPoller::spawn_with_owo_home(cwd.clone(), self.owo_home.clone());
-            poller.set_artifacts_dir(self.artifacts_dir.clone());
-            poller.set_tcc_dr_state(self.tcc_gate.dr_state());
-            if !self.auth_permissions_local.is_empty() {
-                poller.sync_tcc_from_permissions(&self.auth_permissions_local);
-            }
-            poller.set_single_owner_online(self.authd_online, false);
-            poller.set_active_workspace(active_sid, cwd);
-            if !self.ptyd_session_targets.is_empty() {
-                poller.set_session_targets(self.ptyd_session_targets.clone());
-            }
-            poller.set_wake_callback(self.host_wake.clone());
-            poller.set_paused(self.pacer.is_occluded() || self.screensaver.is_display_blocked());
-            self.live_poller = Some(poller);
+            let probe = Arc::clone(self.workspace.probe());
+            let clock = Arc::clone(&self.clock) as Arc<dyn Clock + Send + Sync>;
+            let wake = self.host_wake.clone();
+            let paused = self.pacer.is_occluded() || self.screensaver.is_display_blocked();
+            self.workspace
+                .ensure_live_poller_started(probe, clock, active_sid, cwd, wake, paused);
         }
     }
 
-    /// Starts (or replaces) the background [`LiveDataPoller`] with an explicit metrics probe (tests).
-    pub fn start_live_poller_with_metrics_probe(&mut self, sample_metrics: MetricsProbe) {
-        let poller = LiveDataPoller::spawn_with_metrics_probe(sample_metrics);
-        poller.set_wake_callback(self.host_wake.clone());
-        poller.set_paused(self.pacer.is_occluded() || self.screensaver.is_display_blocked());
-        self.live_poller = Some(poller);
+    /// Starts (or replaces) the background [`LiveDataPoller`] with an explicit [`HostProbePort`]
+    /// and custom metrics cadence (tests).
+    pub fn start_live_poller_with_probe(
+        &mut self,
+        probe: Arc<dyn HostProbePort>,
+        poll_workspace: bool,
+        metrics_interval: Duration,
+    ) where
+        C: Send + Sync + 'static,
+    {
+        let wake = self.host_wake.clone();
+        let paused = self.pacer.is_occluded() || self.screensaver.is_display_blocked();
+        let poller = LiveDataPoller::spawn_with_init(
+            probe,
+            Arc::clone(&self.clock) as Arc<dyn Clock + Send + Sync>,
+            crate::live_data::LivePollerInit {
+                tcc_gate: self.workspace.tcc_gate().clone(),
+                poll_workspace,
+                metrics_interval,
+                paused,
+                single_owner_online: (self.workspace.authd_online(), false),
+                active_workspace: None,
+                artifacts_dir: self.workspace.artifacts_dir().to_owned(),
+                session_targets: Vec::new(),
+                wake_callback: wake,
+            },
+        );
+        self.workspace.replace_live_poller(poller, paused);
     }
 
     /// Bind terminal activation to the window's own Control hub. Headless by default.
@@ -3150,7 +3125,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             return Some(name.to_owned());
         }
         if cwd != Path::new(".") {
-            return Some(workspace_name_from_cwd(&resolve_workspace_root(cwd)));
+            let root = resolve_workspace_root_with_probe(self.workspace.probe(), cwd);
+            return Some(workspace_name_from_cwd(&root));
         }
         None
     }
@@ -3194,7 +3170,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 rp.open_ticket_idx = None;
             }
         }
-        self.last_tickets_updated_label = Some(rp.tickets_updated_label());
+        let label = rp.tickets_updated_label();
+        self.workspace.set_last_tickets_updated_label(Some(label));
     }
 
     fn is_local_connected_session(&self, session_id: &str) -> bool {
@@ -3213,7 +3190,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let active_id = self.shell.left_rail().active_session_id().to_owned();
         let mut replayed_active = false;
         for (sid, cwd) in in_flight {
-            if self.probed_set_cwds.contains_key(sid) {
+            if self.workspace.probed_set_cwds_mut().contains_key(sid) {
                 continue;
             }
             if !self
@@ -3247,10 +3224,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let mut actions = self.shell.take_pty_actions();
         for action in &actions {
             if let PtyShellAction::SetSessionCwd { session_id, .. } = action {
-                self.probed_set_cwds.remove(session_id);
+                self.workspace.probed_set_cwds_mut().remove(session_id);
             }
         }
-        for (session_id, cwd) in self.probed_set_cwds.drain() {
+        for (session_id, cwd) in self.workspace.probed_set_cwds_mut().drain() {
             actions.push(PtyShellAction::SetSessionCwd { session_id, cwd });
         }
         actions
@@ -3268,7 +3245,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.session_status_dirty = true;
         }
         let mut active_cwd = self.shell.active_session_cwd().to_path_buf();
-        let session_changed = self.active_right_panel_session_id != active_sid;
+        let session_changed = self.workspace.active_panel_session_id() != active_sid;
         if session_changed {
             let is_local_connected = self.is_local_connected_session(&active_sid);
             let osc7_owned = self
@@ -3278,11 +3255,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 .is_some_and(CwdSlot::is_osc7_owned);
             if is_local_connected && !osc7_owned && !is_workspace_uri(&active_cwd) {
                 let child_pid = self
-                    .ptyd_session_targets
+                    .workspace
+                    .ptyd_session_targets()
                     .iter()
                     .find(|t| t.session_id == active_sid)
                     .and_then(|t| t.child_pid);
-                if let Some(probed) = child_pid.and_then(|pid| (self.process_cwd_probe)(pid)) {
+                if let Some(probed) = child_pid.and_then(|pid| self.workspace.probe_process_cwd(pid)) {
                     let _ = self.shell.session_ledger_mut().mark_tracked(&active_sid);
                     if let CwdUpdate::Changed {
                         cwd,
@@ -3294,7 +3272,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         paths_same_dir,
                     ) {
                         if should_sync_ptyd {
-                            self.probed_set_cwds
+                            self.workspace
+                                .probed_set_cwds_mut()
                                 .insert(active_sid.clone(), cwd.to_string_lossy().into_owned());
                         }
                         active_cwd = cwd;
@@ -3308,13 +3287,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let tickets_cwd = self.effective_tickets_cwd();
         let effective_panel_cwd = tickets_cwd.clone().unwrap_or_else(|| active_cwd.clone());
         let same_session_cwd_changed =
-            !session_changed && self.active_right_panel_cwd != effective_panel_cwd;
+            !session_changed && self.workspace.active_panel_cwd() != effective_panel_cwd;
         let stale_cache_cwd = self
-            .session_tickets_cache
+            .workspace
+            .tickets_cache()
             .get(&active_sid)
             .is_some_and(|cached| cached.cwd != effective_panel_cwd);
         if stale_cache_cwd {
-            self.session_tickets_cache.remove(&active_sid);
+            self.workspace.tickets_cache_mut().remove(&active_sid);
         }
         if !session_changed && !same_session_cwd_changed && !stale_cache_cwd {
             if self.shell.is_live_workspace()
@@ -3336,12 +3316,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             return false;
         }
 
-        self.active_right_panel_session_id = active_sid.clone();
-        self.active_right_panel_cwd = effective_panel_cwd.clone();
         if let Some(ref eff_cwd) = tickets_cwd {
-            if let Some(ref poller) = self.live_poller {
-                poller.set_active_workspace(active_sid.clone(), eff_cwd.clone());
-            }
+            self.workspace
+                .set_active_workspace(active_sid.clone(), eff_cwd.clone());
+        } else {
+            self.workspace
+                .set_active_panel_scope_only(active_sid.clone(), effective_panel_cwd.clone());
         }
         let live_ids: std::collections::HashSet<&str> = self
             .shell
@@ -3350,12 +3330,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .iter()
             .map(|s| s.id.as_str())
             .collect();
-        if !live_ids.is_empty() {
-            self.session_tickets_cache
-                .retain(|sid, _| live_ids.contains(sid.as_str()));
-            self.session_artifacts_cache
-                .retain(|sid, _| live_ids.contains(sid.as_str()));
-        }
+        self.workspace.retain_live_sessions(&live_ids);
 
         if !self.shell.is_live_workspace() {
             return false;
@@ -3370,17 +3345,20 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             rp.tcc_card = None;
             rp.active_workspace_label = scope_label;
             rp.open_ticket_idx = None;
-            self.last_tickets_updated_label = Some(rp.tickets_updated_label());
+            let label = rp.tickets_updated_label();
+            self.workspace.set_last_tickets_updated_label(Some(label));
             self.sync_live_artifacts_for_active_session(true);
             return true;
         }
 
         let cached_tickets = self
-            .session_tickets_cache
+            .workspace
+            .tickets_cache()
             .get(&active_sid)
             .filter(|c| c.cwd == effective_panel_cwd)
             .or_else(|| {
-                self.session_tickets_cache
+                self.workspace
+                    .tickets_cache()
                     .values()
                     .find(|c| c.cwd == effective_panel_cwd)
             })
@@ -3389,7 +3367,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.apply_tickets_cache_to_right_panel(&cached, true);
         } else {
             let scope_label = self.derive_session_scope_label(&active_sid, &effective_panel_cwd);
-            let empty_msg = if self.live_poller.is_some() {
+            let empty_msg = if self.workspace.has_live_poller() {
                 "Refreshing issues…".to_owned()
             } else {
                 "No open issues".to_owned()
@@ -3401,7 +3379,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             rp.tcc_card = None;
             rp.active_workspace_label = scope_label;
             rp.open_ticket_idx = None;
-            self.last_tickets_updated_label = Some(rp.tickets_updated_label());
+            let label = rp.tickets_updated_label();
+            self.workspace.set_last_tickets_updated_label(Some(label));
         }
 
         self.sync_live_artifacts_for_active_session(true);
@@ -3415,39 +3394,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     fn sync_live_artifacts_for_active_session(&mut self, reset_preview: bool) {
         let active_sid = self.shell.left_rail().active_session_id().to_owned();
-        let merged = if let Some(cached) = self.session_artifacts_cache.get(&active_sid) {
-            let now_ms = current_unix_ms();
-            let mut live_refs: Vec<(u64, ArtifactRef)> = cached
-                .live_event_artifacts
-                .iter()
-                .map(|(art, ts)| (*ts, art.clone()))
-                .chain(
-                    cached
-                        .live_state_artifacts
-                        .values()
-                        .flat_map(|items| items.iter().map(|(art, ts)| (*ts, art.clone()))),
-                )
-                .collect();
-            live_refs.sort_by_key(|a| std::cmp::Reverse(a.0));
-            let live_entries: Vec<ArtifactEntry> = live_refs
-                .iter()
-                .filter_map(|(ts, art)| {
-                    let mut entry = artifact_entry_from_ref(art, Some(*ts), now_ms)?;
-                    if let Some(pulled) = self.pulled_artifact_paths.get(&art.artifact_id) {
-                        entry.path = Some(pulled.clone());
-                        entry.remote_ref = None;
-                    }
-                    Some(entry)
-                })
-                .collect();
-            let mut dir_files =
-                Vec::with_capacity(cached.owner_files.len() + cached.workspace_files.len());
-            dir_files.extend(cached.owner_files.iter().cloned());
-            dir_files.extend(cached.workspace_files.iter().cloned());
-            merge_artifacts(&dir_files, &live_entries, DEFAULT_MAX_ARTIFACTS)
-        } else {
-            Vec::new()
-        };
+        let merged = self.workspace.merged_artifacts_for_session(&active_sid);
 
         let rp = self.shell.right_panel_mut();
         let prev_path = if reset_preview {
@@ -3483,9 +3430,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// Immediately wakes [`LiveDataPoller`] (non-blocking) and requests an immediate `owod`
     /// `service.health` / `auth.list` / `ptyd.session_list` sync on the next bridge tick.
     pub fn trigger_live_refresh(&mut self) {
-        if let Some(ref poller) = self.live_poller {
-            poller.trigger_refresh();
-        }
+        self.workspace.trigger_refresh();
         self.owod_refresh = true;
     }
 
@@ -3659,7 +3604,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         updated_unix_ms: u64,
     ) {
         let prev_tickets = self
-            .session_tickets_cache
+            .workspace
+            .tickets_cache()
             .get(&target_sid)
             .map(|c| c.tickets.clone());
         let scope_label = self.scope_label_for_tickets(&target_sid, cwd, &refresh.tickets);
@@ -3671,7 +3617,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             scope_label,
         };
         let is_active = target_sid == self.shell.left_rail().active_session_id();
-        self.session_tickets_cache
+        self.workspace
+            .tickets_cache_mut()
             .insert(target_sid, cached.clone());
         if is_active {
             self.apply_tickets_cache_to_right_panel(&cached, false);
@@ -3708,7 +3655,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             } => self.apply_system_metrics(cpu, memory, volumes),
             LiveDataUpdate::WorkspaceFiles { files, .. } => {
                 let active_sid = self.shell.left_rail().active_session_id().to_owned();
-                self.session_artifacts_cache
+                self.workspace
+                    .artifacts_cache_mut()
                     .entry(active_sid)
                     .or_default()
                     .workspace_files = files;
@@ -3718,7 +3666,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 session_id, files, ..
             } => {
                 let is_active = session_id == self.shell.left_rail().active_session_id();
-                self.session_artifacts_cache
+                self.workspace
+                    .artifacts_cache_mut()
                     .entry(session_id)
                     .or_default()
                     .workspace_files = files;
@@ -3769,7 +3718,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                                 should_sync_ptyd,
                             } => {
                                 if should_sync_ptyd {
-                                    self.probed_set_cwds.insert(
+                                    self.workspace.probed_set_cwds_mut().insert(
                                         session_id.clone(),
                                         cwd.to_string_lossy().into_owned(),
                                     );
@@ -3779,7 +3728,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                                 }
                             }
                             CwdUpdate::Ignored => {
-                                self.probed_set_cwds.remove(&session_id);
+                                self.workspace.probed_set_cwds_mut().remove(&session_id);
                             }
                             CwdUpdate::Unchanged => {}
                         }
@@ -3829,20 +3778,17 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     /// Overrides the `$HOME` path used by this runtime's [`TccScopeGate`] (tests).
     pub fn set_tcc_home_override(&mut self, home: Option<PathBuf>) {
-        self.tcc_gate.set_home_override(home.clone());
-        if let Some(ref poller) = self.live_poller {
-            poller.set_tcc_home_override(home);
-        }
+        self.workspace.set_tcc_home_override(home);
     }
 
     /// Overrides the single-directory TCC unlock probe (`std::fs::read_dir`) for deterministic
     /// tests without triggering real macOS TCC popups.
     pub fn set_tcc_folder_probe(&mut self, probe: TccFolderProbe) {
-        self.tcc_folder_probe = probe;
+        self.workspace.set_tcc_folder_probe_override(probe);
     }
 
     fn tcc_folder_probe(&self) -> TccFolderProbe {
-        Arc::clone(&self.tcc_folder_probe)
+        self.workspace.tcc_folder_probe_handle()
     }
 
     /// Returns `true` if `cwd` can provide tickets (either TCC-paused protected folder that may
@@ -3851,15 +3797,16 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if is_placeholder_cwd(cwd) || is_workspace_uri(cwd) {
             return false;
         }
-        if !self.tcc_gate.check_path(cwd).is_allowed() {
+        if !self.workspace.tcc_gate().check_path(cwd).is_allowed() {
             return true;
         }
-        workspace_has_ticket_source(cwd)
+        self.workspace.workspace_has_ticket_source(cwd)
     }
 
     fn record_valid_pty_workspace_cwd(&mut self, cwd: &Path) {
         if self.shell.active_accepts_pty_input() && self.is_valid_workspace_cwd(cwd) {
-            self.last_valid_pty_workspace_cwd = Some(cwd.to_path_buf());
+            self.workspace
+                .set_last_valid_pty_workspace_cwd(cwd.to_path_buf());
         }
     }
 
@@ -3876,7 +3823,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     return Some(own_cwd.to_path_buf());
                 }
             }
-            return self.last_valid_pty_workspace_cwd.clone();
+            return self.workspace.last_valid_pty_workspace_cwd().cloned();
         }
         Some(self.shell.active_session_cwd().to_path_buf())
     }
@@ -3884,7 +3831,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// Returns a read-only view of this runtime's macOS TCC scope circuit breaker.
     #[must_use]
     pub fn tcc_gate(&self) -> &TccScopeGate {
-        &self.tcc_gate
+        self.workspace.tcc_gate()
     }
 
     /// Enables or disables the one-shot startup `auth.perm_audit` fallback when
@@ -3892,13 +3839,13 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// Enabled by default in production; hermetic parity tests isolating manual button clicks
     /// can disable it explicitly.
     pub fn set_auto_perm_audit_fallback(&mut self, enabled: bool) {
-        self.auto_perm_audit_fallback = enabled;
+        self.workspace.set_auto_perm_audit_fallback(enabled);
     }
 
     /// Returns `true` when `auth_permissions_local` already contains an audited DR verdict for
     /// `dev.owo.mux` (`dr_stable.is_some()` with verified stable, fingerprint, or `code_signing` row).
     pub(crate) fn has_audited_mux_dr(&self) -> bool {
-        crate::monitor_wire::MonitorSnapshot::has_audited_mux_dr_rows(&self.auth_permissions_local)
+        self.workspace.has_audited_mux_dr()
     }
 
     /// Collects sorted display names of `dev.owo.mux` and bare daemons currently reporting unstable DR.
@@ -3912,16 +3859,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         names.into_iter().collect()
     }
 
-    /// Updates single-owner consolidation flags on the background [`LiveDataPoller`].
-    pub(crate) fn set_single_owner_online(&self, auth_online: bool, ptyd_online: bool) {
-        if let Some(ref poller) = self.live_poller {
-            poller.set_single_owner_online(auth_online, ptyd_online);
-        }
+    /// Updates single-owner consolidation flags on [`WorkspaceDataEngine`] and any background poller.
+    pub(crate) fn set_single_owner_online(&mut self, auth_online: bool, ptyd_online: bool) {
+        self.workspace
+            .set_single_owner_online(auth_online, ptyd_online);
     }
 
     /// Checks and records TCC gating for `path` without performing any filesystem syscalls.
     pub(crate) fn gate_workspace_path(&mut self, path: &Path) -> TccGateDecision {
-        self.tcc_gate.gate_path(path)
+        self.workspace.gate_workspace_path(path)
     }
 
     /// Parses and records a `tcc_paused: true` reply from `auth.workspace_*` or `ptyd.artifact_list`.
@@ -3935,10 +3881,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .get("tcc_folder")
             .and_then(Value::as_str)
             .and_then(TccProtectedFolder::from_permission_slug)
-            .unwrap_or_else(|| self.tcc_gate.classify_path(cwd));
+            .unwrap_or_else(|| self.workspace.tcc_gate().classify_path(cwd));
         let reason = TccGateBlockReason::parse(payload.get("tcc_reason").and_then(Value::as_str));
         if folder.is_protected() {
-            self.remote_tcc_paused_scopes.insert(folder, reason);
+            self.workspace
+                .remote_tcc_paused_scopes_mut()
+                .insert(folder, reason);
         }
         self.record_tcc_scope_paused(session_id, cwd, folder, reason);
         (folder, reason)
@@ -3946,8 +3894,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     /// Clears any peer-reported TCC pause for `cwd`'s protected folder after a non-paused reply.
     fn clear_remote_tcc_pause_for_path(&mut self, cwd: &Path) {
-        let folder = self.tcc_gate.classify_path(cwd);
-        if folder.is_protected() && self.remote_tcc_paused_scopes.remove(&folder).is_some() {
+        let folder = self.workspace.tcc_gate().classify_path(cwd);
+        if folder.is_protected()
+            && self
+                .workspace
+                .remote_tcc_paused_scopes_mut()
+                .remove(&folder)
+                .is_some()
+        {
             self.reconcile_right_panel_tcc_state(&BTreeSet::new());
         }
     }
@@ -3965,11 +3919,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             return;
         }
         if reason == TccGateBlockReason::EpermLatched {
-            self.tcc_gate.latch_eperm(folder);
+            self.workspace.tcc_gate_mut().latch_eperm(folder);
         } else {
-            let _ = self.tcc_gate.gate_path(cwd);
+            let _ = self.workspace.tcc_gate_mut().gate_path(cwd);
         }
-        let changed = self.local_tcc_paused_scopes.insert(folder, reason) != Some(reason);
+        let changed = self
+            .workspace
+            .local_tcc_paused_scopes_mut()
+            .insert(folder, reason)
+            != Some(reason);
         let msg = format_tcc_paused_status(folder, reason);
         let matches_active_cwd = self.shell.active_session_cwd() == cwd
             || self.effective_tickets_cwd().as_deref() == Some(cwd);
@@ -4003,21 +3961,16 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     /// Explicitly resets/unlocks a latched TCC folder scope (only when `dr_stable == true`),
-    /// propagating the reset to [`LiveDataPoller`] and refreshing `⌘M` Health surfaces.
+    /// propagating the reset to [`WorkspaceDataEngine`] and refreshing `⌘M` Health surfaces.
     pub fn unlock_tcc_scope(&mut self, folder: TccProtectedFolder) -> bool {
-        let unlocked = self.tcc_gate.unlock_scope(folder);
+        let unlocked = self.workspace.unlock_tcc_scope(folder);
         if unlocked {
-            self.local_tcc_paused_scopes.remove(&folder);
-            self.remote_tcc_paused_scopes.remove(&folder);
-            if let Some(ref poller) = self.live_poller {
-                let _ = poller.unlock_tcc_scope(folder);
-            }
             self.refresh_monitor_health_and_surfaces();
         }
         unlocked
     }
 
-    /// Non-blocking drain of background [`LiveDataPoller`] updates into shell state.
+    /// Non-blocking drain of [`WorkspaceDataEngine`] / [`LiveDataPoller`] updates into shell state.
     /// Returns `true` if any metric, file list, issue list, Helper reply, or live session status changed.
     pub fn poll_live_data(&mut self) -> bool {
         let helper_changed = self.poll_helper_agent();
@@ -4035,16 +3988,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     == crate::right_panel::RightPanelTab::Tickets);
         if tickets_visible && self.shell.right_panel().tickets_updated_unix_ms.is_some() {
             let label = self.shell.right_panel().tickets_updated_label();
-            if self.last_tickets_updated_label.as_deref() != Some(label.as_str()) {
-                self.last_tickets_updated_label = Some(label);
+            if self.workspace.last_tickets_updated_label() != Some(label.as_str()) {
+                self.workspace.set_last_tickets_updated_label(Some(label));
                 status_changed = true;
             }
         }
-        let updates = if let Some(ref poller) = self.live_poller {
-            poller.drain_updates()
-        } else {
-            return status_changed;
-        };
+        let updates = self.workspace.drain_updates();
         if updates.is_empty() {
             return status_changed;
         }
@@ -4054,12 +4003,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         true
     }
 
-    /// Updates window occlusion/hidden state on both the frame pacer and the background
-    /// [`LiveDataPoller`] so minimized/hidden Mux burns `0.0%` idle CPU (`#596`).
-    fn sync_live_poller_pause(&self) {
-        if let Some(ref poller) = self.live_poller {
-            poller.set_paused(self.pacer.is_occluded() || self.screensaver.is_display_blocked());
-        }
+    /// Updates window occlusion/hidden state on both the frame pacer and [`WorkspaceDataEngine`]
+    /// so minimized/hidden Mux burns `0.0%` idle CPU (`#596`).
+    fn sync_live_poller_pause(&mut self) {
+        let paused = self.pacer.is_occluded() || self.screensaver.is_display_blocked();
+        self.workspace.set_paused(paused);
     }
 
     pub fn set_window_occluded(&mut self, occluded: bool) {
@@ -4119,17 +4067,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     /// Overrides the non-prompting Mux TCC self-report probe for deterministic tests.
     pub fn set_mux_tcc_probe_override(&mut self, entries: Vec<MuxTccProbeEntry>) {
-        self.mux_tcc_probe_override = Some(entries);
+        self.workspace.set_mux_tcc_probe_override(entries);
     }
 
     /// Returns the Mux TCC entries to self-report via `auth.perm_report`, including revocations
     /// when a previously granted optional preflight permission is no longer granted.
     #[must_use]
     pub fn mux_tcc_report_entries(&self) -> Vec<MuxTccProbeEntry> {
-        if let Some(ref entries) = self.mux_tcc_probe_override {
-            return entries.clone();
-        }
-        reconcile_mux_tcc_revocations(probe_mux_tcc_permissions(), &self.auth_permissions_local)
+        self.workspace.mux_tcc_report_entries()
     }
 
     /// Clones the configured injectable System Settings URL opener (if any) so callers can invoke
@@ -4146,31 +4091,16 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     /// Applies a full `auth:permissions.local` / `auth.perm_list` payload into the unified
-    /// permissions projection and refreshes `⌘M`, Settings, and Right Panel surfaces.
+    /// permissions projection and reconciles `⌘M`, Settings, and Right Panel surfaces once.
     pub fn apply_auth_permissions_payload(&mut self, payload: &Map<String, Value>) {
-        self.auth_permissions_local = parse_auth_permissions_local(payload);
-        self.auth_permissions_local_received = true;
-        self.remote_tcc_paused_scopes.clear();
+        self.workspace.ingest_permissions_projection(payload, true);
         self.refresh_monitor_health_and_surfaces();
     }
 
     /// Merges partial audited rows from an `auth.perm_audit` reply into `auth_permissions_local`
-    /// without erasing unrelated bundles or bare-daemon warnings, then refreshes surfaces once.
+    /// without erasing unrelated bundles or bare-daemon warnings, then reconciles surfaces once.
     pub fn merge_auth_permissions_items(&mut self, payload: &Map<String, Value>) {
-        let updated = parse_auth_permissions_local(payload);
-        for row in updated {
-            if let Some(existing) = self
-                .auth_permissions_local
-                .iter_mut()
-                .find(|r| r.bundle_id == row.bundle_id && r.id == row.id)
-            {
-                *existing = row;
-            } else {
-                self.auth_permissions_local.push(row);
-            }
-        }
-        self.auth_permissions_local_received = true;
-        self.remote_tcc_paused_scopes.clear();
+        self.workspace.ingest_permissions_projection(payload, false);
         self.refresh_monitor_health_and_surfaces();
     }
 
@@ -4274,19 +4204,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.shell.right_panel_mut().tcc_card = None;
             return;
         };
-        let folder = self.tcc_gate.classify_path(&active_cwd);
+        let folder = self.workspace.tcc_gate().classify_path(&active_cwd);
         if !folder.is_protected() {
             self.shell.right_panel_mut().tcc_card = None;
             return;
         }
-        let effective_pause = match self.tcc_gate.check_folder(folder) {
-            TccGateDecision::Paused { folder, reason } => Some((folder, reason)),
-            TccGateDecision::Allowed => self
-                .remote_tcc_paused_scopes
-                .get(&folder)
-                .copied()
-                .map(|reason| (folder, reason)),
-        };
+        let effective_pause = self.workspace.effective_tcc_pause_for_path(&active_cwd);
         match effective_pause {
             Some((folder, reason)) => {
                 let unstable_bundles = if reason == TccGateBlockReason::DrUnstable {
@@ -4330,104 +4253,20 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     fn refresh_monitor_health_and_surfaces(&mut self) {
-        let mut tracked_folders: BTreeSet<TccProtectedFolder> =
-            self.local_tcc_paused_scopes.keys().copied().collect();
-        if let Some(eff_cwd) = self.effective_tickets_cwd() {
-            let active_folder = self.tcc_gate.classify_path(&eff_cwd);
-            if active_folder.is_protected() {
-                tracked_folders.insert(active_folder);
-            }
-        }
-        let locally_paused_before: BTreeSet<TccProtectedFolder> = tracked_folders
-            .iter()
-            .copied()
-            .filter(|&folder| !self.tcc_gate.check_folder(folder).is_allowed())
-            .collect();
-
-        let service_rows: Vec<PermissionHealthRow> = self
-            .permissions_by_service
-            .values()
-            .flat_map(|rows| rows.iter().cloned())
-            .collect();
-        let mut perms = merge_permission_health_rows(&self.auth_permissions_local, &service_rows);
-        sync_tcc_gate_from_permissions(&mut self.tcc_gate, &perms);
-        if let Some(ref poller) = self.live_poller {
-            poller.sync_tcc_from_permissions(&perms);
-        }
-
-        let mut newly_unlocked_folders = BTreeSet::new();
-        let mut next_paused = BTreeMap::new();
-        for &folder in &tracked_folders {
-            match self.tcc_gate.check_folder(folder) {
-                TccGateDecision::Paused { reason, .. } => {
-                    if self.local_tcc_paused_scopes.contains_key(&folder) {
-                        next_paused.insert(folder, reason);
-                    }
-                }
-                TccGateDecision::Allowed => {
-                    if locally_paused_before.contains(&folder) {
-                        newly_unlocked_folders.insert(folder);
-                    } else if let Some(&remote_reason) = self.remote_tcc_paused_scopes.get(&folder)
-                    {
-                        next_paused.insert(folder, remote_reason);
-                    }
-                }
-            }
-        }
-        self.local_tcc_paused_scopes = next_paused;
-        for (&folder, &reason) in &self.local_tcc_paused_scopes {
-            let Some(slug) = folder.permission_slug() else {
-                continue;
-            };
-            if let Some(existing) = perms
-                .iter_mut()
-                .find(|r| r.bundle_id == "dev.owo.mux" && r.id == slug)
-            {
-                if existing.status != "granted"
-                    || matches!(
-                        reason,
-                        TccGateBlockReason::DrUnaudited
-                            | TccGateBlockReason::DrUnstable
-                            | TccGateBlockReason::EpermLatched
-                    )
-                {
-                    existing.latched = true;
-                    if existing.status == "unknown" || existing.status == "granted" {
-                        existing.status = "paused".to_owned();
-                    }
-                }
-            } else {
-                let label = folder
-                    .display_name()
-                    .map_or_else(|| slug.to_owned(), |n| format!("{n} Folder"));
-                perms.push(PermissionHealthRow {
-                    service_id: "mux".to_owned(),
-                    bundle_id: "dev.owo.mux".to_owned(),
-                    app_name: "OwO Mux".to_owned(),
-                    id: slug.to_owned(),
-                    label,
-                    required: true,
-                    status: "paused".to_owned(),
-                    requires_restart: false,
-                    dr_stable: self.tcc_gate.dr_state().as_option_bool(),
-                    dr_fingerprint: None,
-                    settings_url: Some(
-                        "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
-                            .to_owned(),
-                    ),
-                    is_bare_daemon: false,
-                    latched: true,
-                    from_service_permissions: false,
-                    from_auth_registry: false,
-                });
-            }
-        }
+        let eff_cwd = self.effective_tickets_cwd();
+        let (perms, newly_unlocked_folders) = self
+            .workspace
+            .reconcile_tcc_permissions_and_pauses(eff_cwd.as_deref());
         self.reconcile_active_permission_guide(&perms);
         {
             let snap = self.shell.monitor_wire_mut().snapshot_mut();
             let commits = snap.installed_commits.clone();
-            reconcile_daemon_versions(&mut snap.daemons, &self.component_health_meta, &commits);
-            snap.dr_state = self.tcc_gate.dr_state();
+            reconcile_daemon_versions(
+                &mut snap.daemons,
+                self.workspace.component_health_meta(),
+                &commits,
+            );
+            snap.dr_state = self.workspace.tcc_gate().dr_state();
             snap.permissions = perms;
         }
         self.reconcile_right_panel_tcc_state(&newly_unlocked_folders);
@@ -4441,12 +4280,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         health_map: &Map<String, Value>,
         owod_online: bool,
     ) -> (bool, bool, bool) {
-        let (daemons, speak_online) = map_service_health_to_daemons_with_sampler(
-            health_map,
-            owod_online,
-            Some(&mut self.daemon_sampler),
-            Instant::now(),
-        );
+        let commits = self
+            .shell
+            .monitor_wire()
+            .snapshot()
+            .installed_commits
+            .clone();
+        let (daemons, speak_online) =
+            self.workspace
+                .apply_service_health(health_map, owod_online, &commits);
         let auth_online = daemons.iter().any(|d| d.name == "owo-authd" && d.online);
         let ptyd_online = daemons.iter().any(|d| d.name == "owo-ptyd" && d.online);
         let is_live = self.shell.is_live_workspace();
@@ -4460,10 +4302,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 rp.dictations.clear();
             }
         }
-        self.authd_online = auth_online;
+        self.workspace.set_authd_online(auth_online);
         self.shell.top_bar_mut().auth_online = auth_online;
         if !auth_online && is_live {
-            self.authd_providers.clear();
+            self.workspace.authd_providers_mut().clear();
             self.sync_live_auth_providers();
         }
         self.set_ptyd_available(ptyd_online);
@@ -4494,7 +4336,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 Some("OwO Auth unavailable. Retry with ⌘R.".to_owned());
             return;
         };
-        self.apply_cli_auth_providers(map_auth_list_to_providers(data, current_unix_ms()));
+        let now_unix_ms = self.workspace.probe().unix_now_ms();
+        self.apply_cli_auth_providers(map_auth_list_to_providers(data, now_unix_ms));
         if let Some(items) = data.get("quotas").and_then(Value::as_array) {
             for value in items {
                 match serde_json::from_value::<ProviderQuotaReading>(value.clone()) {
@@ -4510,8 +4353,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             return;
         }
         self.clear_remote_tcc_pause_for_path(Path::new(cwd));
-        let missing_ticket_source = self.tcc_gate.check_path(Path::new(cwd)).is_allowed()
-            && !workspace_has_ticket_source(Path::new(cwd));
+        let missing_ticket_source = self
+            .workspace
+            .tcc_gate()
+            .check_path(Path::new(cwd))
+            .is_allowed()
+            && !self.workspace.workspace_has_ticket_source(Path::new(cwd));
         let failed = data.get("failed") == Some(&Value::Bool(true));
         let Some(updated) = data.get("updated_unix_ms").and_then(Value::as_u64) else {
             let message = if data.get("refreshing") == Some(&Value::Bool(true)) {
@@ -4558,14 +4405,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// Applies owner-projected auth providers (`agy`, `gh`, `tailscale`) merged with
     /// any live `owo-authd` profiles into the Top Bar & Fleet Auth popover.
     pub fn apply_cli_auth_providers(&mut self, providers: Vec<AuthProviderSummary>) {
-        self.cli_auth_providers = providers;
+        *self.workspace.cli_auth_providers_mut() = providers;
         self.sync_live_auth_providers();
     }
 
     /// Applies a live `owo-authd` `auth.list` payload into the Top Bar & Fleet Auth popover.
     pub fn apply_auth_list(&mut self, auth_map: &Map<String, Value>) {
-        self.authd_online = true;
-        self.authd_providers = map_auth_list_to_providers(auth_map, current_unix_ms());
+        self.workspace.set_authd_online(true);
+        let now_unix_ms = self.workspace.probe().unix_now_ms();
+        *self.workspace.authd_providers_mut() = map_auth_list_to_providers(auth_map, now_unix_ms);
         if let Some(arr) = auth_map.get("enabled_providers").and_then(Value::as_array) {
             self.shell
                 .settings_mut()
@@ -4605,7 +4453,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// Applies a live `owo-authd` `auth.switch` RPC response into `TopBarState` without
     /// fabricating local confirmation state.
     pub fn apply_auth_switch_result(&mut self, result: &Map<String, Value>) {
-        self.authd_online = true;
+        self.workspace.set_authd_online(true);
         let status = result
             .get("status")
             .and_then(Value::as_str)
@@ -4645,7 +4493,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     /// Applies a live `owo-authd` `auth.switch_confirm` RPC response into `TopBarState`.
     pub fn apply_auth_switch_confirm_result(&mut self, result: &Map<String, Value>) {
-        self.authd_online = true;
+        self.workspace.set_authd_online(true);
         self.shell.top_bar_mut().cancel_pending_handoff();
         if result.get("applied").and_then(Value::as_bool) == Some(true) {
             if let (Some(prov), Some(target)) = (
@@ -4667,7 +4515,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     fn sync_live_auth_providers(&mut self) {
-        let merged = merge_auth_providers(&self.cli_auth_providers, &self.authd_providers);
+        let merged = self.workspace.merged_auth_providers();
         if !merged.is_empty() {
             self.shell
                 .settings_mut()
@@ -4675,12 +4523,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
         self.shell
             .top_bar_mut()
-            .apply_live_auth_providers(merged, self.authd_online);
+            .apply_live_auth_providers(merged, self.workspace.authd_online());
     }
 
     /// Applies a live `owo-speak` `speak.dictation_list` payload into the Right Panel Speak tab.
     pub fn apply_speak_dictations(&mut self, speak_map: &Map<String, Value>) {
-        let dictations = map_speak_dictations(speak_map, current_unix_ms());
+        let dictations = map_speak_dictations(speak_map, self.workspace.probe().unix_now_ms());
         let rp = self.shell.right_panel_mut();
         rp.speak_online = true;
         rp.dictations = dictations;
@@ -4755,7 +4603,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .retain(|k, _| live_ids.contains(k.as_str()));
         self.session_activity
             .retain(|k, _| live_ids.contains(k.as_str()));
-        self.probed_set_cwds
+        self.workspace
+            .probed_set_cwds_mut()
             .retain(|k, _| live_ids.contains(k.as_str()));
         // Prune dead sessions and mark live/non-PTY sessions tracked before per-session CWD writes.
         let surface_ids = self.shell.live_surface_session_ids();
@@ -4766,7 +4615,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 .chain(surface_ids.iter().map(String::as_str)),
         );
         let prev_pids: HashMap<String, Option<u32>> = self
-            .ptyd_session_targets
+            .workspace
+            .ptyd_session_targets()
             .iter()
             .map(|t| (t.session_id.clone(), t.child_pid))
             .collect();
@@ -4828,10 +4678,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 }
             })
             .collect();
-        self.ptyd_session_targets = poll_targets.clone();
-        if let Some(ref poller) = self.live_poller {
-            poller.set_session_targets(poll_targets);
-        }
+        self.workspace.set_session_targets(poll_targets);
         for s in &mut sessions {
             let is_local_host = self.shell.is_local_session_host(&s.host);
             let is_local_connected = is_local_host
@@ -4842,7 +4689,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 .get(&s.session_id)
                 .is_some_and(|prev| *prev != s.child_pid);
             if !s.live || pid_changed {
-                self.probed_set_cwds.remove(&s.session_id);
+                self.workspace.probed_set_cwds_mut().remove(&s.session_id);
             }
             let osc7_owned = self
                 .shell
@@ -4855,7 +4702,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 && !raw_ptyd_cwd.as_deref().is_some_and(is_workspace_uri)
                 && (pid_changed || !osc7_owned)
             {
-                s.child_pid.and_then(|pid| (self.process_cwd_probe)(pid))
+                s.child_pid.and_then(|pid| self.workspace.probe_process_cwd(pid))
             } else {
                 None
             };
@@ -4879,7 +4726,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             } = update
             {
                 if should_sync_ptyd {
-                    self.probed_set_cwds
+                    self.workspace
+                        .probed_set_cwds_mut()
                         .insert(s.session_id.clone(), cwd.to_string_lossy().into_owned());
                 }
             }
@@ -4942,9 +4790,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// Safely samples local host CPU, RAM, and SSD telemetry into the `#v16Telemetry` strip and
     /// System Monitor gauges (fail-closed on any OS error; never panics).
     pub fn sample_local_telemetry(&mut self) {
-        let cpu = sample_cpu_cores(&mut self.prev_cpu_ticks);
-        let memory = sample_memory();
-        let volumes = sample_volumes();
+        let (cpu, memory, volumes) = self.workspace.sample_local_metrics();
         self.apply_system_metrics(cpu, memory, volumes);
     }
 
@@ -4965,7 +4811,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             return 0;
         };
         self.discovered_component_plugins.clear();
-        self.component_health_meta.clear();
+        self.workspace.component_health_meta_mut().clear();
         let mut settings_added = 0usize;
         for item in items {
             let Some(obj) = item.as_object() else {
@@ -5034,7 +4880,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            self.component_health_meta.insert(
+            self.workspace.component_health_meta_mut().insert(
                 service_id.to_owned(),
                 ComponentHealthMeta {
                     service_id: service_id.to_owned(),
@@ -5425,8 +5271,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     fn sync_poller_explicit_flags(&mut self) {
+        let mut updated = self.workspace.ptyd_session_targets().to_vec();
         let mut changed = false;
-        for target in &mut self.ptyd_session_targets {
+        for target in &mut updated {
             let active = self
                 .shell
                 .has_explicit_session_telemetry(&target.session_id);
@@ -5436,9 +5283,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             }
         }
         if changed {
-            if let Some(ref poller) = self.live_poller {
-                poller.set_session_targets(self.ptyd_session_targets.clone());
-            }
+            self.workspace.set_session_targets(updated);
         }
     }
 
@@ -5868,7 +5713,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             return false;
         };
         let local_path = PathBuf::from(local_str);
-        self.pulled_artifact_paths
+        self.workspace
+            .pulled_artifact_paths_mut()
             .insert(artifact_id.to_owned(), local_path.clone());
         let updated = self
             .shell
@@ -6047,18 +5893,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
 
         if let Some(artifacts_dir) = cfg.get("mux.artifacts_dir").and_then(Value::as_str) {
-            let trimmed = artifacts_dir.trim();
-            let next = if trimmed.is_empty() {
-                DEFAULT_ARTIFACTS_DIR.to_owned()
-            } else {
-                trimmed.to_owned()
-            };
-            if self.artifacts_dir != next {
-                self.artifacts_dir = next.clone();
-                if let Some(ref poller) = self.live_poller {
-                    poller.set_artifacts_dir(next);
-                }
-            }
+            self.workspace.set_artifacts_dir(artifacts_dir);
         }
 
         if let Some(ws_val) = cfg.get("mux.workspace") {
@@ -6255,20 +6090,21 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if let Some(svc) = service_id.filter(|s| !s.is_empty()) {
             if svc == "auth" && key == "permissions.local" {
                 if removed {
-                    self.auth_permissions_local.clear();
-                    self.auth_permissions_local_received = false;
+                    self.workspace.auth_permissions_local_mut().clear();
+                    self.workspace.set_auth_permissions_local_received(false);
+                    self.workspace.remote_tcc_paused_scopes_mut().clear();
+                    self.refresh_monitor_health_and_surfaces();
                 } else if let Some(obj) = payload {
-                    self.auth_permissions_local = parse_auth_permissions_local(obj);
-                    self.auth_permissions_local_received = true;
+                    self.apply_auth_permissions_payload(obj);
                 }
-                self.remote_tcc_paused_scopes.clear();
-                self.refresh_monitor_health_and_surfaces();
             } else if key == "permissions" || key.ends_with(":permissions") {
                 if removed {
-                    self.permissions_by_service.remove(svc);
+                    self.workspace.permissions_by_service_mut().remove(svc);
                 } else if let Some(obj) = payload {
                     let rows = parse_permissions_state_entry(svc, obj);
-                    self.permissions_by_service.insert(svc.to_owned(), rows);
+                    self.workspace
+                        .permissions_by_service_mut()
+                        .insert(svc.to_owned(), rows);
                 }
                 self.refresh_monitor_health_and_surfaces();
             }
@@ -6321,11 +6157,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 .map(ToOwned::to_owned);
             if removed {
                 if let Some(ref target_sid) = explicit_sid {
-                    if let Some(entry) = self.session_artifacts_cache.get_mut(target_sid) {
+                    if let Some(entry) = self.workspace.artifacts_cache_mut().get_mut(target_sid) {
                         entry.live_state_artifacts.remove(&state_key);
                     }
                 } else {
-                    for entry in self.session_artifacts_cache.values_mut() {
+                    for entry in self.workspace.artifacts_cache_mut().values_mut() {
                         entry.live_state_artifacts.remove(&state_key);
                     }
                 }
@@ -6336,12 +6172,13 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 let target_sid = explicit_sid.unwrap_or_else(|| active_sid.clone());
                 let refs = extract_artifact_refs(obj);
                 if refs.is_empty() {
-                    if let Some(entry) = self.session_artifacts_cache.get_mut(&target_sid) {
+                    if let Some(entry) = self.workspace.artifacts_cache_mut().get_mut(&target_sid) {
                         entry.live_state_artifacts.remove(&state_key);
                     }
                 } else {
-                    let ts = current_unix_ms();
-                    self.session_artifacts_cache
+                    let ts = self.workspace.probe().unix_now_ms();
+                    self.workspace
+                        .artifacts_cache_mut()
                         .entry(target_sid.clone())
                         .or_default()
                         .live_state_artifacts
@@ -6531,7 +6368,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         seven_d_resets_at_unix_ms: None,
                         five_h_reset_label: None,
                         seven_d_reset_label: None,
-                        updated_unix_ms: current_unix_ms(),
+                        updated_unix_ms: self.workspace.probe().unix_now_ms(),
                     },
                     false,
                 );
@@ -6597,9 +6434,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map_or_else(|| active_sid.clone(), ToOwned::to_owned);
-                let ts = current_unix_ms();
+                let ts = self.workspace.probe().unix_now_ms();
                 let cache = self
-                    .session_artifacts_cache
+                    .workspace
+                    .artifacts_cache_mut()
                     .entry(target_sid.clone())
                     .or_default();
                 for art in refs {
@@ -6685,9 +6523,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// Registers a coalesced host wake callback invoked whenever background `owod`, PTY attach,
     /// or `caffeine` updates mutate runtime state while the window may be parked (`#350`).
     pub fn set_host_wake_callback(&mut self, callback: Arc<dyn Fn() + Send + Sync>) {
-        if let Some(ref poller) = self.live_poller {
-            poller.set_wake_callback(Some(Arc::clone(&callback)));
-        }
+        self.workspace
+            .set_live_poller_wake_callback(Some(Arc::clone(&callback)));
         self.host_wake = Some(callback);
     }
 
@@ -8696,8 +8533,6 @@ fn parse_pending_handoff_from_authd(
     })
 }
 
-const WORKSPACE_AUTO_PRIME_COOLDOWN: Duration = Duration::from_secs(60);
-
 fn fail_closed_mux_gate_decision(cwd: &Path) -> TccGateDecision {
     let folder = TccProtectedFolder::classify(cwd);
     if folder.is_protected() {
@@ -8710,29 +8545,28 @@ fn fail_closed_mux_gate_decision(cwd: &Path) -> TccGateDecision {
     }
 }
 
-fn canonical_workspace_key(cwd: &Path) -> PathBuf {
-    std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+fn canonical_workspace_key(probe: &dyn HostProbePort, cwd: &Path) -> PathBuf {
+    probe.canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
 }
 
-fn should_auto_prime_workspace(
+/// Evaluates whether a stale `auth.workspace_status` reply should trigger an automatic
+/// `workspace_refresh` prime, performing all [`HostProbePort`] filesystem checks strictly
+/// OUTSIDE `Mutex<MuxRuntime>`. Returns `Some(canonical_key)` when eligible.
+fn auto_prime_candidate_key(
+    probe: &dyn HostProbePort,
     result: &Map<String, Value>,
     cwd: &Path,
-    primed: &HashMap<PathBuf, u64>,
-    now_ms: u64,
-) -> bool {
+) -> Option<PathBuf> {
     if result.get("refreshing") == Some(&Value::Bool(true))
         || result.get("failed") == Some(&Value::Bool(true))
         || result.get("stale") != Some(&Value::Bool(true))
     {
-        return false;
+        return None;
     }
-    if !workspace_has_ticket_source(cwd) {
-        return false;
+    if !workspace_has_ticket_source_with_probe(probe, cwd) {
+        return None;
     }
-    let key = canonical_workspace_key(cwd);
-    primed.get(&key).is_none_or(|last| {
-        now_ms.saturating_sub(*last) >= WORKSPACE_AUTO_PRIME_COOLDOWN.as_millis() as u64
-    })
+    Some(canonical_workspace_key(probe, cwd))
 }
 
 struct ConnectedMuxHub {
@@ -9010,12 +8844,6 @@ struct ConnectedSessionState {
     ptyd_seen: bool,
     ptyd_online: bool,
     print_online: bool,
-    workspace_last: Option<u64>,
-    workspace_target: Option<(String, String)>,
-    workspace_delay: Duration,
-    workspace_auto_prime: Option<(String, String)>,
-    workspace_auto_primed: HashMap<PathBuf, u64>,
-    workspace_tcc_paused_key: Option<(String, String, TccProtectedFolder, TccGateBlockReason)>,
     last_auth_at: Option<u64>,
     speak_online: bool,
     last_speak_at: Option<u64>,
@@ -9116,12 +8944,6 @@ impl ConnectedSessionState {
             ptyd_seen: false,
             ptyd_online: false,
             print_online: false,
-            workspace_last: None,
-            workspace_target: None,
-            workspace_delay: crate::live_data::GITHUB_ISSUES_INTERVAL,
-            workspace_auto_prime: None,
-            workspace_auto_primed: HashMap::new(),
-            workspace_tcc_paused_key: None,
             last_auth_at: None,
             speak_online: false,
             last_speak_at: None,
@@ -9394,6 +9216,7 @@ impl ConnectedSessionState {
                 .map_err(|_| RenderError::CommandExecution("Mux runtime unavailable".into()))?;
             guard.shell.session_control = crate::shell::SessionControl::Connected(sender);
             guard.set_hub_connected();
+            guard.workspace_mut().remote_poll_mut().reset();
         }
         let session_control_guard = SessionControlGuard {
             runtime: Arc::clone(runtime),
@@ -9407,8 +9230,7 @@ impl ConnectedSessionState {
                 .lock()
                 .map_err(|_| RenderError::CommandExecution("mux runtime lock poisoned".into()))?;
             guard.catch_up_live_clock();
-            guard.permissions_by_service.clear();
-            guard.auth_permissions_local.clear();
+            guard.workspace_mut().clear_permissions_for_resync();
             let mut seen_surface_keys = HashSet::new();
             let mut seen_helper_approvals = false;
             guard.shell_mut().clear_helper_approval_submitting();
@@ -9625,7 +9447,7 @@ impl ConnectedSessionState {
             match read_res {
                 Ok(()) => {
                     if guard.unlock_tcc_scope(folder) {
-                        guard.tcc_gate.observe_success(probe_path);
+                        guard.workspace_mut().tcc_gate_mut().observe_success(probe_path);
                         guard.trigger_live_refresh();
                         let mut entries = guard.mux_tcc_report_entries();
                         entries.retain(|e| e.permission != slug);
@@ -9639,7 +9461,7 @@ impl ConnectedSessionState {
                     }
                 }
                 Err(err) if is_permission_denied_io_error(&err) => {
-                    guard.tcc_gate.latch_eperm(folder);
+                    guard.workspace_mut().tcc_gate_mut().latch_eperm(folder);
                     guard.record_tcc_scope_paused(
                         active_ui_id,
                         probe_path,
@@ -9672,17 +9494,20 @@ impl ConnectedSessionState {
                 eprintln!("owo-mux cmd+r auth.perm_report dispatch failed: {err}");
             }
             if granted {
-                self.workspace_tcc_paused_key = None;
-                self.workspace_last = None;
+                if let Ok(mut guard) = runtime.lock() {
+                    guard.workspace_mut().remote_poll_mut().clear_tcc_pause();
+                }
                 self.listed_session = None;
                 return TccGateDecision::Allowed;
             }
-            self.workspace_tcc_paused_key = Some((
-                active_ui_id.to_owned(),
-                effective_ws_cwd.to_owned(),
-                folder,
-                TccGateBlockReason::EpermLatched,
-            ));
+            if let Ok(mut guard) = runtime.lock() {
+                guard.workspace_mut().remote_poll_mut().set_tcc_pause_key(
+                    active_ui_id,
+                    effective_ws_cwd,
+                    folder,
+                    TccGateBlockReason::EpermLatched,
+                );
+            }
             return TccGateDecision::Paused {
                 folder,
                 reason: TccGateBlockReason::EpermLatched,
@@ -10488,15 +10313,17 @@ impl ConnectedSessionState {
                 }
             }
             if let TccGateDecision::Paused { folder, reason } = ws_tcc_decision {
-                let key = (
-                    active_ui_id.clone(),
-                    effective_ws_cwd.to_owned(),
-                    folder,
-                    reason,
-                );
-                if self.workspace_tcc_paused_key.as_ref() != Some(&key) {
-                    self.workspace_tcc_paused_key = Some(key);
-                    if let Ok(mut guard) = runtime.lock() {
+                if let Ok(mut guard) = runtime.lock() {
+                    if guard
+                        .workspace_mut()
+                        .remote_poll_mut()
+                        .record_tcc_pause_if_changed(
+                            &active_ui_id,
+                            effective_ws_cwd,
+                            folder,
+                            reason,
+                        )
+                    {
                         guard.record_tcc_scope_paused(
                             &active_ui_id,
                             Path::new(effective_ws_cwd),
@@ -10507,56 +10334,49 @@ impl ConnectedSessionState {
                     }
                 }
             } else {
-                self.workspace_tcc_paused_key = None;
-                let auto_prime = if self.auth_online && !self.flags.workspace_pending {
-                    self.workspace_auto_prime
-                        .take()
-                        .filter(|(sid, cwd)| sid == &active_ui_id && cwd == effective_ws_cwd)
+                let dispatch_plan = if let Ok(mut guard) = runtime.lock() {
+                    let probe = Arc::clone(guard.workspace().probe());
+                    guard
+                        .workspace_mut()
+                        .remote_poll_mut()
+                        .next_workspace_poll_action(
+                            crate::workspace_data_engine::WorkspacePollContext {
+                                active_ui_id: &active_ui_id,
+                                effective_ws_cwd,
+                                workspace_refresh,
+                                is_live_ws,
+                                auth_online: self.auth_online,
+                                workspace_pending: self.flags.workspace_pending,
+                                now_ms: now_inst,
+                            },
+                        )
+                        .map(|plan| (plan, probe))
                 } else {
                     None
                 };
-                let refresh_req = workspace_refresh.or(auto_prime);
-                let changed = self
-                    .workspace_target
-                    .as_ref()
-                    .is_none_or(|(sid, cwd)| sid != &active_ui_id || cwd != effective_ws_cwd);
-                if is_live_ws
-                    && (refresh_req.is_some()
-                        || (self.auth_online
-                            && !self.flags.workspace_pending
-                            && (changed
-                                || self.workspace_last.is_none_or(|t| {
-                                    now_inst.saturating_sub(t)
-                                        >= u64::try_from(self.workspace_delay.as_millis())
-                                            .unwrap_or(u64::MAX)
-                                }))))
-                {
-                    let is_refresh = refresh_req.is_some();
-                    let action = if is_refresh {
+                if let Some((plan, probe)) = dispatch_plan {
+                    let canonical_key = if plan.is_refresh {
+                        // Canonicalize via HostProbePort strictly OUTSIDE `runtime.lock()`.
+                        let key = canonical_workspace_key(probe.as_ref(), Path::new(&plan.cwd));
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard
+                                .workspace_mut()
+                                .remote_poll_mut()
+                                .record_auto_primed(key.clone(), now_inst);
+                        }
+                        Some(key)
+                    } else {
+                        None
+                    };
+                    let action = if plan.is_refresh {
                         "workspace_refresh"
                     } else {
                         "workspace_status"
                     };
-                    let (sid, cwd) = refresh_req
-                        .unwrap_or_else(|| (active_ui_id.clone(), effective_ws_cwd.clone()));
-                    let canonical_key = canonical_workspace_key(Path::new(&cwd));
-                    if is_refresh {
-                        if self.workspace_auto_primed.len() >= 64 {
-                            self.workspace_auto_primed.retain(|_, t| {
-                                now_inst.saturating_sub(*t)
-                                    < u64::try_from(WORKSPACE_AUTO_PRIME_COOLDOWN.as_millis())
-                                        .unwrap_or(u64::MAX)
-                            });
-                        }
-                        self.workspace_auto_primed
-                            .insert(canonical_key.clone(), now_inst);
-                    }
                     let mut params = Map::new();
                     params.insert("service_id".into(), json!("auth"));
                     params.insert("action".into(), json!(action));
-                    params.insert("arguments".into(), json!({"cwd": cwd}));
-                    self.workspace_target = Some((sid.clone(), cwd.clone()));
-                    self.workspace_last = Some(now_inst);
+                    params.insert("arguments".into(), json!({"cwd": plan.cwd}));
                     match send_req(
                         stream,
                         &mut self.next_req_id,
@@ -10565,17 +10385,22 @@ impl ConnectedSessionState {
                         "service.call",
                         params,
                         PendingMuxReq::Workspace {
-                            sid,
-                            cwd,
-                            is_refresh,
+                            sid: plan.sid,
+                            cwd: plan.cwd,
+                            is_refresh: plan.is_refresh,
                         },
                         self.clock_now_ms,
                     ) {
                         Ok(()) => self.flags.workspace_pending = true,
                         Err(err) => {
                             self.flags.workspace_pending = false;
-                            if is_refresh {
-                                self.workspace_auto_primed.remove(&canonical_key);
+                            if let Some(ref key) = canonical_key {
+                                if let Ok(mut guard) = runtime.lock() {
+                                    guard
+                                        .workspace_mut()
+                                        .remote_poll_mut()
+                                        .rollback_auto_primed(key);
+                                }
                             }
                             eprintln!("owo-mux auth.{action} dispatch failed: {err}");
                         }
@@ -10583,17 +10408,19 @@ impl ConnectedSessionState {
                 }
             }
         } else {
-            self.workspace_tcc_paused_key = None;
-            if is_live_ws {
-                if let Ok(mut guard) = runtime.lock() {
-                    if guard.shell().right_panel().tickets.is_empty()
-                        && guard.shell().right_panel().tickets_empty_reason.as_deref()
-                            != Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG)
-                    {
-                        guard.shell_mut().right_panel_mut().tickets_empty_reason =
-                            Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG.to_owned());
-                        guard.notify_host_wake();
-                    }
+            if let Ok(mut guard) = runtime.lock() {
+                guard
+                    .workspace_mut()
+                    .remote_poll_mut()
+                    .clear_tcc_pause_key();
+                if is_live_ws
+                    && guard.shell().right_panel().tickets.is_empty()
+                    && guard.shell().right_panel().tickets_empty_reason.as_deref()
+                        != Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG)
+                {
+                    guard.shell_mut().right_panel_mut().tickets_empty_reason =
+                        Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG.to_owned());
+                    guard.notify_host_wake();
                 }
             }
         }
@@ -10633,8 +10460,8 @@ impl ConnectedSessionState {
         }
         if self.auth_online && !self.mux_dr_audit_fallback_sent && !self.flags.cmd_r_audit_pending {
             let needs_fallback = runtime.lock().ok().is_some_and(|g| {
-                g.auth_permissions_local_received
-                    && g.auto_perm_audit_fallback
+                g.workspace().auth_permissions_local_received()
+                    && g.workspace().auto_perm_audit_fallback()
                     && !g.has_audited_mux_dr()
             });
             if needs_fallback {
@@ -11165,13 +10992,15 @@ impl ConnectedSessionState {
                             });
                         if let Some(folder) = unlock_target {
                             if guard.unlock_tcc_scope(folder) {
-                                self.workspace_last = None;
-                                self.workspace_tcc_paused_key = None;
+                                guard.workspace_mut().remote_poll_mut().clear_tcc_pause();
                                 self.listed_session = None;
                                 let probe_path = Path::new(active_cwd);
                                 folder
                                     .permission_slug()
-                                    .filter(|_| guard.tcc_gate.classify_path(probe_path) == folder)
+                                    .filter(|_| {
+                                        guard.workspace().tcc_gate().classify_path(probe_path)
+                                            == folder
+                                    })
                                     .map(|slug| (folder, slug, guard.tcc_folder_probe()))
                             } else {
                                 None
@@ -11192,14 +11021,17 @@ impl ConnectedSessionState {
                             let probe_path = Path::new(active_cwd);
                             match read_res {
                                 Ok(_) => {
-                                    guard.tcc_gate.observe_success(probe_path);
+                                    guard
+                                        .workspace_mut()
+                                        .tcc_gate_mut()
+                                        .observe_success(probe_path);
                                     folder_recheck_entry = Some(MuxTccProbeEntry {
                                         permission: slug.to_owned(),
                                         status: "granted".to_owned(),
                                     });
                                 }
                                 Err(err) if is_permission_denied_io_error(&err) => {
-                                    guard.tcc_gate.latch_eperm(folder);
+                                    guard.workspace_mut().tcc_gate_mut().latch_eperm(folder);
                                     guard.record_tcc_scope_paused(
                                         active_ui_id,
                                         probe_path,
@@ -12114,16 +11946,20 @@ impl ConnectedSessionState {
                     self.pty_backoff.on_handshake_complete();
                 }
             }
-            if svc_id == Some("auth") && !key.ends_with(".applied_config") && !removed {
-                self.workspace_auto_primed.clear();
-                self.workspace_last = None;
-            }
+            let invalidate_workspace_poll =
+                svc_id == Some("auth") && !key.ends_with(".applied_config") && !removed;
             let mut print_went_online = false;
             if svc_id == Some("print") && !removed && !self.print_online {
                 self.print_online = true;
                 print_went_online = true;
             }
             if let Ok(mut guard) = runtime.lock() {
+                if invalidate_workspace_poll {
+                    guard
+                        .workspace_mut()
+                        .remote_poll_mut()
+                        .invalidate_for_refresh();
+                }
                 if print_went_online {
                     guard.reset_print_shm_backoff();
                 }
@@ -12492,7 +12328,7 @@ impl ConnectedSessionState {
                             .effective_tickets_cwd()
                             .is_some_and(|eff| eff == Path::new(&cwd));
                     if dr_verified.is_ok()
-                        && guard.tcc_gate.dr_state() == TccDrState::Stable
+                        && guard.workspace().tcc_gate().dr_state() == TccDrState::Stable
                         && still_active
                     {
                         // Delegate unlock probe + workspace_refresh to the single canonical
@@ -12534,10 +12370,7 @@ impl ConnectedSessionState {
                 Ok(()) => {
                     if let Ok(mut guard) = runtime.lock() {
                         guard.merge_auth_permissions_items(&result);
-                        guard.tcc_gate.set_dr_state(TccDrState::Stable);
-                        if let Some(ref poller) = guard.live_poller {
-                            poller.set_tcc_dr_state(TccDrState::Stable);
-                        }
+                        guard.workspace_mut().set_tcc_dr_state(TccDrState::Stable);
                     }
                     if let Err(err) = send_auth_perm_call(
                         stream,
@@ -12610,9 +12443,7 @@ impl ConnectedSessionState {
             PendingMuxReq::StateWatchResync => {
                 if let Some(entries) = result.get("snapshot").and_then(Value::as_array) {
                     if let Ok(mut guard) = runtime.lock() {
-                        guard.permissions_by_service.clear();
-                        guard.auth_permissions_local.clear();
-                        guard.auth_permissions_local_received = false;
+                        guard.workspace_mut().clear_permissions_for_resync();
                         let mut seen_surface_keys = HashSet::new();
                         let mut seen_helper_approvals = false;
                         guard.shell_mut().clear_helper_approval_submitting();
@@ -12753,7 +12584,8 @@ impl ConnectedSessionState {
                                 result.get("tcc_paused") == Some(&Value::Bool(true));
                             let files_empty = files.is_empty();
                             guard
-                                .session_artifacts_cache
+                                .workspace_mut()
+                                .artifacts_cache_mut()
                                 .entry(session.clone())
                                 .or_default()
                                 .owner_files = files;
@@ -12823,8 +12655,10 @@ impl ConnectedSessionState {
                     let prev_auth_online = self.auth_online;
                     self.auth_online = auth_on;
                     if auth_on && !prev_auth_online {
-                        self.workspace_auto_primed.clear();
-                        self.workspace_last = None;
+                        guard
+                            .workspace_mut()
+                            .remote_poll_mut()
+                            .invalidate_for_refresh();
                     }
                     self.speak_online = speak_on;
                     let prev_ptyd_online = self.ptyd_online;
@@ -12881,29 +12715,39 @@ impl ConnectedSessionState {
                 is_refresh,
             } => {
                 self.flags.workspace_pending = false;
-                self.workspace_delay = if result.get("refreshing") == Some(&Value::Bool(true)) {
+                let next_delay = if result.get("refreshing") == Some(&Value::Bool(true)) {
                     Duration::from_millis(250)
                 } else {
                     crate::live_data::GITHUB_ISSUES_INTERVAL
                 };
-                let tcc_allowed = runtime
-                    .lock()
-                    .ok()
-                    .map(|g| g.tcc_gate().check_path(Path::new(&cwd)).is_allowed())
-                    .unwrap_or_else(|| fail_closed_mux_gate_decision(Path::new(&cwd)).is_allowed());
-                if !is_refresh
-                    && tcc_allowed
+                // Probe ticket-source / canonical path strictly OUTSIDE `runtime.lock()`.
+                let maybe_probe = if !is_refresh
                     && result.get("tcc_paused") != Some(&Value::Bool(true))
-                    && should_auto_prime_workspace(
-                        &result,
-                        Path::new(&cwd),
-                        &self.workspace_auto_primed,
-                        self.clock_now_ms,
-                    )
                 {
-                    self.workspace_auto_prime = Some((sid.clone(), cwd.clone()));
-                }
+                    runtime.lock().ok().and_then(|guard| {
+                        guard
+                            .tcc_gate()
+                            .check_path(Path::new(&cwd))
+                            .is_allowed()
+                            .then(|| Arc::clone(guard.workspace().probe()))
+                    })
+                } else {
+                    None
+                };
+                let auto_prime_key = maybe_probe
+                    .as_deref()
+                    .and_then(|probe| auto_prime_candidate_key(probe, &result, Path::new(&cwd)));
                 if let Ok(mut guard) = runtime.lock() {
+                    guard
+                        .workspace_mut()
+                        .remote_poll_mut()
+                        .record_workspace_poll_result(
+                            &sid,
+                            &cwd,
+                            next_delay,
+                            auto_prime_key.as_deref(),
+                            self.clock_now_ms,
+                        );
                     guard.apply_workspace_status(sid, &cwd, Some(&result));
                     guard.notify_host_wake();
                 }
@@ -13046,7 +12890,7 @@ impl ConnectedSessionState {
                     if had_live || clear_if_empty {
                         guard.set_last_ptyd_error(None);
                     }
-                    if first_list {
+                    if first_list && self.config_sync.last_workspace.is_none() {
                         self.config_sync
                             .arm_workspace_baseline(guard.persisted_workspace_state());
                     }
@@ -13758,15 +13602,26 @@ impl ConnectedSessionState {
             } => {
                 self.flags.workspace_pending = false;
                 if is_refresh && error.code == ErrorCode::Conflict {
-                    self.workspace_auto_primed
-                        .remove(&canonical_workspace_key(Path::new(&cwd)));
-                    self.workspace_delay = Duration::from_millis(500);
-                } else {
-                    self.workspace_delay = crate::live_data::GITHUB_ISSUES_INTERVAL;
-                    if let Ok(mut guard) = runtime.lock() {
-                        guard.apply_workspace_status(sid, &cwd, None);
-                        guard.notify_host_wake();
+                    let probe = runtime
+                        .lock()
+                        .ok()
+                        .map(|guard| Arc::clone(guard.workspace().probe()));
+                    if let Some(probe) = probe {
+                        let key = canonical_workspace_key(probe.as_ref(), Path::new(&cwd));
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard
+                                .workspace_mut()
+                                .remote_poll_mut()
+                                .record_workspace_poll_conflict(&key);
+                        }
                     }
+                } else if let Ok(mut guard) = runtime.lock() {
+                    guard
+                        .workspace_mut()
+                        .remote_poll_mut()
+                        .record_workspace_poll_error();
+                    guard.apply_workspace_status(sid, &cwd, None);
+                    guard.notify_host_wake();
                 }
             }
             PendingMuxReq::AuthList => {
@@ -15096,6 +14951,8 @@ fn paths_same_dir(a: &Path, b: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
     use crate::audio_queue::MockAudioBackend;
     use crate::clock::ManualClock;
@@ -16786,36 +16643,28 @@ mod tests {
         }))?;
 
         let now = 1_000_u64;
+        let check = |res: &Map<String, Value>,
+                     cwd: &Path,
+                     primed: &HashMap<PathBuf, u64>,
+                     now_ms: u64| {
+            let Some(key) = auto_prime_candidate_key(&LiveMacOsHostProbe, res, cwd) else {
+                return false;
+            };
+            primed.get(&key).is_none_or(|last| {
+                now_ms.saturating_sub(*last)
+                    >= crate::workspace_data_engine::WORKSPACE_AUTO_PRIME_COOLDOWN.as_millis() as u64
+            })
+        };
         let mut primed = HashMap::new();
-        assert!(should_auto_prime_workspace(
-            &unprimed, &git_repo, &primed, now
-        ));
-        assert!(!should_auto_prime_workspace(
-            &unprimed, &non_git, &primed, now
-        ));
-        assert!(!should_auto_prime_workspace(
-            &refreshing,
-            &git_repo,
-            &primed,
-            now
-        ));
-        assert!(!should_auto_prime_workspace(
-            &failed, &git_repo, &primed, now
-        ));
-        assert!(!should_auto_prime_workspace(
-            &fresh, &git_repo, &primed, now
-        ));
+        assert!(check(&unprimed, &git_repo, &primed, now));
+        assert!(!check(&unprimed, &non_git, &primed, now));
+        assert!(!check(&refreshing, &git_repo, &primed, now));
+        assert!(!check(&failed, &git_repo, &primed, now));
+        assert!(!check(&fresh, &git_repo, &primed, now));
 
-        primed.insert(canonical_workspace_key(&git_repo), now);
-        assert!(!should_auto_prime_workspace(
-            &unprimed, &git_repo, &primed, now
-        ));
-        assert!(should_auto_prime_workspace(
-            &unprimed,
-            &git_repo,
-            &primed,
-            now + 60_000
-        ));
+        primed.insert(canonical_workspace_key(&LiveMacOsHostProbe, &git_repo), now);
+        assert!(!check(&unprimed, &git_repo, &primed, now));
+        assert!(check(&unprimed, &git_repo, &primed, now + 60_000));
 
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
@@ -16847,7 +16696,7 @@ mod tests {
         rt.shell_mut()
             .apply_session_cwd(&active_id, &dir_proj.to_string_lossy());
         assert!(rt.sync_active_session_scope());
-        assert_eq!(rt.active_right_panel_cwd, dir_proj);
+        assert_eq!(rt.workspace.active_panel_cwd(), dir_proj.as_path());
         assert_eq!(rt.shell().right_panel().preview_artifact_idx, None);
         assert_eq!(
             rt.shell().right_panel().tickets_empty_reason.as_deref(),
@@ -17332,7 +17181,7 @@ mod tests {
         });
         assert!(rt.apply_live_ptyd_sessions(ptyd_list.as_object().ok_or("obj")?));
         assert_eq!(rt.shell().active_session_cwd(), repo_a.as_path());
-        assert_eq!(rt.active_right_panel_cwd, repo_a);
+        assert_eq!(rt.workspace.active_panel_cwd(), repo_a.as_path());
         assert_eq!(
             rt.shell().session_cwd("sess-empty"),
             Some(repo_a.as_path()),
@@ -17358,7 +17207,8 @@ mod tests {
             "remote session must never probe local host PIDs"
         );
         let remote_target = rt
-            .ptyd_session_targets
+            .workspace
+            .ptyd_session_targets()
             .iter()
             .find(|t| t.session_id == "sess-remote")
             .ok_or("missing remote target")?;
@@ -17370,7 +17220,7 @@ mod tests {
         // 2. LiveDataPoller receives raw placeholder CWD for sess-local, so background
         //    probe_sessions_agent_telemetry_with_meta continues tracking `cd` to repo_b!
         let updates = crate::live_data::probe_sessions_agent_telemetry_with_meta(
-            &rt.ptyd_session_targets,
+            rt.workspace.ptyd_session_targets(),
             &[],
             None,
             None,
@@ -17386,7 +17236,7 @@ mod tests {
             rt.apply_live_data_update(upd);
         }
         assert_eq!(rt.shell().active_session_cwd(), repo_b.as_path());
-        assert_eq!(rt.active_right_panel_cwd, repo_b);
+        assert_eq!(rt.workspace.active_panel_cwd(), repo_b.as_path());
 
         // 3. Explicit non-placeholder CWD (e.g. from OSC 7) is NOT clobbered even after a
         //    matching live_cwd poll followed by a different live_cwd poll.
@@ -17413,7 +17263,7 @@ mod tests {
             live_cwd: Some(repo_a.clone()),
         });
         assert_eq!(rt.shell().active_session_cwd(), explicit_dir.as_path());
-        assert_eq!(rt.active_right_panel_cwd, explicit_dir);
+        assert_eq!(rt.workspace.active_panel_cwd(), explicit_dir.as_path());
 
         // 4. Explicit `cd /` (probe returning Some("/")) clears live_probed cache instead of
         //    resurrecting stale repo_a/repo_b, AND repeated poll_live_data() ticks at "/" perform
@@ -17554,7 +17404,8 @@ mod tests {
             "logical workspace URI must never be overwritten by OS CWD probe"
         );
         assert_eq!(
-            rt.ptyd_session_targets
+            rt.workspace
+                .ptyd_session_targets()
                 .iter()
                 .find(|t| t.session_id == "sess-disc")
                 .and_then(|t| t.child_pid),
@@ -17590,7 +17441,7 @@ mod tests {
             *g = Some(repo_b.clone());
         }
         let updates = crate::live_data::probe_sessions_agent_telemetry_with_meta(
-            &rt.ptyd_session_targets,
+            rt.workspace.ptyd_session_targets(),
             &[],
             None,
             None,
@@ -17614,7 +17465,7 @@ mod tests {
             rt.apply_live_data_update(upd);
         }
         assert_eq!(rt.shell().active_session_cwd(), repo_a.as_path());
-        assert_eq!(rt.active_right_panel_cwd, repo_a);
+        assert_eq!(rt.workspace.active_panel_cwd(), repo_a.as_path());
         assert_eq!(rt.shell().session_cwd("sess-b"), Some(repo_b.as_path()));
         let cd_actions = rt.drain_pty_actions();
         assert!(
@@ -17633,7 +17484,15 @@ mod tests {
             )),
             "cd from $HOME -> repo_b must queue SetSessionCwd, got {cd_actions:?}"
         );
-        let refresh_a = crate::live_data::fetch_workspace_tickets(rt.shell().active_session_cwd());
+        let refresh_a = crate::live_data::fetch_workspace_tickets_with_probe(
+            &LiveMacOsHostProbe,
+            rt.shell().active_session_cwd(),
+            None,
+        )
+        .unwrap_or(IssuesRefresh {
+            tickets: Vec::new(),
+            empty_message: String::new(),
+        });
         assert_eq!(refresh_a.tickets.len(), 1);
         assert_eq!(refresh_a.tickets[0].id, "#442");
         rt.apply_live_data_update(LiveDataUpdate::SessionGithubIssues {
@@ -17652,8 +17511,16 @@ mod tests {
         //    Tickets cleanly to repo_b's tickets, and switching back restores repo_a's tickets.
         assert!(rt.shell_mut().select_session("sess-b"));
         assert!(rt.sync_active_session_scope());
-        assert_eq!(rt.active_right_panel_cwd, repo_b);
-        let refresh_b = crate::live_data::fetch_workspace_tickets(rt.shell().active_session_cwd());
+        assert_eq!(rt.workspace.active_panel_cwd(), repo_b.as_path());
+        let refresh_b = crate::live_data::fetch_workspace_tickets_with_probe(
+            &LiveMacOsHostProbe,
+            rt.shell().active_session_cwd(),
+            None,
+        )
+        .unwrap_or(IssuesRefresh {
+            tickets: Vec::new(),
+            empty_message: String::new(),
+        });
         assert_eq!(refresh_b.tickets.len(), 1);
         assert_eq!(refresh_b.tickets[0].id, "#443");
         rt.apply_live_data_update(LiveDataUpdate::SessionGithubIssues {
@@ -17692,8 +17559,15 @@ mod tests {
             live_cwd: Some(repo_a.clone()),
         });
         assert_eq!(rt.shell().active_session_cwd(), repo_a.as_path());
-        let refresh_a_again =
-            crate::live_data::fetch_workspace_tickets(rt.shell().active_session_cwd());
+        let refresh_a_again = crate::live_data::fetch_workspace_tickets_with_probe(
+            &LiveMacOsHostProbe,
+            rt.shell().active_session_cwd(),
+            None,
+        )
+        .unwrap_or(IssuesRefresh {
+            tickets: Vec::new(),
+            empty_message: String::new(),
+        });
         rt.apply_live_data_update(LiveDataUpdate::SessionGithubIssues {
             session_id: "sess-a".to_owned(),
             cwd: repo_a.clone(),
@@ -17710,9 +17584,11 @@ mod tests {
         //    and preserves OSC 7 `cd /` across `sync_active_session_scope`.
         let (mut pty_write, mux_read) = std::os::unix::net::UnixStream::pair()?;
         rt.shell_mut().attach_active_pty_stream(mux_read)?;
-        rt.probed_set_cwds
+        rt.workspace
+            .probed_set_cwds_mut()
             .insert("sess-a".to_owned(), repo_a.to_string_lossy().into_owned());
-        rt.probed_set_cwds
+        rt.workspace
+            .probed_set_cwds_mut()
             .insert("sess-b".to_owned(), repo_b.to_string_lossy().into_owned());
         let osc7_bytes = format!("\x1b]7;file://localhost{}\x07", osc7_repo.display());
         std::io::Write::write_all(&mut pty_write, osc7_bytes.as_bytes())?;
@@ -17725,7 +17601,7 @@ mod tests {
             "real terminal OSC 7 must populate LocalOsc7 immediately"
         );
         assert_eq!(rt.shell().active_session_cwd(), osc7_repo.as_path());
-        assert_eq!(rt.active_right_panel_cwd, osc7_repo);
+        assert_eq!(rt.workspace.active_panel_cwd(), osc7_repo.as_path());
         let merged_actions = rt.drain_pty_actions();
         let sess_a_cwds: Vec<&str> = merged_actions
             .iter()
@@ -20057,9 +19933,10 @@ mod tests {
         assert_eq!(rt.shell().synced_pty_dims_for(&old_id), Some((132, 43)));
         rt.pty_id_by_session.insert(old_id.clone(), old_id.clone());
         rt.replay_bytes.insert(old_id.clone(), b"hello".to_vec());
-        rt.probed_set_cwds
+        rt.workspace
+            .probed_set_cwds_mut()
             .insert(old_id.clone(), "/tmp/probed".to_owned());
-        rt.active_right_panel_session_id = old_id.clone();
+        rt.workspace.set_active_workspace(old_id.clone(), osc7_dir.clone());
         rt.live_pty_session_id = Some(old_id.clone());
         rt.last_status_active_session_id = old_id.clone();
         rt.last_ptyd_usage_session = Some(old_id.clone());
@@ -20092,7 +19969,7 @@ mod tests {
         assert!(!rt.session_activity.contains_key(&old_id));
         assert!(!rt.pty_id_by_session.contains_key(&old_id));
         assert!(!rt.replay_bytes.contains_key(&old_id));
-        assert!(!rt.probed_set_cwds.contains_key(&old_id));
+        assert!(!rt.workspace.probed_set_cwds_mut().contains_key(&old_id));
 
         // Full CwdSlot (LocalOsc7), TelemetrySlot, synced_pty_dims, dynamic_title, and
         // session_activity migrated atomically to new_id.
@@ -20144,7 +20021,7 @@ mod tests {
             rt.replay_bytes.get(new_id).map(Vec::as_slice),
             Some(&b"hello"[..])
         );
-        assert_eq!(rt.active_right_panel_session_id, new_id);
+        assert_eq!(rt.workspace.active_panel_session_id(), new_id);
         assert_eq!(rt.live_pty_session_id.as_deref(), Some(new_id));
         assert_eq!(rt.last_status_active_session_id, new_id);
         assert_eq!(rt.last_ptyd_usage_session.as_deref(), Some(new_id));
@@ -20552,7 +20429,8 @@ mod tests {
                 );
             }
             guard
-                .probed_set_cwds
+                .workspace_mut()
+                .probed_set_cwds_mut()
                 .insert("s1".to_owned(), "/tmp/owo-532-outbound/sub".to_owned());
         }
         let (snap, mut effects) = state.drain_session_tick(&rt)?;
@@ -21044,7 +20922,8 @@ mod tests {
             let mut guard = rt.lock().map_err(|_| "lock")?;
             guard.print_shm_closes.push((33, "prior_close"));
             guard
-                .probed_set_cwds
+                .workspace_mut()
+                .probed_set_cwds_mut()
                 .insert("s1".to_owned(), "/tmp/final-cwd".to_owned());
         }
         let (mut mux_stream, mut hub_stream) = UnixStream::pair()?;
@@ -21347,7 +21226,7 @@ mod tests {
         probe_mode.store(1, std::sync::atomic::Ordering::SeqCst);
         {
             let mut guard = rt.lock().map_err(|_| "lock")?;
-            guard.tcc_gate = TccScopeGate::with_home(Some(fake_home.clone()));
+            *guard.workspace_mut().tcc_gate_mut() = TccScopeGate::with_home(Some(fake_home.clone()));
             guard.apply_auth_permissions_payload(
                 stable_dr_payload.as_object().ok_or("stable payload")?,
             );
@@ -21413,7 +21292,7 @@ mod tests {
         );
         {
             let mut guard = rt.lock().map_err(|_| "lock")?;
-            guard.tcc_gate = TccScopeGate::with_home(Some(fake_home));
+            *guard.workspace_mut().tcc_gate_mut() = TccScopeGate::with_home(Some(fake_home));
             guard.apply_auth_permissions_payload(
                 unstable_dr_payload.as_object().ok_or("unstable payload")?,
             );
@@ -21484,20 +21363,13 @@ mod tests {
 
         // 2. Local-ticket non-git directory DOES auto-prime, while plain non-git dir does not.
         let unprimed_map: Map<String, Value> = serde_json::from_value(unprimed)?;
-        let primed = HashMap::new();
-        let now = 1_000_u64;
-        assert!(should_auto_prime_workspace(
+        assert!(auto_prime_candidate_key(
+            &LiveMacOsHostProbe,
             &unprimed_map,
-            &local_tickets_dir,
-            &primed,
-            now
-        ));
-        assert!(!should_auto_prime_workspace(
-            &unprimed_map,
-            &plain_dir,
-            &primed,
-            now
-        ));
+            &local_tickets_dir
+        )
+        .is_some());
+        assert!(auto_prime_candidate_key(&LiveMacOsHostProbe, &unprimed_map, &plain_dir).is_none());
 
         // 3. ExternalApp with no prior valid PTY workspace CWD shows "Select a repo shell to view tickets."
         //    and skips workspace polling.
@@ -21550,6 +21422,144 @@ mod tests {
         assert_eq!(rt.shell().right_panel().tickets[0].id, "#572");
 
         let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn apply_auth_permissions_payload_unlock_enqueues_workspace_refresh_once(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let probe = crate::host_probe::FakeHostProbe::new();
+        let fake_home = PathBuf::from("/sim/home");
+        let docs_repo = fake_home.join("Documents/repo");
+        probe.add_dir(docs_repo.join(".git"));
+        let mut rt = MuxRuntime::new_live_with_probe(
+            ManualClock::new(10_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            Some(docs_repo.clone()),
+            Arc::new(probe),
+        )?;
+        rt.set_tcc_home_override(Some(fake_home));
+        rt.workspace_refresh = None;
+        rt.refresh_request = None;
+
+        let granted = json!({
+            "items": [
+                { "bundle_id": "dev.owo.mux", "id": "code_signing", "status": "granted", "dr_stable": true },
+                { "bundle_id": "dev.owo.mux", "id": "documents_folder", "status": "granted", "dr_stable": true }
+            ]
+        });
+        rt.apply_auth_permissions_payload(granted.as_object().ok_or("obj")?);
+        assert!(
+            rt.shell().right_panel().tcc_card.is_none(),
+            "TCC card must clear once Documents transitions Paused -> Allowed"
+        );
+        assert_eq!(
+            rt.workspace_refresh.as_ref().map(|(_, cwd)| cwd.as_str()),
+            Some("/sim/home/Documents/repo"),
+            "#597 regression: apply_auth_permissions_payload must preserve newly_unlocked_folders and enqueue workspace_refresh"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pty_session_list_recovery_does_not_overwrite_armed_workspace_baseline(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let rt = Arc::new(Mutex::new(MuxRuntime::new_live_with_probe(
+            ManualClock::new(10_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            Some(PathBuf::from("/sim/ws")),
+            Arc::new(crate::host_probe::FakeHostProbe::new()),
+        )?));
+        let (mut mux_stream, _hub_stream) = UnixStream::pair()?;
+        let (mut state, _cfg_rx) = ConnectedSessionState::new_for_test(
+            PathBuf::from("/tmp/owo-ws-recovery-nonexistent.sock"),
+            MAX_FRAME_BYTES,
+        );
+        state.ptyd_seen = true;
+        state.pty_list_checked = true;
+        state.bootstrapped_initial_pty = true;
+
+        // Arm initial display + workspace baselines as after startup hydration.
+        let active_id = {
+            let guard = rt.lock().map_err(|_| "lock")?;
+            state
+                .config_sync
+                .arm_display_baseline(guard.persisted_display_state());
+            state
+                .config_sync
+                .arm_workspace_baseline(guard.persisted_workspace_state());
+            guard.shell().left_rail().active_session_id().to_owned()
+        };
+
+        // Transient PTY attach failure resets `pty_list_checked` while user edits workspace.
+        state.pty_list_checked = false;
+        {
+            let mut guard = rt.lock().map_err(|_| "lock")?;
+            guard.shell_mut().right_panel_mut().is_open = false;
+            guard
+                .shell_mut()
+                .right_panel_mut()
+                .set_tab(crate::right_panel::RightPanelTab::Speak);
+        }
+
+        // Recovery PtySessionList reply arrives: must NOT re-arm baseline and swallow the edit.
+        state.pending.insert(
+            77,
+            InFlightMuxReq {
+                kind: PendingMuxReq::PtySessionList {
+                    requested_active: active_id.clone(),
+                },
+                method: "service.call".into(),
+                dst: "ptyd".into(),
+                sent_at_ms: 10_000,
+                req_bytes: 0,
+            },
+        );
+        let list_result = json!({
+            "sessions": [{
+                "live": true,
+                "link_state": "connected",
+                "session": {
+                    "session_id": active_id,
+                    "title": "zsh",
+                    "host_id": "local",
+                    "cwd": "/sim/ws"
+                }
+            }]
+        });
+        let mut cursor = SyncCursor::new();
+        let _ = state.handle_inbound_envelope(
+            &mut mux_stream,
+            &rt,
+            &mut cursor,
+            Envelope::ResOk {
+                id: 77,
+                result: list_result
+                    .as_object()
+                    .cloned()
+                    .ok_or("sessions obj")?,
+            },
+        )?;
+        assert!(state.pty_list_checked);
+
+        // Next observe must detect the pending workspace edit and queue `mux.workspace`.
+        let (disp, ws) = {
+            let guard = rt.lock().map_err(|_| "lock")?;
+            (
+                guard.persisted_display_state(),
+                guard.persisted_workspace_state(),
+            )
+        };
+        state.config_sync.observe(disp, Some(ws), 10_200);
+        let persisted = state
+            .config_sync
+            .pending_entries
+            .get("mux.workspace")
+            .ok_or("recovery PtySessionList must not swallow unpersisted workspace edits")?;
+        assert_eq!(persisted["right_panel_open"], json!(false));
+        assert_eq!(persisted["right_panel_tab"], json!("speak"));
         Ok(())
     }
 }

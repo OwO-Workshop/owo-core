@@ -6,34 +6,30 @@
 //! commands (`owo_auth_key` / `owo_auth_exec`) while `ptyd.session_create` stays strictly
 //! metadata-only over `owod.sock`, `ptyd.db`, `owo-log.db`, and `StateTable`.
 
+mod common;
+
 use std::fs;
 use std::io::Cursor;
-use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use common::{
+    assert_real_fault_rejected, until_with, FixtureTempDir, IsolatedHub, MuxControlFixture,
+};
 use owo_authd::{AuthConfig, AuthDaemon, AuthService, AuthStore};
 use owo_cli::mcp::McpServer;
 use owo_cli::rpc_client::{parse_service_call_arguments, RpcClient};
 use owo_ctl::keychain::{CredentialBlob, KeychainBackend, KeychainRef, MemoryKeychainBackend};
-use owo_ctl::{CtlError, InjectBatchParams, InjectEvent};
-use owo_mux::{
-    audio_queue::MockAudioBackend,
-    clock::UptimeClock,
-    render_target::MetalOffscreenTarget,
-    runtime_bridge::{run_owod_mux_loop, MuxRuntime},
-};
+use owo_ctl::{CtlError, InjectEvent};
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 const LIMIT: Duration = Duration::from_secs(5);
-static SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug)]
 enum Entry {
@@ -90,15 +86,8 @@ fn synthetic_openai(tag: &str) -> String {
     format!("{p}Par{tag}0123456789abcdef")
 }
 
-fn until(mut ready: impl FnMut() -> Result<bool>) -> Result {
-    let deadline = Instant::now() + LIMIT;
-    while !ready()? {
-        if Instant::now() >= deadline {
-            return Err("timed out waiting for Control parity state".into());
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    Ok(())
+fn until(ready: impl FnMut() -> Result<bool>) -> Result {
+    until_with(LIMIT, ready)
 }
 
 fn overview_counts(observer: &mut RpcClient<UnixStream>) -> Result<Value> {
@@ -142,27 +131,14 @@ fn assert_file_free_of_creds(path: &Path, creds: &[&str]) -> Result {
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct ParityObservation {
-    overview_counts: Value,
-    agent_profile: String,
-    agent_kind: Option<String>,
-    bound_providers: Vec<String>,
-    injected_anth_ok: bool,
-    injected_openai_ok: bool,
-    injected_aws_profile: String,
-    injected_aws_region: String,
-    mcp_excludes_raw_secret_cmds: bool,
-}
-
-fn exercise(entry: Entry, root: &Path) -> Result<ParityObservation> {
+fn exercise(entry: Entry, root: &Path, inject_duplicate_leaf: bool) -> Result<Value> {
     let hub_dir = root.join("hub");
     let ptyd_dir = root.join("ptyd");
     fs::create_dir(&hub_dir)?;
     fs::create_dir(&ptyd_dir)?;
-    let socket = root.join("owod.sock");
 
-    let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    let hub = IsolatedHub::start_in_dir(&hub_dir)?;
+    let socket = hub.socket().to_path_buf();
     let shared_kc = SharedMemoryKeychain::new();
 
     let (auth_store, _) = AuthStore::open(&root.join("authd.db"))?;
@@ -197,7 +173,7 @@ fn exercise(entry: Entry, root: &Path) -> Result<ParityObservation> {
         ready_out.display()
     );
 
-    let mut observer = RpcClient::connect(&socket, LIMIT)?;
+    let mut observer = hub.connect_client()?;
     for payload in [
         json!({
             "host_id": "local",
@@ -258,24 +234,14 @@ fn exercise(entry: Entry, root: &Path) -> Result<ParityObservation> {
         None,
     )?;
 
-    let mux = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            MetalOffscreenTarget::new()?,
-            MockAudioBackend::new(),
-            Some(root.to_owned()),
-        )?
-        .with_owo_home(root.to_owned()),
-    ));
-    let mux_stop = Arc::new(AtomicBool::new(false));
-    let mux_worker = {
-        let signal = Arc::clone(&mux_stop);
-        let sock = socket.clone();
-        let runtime = Arc::clone(&mux);
-        thread::spawn(move || run_owod_mux_loop(&sock, runtime, signal))
-    };
+    let fixture = MuxControlFixture::builder(format!("t5-481-{entry:?}"))
+        .attach_to_hub(&hub)
+        .use_live_host_probe()
+        .initial_cwd(root.to_owned())
+        .spawn()?;
+    let mux = Arc::clone(fixture.runtime());
 
-    let obs_res = (|| -> Result<ParityObservation> {
+    let obs_res = (|| -> Result<Value> {
         until(|| {
             Ok(mux
                 .lock()
@@ -298,13 +264,7 @@ fn exercise(entry: Entry, root: &Path) -> Result<ParityObservation> {
 
         match entry {
             Entry::MuxBridge => {
-                mux.lock()
-                    .map_err(|_| "mux lock")?
-                    .inject(&InjectBatchParams {
-                        surface: Some("mux".into()),
-                        events: vec![tap_cmd_n(2), click("session_picker_custom_pi-bound")],
-                        extra: Map::new(),
-                    })?;
+                let _ = fixture.inject_typed(&[tap_cmd_n(2), click("session_picker_custom_pi-bound")])?;
             }
             Entry::Cli => {
                 let raw_json = json!({
@@ -329,7 +289,7 @@ fn exercise(entry: Entry, root: &Path) -> Result<ParityObservation> {
                     return Err("CLI failed to parse ptyd session_create route".into());
                 };
                 let parsed = parse_service_call_arguments(&service, &action, &args)?;
-                let mut cli_rpc = RpcClient::connect(&socket, LIMIT)?;
+                let mut cli_rpc = hub.connect_client()?;
                 let reply = cli_rpc.dispatch_dynamic(&service, &action, parsed, None)?;
                 let reply_str = serde_json::to_string(&reply)?;
                 for cred in &all_creds {
@@ -340,7 +300,7 @@ fn exercise(entry: Entry, root: &Path) -> Result<ParityObservation> {
                 }
             }
             Entry::Mcp => {
-                let rpc = RpcClient::connect(&socket, LIMIT)?;
+                let rpc = hub.connect_client()?;
                 let mut mcp = McpServer::new(rpc);
                 let create_call = json!({
                     "jsonrpc": "2.0",
@@ -373,10 +333,7 @@ fn exercise(entry: Entry, root: &Path) -> Result<ParityObservation> {
                 mcp.serve_stdio(Cursor::new(input.as_bytes()), &mut out)?;
                 let raw_out = String::from_utf8(out)?;
                 for cred in &all_creds {
-                    assert!(
-                        !raw_out.contains(cred),
-                        "MCP stdout leaked raw credentials"
-                    );
+                    assert!(!raw_out.contains(cred), "MCP stdout leaked raw credentials");
                 }
                 let lines: Vec<Value> = raw_out
                     .lines()
@@ -406,6 +363,31 @@ fn exercise(entry: Entry, root: &Path) -> Result<ParityObservation> {
 
         until(|| Ok(overview_counts(&mut observer)? == json!([2, 2]) && ready_out.exists()))?;
 
+        let mut extra_sid: Option<String> = None;
+        if inject_duplicate_leaf {
+            // REAL fixture-level duplicate `ptyd.session_create` through `owod`:
+            // agent_profile, bound_providers, and injected creds stay identical while
+            // `overview_counts` jumps `[2, 2]` -> `[3, 3]`.
+            let dup = observer.dispatch_dynamic(
+                "ptyd",
+                "session_create",
+                serde_json::from_value(json!({
+                    "title": "Extra Fault",
+                    "session_id": "fault-extra",
+                    "program": "/bin/cat",
+                    "cwd": root,
+                }))?,
+                None,
+            )?;
+            extra_sid = dup
+                .get("session")
+                .and_then(|s| s.get("session_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            until(|| Ok(overview_counts(&mut observer)? == json!([3, 3])))?;
+        }
+
+        let observed_counts = overview_counts(&mut observer)?;
         let list_res = observer.dispatch_dynamic("ptyd", "session_list", Map::new(), None)?;
         let sessions = list_res
             .get("sessions")
@@ -413,7 +395,10 @@ fn exercise(entry: Entry, root: &Path) -> Result<ParityObservation> {
             .ok_or("missing sessions array")?;
         let created = sessions
             .iter()
-            .find(|s| s.pointer("/session/session_id").and_then(Value::as_str) != Some("seed-1"))
+            .find(|s| {
+                let id = s.pointer("/session/session_id").and_then(Value::as_str);
+                id != Some("seed-1") && id != Some("fault-extra")
+            })
             .ok_or("missing created session in session_list")?;
         let agent_profile = created
             .get("agent_profile")
@@ -472,34 +457,36 @@ fn exercise(entry: Entry, root: &Path) -> Result<ParityObservation> {
             .unwrap_or_default()
             .to_owned();
 
-        // Close created session so scrollback is not checkpointed onto disk on stop.
-        if let Some(sid) = created
+        // Close created session(s) so scrollback is not checkpointed onto disk on stop.
+        for sid in created
             .pointer("/session/session_id")
             .and_then(Value::as_str)
+            .into_iter()
+            .chain(extra_sid.as_deref())
         {
             let mut close = Map::new();
             close.insert("session_id".into(), Value::String(sid.to_owned()));
             let _ = observer.dispatch_dynamic("ptyd", "session_close", close, None)?;
         }
 
-        Ok(ParityObservation {
-            overview_counts: json!([2, 2]),
-            agent_profile,
-            agent_kind,
-            bound_providers,
-            injected_anth_ok,
-            injected_openai_ok,
-            injected_aws_profile,
-            injected_aws_region,
-            mcp_excludes_raw_secret_cmds,
-        })
+        Ok(json!({
+            "overview_counts": observed_counts,
+            "agent_profile": agent_profile,
+            "agent_kind": agent_kind,
+            "bound_providers": bound_providers,
+            "injected_anth_ok": injected_anth_ok,
+            "injected_openai_ok": injected_openai_ok,
+            "injected_aws_profile": injected_aws_profile,
+            "injected_aws_region": injected_aws_region,
+            "mcp_excludes_raw_secret_cmds": mcp_excludes_raw_secret_cmds,
+        }))
     })();
 
-    mux_stop.store(true, Ordering::Release);
-    let _ = mux_worker.join();
+    let shutdown_res = fixture.shutdown();
     ptyd_daemon.stop();
     auth_stop.store(true, Ordering::Release);
     let _ = auth_worker.join();
+    shutdown_res?;
 
     let obs = obs_res?;
 
@@ -521,39 +508,45 @@ fn exercise(entry: Entry, root: &Path) -> Result<ParityObservation> {
 fn tier5_ptyd_session_create_auth_bindings_parity_across_mux_cli_and_mcp() -> Result {
     let mut observations = Vec::new();
     for entry in [Entry::MuxBridge, Entry::Cli, Entry::Mcp] {
-        let seq = SEQ.fetch_add(1, Ordering::AcqRel);
-        let root = PathBuf::from(format!("/tmp/owo-t5-481-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let res = exercise(entry, &root);
-        let _ = fs::remove_dir_all(&root);
-        observations.push(res?);
+        let root = FixtureTempDir::new(&format!("owo-t5-481-{entry:?}"))?;
+        observations.push(exercise(entry, root.path(), false)?);
     }
 
-    let expected = ParityObservation {
-        overview_counts: json!([2, 2]),
-        agent_profile: "pi".to_owned(),
-        agent_kind: Some("pi".to_owned()),
-        bound_providers: vec![
-            "anthropic".to_owned(),
-            "openai".to_owned(),
-            "bedrock".to_owned(),
-        ],
-        injected_anth_ok: true,
-        injected_openai_ok: true,
-        injected_aws_profile: "br-parity".to_owned(),
-        injected_aws_region: "us-east-1".to_owned(),
-        mcp_excludes_raw_secret_cmds: true,
-    };
+    let expected = json!({
+        "overview_counts": [2, 2],
+        "agent_profile": "pi",
+        "agent_kind": "pi",
+        "bound_providers": ["anthropic", "openai", "bedrock"],
+        "injected_anth_ok": true,
+        "injected_openai_ok": true,
+        "injected_aws_profile": "br-parity",
+        "injected_aws_region": "us-east-1",
+        "mcp_excludes_raw_secret_cmds": true,
+    });
 
     assert_eq!(observations[0], expected, "Mux bridge observation mismatch");
     assert_eq!(observations[1], expected, "CLI observation mismatch");
     assert_eq!(observations[2], expected, "MCP observation mismatch");
 
-    // Deliberately divergent observation MUST fail comparator equality (`spec/control-parity/README.md`).
-    let mut divergent = expected;
-    divergent.injected_anth_ok = false;
-    assert_ne!(observations[0], divergent);
+    // REAL fixture-level duplicate session_create fault injection: bound providers and injected
+    // creds match identically while overview_counts jumps [2, 2] -> [3, 3].
+    let fault_root = FixtureTempDir::new("owo-t5-481-fault")?;
+    let fault = exercise(Entry::Mcp, fault_root.path(), true)?;
+    assert_real_fault_rejected(
+        &observations[0],
+        &fault,
+        &[
+            "agent_profile",
+            "agent_kind",
+            "bound_providers",
+            "injected_anth_ok",
+            "injected_openai_ok",
+            "injected_aws_profile",
+            "injected_aws_region",
+            "mcp_excludes_raw_secret_cmds",
+        ],
+        "ptyd.session_create#auth_bindings",
+    )?;
 
     Ok(())
 }

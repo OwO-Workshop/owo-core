@@ -1,17 +1,13 @@
 //! The human terminal and the hourly LaunchAgent both run the dynamic CLI.
-use super::{invoke_frontend, until, Entry, Result, RpcClient, LIMIT};
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
-use serde_json::{json, Value};
-use std::{
-    fs,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
-    path::Path,
-    thread,
+use super::{
+    assert_real_fault_rejected, invoke_frontend, until, Entry, FixtureTempDir, IsolatedHub, Result,
 };
+use serde_json::{json, Value};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, thread};
 
-fn exercise(entry: Entry, verb: &str, root: &Path) -> Result<Value> {
-    let socket = root.join("owod.sock");
-    let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+fn exercise(entry: Entry, verb: &str, root: &Path, inject_duplicate_leaf: bool) -> Result<Value> {
+    let hub = IsolatedHub::start_in_dir(root)?;
+    let socket = hub.socket().to_path_buf();
     let worker = root.join("worker");
     let starts = root.join("starts");
     fs::write(
@@ -34,12 +30,8 @@ exit 7
     let mut owner = owo_updater::Updater::new(worker);
     let path = socket.clone();
     let service = thread::spawn(move || owner.serve(&path).map_err(|e| e.to_string()));
-    let mut observer = RpcClient::connect(&socket, LIMIT)?;
-    let mut state = || -> Result<Value> {
-        let reply = observer.call_raw(
-            "state.get",
-            serde_json::from_value(json!({"service_id":"updater","key":"status"}))?,
-        )?;
+    let state = || -> Result<Value> {
+        let reply = hub.state_get("updater", "status")?;
         Ok(reply["entries"]
             .get(0)
             .map(|entry| entry["payload"].clone())
@@ -89,29 +81,46 @@ exit 7
         assert_eq!(call(verb)?, result);
         assert!(!starts.try_exists()?);
     }
+    if inject_duplicate_leaf {
+        // REAL fixture-level config bounce through `owod`: final enabled/running/worker_starts
+        // state matches identically while `revision` advances by +2.
+        let current_enabled = state()?["cutting-edge"].as_bool().unwrap_or(false);
+        let bounce = if current_enabled { "disable" } else { "enable" };
+        let restore = if current_enabled { "enable" } else { "disable" };
+        let _ = call(bounce)?;
+        let _ = call(restore)?;
+        until(|| Ok(state()?["cutting-edge"] == json!(current_enabled)))?;
+    }
     let final_state = state()?;
-    drop(observer);
-    drop(_hub);
+    drop(hub);
     let _disconnected = service.join().map_err(|_| "updater thread failed")?;
-    Ok(
-        json!({"enabled": final_state["cutting-edge"], "running":final_state["running"], "revision":final_state["config_rev"], "config_changes_including_setup":changes,"worker_starts":u8::from(starts.try_exists()?)}),
-    )
+    Ok(json!({
+        "enabled": final_state["cutting-edge"],
+        "running": final_state["running"],
+        "revision": final_state["config_rev"],
+        "config_changes_including_setup": changes,
+        "worker_starts": u8::from(starts.try_exists()?)
+    }))
 }
 
 fn replay(verb: &str) -> Result {
-    let run = |entry| -> Result<Value> {
-        let root = std::env::temp_dir().join(format!("up-{}-{entry:?}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let trace = exercise(entry, verb, &root);
-        fs::remove_dir_all(root)?;
-        trace
+    let run = |entry, fault| -> Result<Value> {
+        let root = FixtureTempDir::new(&format!("up-{verb}-{entry:?}"))?;
+        exercise(entry, verb, root.path(), fault)
     };
-    let cli = run(Entry::Cli)?;
-    let mcp = run(Entry::Mcp)?;
+    let cli = run(Entry::Cli, false)?;
+    let mcp = run(Entry::Mcp, false)?;
     assert_eq!(cli, mcp);
+    let fault = run(Entry::Mcp, true)?;
+    assert_real_fault_rejected(
+        &cli,
+        &fault,
+        &["enabled", "running", "worker_starts"],
+        &format!("updater.{verb}"),
+    )?;
     println!(
         "{}",
-        json!({"action":format!("updater.{verb}"),"status":"verified","cli":cli,"mcp":mcp})
+        json!({"action":format!("updater.{verb}"),"status":"verified","duplicate_control":"detected","cli":cli,"mcp":mcp})
     );
     Ok(())
 }

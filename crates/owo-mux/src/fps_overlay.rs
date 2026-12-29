@@ -656,7 +656,6 @@ fn read_darwin_rusage() -> Option<DarwinRusageSample> {
     read_darwin_rusage_for_pid(std::process::id())
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn compute_cpu_pct_from_ticks(
     delta_ticks: u64,
     wall_ns: u128,

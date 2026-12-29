@@ -9,17 +9,19 @@
 //! - `pending_box_wake` retention while `ptyd_seen == false`
 //! - `speak.*` hard-mute scoping to `speak.status`/`speak.state` + `SpeakStatus::Transcribing`
 
+mod common;
+
 use std::error::Error;
 use std::fs;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use common::{until_with, FixtureTempDir as TempDir, IsolatedHub, MuxControlFixture};
 use owo_ctl::{
     read_frame, recv_stream_fd, wait_ready, write_frame, AbilityManifest, ClientIdentity,
     CommandSpec, CtlClient, Envelope, HelloParams, InjectBatchParams, InjectEvent, PeerAuthPolicy,
@@ -32,45 +34,14 @@ use owo_mux::clock::ManualClock;
 use owo_mux::monitor_wire::{FleetAttention, MonitorAction};
 use owo_mux::render_target::MetalOffscreenTarget;
 use owo_mux::right_panel::SpeakStatus;
-use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
+use owo_mux::runtime_bridge::MuxRuntime;
 use owo_mux::top_bar::TOP_BAR_ITEM_COUNT;
 use owo_mux::MonitorOverlay;
-use owod::hub::{
-    ComponentLauncher, HubConfig, HubServer, LaunchFailure, LaunchOutcome, MicrokernelHub,
-};
+use owod::hub::{ComponentLauncher, HubConfig, LaunchFailure, LaunchOutcome, MicrokernelHub};
 use owod::registry::ComponentLaunchSpec;
 use serde_json::{json, Map, Value};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> TestResult<Self> {
-        static SEQ: AtomicUsize = AtomicUsize::new(1);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "owo-mux-385-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        if dir.exists() {
-            let _ = fs::remove_dir_all(&dir);
-        }
-        fs::create_dir_all(&dir)?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-        Ok(Self(dir))
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 struct RecordingLauncher {
     started: Arc<Mutex<Vec<String>>>,
@@ -407,7 +378,6 @@ fn live_owod_generic_settings_persist_undo_and_fun_mode_starts_buddy() -> TestRe
     let hub_root = tmp.path().join("hub");
     let comp_dir = hub_root.join("global").join("components");
     fs::create_dir_all(&comp_dir)?;
-    let sock = tmp.path().join("owod.sock");
 
     // Drop a minimal valid `buddy` component manifest so `service.component.list` returns `buddy`
     // and `service.start("buddy")` invokes our RecordingLauncher.
@@ -433,49 +403,28 @@ fn live_owod_generic_settings_persist_undo_and_fun_mode_starts_buddy() -> TestRe
     let started_services = Arc::new(Mutex::new(Vec::<String>::new()));
     let mut cfg = HubConfig::in_dir(&hub_root);
     cfg.component_dirs.push(comp_dir);
-    let mut hub = MicrokernelHub::open(cfg)?;
-    hub.set_launcher(Arc::new(RecordingLauncher {
+    let mut hub_core = MicrokernelHub::open(cfg)?;
+    hub_core.set_launcher(Arc::new(RecordingLauncher {
         started: Arc::clone(&started_services),
     }));
-    let mut server = HubServer::bind(&sock, hub)?;
+    let hub = IsolatedHub::start_in_dir_with_hub(&hub_root, hub_core)?;
+    let sock = hub.socket().to_path_buf();
 
     // Start Mux in default minimal `slate-dark` biome and load ancient-temple pack.
-    let mut rt_val = MuxRuntime::new_live(
-        ManualClock::new(100),
-        MetalOffscreenTarget::new()?,
-        MockAudioBackend::new(),
-        None,
-    )?;
-    let _ = owo_mux::pack_loader::load_biome_pack_dir(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../spec/packs/biomes/ancient-temple"),
-        rt_val.shell_mut().palette_registry_mut(),
-    )?;
-    let rt = Arc::new(Mutex::new(rt_val));
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let loop_sock = sock.clone();
-    let loop_rt = Arc::clone(&rt);
-    let loop_stop = Arc::clone(&shutdown);
-    let handle = thread::spawn(move || {
-        let _ = run_owod_mux_loop(&loop_sock, loop_rt, loop_stop);
-    });
+    let fixture = MuxControlFixture::builder("live-settings-fun-385")
+        .attach_to_hub(&hub)
+        .clock_ms(100)
+        .staged_packs(true)
+        .spawn()?;
+    let rt = Arc::clone(fixture.runtime());
 
     // Wait for Mux to connect to owod.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if rt
+    until_with(Duration::from_secs(5), || {
+        Ok(rt
             .lock()
             .map(|g| g.is_session_control_connected())
-            .unwrap_or(false)
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "Mux should connect to owod"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+            .unwrap_or(false))
+    })?;
 
     // Edit generic plugin setting (`speak.encrypt = true`), `display.audio = true`, AND switch
     // `slate-dark -> ancient-temple` via Settings (cold-starting `owo-buddyd`).
@@ -500,8 +449,7 @@ fn live_owod_generic_settings_persist_undo_and_fun_mode_starts_buddy() -> TestRe
 
     // Verify all 3 persisted to owod AND `service.start("buddy")` was invoked!
     let mut client = connect_client(&sock, "verify-385")?;
-    let persist_deadline = Instant::now() + Duration::from_secs(5);
-    loop {
+    until_with(Duration::from_secs(5), || {
         let cfg_res = client.call("config.get", Map::new())?;
         let cfg_obj = cfg_res.get("config").and_then(Value::as_object);
         let speak_ok = cfg_obj
@@ -520,15 +468,8 @@ fn live_owod_generic_settings_persist_undo_and_fun_mode_starts_buddy() -> TestRe
             .lock()
             .map(|v| v.iter().any(|s| s == "buddy"))
             .unwrap_or(false);
-        if speak_ok && audio_ok && biome_ok && buddy_started {
-            break;
-        }
-        assert!(
-            Instant::now() < persist_deadline,
-            "expected generic settings + display.audio + ancient-temple biome + service.start(buddy); got speak={speak_ok} audio={audio_ok} biome={biome_ok} buddy_started={buddy_started} cfg={cfg_obj:?}"
-        );
-        thread::sleep(Duration::from_millis(30));
-    }
+        Ok(speak_ok && audio_ok && biome_ok && buddy_started)
+    })?;
 
     // Now edit `macros.cold_start = false`, wait for persist, then click `settings_undo` and
     // verify `owod` `config.undo` reverts it!
@@ -540,72 +481,35 @@ fn live_owod_generic_settings_persist_undo_and_fun_mode_starts_buddy() -> TestRe
             .set_value("macros.cold_start", Value::Bool(false), 300);
         guard.shell_mut().sync_shell_from_settings();
     }
-    let macros_deadline = Instant::now() + Duration::from_secs(5);
-    loop {
+    until_with(Duration::from_secs(5), || {
         let cfg_res = client.call("config.get", Map::new())?;
-        if cfg_res
+        Ok(cfg_res
             .get("config")
             .and_then(|c| c.get("macros.cold_start"))
             .and_then(Value::as_bool)
-            == Some(false)
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < macros_deadline,
-            "macros.cold_start=false must persist via generic config.set"
-        );
-        thread::sleep(Duration::from_millis(30));
-    }
+            == Some(false))
+    })?;
 
-    // Trigger Settings Undo via click on `settings_undo`.
-    {
-        let mut guard = rt.lock().map_err(|_| "rt lock poisoned")?;
-        guard.shell_mut().settings_mut().is_open = true;
-        let _ = guard.inject(&InjectBatchParams {
-            surface: Some("mux".into()),
-            events: vec![InjectEvent::PointerClick {
-                x: 0.0,
-                y: 0.0,
-                button: Some("left".into()),
-                count: 1,
-                target_id: Some("settings_undo".into()),
-                meta: false,
-            }],
-            extra: Map::new(),
-        })?;
-    }
-    let undo_deadline = Instant::now() + Duration::from_secs(5);
-    loop {
+    // Trigger Settings Undo via `mux.inject` click on `settings_undo`.
+    let _ = fixture.open_settings()?;
+    let _ = fixture.click_target("settings_undo")?;
+    until_with(Duration::from_secs(5), || {
         let cfg_res = client.call("config.get", Map::new())?;
         let val = cfg_res
             .get("config")
             .and_then(|c| c.get("macros.cold_start"))
             .and_then(Value::as_bool);
-        if val != Some(false) {
-            break;
-        }
-        assert!(
-            Instant::now() < undo_deadline,
-            "settings_undo must call config.undo on owod and revert macros.cold_start"
-        );
-        thread::sleep(Duration::from_millis(30));
-    }
+        Ok(val != Some(false))
+    })?;
 
-    shutdown.store(true, Ordering::Release);
-    let _ = handle.join();
-    server.stop();
+    fixture.shutdown()?;
     Ok(())
 }
 
 #[test]
 fn live_ptyd_attach_failed_backs_off_without_40hz_storm_and_refreshes_sessions() -> TestResult {
-    let tmp = TempDir::new("ptyd-storm-385")?;
-    let hub_root = tmp.path().join("hub");
-    fs::create_dir_all(&hub_root)?;
-    let sock = tmp.path().join("owod.sock");
-
-    let mut server = HubServer::bind(&sock, MicrokernelHub::open(HubConfig::in_dir(&hub_root))?)?;
+    let hub = IsolatedHub::start("ptyd-storm-385")?;
+    let sock = hub.socket().to_path_buf();
 
     let stale_opens = Arc::new(AtomicUsize::new(0));
     let fresh_opens = Arc::new(AtomicUsize::new(0));
@@ -797,37 +701,19 @@ fn live_ptyd_attach_failed_backs_off_without_40hz_storm_and_refreshes_sessions()
         })
     };
 
-    let ready_deadline = Instant::now() + Duration::from_secs(3);
-    while !ptyd_ready.load(Ordering::Acquire) {
-        assert!(Instant::now() < ready_deadline, "mock ptyd failed to start");
-        thread::sleep(Duration::from_millis(10));
-    }
+    until_with(Duration::from_secs(3), || {
+        Ok(ptyd_ready.load(Ordering::Acquire))
+    })?;
 
-    let rt = Arc::new(Mutex::new(MuxRuntime::new_live(
-        ManualClock::new(100),
-        MetalOffscreenTarget::new()?,
-        MockAudioBackend::new(),
-        None,
-    )?));
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let loop_sock = sock.clone();
-    let loop_rt = Arc::clone(&rt);
-    let loop_stop = Arc::clone(&shutdown);
-    let mux_handle = thread::spawn(move || {
-        let _ = run_owod_mux_loop(&loop_sock, loop_rt, loop_stop);
-    });
+    let fixture = MuxControlFixture::builder("ptyd-storm-mux")
+        .attach_to_hub(&hub)
+        .clock_ms(100)
+        .spawn()?;
 
     // Wait for Mux to recover onto `fresh-2` after `stale-1` triggers `stream.close(attach_failed)`.
-    let deadline = Instant::now() + Duration::from_secs(6);
-    while fresh_opens.load(Ordering::SeqCst) == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "Mux should refresh session_list after attach_failed and attach fresh-2; stale_opens={}, session_list_calls={}",
-            stale_opens.load(Ordering::SeqCst),
-            session_list_calls.load(Ordering::SeqCst),
-        );
-        thread::sleep(Duration::from_millis(25));
-    }
+    until_with(Duration::from_secs(6), || {
+        Ok(fresh_opens.load(Ordering::SeqCst) > 0)
+    })?;
 
     let stale_count = stale_opens.load(Ordering::SeqCst);
     let list_count = session_list_calls.load(Ordering::SeqCst);
@@ -840,11 +726,10 @@ fn live_ptyd_attach_failed_backs_off_without_40hz_storm_and_refreshes_sessions()
         "attach_failed must trigger a session_list refresh, got {list_count}"
     );
 
-    shutdown.store(true, Ordering::Release);
+    fixture.shutdown()?;
     ptyd_stop.store(true, Ordering::Release);
-    let _ = mux_handle.join();
     let _ = ptyd_handle.join();
-    server.stop();
+    drop(hub);
     Ok(())
 }
 
@@ -890,12 +775,9 @@ fn cmd_m_live_owod_dispatches_update_restart_permission_and_handles_utf8_and_res
     );
 
     // 2. End-to-end live `owod` replay: MonitorAction::{UpdateNow, RequestPermission} dispatch
-    //    over `run_owod_mux_loop` directly to registered `updater` and `hw` services.
-    let tmp = TempDir::new("live-monitor-actions-385")?;
-    let hub_root = tmp.path().join("hub");
-    fs::create_dir_all(&hub_root)?;
-    let sock = tmp.path().join("owod.sock");
-    let mut server = HubServer::bind(&sock, MicrokernelHub::open(HubConfig::in_dir(&hub_root))?)?;
+    //    over `MuxControlFixture` directly to registered `updater` and `hw` services.
+    let hub = IsolatedHub::start("live-monitor-actions-385")?;
+    let sock = hub.socket().to_path_buf();
 
     let updater_checks = Arc::new(AtomicUsize::new(0));
     let hw_perm_reqs = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
@@ -1044,38 +926,25 @@ fn cmd_m_live_owod_dispatches_update_restart_permission_and_handles_utf8_and_res
         Arc::clone(&updater_checks),
         Arc::clone(&hw_perm_reqs),
     );
-    let ready_dl = Instant::now() + Duration::from_secs(3);
-    while !updater_ready.load(Ordering::Acquire) || !hw_ready.load(Ordering::Acquire) {
-        assert!(Instant::now() < ready_dl, "mock updater/hw failed to register");
-        thread::sleep(Duration::from_millis(10));
-    }
+    until_with(Duration::from_secs(3), || {
+        Ok(updater_ready.load(Ordering::Acquire) && hw_ready.load(Ordering::Acquire))
+    })?;
 
-    let live_rt = Arc::new(Mutex::new(MuxRuntime::new_live(
-        ManualClock::new(3_000),
-        MetalOffscreenTarget::new()?,
-        MockAudioBackend::new(),
-        None,
-    )?));
-    let mux_stop = Arc::new(AtomicBool::new(false));
-    let mux_h = {
-        let s = sock.clone();
-        let r = Arc::clone(&live_rt);
-        let st = Arc::clone(&mux_stop);
-        thread::spawn(move || {
-            let _ = run_owod_mux_loop(&s, r, st);
-        })
-    };
+    let fixture = MuxControlFixture::builder("live-monitor-385")
+        .attach_to_hub(&hub)
+        .clock_ms(3_000)
+        .spawn()?;
+    let live_rt = Arc::clone(fixture.runtime());
 
     // Wait for Mux to connect, then open ⌘M with skew + permission and click both live buttons.
-    let conn_dl = Instant::now() + Duration::from_secs(4);
-    while !live_rt
-        .lock()
-        .map(|g| g.hub_connection_state() == owo_mux::runtime_bridge::HubConnectionState::Connected)
-        .unwrap_or(false)
-    {
-        assert!(Instant::now() < conn_dl, "Mux failed to connect to live HubServer");
-        thread::sleep(Duration::from_millis(15));
-    }
+    until_with(Duration::from_secs(4), || {
+        Ok(live_rt
+            .lock()
+            .map(|g| {
+                g.hub_connection_state() == owo_mux::runtime_bridge::HubConnectionState::Connected
+            })
+            .unwrap_or(false))
+    })?;
     {
         let mut g = live_rt.lock().map_err(|_| "live_rt poisoned")?;
         let u = json!({ "running": false, "cutting-edge": true, "installed_commits": {} });
@@ -1087,50 +956,21 @@ fn cmd_m_live_owod_dispatches_update_restart_permission_and_handles_utf8_and_res
             ]
         });
         g.apply_state_delta(Some("hw"), "permissions", false, hp.as_object());
-        let _ = g.shell_mut().monitor_wire_mut().on_cmd_m(false);
-        let _ = g.inject(&InjectBatchParams {
-            surface: Some("mux".into()),
-            events: vec![
-                InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("left".into()),
-                    count: 1,
-                    target_id: Some("monitor_update_now".into()),
-                meta: false,
-                },
-                InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("left".into()),
-                    count: 1,
-                    target_id: Some("monitor_perm_req_hw:input_monitoring".into()),
-                meta: false,
-                },
-            ],
-            extra: Map::new(),
-        })?;
     }
+    let _ = fixture.open_monitor()?;
+    let _ = fixture.click_target("monitor_update_now")?;
+    let _ = fixture.click_target("monitor_perm_req_hw:input_monitoring")?;
 
-    let action_dl = Instant::now() + Duration::from_secs(4);
-    loop {
+    until_with(Duration::from_secs(4), || {
         let checks = updater_checks.load(Ordering::SeqCst);
         let perms = hw_perm_reqs.lock().map(|v| v.clone()).unwrap_or_default();
-        if checks >= 1 && perms.iter().any(|(p, m)| p == "input_monitoring" && m == "auto") {
-            break;
-        }
-        assert!(
-            Instant::now() < action_dl,
-            "expected live updater.check + hw.request_permission via owod; checks={checks} perms={perms:?}"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+        Ok(checks >= 1 && perms.iter().any(|(p, m)| p == "input_monitoring" && m == "auto"))
+    })?;
 
-    mux_stop.store(true, Ordering::Release);
+    fixture.shutdown()?;
     svc_stop.store(true, Ordering::Release);
-    let _ = mux_h.join();
     let _ = updater_h.join();
     let _ = hw_h.join();
-    server.stop();
+    drop(hub);
     Ok(())
 }

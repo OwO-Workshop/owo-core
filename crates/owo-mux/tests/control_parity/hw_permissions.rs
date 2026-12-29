@@ -1,5 +1,7 @@
 //! Tier 5 Control parity for `hw.request_permission` (headless CLI + MCP over `owod`).
-use super::{invoke_frontend, until, Entry, Result, RpcClient, LIMIT};
+use super::{
+    assert_real_fault_rejected, invoke_frontend, until, Entry, IsolatedHub, Result,
+};
 use owo_ctl::sim::SimClock;
 use owo_hw_broker::{
     run_owod_service_loop, AdapterMode, HidManagerSession, HidOpenError, HwBroker, HwError,
@@ -7,11 +9,7 @@ use owo_hw_broker::{
     DEFAULT_PSRAM_BUDGET_BYTES, INPUT_MONITORING_PERMISSION_ID, INPUT_MONITORING_SETTINGS_URL,
     RAW_HID_REPORT_LEN, STATE_KEY_PERMISSIONS,
 };
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Value};
-use std::fs;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -83,9 +81,9 @@ fn normalize_permissions_payload(mut payload: Value) -> Result<Value> {
     Ok(payload)
 }
 
-fn exercise(entry: Entry, root: &Path) -> Result<Value> {
-    let socket = root.join("owod.sock");
-    let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
+    let hub = IsolatedHub::start(&format!("hw-perm-{entry:?}"))?;
+    let socket = hub.socket().to_path_buf();
 
     let backend = Arc::new(ParityPermissions::new(PermissionStatus::NotDetermined));
     let open_attempts = Arc::new(AtomicUsize::new(0));
@@ -104,7 +102,7 @@ fn exercise(entry: Entry, root: &Path) -> Result<Value> {
         Box::new(pad),
         Box::new(VirtualTerminalTransport::new("parity-terminal")),
         Arc::clone(&backend) as Arc<dyn PermissionBackend>,
-        Some(root.to_owned()),
+        Some(hub.root().to_owned()),
         DEFAULT_PSRAM_BUDGET_BYTES,
         false,
         1_000,
@@ -119,13 +117,9 @@ fn exercise(entry: Entry, root: &Path) -> Result<Value> {
     };
 
     let result = (|| -> Result<Value> {
-        let mut observer = RpcClient::connect(&socket, LIMIT)?;
-        let mut read_permissions = || -> Result<Value> {
-            let params = serde_json::from_value(
-                json!({"service_id": "hw", "key": STATE_KEY_PERMISSIONS}),
-            )?;
-            let res = observer.call_raw("state.get", params)?;
-            Ok(Value::Object(res)["entries"]
+        let read_permissions = || -> Result<Value> {
+            let res = hub.state_get("hw", STATE_KEY_PERMISSIONS)?;
+            Ok(res["entries"]
                 .get(0)
                 .map(|e| e["payload"].clone())
                 .unwrap_or(Value::Null))
@@ -179,6 +173,19 @@ fn exercise(entry: Entry, root: &Path) -> Result<Value> {
         until(|| Ok(read_permissions()?["items"][0]["watching"] == true))?;
         let watching_state = normalize_permissions_payload(read_permissions()?)?;
 
+        if inject_duplicate_leaf {
+            // REAL fixture-level duplicate prompt through `owod`: final granted state matches
+            // identically while real `prompt_calls` becomes 2 instead of 1.
+            backend.set_access(PermissionStatus::NotDetermined);
+            let _ = invoke_frontend(
+                entry,
+                &socket,
+                "hw",
+                "request_permission",
+                json!({"permission": "input_monitoring", "mode": "auto"}),
+            )?;
+        }
+
         // 2. Grant externally + recheck -> opens HID live, stops watching, clears requires_restart.
         backend.set_access(PermissionStatus::Granted);
         let rechecked = invoke_frontend(
@@ -214,22 +221,21 @@ fn exercise(entry: Entry, root: &Path) -> Result<Value> {
 }
 
 pub fn replay() -> Result {
-    let run = |entry| -> Result<Value> {
-        let root = std::env::temp_dir().join(format!("hw-perm-{}-{entry:?}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let trace = exercise(entry, &root);
-        fs::remove_dir_all(&root)?;
-        trace
-    };
-    let cli = run(Entry::Cli)?;
-    let mcp = run(Entry::Mcp)?;
+    let cli = exercise(Entry::Cli, false)?;
+    let mcp = exercise(Entry::Mcp, false)?;
     assert_eq!(cli, mcp);
     assert_eq!(cli["prompt_calls"], 1);
     assert_eq!(cli["open_attempts"], 1);
 
-    let mut divergent = mcp.clone();
-    divergent["open_attempts"] = json!(2);
-    assert_ne!(cli, divergent);
+    // Real fixture-level duplicate prompt: final granted state matches identically while real
+    // `prompt_calls == 2` is caught by the parity comparator.
+    let fault = exercise(Entry::Mcp, true)?;
+    assert_real_fault_rejected(
+        &cli,
+        &fault,
+        &["initial", "final_state", "open_attempts"],
+        "hw.request_permission",
+    )?;
     println!(
         "{}",
         json!({

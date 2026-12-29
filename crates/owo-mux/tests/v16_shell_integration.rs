@@ -12,16 +12,11 @@ mod common;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
-use owo_ctl::{
-    ClientIdentity, Clock, CtlClient, FEATURE_SCM_RIGHTS, HelloParams, InjectBatchParams,
-    InjectEvent, LayoutRect, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerAuthPolicy, PeerRole, UptimeClock,
-};
+use owo_ctl::{Clock, InjectBatchParams, InjectEvent, LayoutRect};
 use owo_mux::ChromeStyle;
 use owo_mux::MonitorOverlay;
 use owo_mux::atlas_cache::{ALL_BUDDIES, decode_png_rgba};
@@ -39,15 +34,15 @@ use owo_mux::render_target::{
     DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, MuxRenderTarget, Z_BACKDROP, Z_CHROME_ORNAMENT,
     Z_MODAL, Z_MODAL_ORNAMENT,
 };
+use common::{until_with, IsolatedHub, MuxControlFixture};
 use owo_mux::right_panel::RightPanelTab;
-use owo_mux::runtime_bridge::{MuxRuntime, run_owod_mux_loop};
+use owo_mux::runtime_bridge::MuxRuntime;
 use owo_mux::shell::{
     BoringShell, BuddyPickerTab, PanelFocus, compute_v16_layout, load_buddy_sprite_sheet,
     terminal_grid_for_viewport,
 };
 use owo_mux::terminal_workspace::TelemetryStripData;
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{Map, Value, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -659,128 +654,59 @@ fn real_512x256_png32_buddy_sheet_loads_embedded_and_owo_home_override() -> Test
 
 #[test]
 fn live_ptyd_zsh_shell_and_owod_log_subscribe_metric_stream() -> TestResult {
-    let tmp = TempDir::new("live-ptyd-log")?;
-    let sock_path = tmp.path().join("owod.sock");
-
     // 1. Start live `owod` microkernel hub with `owo-log.db` enabled so `log.subscribe` emits real records.
-    let hub_dir = tmp.path().join("hub");
-    fs::create_dir_all(&hub_dir)?;
-    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?;
-    let mut server = HubServer::bind(&sock_path, hub)?;
+    let hub = IsolatedHub::start("live-ptyd-log")?;
+    let sock_path = hub.socket().to_path_buf();
 
     // 2. Start live `owo-ptyd` daemon connected to `owod.sock`.
-    let ptyd_cfg = PtydConfig::in_dir(&tmp.path().join("ptyd"));
+    let ptyd_cfg = PtydConfig::in_dir(&hub.root().join("ptyd"));
     let ptyd_service = PtydService::open(ptyd_cfg)?;
     let mut ptyd_daemon = PtydDaemon::start(sock_path.clone(), ptyd_service)?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !ptyd_daemon.is_connected() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        ptyd_daemon.is_connected(),
-        "owo-ptyd failed to connect to owod"
-    );
+    until_with(Duration::from_secs(5), || Ok(ptyd_daemon.is_connected()))?;
 
-    // 3. Start `MuxRuntime` connected to `owod.sock` via `run_owod_mux_loop`.
-    let target = SceneRasterTarget::new()?;
-    let rt = Arc::new(Mutex::new(
-        MuxRuntime::new(UptimeClock::new(), target, MockAudioBackend::new())?
-            .with_owo_home(tmp.path().to_path_buf()),
-    ));
-    let mux_stop = Arc::new(AtomicBool::new(false));
-    let mux_rt = Arc::clone(&rt);
-    let mux_stop_clone = Arc::clone(&mux_stop);
-    let mux_sock = sock_path.clone();
-    let mux_thread = thread::spawn(move || run_owod_mux_loop(&mux_sock, mux_rt, mux_stop_clone));
+    // 3. Start `MuxControlFixture` connected to `owod.sock`.
+    let fixture = MuxControlFixture::builder("live-ptyd-log-mux")
+        .attach_to_hub(&hub)
+        .demo_mode(true)
+        .use_live_host_probe()
+        .spawn()?;
+    let rt = Arc::clone(fixture.runtime());
 
-    // Wait for `run_owod_mux_loop` to auto-create the live PTY session and attach `socketpair` FD.
-    let attach_deadline = Instant::now() + Duration::from_secs(6);
-    let mut attached = false;
-    while Instant::now() < attach_deadline {
-        if let Ok(guard) = rt.lock() {
-            if guard.shell().terminal().is_attached() && guard.live_pty_session_id().is_some() {
-                attached = true;
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        attached,
-        "owo-mux must auto-create & attach a live owo-ptyd socketpair PTY stream"
-    );
+    // Wait for Mux to auto-create the live PTY session and attach `socketpair` FD.
+    until_with(Duration::from_secs(6), || {
+        let guard = rt.lock().map_err(|_| "rt lock")?;
+        Ok(guard.shell().terminal().is_attached() && guard.live_pty_session_id().is_some())
+    })?;
 
     // 4. Write an echo command into the live PTY and verify output arrives in TerminalPane!
     {
         let mut guard = rt.lock().map_err(|_| "rt lock poisoned")?;
         let _ = guard.write_active_terminal(b"echo OWO_V16_LIVE_PTY_OK\r")?;
     }
-    let echo_deadline = Instant::now() + Duration::from_secs(5);
-    let mut saw_echo = false;
-    while Instant::now() < echo_deadline {
-        if let Ok(mut guard) = rt.lock() {
-            let _ = guard.poll_active_terminal();
-            let screen_text = guard
-                .shell()
-                .terminal()
-                .with_vt(|vt| vt.visible_lines())
-                .join("\n");
-            if screen_text.contains("OWO_V16_LIVE_PTY_OK") {
-                saw_echo = true;
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        saw_echo,
-        "Live owo-ptyd PTY echo output must stream directly into TerminalPane::screen"
-    );
+    until_with(Duration::from_secs(5), || {
+        let mut guard = rt.lock().map_err(|_| "rt lock")?;
+        let _ = guard.poll_active_terminal();
+        let screen_text = guard
+            .shell()
+            .terminal()
+            .with_vt(|vt| vt.visible_lines())
+            .join("\n");
+        Ok(screen_text.contains("OWO_V16_LIVE_PTY_OK"))
+    })?;
 
     // 5. Open Wire Inspector (`log.subscribe` is lazy per #144), emit a live `metric.ptyd_frame`
     //    log record via `owod`, and verify `log.subscribe` feeds MonitorWireState!
-    {
-        let mut guard = rt.lock().map_err(|_| "rt lock poisoned")?;
-        let _ = guard.shell_mut().monitor_wire_mut().on_cmd_m(true);
-    }
-    let sub_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < sub_deadline {
-        if let Ok(guard) = rt.lock() {
-            if guard
-                .shell()
-                .monitor_wire()
-                .wire_frames()
-                .iter()
-                .any(|f| f.method == "log.subscribe")
-            {
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-
-    let mut log_client = CtlClient::connect_with_policy(
-        &sock_path,
-        Duration::from_secs(3),
-        &PeerAuthPolicy::default(),
-    )?;
-    let _ = log_client.handshake(&HelloParams {
-        protocol: PROTOCOL_NAME.to_owned(),
-        protocol_version: PROTOCOL_VERSION,
-        min_protocol_version: MIN_PROTOCOL_VERSION,
-        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
-        max_frame_bytes: MAX_FRAME_BYTES as u32,
-        role: PeerRole::Client,
-        client: ClientIdentity {
-            service_id: Some("test-emitter".into()),
-            version: "2.0.0".into(),
-            pid: std::process::id(),
-            instance_id: "v16-metric-test".into(),
-        },
-        capabilities: vec![],
-        features: vec![FEATURE_SCM_RIGHTS.into()],
-        required_features: vec![],
+    let _ = fixture.press_key_mods("m", &["cmd"], 2)?;
+    until_with(Duration::from_secs(2), || {
+        let guard = rt.lock().map_err(|_| "rt lock")?;
+        Ok(guard
+            .shell()
+            .monitor_wire()
+            .wire_frames()
+            .iter()
+            .any(|f| f.method == "log.subscribe"))
     })?;
+
     let mut log_params = Map::new();
     log_params.insert("level".into(), Value::String("debug".into()));
     log_params.insert("kind".into(), Value::String("event".into()));
@@ -790,35 +716,21 @@ fn live_ptyd_zsh_shell_and_owod_log_subscribe_metric_stream() -> TestResult {
         "payload".into(),
         json!({ "duration_us": 420, "phase": "pty_write" }),
     );
-    let _ = log_client.call("log.emit", log_params)?;
+    let _ = hub.call_raw("log.emit", log_params)?;
 
-    let log_deadline = Instant::now() + Duration::from_secs(4);
-    let mut saw_metric = false;
-    while Instant::now() < log_deadline {
-        if let Ok(guard) = rt.lock() {
-            if guard
-                .shell()
-                .monitor_wire()
-                .wire_frames()
-                .iter()
-                .any(|f| f.method == "metric.ptyd_frame" && f.latency_us == 420)
-            {
-                saw_metric = true;
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        saw_metric,
-        "Live owod log.subscribe must deliver metric.* debug timings into MonitorWireState"
-    );
+    until_with(Duration::from_secs(4), || {
+        let guard = rt.lock().map_err(|_| "rt lock")?;
+        Ok(guard
+            .shell()
+            .monitor_wire()
+            .wire_frames()
+            .iter()
+            .any(|f| f.method == "metric.ptyd_frame" && f.latency_us == 420))
+    })?;
 
     // Clean teardown
-    mux_stop.store(true, Ordering::Release);
-    let _ = mux_thread.join();
+    fixture.shutdown()?;
     ptyd_daemon.stop();
-    server.stop();
     Ok(())
 }
 

@@ -1,48 +1,33 @@
 //! Use an isolated raw PTY as the effect counter. No native pasteboard is touched.
 use super::*;
-use owo_ctl::{InjectBatchParams, InjectEvent, UptimeClock};
-use owo_mux::{
-    audio_queue::MockAudioBackend,
-    raster::SceneRasterTarget,
-    runtime_bridge::{run_owod_mux_loop, MuxRuntime},
-};
+use owo_ctl::{InjectBatchParams, InjectEvent};
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
 
-fn exercise(entry: Entry, root: &Path, paste: bool) -> Result<Value> {
-    let sock = root.join("owod.sock");
-    let _hub = HubServer::bind(&sock, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+fn exercise(entry: Entry, paste: bool, inject_duplicate_leaf: bool) -> Result<Value> {
+    let hub = IsolatedHub::start(&format!("clip-{paste}-{entry:?}"))?;
+    let root = hub.root().to_path_buf();
+    let sock = hub.socket().to_path_buf();
     let data = root.join("owner");
     fs::create_dir(&data)?;
     let mut daemon =
         PtydDaemon::start(sock.clone(), PtydService::open(PtydConfig::in_dir(&data))?)?;
     until(|| Ok(daemon.is_connected()))?;
-    let mut observer = RpcClient::connect(&sock, LIMIT)?;
+    let mut observer = hub.connect_client()?;
     observer.dispatch_dynamic(
         "ptyd",
         "session_create",
         serde_json::from_value(json!({
-           "title":"Clipboard","session_id":"local-1","program":"/bin/sh","cwd":root,
+           "title":"Clipboard","session_id":"local-1","program":"/bin/sh","cwd":&root,
            "args":["-c","stty raw -echo && exec /bin/cat > observed"]
         }))?,
         None,
     )?;
     let observed = root.join("observed");
     until(|| Ok(observed.is_file()))?;
-    let rt = MuxRuntime::new_live(
-        UptimeClock::new(),
-        SceneRasterTarget::new()?,
-        MockAudioBackend::new(),
-        Some(root.to_owned()),
-    )?
-    .with_owo_home(root.to_owned());
-    let mux = Arc::new(Mutex::new(rt));
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker = {
-        let rt = mux.clone();
-        let signal = stop.clone();
-        let path = sock.clone();
-        thread::spawn(move || run_owod_mux_loop(&path, rt, signal))
-    };
+    let fixture = MuxControlFixture::builder("clip-mux")
+        .attach_to_hub(&hub)
+        .spawn()?;
+    let mux = Arc::clone(fixture.runtime());
     let outcome = (|| -> Result<Value> {
         until(|| {
             Ok(mux
@@ -239,42 +224,45 @@ fn exercise(entry: Entry, root: &Path, paste: bool) -> Result<Value> {
                 "{rejected}"
             );
         }
-        thread::sleep(Duration::from_millis(150));
+        if inject_duplicate_leaf {
+            // REAL fixture-level duplicate paste delivery to the raw PTY: final session &
+            // selections match identically while real PTY wire bytes receive the extra payload.
+            let _ = invoke("paste", json!({"session":"local-1","text":"!"}))?;
+            until(|| Ok(fs::metadata(&observed)?.len() > expected.len() as u64))?;
+        }
+        thread::sleep(Duration::from_millis(80));
         let bytes = fs::read_to_string(&observed)?;
-        assert_eq!(bytes, expected);
+        if !inject_duplicate_leaf {
+            assert_eq!(bytes, expected);
+        }
         let rt = mux.lock().map_err(|_| "mux lock")?;
         Ok(
             json!({"selection":selection,"block_selection":block_selection,"replies":replies,"wire":bytes,"session":rt.shell().terminal().session_id()}),
         )
     })();
-    stop.store(true, Ordering::SeqCst);
-    worker.join().map_err(|_| "mux loop panic")??;
+    fixture.shutdown()?;
     daemon.stop();
     outcome
 }
 fn replay(paste: bool) -> Result {
     let route = if paste { "mux.paste" } else { "mux.selection" };
-    let mut baseline = None;
+    let mut traces = Vec::new();
     for entry in [Entry::Keyboard, Entry::Cli, Entry::Mcp] {
-        let root =
-            std::env::temp_dir().join(format!("clip-{}-{paste}-{entry:?}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let result = exercise(entry, &root, paste);
-        fs::remove_dir_all(root)?;
-        let trace = result?;
+        let trace = exercise(entry, paste, false)?;
         println!(
             "{}",
             json!({"action":route,"entry":format!("{entry:?}"),"trace":trace})
         );
-        if let Some(expected) = &baseline {
-            assert_eq!(expected, &trace)
-        } else {
-            baseline = Some(trace.clone())
-        }
-        let mut duplicate = trace;
-        duplicate["wire"] = json!("duplicate");
-        assert_ne!(baseline.as_ref(), Some(&duplicate));
+        traces.push(trace);
     }
+    assert_parity_traces_match(&traces, route)?;
+    let fault = exercise(Entry::Mcp, paste, true)?;
+    assert_real_fault_rejected(
+        &traces[0],
+        &fault,
+        &["selection", "block_selection", "session"],
+        route,
+    )?;
     println!(
         "{}",
         json!({"action":route,"case":"Shift-drag and explicit text on isolated raw PTY","status":"verified"})

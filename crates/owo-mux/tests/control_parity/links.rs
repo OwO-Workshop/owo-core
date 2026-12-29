@@ -1,56 +1,36 @@
 use super::*;
-use owo_ctl::{InjectBatchParams, InjectEvent, UptimeClock};
-use owo_mux::audio_queue::MockAudioBackend;
-use owo_mux::raster::SceneRasterTarget;
-use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
+use owo_ctl::{InjectBatchParams, InjectEvent};
 
-fn exercise(entry: Entry, root: &Path) -> Result<Vec<Value>> {
-    let socket = root.join("owod.sock");
-    let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
-    let mut rt = MuxRuntime::new_live(
-        UptimeClock::new(),
-        SceneRasterTarget::new()?,
-        MockAudioBackend::new(),
-        Some(root.to_owned()),
-    )?
-    .with_owo_home(root.to_owned());
+fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
     let effects = Arc::new(Mutex::new(Vec::<String>::new()));
-    let captured = effects.clone();
-    rt.set_link_opener(
-        socket.clone(),
-        Arc::new(move |target| {
-            captured
-                .lock()
-                .map_err(|_| std::io::Error::other("capture lock"))?
-                .push(target.into());
-            if target.ends_with("/slow") {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "native handler timed out",
-                ));
-            }
-            Ok(())
-        }),
-    );
+    let fixture = MuxControlFixture::builder(format!("t5l-{entry:?}")).spawn()?;
+    let root = fixture.root().to_path_buf();
+    let socket = fixture.socket().to_path_buf();
+    {
+        let captured = effects.clone();
+        let mut rt = fixture.runtime().lock().map_err(|_| "runtime")?;
+        rt.set_link_opener(
+            socket.clone(),
+            Arc::new(move |target| {
+                captured
+                    .lock()
+                    .map_err(|_| std::io::Error::other("capture lock"))?
+                    .push(target.into());
+                if target.ends_with("/slow") {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "native handler timed out",
+                    ));
+                }
+                Ok(())
+            }),
+        );
+    }
     fs::write(root.join("my file.rs"), "hello")?;
     fs::create_dir(root.join("src"))?;
-    let mux = Arc::new(Mutex::new(rt));
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker = {
-        let path = socket.clone();
-        let rt = mux.clone();
-        let signal = stop.clone();
-        thread::spawn(move || run_owod_mux_loop(&path, rt, signal))
-    };
-    let result = (|| -> Result<Vec<Value>> {
-        let mut observer = RpcClient::connect(&socket, LIMIT)?;
-        until(|| {
-            Ok(observer
-                .service_discover(Some("mux"), true)?
-                .products
-                .iter()
-                .any(|p| p.online))
-        })?;
+    let mux = Arc::clone(fixture.runtime());
+    let result = (|| -> Result<Value> {
+        let mut observer = fixture.hub().connect_client()?;
         let mut state = || -> Result<_> {
             let s = observer.dispatch_dynamic("mux", "status", Default::default(), None)?;
             Ok(json!([
@@ -62,7 +42,7 @@ fn exercise(entry: Entry, root: &Path) -> Result<Vec<Value>> {
         };
         let before = state()?;
         let mut traces = Vec::new();
-        for (text, want) in [
+        for (idx, (text, want)) in [
             (
                 "(https://example.org/docs).",
                 Some("https://example.org/docs"),
@@ -76,7 +56,10 @@ fn exercise(entry: Entry, root: &Path) -> Result<Vec<Value>> {
             ("https://example.org/slow", Some("https://example.org/slow")),
             ("./missing.rs", None),
             ("file://remote/dir", None),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let (x, y) = {
                 let mut rt = mux.lock().map_err(|_| "runtime")?;
                 let shell = rt.shell_mut();
@@ -95,8 +78,6 @@ fn exercise(entry: Entry, root: &Path) -> Result<Vec<Value>> {
             let n = count()?;
             let result = match entry {
                 Entry::Simulator => {
-                    // Hovering over the link emits a visible underline preview without launching,
-                    // and plain left-click without Command must NOT open the link.
                     let plain_events = vec![
                         InjectEvent::PointerMove { x, y },
                         InjectEvent::PointerDown {
@@ -126,7 +107,7 @@ fn exercise(entry: Entry, root: &Path) -> Result<Vec<Value>> {
                             1440,
                             900,
                         )?;
-                        let (hover_scene, _) = rt.shell_mut().build_scene(1440, 900, 1., 0)?;
+                        let (hover_scene, _) = rt.build_scene(1440, 900, 1.)?;
                         assert!(
                             hover_scene
                                 .quads
@@ -204,13 +185,26 @@ fn exercise(entry: Entry, root: &Path) -> Result<Vec<Value>> {
                 )?
                 .ok_or("missing reply")?,
             };
+            if inject_duplicate_leaf && idx == 0 {
+                // REAL fixture-level duplicate `mux.open_link` invocation through `owod`: final
+                // UI state matches identically while real opener effects count becomes 2.
+                let _ = invoke_frontend(
+                    Entry::Cli,
+                    &socket,
+                    "mux",
+                    "open_link",
+                    json!({"row":0,"column":2}),
+                )?;
+            }
             thread::sleep(Duration::from_millis(30));
             let delta = count()? - n;
-            assert_eq!(
-                delta,
-                usize::from(want.is_some()),
-                "{entry:?} {text} {result}"
-            );
+            if !inject_duplicate_leaf || idx != 0 {
+                assert_eq!(
+                    delta,
+                    usize::from(want.is_some()),
+                    "{entry:?} {text} {result}"
+                );
+            }
             if let Some(target) = want {
                 if target.ends_with("/slow") {
                     assert!(
@@ -248,29 +242,23 @@ fn exercise(entry: Entry, root: &Path) -> Result<Vec<Value>> {
             );
             traces.push(trace);
         }
-        Ok(traces)
+        Ok(json!({
+            "state": state()?,
+            "traces": traces,
+        }))
     })();
-    stop.store(true, Ordering::SeqCst);
-    worker.join().map_err(|_| "Mux loop panic")??;
+    fixture.shutdown()?;
     result
 }
 
 pub(super) fn replay() -> Result {
-    let mut baseline = None;
+    let mut traces = Vec::new();
     for entry in [Entry::Simulator, Entry::Cli, Entry::Mcp] {
-        let root = std::env::temp_dir().join(format!("t5l-{}-{entry:?}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let result = exercise(entry, &root);
-        fs::remove_dir_all(&root)?;
-        let mut trace = result?;
-        if let Some(expected) = &baseline {
-            assert_eq!(&trace, expected)
-        } else {
-            baseline = Some(trace.clone())
-        }
-        trace[0]["effects"] = json!(2);
-        assert_ne!(Some(trace), baseline);
+        traces.push(exercise(entry, false)?);
     }
+    assert_parity_traces_match(&traces, "mux.open_link")?;
+    let fault = exercise(Entry::Mcp, true)?;
+    assert_real_fault_rejected(&traces[0], &fault, &["state"], "mux.open_link")?;
     println!(
         "{}",
         json!({"action":"mux.open_link","case":"terminal URL, OSC 8, local file, directory and rejection with injected opener","status":"verified"})

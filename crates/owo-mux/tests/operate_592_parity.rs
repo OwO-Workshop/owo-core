@@ -8,15 +8,17 @@
 //! 4. Advertised-ability gating, generic kernel caller stamping, and single-use Pillar 5
 //!    `approval_token` verification across both `service.call` and privileged `config.set`.
 
+mod common;
+
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use common::{until_with, FixtureTempDir, IsolatedHub};
 use owo_authd::{AuthConfig, AuthDaemon, AuthService, AuthStore, MemoryKeychainBackend};
 use owo_cli::doctor_backup::{run_doctor_with_roots, ManifestDiscoveryRoots};
 use owo_cli::mcp::McpServer;
@@ -29,28 +31,11 @@ use owo_ctl::{
     StepAction, SyncCursor, UptimeClock,
 };
 use owo_stats::{MacosMetricsSampler, StatsConfig, StatsDaemon};
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 const LIMIT: Duration = Duration::from_secs(3);
-
-fn temp_root(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let dir = PathBuf::from(format!(
-        "/tmp/owo592-{tag}-{}-{}-{seq}",
-        std::process::id(),
-        nanos % 100_000
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    Ok(dir)
-}
 
 struct DemoProduct {
     stop: Arc<AtomicBool>,
@@ -259,8 +244,8 @@ fn wait_for_applied_rev(
     timeout: Duration,
 ) -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
     let key = format!("{service_id}.applied_config");
-    let deadline = Instant::now() + timeout;
-    loop {
+    let mut found: Option<Map<String, Value>> = None;
+    until_with(timeout, || {
         let mut params = Map::new();
         params.insert("service_id".into(), json!(service_id));
         params.insert("key".into(), json!(key));
@@ -272,26 +257,25 @@ fn wait_for_applied_rev(
                 .and_then(Value::as_object)
             {
                 if payload.get("applied_config_rev").and_then(Value::as_u64) == Some(expected_rev) {
-                    return Ok(payload.clone());
+                    found = Some(payload.clone());
+                    return Ok(true);
                 }
             }
         }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "timed out waiting for {service_id}.applied_config rev {expected_rev}"
-            )
-            .into());
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
+        Ok(false)
+    })
+    .map_err(|_| format!("timed out waiting for {service_id}.applied_config rev {expected_rev}"))?;
+    found.ok_or_else(|| format!("missing {service_id}.applied_config rev {expected_rev}").into())
 }
 
 #[test]
 fn tier5_idempotency_cli_mcp_and_reconciled_session_parity() -> TestResult {
-    let root = temp_root("idem")?;
-    let socket = root.join("owod.sock");
+    let root_guard = FixtureTempDir::new("owo592-idem")?;
+    let root = root_guard.path().to_path_buf();
     let hub_dir = root.join("hub");
-    let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    fs::create_dir_all(&hub_dir)?;
+    let hub = IsolatedHub::start_in_dir(&hub_dir)?;
+    let socket = hub.socket().to_path_buf();
     let demo = DemoProduct::spawn(&socket)?;
 
     // Enable third-party opdemo plugin in owod config so MCP tools/list exposes it.
@@ -428,11 +412,13 @@ fn tier5_idempotency_cli_mcp_and_reconciled_session_parity() -> TestResult {
 
 #[test]
 fn tier5_delegated_authority_and_advertised_ability_gate_cli_and_mcp() -> TestResult {
-    let root = temp_root("authz")?;
-    let socket = root.join("owod.sock");
+    let root_guard = FixtureTempDir::new("owo592-authz")?;
+    let root = root_guard.path().to_path_buf();
     let hub_dir = root.join("hub");
+    fs::create_dir_all(&hub_dir)?;
     let approvals_dir = hub_dir.join(owo_ctl::APPROVALS_DIR_NAME);
-    let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    let hub = IsolatedHub::start_in_dir(&hub_dir)?;
+    let socket = hub.socket().to_path_buf();
     let demo = DemoProduct::spawn(&socket)?;
 
     let mut rpc = RpcClient::connect(&socket, LIMIT)?;
@@ -671,10 +657,12 @@ fn tier5_delegated_authority_and_advertised_ability_gate_cli_and_mcp() -> TestRe
 
 #[test]
 fn tier5_expected_rev_applied_config_rev_doctor_drift_and_sync_cursor_resync() -> TestResult {
-    let root = temp_root("cfg-sync")?;
-    let socket = root.join("owod.sock");
+    let root_guard = FixtureTempDir::new("owo592-cfg-sync")?;
+    let root = root_guard.path().to_path_buf();
     let hub_dir = root.join("hub");
-    let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    fs::create_dir_all(&hub_dir)?;
+    let hub = IsolatedHub::start_in_dir(&hub_dir)?;
+    let socket = hub.socket().to_path_buf();
 
     // Start live owo-authd and owo-stats product daemons against the isolated hub.
     let db_path = root.join("authd.db");

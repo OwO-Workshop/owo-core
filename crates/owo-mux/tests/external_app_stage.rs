@@ -8,21 +8,22 @@
 //! - Live `owod` hub round-trip: `osrs.session` hydration -> coalesced `mux.stage` publish
 //!   -> tab switch -> modal overlay -> tab close -> `service.call("osrs", "close")`.
 
+mod common;
+
 use std::collections::VecDeque;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use common::{until_with, IsolatedHub, MuxControlFixture};
 use owo_ctl::{
     AbilityManifest, ClientIdentity, DaemonSession, Envelope, HelloParams, InjectBatchParams,
     InjectEvent, PeerAuthPolicy, PeerRole, RegisterParams, StatePublishParams, StateWatchParams,
     SyncCursor, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
     PROTOCOL_VERSION_STR,
 };
-use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::clock::ManualClock;
 use owo_mux::external_view::{
     cocoa_rect_to_top_left_logical, compute_mux_frontmost, view_rect_to_cocoa_screen_rect,
@@ -34,31 +35,11 @@ use owo_mux::left_rail::{
     FolderGroup, LeftRailState, SessionItem, SessionKind, SessionLinkState, SessionStatus,
 };
 use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
-use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::Rect;
-use owo_mux::runtime_bridge::{build_mux_ability_manifest, run_owod_mux_loop, MuxRuntime};
+use owo_mux::runtime_bridge::build_mux_ability_manifest;
 use owo_mux::session_ledger::SessionLedger;
 use owo_mux::shell::{BoringShell, LivePluginSlot, PtyShellAction};
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
-
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn unique_test_dir(prefix: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let dir = PathBuf::from("/tmp").join(format!("{prefix}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    Ok(dir)
-}
 
 fn inject_batch(events: Vec<InjectEvent>) -> InjectBatchParams {
     InjectBatchParams {
@@ -547,14 +528,8 @@ fn external_app_tile_survives_ptyd_refresh_and_ledger_retain_live_and_routes_clo
 #[test]
 fn live_owod_osrs_session_hydration_mux_stage_publish_and_close_call(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let root = unique_test_dir("o553")?;
-    let hub_dir = root.join("h");
-    std::fs::create_dir_all(&hub_dir)?;
-    std::fs::set_permissions(&hub_dir, std::fs::Permissions::from_mode(0o700))?;
-    let _guard = TempDirGuard(root.clone());
-    let socket = root.join("o.sock");
-
-    let server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    let hub = IsolatedHub::start("o553")?;
+    let socket = hub.socket().to_path_buf();
 
     let osrs_stop = Arc::new(AtomicBool::new(false));
     let osrs_ready = Arc::new(AtomicBool::new(false));
@@ -717,60 +692,41 @@ fn live_owod_osrs_session_hydration_mux_stage_publish_and_close_call(
         })
     };
 
-    let ready_deadline = Instant::now() + Duration::from_secs(5);
-    while !osrs_ready.load(Ordering::Acquire) && Instant::now() < ready_deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        osrs_ready.load(Ordering::Acquire),
-        "fake osrs service failed to start"
-    );
+    until_with(Duration::from_secs(5), || {
+        Ok(osrs_ready.load(Ordering::Acquire))
+    })?;
 
-    let runtime = Arc::new(Mutex::new(MuxRuntime::new_live(
-        ManualClock::new(1_000),
-        SceneRasterTarget::new()?,
-        MockAudioBackend::default(),
-        Some(root.clone()),
-    )?));
-    {
-        let mut rt = runtime.lock().map_err(|_| "runtime lock")?;
-        rt.update_window_stage_telemetry(WindowStageTelemetry {
-            stage_rect: StageRect::default(),
-            content_screen_origin: Some((100.0, 60.0)),
-            view_size: Some((1440, 900)),
-            view_height: 900.0,
-            mux_visible: true,
-            window_is_key: false,
-            frontmost_pid: Some(42424),
-            native_fullscreen: false,
-            backing_scale: 2.0,
-            primary_screen_height: 982,
-        });
-    }
-
-    let mux_stop = Arc::new(AtomicBool::new(false));
-    let mux_thread = {
-        let sock = socket.clone();
-        let rt = Arc::clone(&runtime);
-        let stop = Arc::clone(&mux_stop);
-        thread::spawn(move || run_owod_mux_loop(&sock, rt, stop))
-    };
+    let fixture = MuxControlFixture::builder("o553-mux")
+        .attach_to_hub(&hub)
+        .clock_ms(1_000)
+        .with_runtime_setup(|rt| {
+            rt.update_window_stage_telemetry(WindowStageTelemetry {
+                stage_rect: StageRect::default(),
+                content_screen_origin: Some((100.0, 60.0)),
+                view_size: Some((1440, 900)),
+                view_height: 900.0,
+                mux_visible: true,
+                window_is_key: false,
+                frontmost_pid: Some(42424),
+                native_fullscreen: false,
+                backing_scale: 2.0,
+                primary_screen_height: 982,
+            });
+            Ok(())
+        })
+        .spawn()?;
+    let runtime = Arc::clone(fixture.runtime());
 
     // 1. Wait for owo-mux to hydrate osrs.session from startup state.watch.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        let hydrated = runtime.lock().ok().is_some_and(|rt| {
+    until_with(Duration::from_secs(5), || {
+        Ok(runtime.lock().ok().is_some_and(|rt| {
             rt.shell()
                 .left_rail()
                 .sessions()
                 .iter()
                 .any(|s| s.id == "osrs:main" && s.status == SessionStatus::NeedsAttention)
-        });
-        if hydrated {
-            break;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
+        }))
+    })?;
     {
         let rt = runtime.lock().map_err(|_| "runtime lock")?;
         let tile = rt
@@ -785,24 +741,20 @@ fn live_owod_osrs_session_hydration_mux_stage_publish_and_close_call(
     }
 
     // 2. Select osrs:main tab -> verify coalesced mux.stage published with exact wire fields.
-    {
-        let mut rt = runtime.lock().map_err(|_| "runtime lock")?;
-        let _ = rt.inject(&inject_batch(vec![click_target("session_tile_osrs:main")]))?;
-    }
-    let stage_deadline = Instant::now() + Duration::from_secs(5);
+    let _ = fixture.click_target("session_tile_osrs:main")?;
     let mut matched_stage: Option<Map<String, Value>> = None;
-    while Instant::now() < stage_deadline {
+    until_with(Duration::from_secs(5), || {
         if let Ok(guard) = observed_stages.lock() {
             if let Some(found) = guard.iter().rev().find(|s| {
                 s.get("active_session_id").and_then(Value::as_str) == Some("osrs:main")
                     && s.get("active_service_id").and_then(Value::as_str) == Some("osrs")
             }) {
                 matched_stage = Some(found.clone());
-                break;
+                return Ok(true);
             }
         }
-        thread::sleep(Duration::from_millis(25));
-    }
+        Ok(false)
+    })?;
     let stage = matched_stage.ok_or("expected mux.stage publish after selecting osrs:main")?;
     let initial_width = stage
         .get("width")
@@ -824,96 +776,45 @@ fn live_owod_osrs_session_hydration_mux_stage_publish_and_close_call(
     assert!(stage.get("coordinate_system").is_none());
 
     // 2b. Toggle right panel via mux.inject (Cmd+B) -> stage width updates dynamically by 316pt (M3)!
-    {
-        let mut rt = runtime.lock().map_err(|_| "runtime lock")?;
-        let _ = rt.inject(&inject_batch(vec![InjectEvent::KeyTap {
-            key: "b".to_owned(),
-            modifiers: vec!["cmd".to_owned()],
-            count: 1,
-        }]))?;
-    }
-    let panel_deadline = Instant::now() + Duration::from_secs(5);
-    let mut saw_width_change = false;
-    while Instant::now() < panel_deadline {
-        if let Ok(guard) = observed_stages.lock() {
-            if guard.iter().rev().any(|s| {
+    let _ = fixture.press_key("b", true, false)?;
+    until_with(Duration::from_secs(5), || {
+        Ok(observed_stages.lock().ok().is_some_and(|guard| {
+            guard.iter().rev().any(|s| {
                 s.get("width")
                     .and_then(Value::as_i64)
                     .is_some_and(|w| (w - initial_width).abs() >= 280)
-            }) {
-                saw_width_change = true;
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        saw_width_change,
-        "toggling right panel must dynamically republish updated mux.stage width"
-    );
+            })
+        }))
+    })?;
 
     // 3. Open modal overlay -> verify mux.stage publishes modal_overlay_open: true.
-    {
-        let mut rt = runtime.lock().map_err(|_| "runtime lock")?;
-        let _ = rt.inject(&inject_batch(vec![InjectEvent::KeyTap {
-            key: "k".to_owned(),
-            modifiers: vec!["cmd".to_owned()],
-            count: 1,
-        }]))?;
-    }
-    let modal_deadline = Instant::now() + Duration::from_secs(5);
-    let mut saw_modal_open = false;
-    while Instant::now() < modal_deadline {
-        if let Ok(guard) = observed_stages.lock() {
-            if guard
+    let _ = fixture.press_key("k", true, false)?;
+    until_with(Duration::from_secs(5), || {
+        Ok(observed_stages.lock().ok().is_some_and(|guard| {
+            guard
                 .iter()
                 .rev()
                 .any(|s| s.get("modal_overlay_open") == Some(&json!(true)))
-            {
-                saw_modal_open = true;
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        saw_modal_open,
-        "opening Command Palette modal must publish modal_overlay_open=true in mux.stage"
-    );
+        }))
+    })?;
     // Close modal overlay before hold-to-delete.
-    {
-        let mut rt = runtime.lock().map_err(|_| "runtime lock")?;
-        let _ = rt.inject(&inject_batch(vec![InjectEvent::KeyTap {
-            key: "Escape".to_owned(),
-            modifiers: Vec::new(),
-            count: 1,
-        }]))?;
-    }
+    let _ = fixture.press_key("Escape", false, false)?;
 
     // 4. Close osrs:main tab via hold-to-delete -> verify fake osrs service receives service.call("osrs", "close").
-    {
-        let mut rt = runtime.lock().map_err(|_| "runtime lock")?;
-        let _ = rt.inject(&inject_batch(vec![InjectEvent::PointerHold {
-            x: 0.0,
-            y: 0.0,
-            duration_ms: 1_700,
-            button: Some("left".to_owned()),
-            target_id: Some("session_tile_osrs:main".to_owned()),
-        }]))?;
-    }
-    let close_deadline = Instant::now() + Duration::from_secs(5);
-    while !received_close.load(Ordering::Acquire) && Instant::now() < close_deadline {
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        received_close.load(Ordering::Acquire),
-        "closing ExternalApp tab must dispatch service.call(\"osrs\", \"close\")"
-    );
+    let _ = fixture.inject_typed(&[InjectEvent::PointerHold {
+        x: 0.0,
+        y: 0.0,
+        duration_ms: 1_700,
+        button: Some("left".to_owned()),
+        target_id: Some("session_tile_osrs:main".to_owned()),
+    }])?;
+    until_with(Duration::from_secs(5), || {
+        Ok(received_close.load(Ordering::Acquire))
+    })?;
 
-    mux_stop.store(true, Ordering::Release);
+    fixture.shutdown()?;
     osrs_stop.store(true, Ordering::Release);
-    let _ = mux_thread.join();
     let _ = osrs_thread.join();
-    drop(server);
+    drop(hub);
     Ok(())
 }

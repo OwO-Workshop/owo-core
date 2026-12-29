@@ -5,18 +5,15 @@ mod common;
 
 use std::fs;
 use std::io::Cursor;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
+use common::{until_with, MuxControlFixture};
 use owo_cli::mcp::McpServer;
 use owo_cli::rpc_client::RpcClient;
 use owo_ctl::sim::SimClock;
-use owo_ctl::{Clock, InjectBatchParams, InjectEvent, LayoutRect, UptimeClock};
-use owo_mux::audio_queue::MockAudioBackend;
+use owo_ctl::{Clock, InjectBatchParams, InjectEvent, LayoutRect};
 use owo_mux::headless::encode_rgba_png;
 use owo_mux::metal_renderer::MetalSceneRenderer;
 use owo_mux::monitor_wire::{MonitorWireState, MuxFrameStats, MAX_WIRE_FRAMES};
@@ -24,13 +21,11 @@ use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
     MuxRenderTarget, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, Z_MODAL,
 };
-use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
 use owo_mux::shell::BoringShell;
 use owo_mux::wire_constellation::{
     PULSE_TRAVEL_MS, Z_CONSTELLATION_BASE, Z_CONSTELLATION_PULSE,
 };
 use owo_mux::MonitorOverlay;
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -635,17 +630,6 @@ fn wire_constellation_gpu_cpu_parity_and_active_pulse_snapshots() -> TestResult 
     Ok(())
 }
 
-fn until(mut ready: impl FnMut() -> TestResult<bool>) -> TestResult {
-    let deadline = Instant::now() + Duration::from_secs(4);
-    while !ready()? {
-        if Instant::now() >= deadline {
-            return Err("timed out waiting for owod/mux readiness".into());
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    Ok(())
-}
-
 fn mcp_call(socket: &Path, tool: &str, args: Value) -> TestResult<Value> {
     let req = json!({
         "jsonrpc": "2.0",
@@ -668,173 +652,133 @@ fn mcp_call(socket: &Path, tool: &str, args: Value) -> TestResult<Value> {
 
 #[test]
 fn wire_constellation_tier5_human_cli_mcp_parity_through_owod() -> TestResult {
-    let root = std::env::temp_dir().join(format!("owo-392-parity-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::DirBuilder::new().mode(0o700).create(&root)?;
-    let socket = root.join("owod.sock");
+    let fixture = MuxControlFixture::builder("owo-392-parity").spawn()?;
+    let socket = fixture.socket().to_path_buf();
+    let mux = Arc::clone(fixture.runtime());
 
-    let run = (|| -> TestResult {
-        let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&root))?)?;
-        let woke = Arc::new(AtomicBool::new(false));
-        let woke_cb = woke.clone();
-        let mut rt = MuxRuntime::new_live(
-            UptimeClock::new(),
-            SceneRasterTarget::new()?,
-            MockAudioBackend::new(),
-            Some(root.clone()),
-        )?
-        .with_owo_home(root.clone());
-        rt.set_host_wake_callback(Arc::new(move || {
-            woke_cb.store(true, Ordering::Release);
-        }));
-        let mux = Arc::new(Mutex::new(rt));
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker = {
-            let path = socket.clone();
-            let rt_ref = mux.clone();
-            let sig = stop.clone();
-            thread::spawn(move || run_owod_mux_loop(&path, rt_ref, sig))
-        };
+    let mut cli = fixture.hub().connect_client()?;
+    until_with(Duration::from_secs(4), || {
+        Ok(cli
+            .service_discover(Some("mux"), true)?
+            .products
+            .iter()
+            .any(|p| p.online))
+    })?;
 
-        let inner = (|| -> TestResult {
-            let mut cli = RpcClient::connect(&socket, Duration::from_secs(4))?;
-            until(|| {
-                Ok(cli
-                    .service_discover(Some("mux"), true)?
-                    .products
-                    .iter()
-                    .any(|p| p.online))
-            })?;
+    // Open Wire Inspector via Human entry & verify notify_host_wake on live log.emit.
+    let _ = fixture.inject_typed(&open_wire_cmd_m_double())?;
+    let wakes_before = fixture.host_wake_count();
+    // Wait for lazy log.subscribe to engage, then verify live log.record wakes the host.
+    until_with(Duration::from_secs(4), || {
+        let _ = cli.call_raw(
+            "log.emit",
+            serde_json::from_value(json!({
+                "service": "ptyd",
+                "level": "info",
+                "kind": "event",
+                "message": "stream.open",
+                "payload": { "session": "mux-dev" }
+            }))?,
+        )?;
+        let g = mux.lock().map_err(|_| "mux lock")?;
+        let ingested = g
+            .shell()
+            .monitor_wire()
+            .wire_frames()
+            .iter()
+            .any(|f| f.method == "stream.open");
+        Ok(ingested && fixture.host_wake_count() > wakes_before)
+    })?;
 
-            // Open Wire Inspector via Human entry & verify notify_host_wake on live log.emit.
-            {
-                let mut g = mux.lock().map_err(|_| "mux lock")?;
-                let _ = g.inject_in_viewport(&batch(open_wire_cmd_m_double()), 1440, 900)?;
-                woke.store(false, Ordering::Release);
-            }
-            // Wait for lazy log.subscribe to engage, then verify live log.record wakes the host.
-            until(|| {
-                let _ = cli.call_raw(
-                    "log.emit",
-                    serde_json::from_value(json!({
-                        "service": "ptyd",
-                        "level": "info",
-                        "kind": "event",
-                        "message": "stream.open",
-                        "payload": { "session": "mux-dev" }
-                    }))?,
-                )?;
-                let g = mux.lock().map_err(|_| "mux lock")?;
-                let ingested = g
-                    .shell()
-                    .monitor_wire()
-                    .wire_frames()
-                    .iter()
-                    .any(|f| f.method == "stream.open");
-                Ok(ingested && woke.load(Ordering::Acquire))
-            })?;
+    // 1. Human entry click-to-filter: ptyd -> clear via hub.
+    let _ = fixture.click_target("wire_constellation_tile_ptyd")?;
+    assert_eq!(
+        mux.lock()
+            .map_err(|_| "mux lock")?
+            .shell()
+            .monitor_wire()
+            .wire_filter(),
+        "ptyd"
+    );
+    let _ = fixture.click_target("wire_constellation_hub")?;
+    assert_eq!(
+        mux.lock()
+            .map_err(|_| "mux lock")?
+            .shell()
+            .monitor_wire()
+            .wire_filter(),
+        ""
+    );
 
-            // 1. Human entry click-to-filter: ptyd -> clear via hub.
-            {
-                let mut g = mux.lock().map_err(|_| "mux lock")?;
-                let _ = g.inject_in_viewport(
-                    &batch(vec![click_target("wire_constellation_tile_ptyd")]),
-                    1440,
-                    900,
-                )?;
-                assert_eq!(g.shell().monitor_wire().wire_filter(), "ptyd");
-                let _ = g.inject_in_viewport(
-                    &batch(vec![click_target("wire_constellation_hub")]),
-                    1440,
-                    900,
-                )?;
-                assert_eq!(g.shell().monitor_wire().wire_filter(), "");
-            }
+    // 2. CLI entry (RpcClient -> mux.inject + mux.capture through owod).
+    let cli_click_args: Map<String, Value> = serde_json::from_value(json!({
+        "surface": "mux",
+        "events": [{
+            "kind": "pointer_click",
+            "x": 0.0,
+            "y": 0.0,
+            "button": "left",
+            "count": 1,
+            "target_id": "wire_constellation_tile_ptyd"
+        }]
+    }))?;
+    let _ = cli.dispatch_dynamic("mux", "inject", cli_click_args, None)?;
+    assert_eq!(
+        mux.lock()
+            .map_err(|_| "mux lock")?
+            .shell()
+            .monitor_wire()
+            .wire_filter(),
+        "ptyd"
+    );
+    let cli_cap = fixture.capture(None, true)?;
+    let cli_rects = cli_cap["layout_rects"]
+        .as_array()
+        .ok_or("CLI mux.capture missing layout_rects")?;
+    assert!(cli_rects
+        .iter()
+        .any(|r| r["id"] == "wire_constellation_tile_ptyd"));
+    assert!(cli_rects.iter().any(|r| r["id"] == "wire_constellation_hub"));
 
-            // 2. CLI entry (RpcClient -> mux.inject + mux.capture through owod).
-            let cli_click_args: Map<String, Value> = serde_json::from_value(json!({
-                "surface": "mux",
-                "events": [{
-                    "kind": "pointer_click",
-                    "x": 0.0,
-                    "y": 0.0,
-                    "button": "left",
-                    "count": 1,
-                    "target_id": "wire_constellation_tile_ptyd"
-                }]
-            }))?;
-            let _ = cli.dispatch_dynamic("mux", "inject", cli_click_args, None)?;
-            assert_eq!(
-                mux.lock()
-                    .map_err(|_| "mux lock")?
-                    .shell()
-                    .monitor_wire()
-                    .wire_filter(),
-                "ptyd"
-            );
-            let cli_cap = cli.dispatch_dynamic(
-                "mux",
-                "capture",
-                serde_json::from_value(json!({ "include_layout_rects": true }))?,
-                None,
-            )?;
-            let cli_rects = cli_cap["layout_rects"]
-                .as_array()
-                .ok_or("CLI mux.capture missing layout_rects")?;
-            assert!(cli_rects
-                .iter()
-                .any(|r| r["id"] == "wire_constellation_tile_ptyd"));
-            assert!(cli_rects.iter().any(|r| r["id"] == "wire_constellation_hub"));
+    // 3. MCP entry (McpServer -> owo_mux_inject hub clear + owo_mux_capture).
+    let _ = mcp_call(
+        &socket,
+        "owo_mux_inject",
+        json!({
+            "surface": "mux",
+            "events": [{
+                "kind": "pointer_click",
+                "x": 0.0,
+                "y": 0.0,
+                "button": "left",
+                "count": 1,
+                "target_id": "wire_constellation_hub"
+            }]
+        }),
+    )?;
+    assert_eq!(
+        mux.lock()
+            .map_err(|_| "mux lock")?
+            .shell()
+            .monitor_wire()
+            .wire_filter(),
+        ""
+    );
+    let mcp_cap = mcp_call(
+        &socket,
+        "owo_mux_capture",
+        json!({ "include_layout_rects": true }),
+    )?;
+    let mcp_rects = mcp_cap["layout_rects"]
+        .as_array()
+        .ok_or("MCP owo_mux_capture missing layout_rects")?;
+    assert!(mcp_rects.iter().any(|r| r["id"] == "wire_constellation_hub"));
+    assert!(mcp_rects
+        .iter()
+        .any(|r| r["id"] == "wire_constellation_tile_mux"));
 
-            // 3. MCP entry (McpServer -> owo_mux_inject hub clear + owo_mux_capture).
-            let _ = mcp_call(
-                &socket,
-                "owo_mux_inject",
-                json!({
-                    "surface": "mux",
-                    "events": [{
-                        "kind": "pointer_click",
-                        "x": 0.0,
-                        "y": 0.0,
-                        "button": "left",
-                        "count": 1,
-                        "target_id": "wire_constellation_hub"
-                    }]
-                }),
-            )?;
-            assert_eq!(
-                mux.lock()
-                    .map_err(|_| "mux lock")?
-                    .shell()
-                    .monitor_wire()
-                    .wire_filter(),
-                ""
-            );
-            let mcp_cap = mcp_call(
-                &socket,
-                "owo_mux_capture",
-                json!({ "include_layout_rects": true }),
-            )?;
-            let mcp_rects = mcp_cap["layout_rects"]
-                .as_array()
-                .ok_or("MCP owo_mux_capture missing layout_rects")?;
-            assert!(mcp_rects.iter().any(|r| r["id"] == "wire_constellation_hub"));
-            assert!(mcp_rects
-                .iter()
-                .any(|r| r["id"] == "wire_constellation_tile_mux"));
-
-            Ok(())
-        })();
-
-        stop.store(true, Ordering::Release);
-        worker
-            .join()
-            .map_err(|_| "run_owod_mux_loop worker thread panicked")??;
-        inner
-    })();
-
-    let _ = fs::remove_dir_all(&root);
-    run
+    fixture.shutdown()?;
+    Ok(())
 }
 
 #[test]

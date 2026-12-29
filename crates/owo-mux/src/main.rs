@@ -6608,7 +6608,7 @@ impl MuxRenderTarget for CaptureRenderTarget {
     }
 }
 
-fn build_capture_runtime<C: Clock>(
+fn build_capture_runtime<C: Clock + Send + Sync + 'static>(
     opts: &CliOpts,
     clock: C,
     target: CaptureRenderTarget,

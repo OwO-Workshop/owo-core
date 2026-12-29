@@ -1214,35 +1214,214 @@ fn display_pack_store_serves_both_windowed_and_headless_modes() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestResult {
-    let tmp = TempDir::new("tier4-fuzz")?;
-    common::stage_shipped_packs_in_owo_home(tmp.path())?;
-    let shm_dir = tmp.path().join("shm");
-    fs::create_dir_all(&shm_dir)?;
+/// Deterministic SplitMix64 PRNG for seeded Tier 4 stateful fuzzing (zero external deps).
+#[derive(Clone, Debug)]
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_usize(&mut self, bound: usize) -> usize {
+        if bound == 0 {
+            return 0;
+        }
+        usize::try_from(self.next_u64() % (bound as u64)).unwrap_or(0)
+    }
+}
+
+/// Stateful operations mixed by the Tier 4 seeded sequence fuzzer across `MuxRuntime`,
+/// `WorkspaceDataEngine<FakeHostProbe, ManualClock>`, `ShmRegion`, `DisplayPackStore`, and
+/// `RecordingHostEffectExecutor`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FuzzOp {
+    WriteValidShm { tick: u32, score: u32, jumping: bool },
+    WriteAdversarialShm { kind: u8, noise: u64 },
+    SwitchWorkspace { slot: u8 },
+    DeliverSessionTickets { slot: u8, count: u8 },
+    DeliverSessionArtifacts { slot: u8, count: u8 },
+    TccTransition { mode: u8 },
+    TickWorkspaceEngine { advance_ms: u64 },
+    SetValidBiome { idx: u8 },
+    SetInvalidBiome { idx: u8 },
+    ApplyOversizedAmbient { extra_bytes: usize },
+    SpeakListeningAudio { listening: bool },
+    InjectUiBatch { kind: u8 },
+    AdversarialCapture { symlink: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FuzzFaultMode {
+    None,
+    /// Deliberate fault injected only in the shrinker self-test: forces an unauthorized probe
+    /// against an `EpermLatched` Documents folder so the oracle catches it and the shrinker
+    /// reduces a long failing trace to the exact minimal reproducer.
+    ProbeLatchedDocsFolder,
+    /// Deliberate fault injected only in the shrinker self-test: emits a duplicate SFX play while
+    /// Speak is actively listening (`audio_muted == true`).
+    DuplicateAudioWhileMuted,
+}
+
+fn generate_fuzz_sequence(rng: &mut SplitMix64, len: usize) -> Vec<FuzzOp> {
+    let mut ops = Vec::with_capacity(len);
+    for step in 0..len {
+        let pick = rng.next_usize(13);
+        let op = match pick {
+            0 => FuzzOp::WriteValidShm {
+                tick: u32::try_from((step as u64) + (rng.next_u64() % 50) + 1).unwrap_or(1),
+                score: u32::try_from(rng.next_u64() % 500).unwrap_or(0),
+                jumping: (rng.next_u64() & 1) == 1,
+            },
+            1 => FuzzOp::WriteAdversarialShm {
+                kind: (rng.next_u64() % 6) as u8,
+                noise: rng.next_u64(),
+            },
+            2 => FuzzOp::SwitchWorkspace {
+                slot: (rng.next_u64() % 3) as u8,
+            },
+            3 => FuzzOp::DeliverSessionTickets {
+                slot: (rng.next_u64() % 3) as u8,
+                count: (rng.next_u64() % 4) as u8,
+            },
+            4 => FuzzOp::DeliverSessionArtifacts {
+                slot: (rng.next_u64() % 3) as u8,
+                count: (rng.next_u64() % 4) as u8,
+            },
+            5 => FuzzOp::TccTransition {
+                mode: (rng.next_u64() % 5) as u8,
+            },
+            6 => FuzzOp::TickWorkspaceEngine {
+                advance_ms: [500, 2_000, 5_000, 10_000][rng.next_usize(4)],
+            },
+            7 => FuzzOp::SetValidBiome {
+                idx: (rng.next_u64() % 3) as u8,
+            },
+            8 => FuzzOp::SetInvalidBiome {
+                idx: (rng.next_u64() % 3) as u8,
+            },
+            9 => FuzzOp::ApplyOversizedAmbient {
+                extra_bytes: 4_100 + rng.next_usize(2_048),
+            },
+            10 => FuzzOp::SpeakListeningAudio {
+                listening: (rng.next_u64() & 1) == 1,
+            },
+            11 => FuzzOp::InjectUiBatch {
+                kind: (rng.next_u64() % 4) as u8,
+            },
+            _ => FuzzOp::AdversarialCapture {
+                symlink: (rng.next_u64() & 1) == 1,
+            },
+        };
+        ops.push(op);
+    }
+    ops
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct FuzzSequenceStats {
+    eperm_latch_hits: usize,
+    unlock_successes: usize,
+    unlock_refusals: usize,
+}
+
+/// Runs a complete stateful fuzz sequence against a fresh isolated `MuxRuntime` +
+/// `WorkspaceDataEngine<FakeHostProbe, ManualClock>` + `ShmRegion` + `DisplayPackStore` and
+/// checks an independent missing/duplicate-action oracle at EVERY step.
+fn run_tier4_fuzz_sequence(
+    base_dir: &Path,
+    ops: &[FuzzOp],
+    fault_mode: FuzzFaultMode,
+) -> Result<FuzzSequenceStats, String> {
+    use owo_ctl::{TccDrState, TccProtectedFolder};
+    use owo_mux::clock::ManualClock;
+    use owo_mux::host_probe::FakeHostProbe;
+    use owo_mux::live_data::{IssuesRefresh, LiveDataUpdate};
+    use owo_mux::right_panel::{ArtifactEntry, TicketEntry};
+    use owo_mux::workspace_data_engine::WorkspaceDataEngine;
+
+    let shm_dir = base_dir.join("shm");
+    fs::create_dir_all(&shm_dir).map_err(|e| format!("create shm dir: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&shm_dir, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&shm_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod shm: {e}"))?;
     }
+    let (shm_writer, shm_fd) =
+        owo_ctl::ShmRegion::create_unlinked(&shm_dir, 16 * 1024).map_err(|e| e.to_string())?;
 
-    let (shm_writer, shm_fd) = owo_ctl::ShmRegion::create_unlinked(&shm_dir, 16 * 1024)?;
-    let target = MetalOffscreenTarget::new()?;
-    let mut rt = MuxRuntime::new(
-        owo_mux::clock::ManualClock::new(5_000),
+    let fake_home = PathBuf::from("/fake/fuzz-home");
+    let ws_paths = [
+        PathBuf::from("/fake/work/alpha"),
+        fake_home.join("Documents/protected-repo"),
+        PathBuf::from("/fake/work/beta"),
+    ];
+    let session_ids = ["sess-0", "sess-1", "sess-2"];
+
+    // Seed a deterministic FakeHostProbe BEFORE constructing MuxRuntime so zero live OS probes occur.
+    let probe = FakeHostProbe::new();
+    probe.set_env("HOME", fake_home.as_os_str());
+    probe.set_unix_now_ms(1_750_000_000_000);
+    probe.add_dir(&ws_paths[0]);
+    probe.add_dir(&ws_paths[1]);
+    probe.add_dir(&ws_paths[2]);
+    probe.add_file(ws_paths[0].join("artifacts/plan.md"), "# Alpha Plan\n", 100);
+    probe.add_file(
+        ws_paths[1].join("artifacts/secret.md"),
+        "# Docs Artifact\n",
+        100,
+    );
+    probe.add_file(ws_paths[2].join("artifacts/notes.md"), "# Beta Notes\n", 100);
+
+    let clock = ManualClock::new(5_000);
+    let target = MetalOffscreenTarget::new().map_err(|e| e.to_string())?;
+    let mut rt = MuxRuntime::new_live_with_probe(
+        clock.clone(),
         target,
         MockAudioBackend::new(),
-    )?
-    .with_owo_home(tmp.path().to_path_buf());
-    rt.attach_shm_fd(&shm_fd)?;
+        Some(base_dir.to_path_buf()),
+        Arc::new(probe.clone()),
+    )
+    .map_err(|e| e.to_string())?
+    .with_owo_home(base_dir.to_path_buf());
+    rt.attach_shm_fd(&shm_fd).map_err(|e| e.to_string())?;
 
-    let _ = rt.apply_config_map(
-        json!({ "display.biome": "ancient-temple", "display.audio": true })
+    // Seed 3 deterministic sessions across clean & TCC-protected Documents workspaces.
+    let pty_seed = json!({
+        "sessions": [
+            { "session_id": "sess-0", "title": "alpha", "cwd": ws_paths[0], "live": true },
+            { "session_id": "sess-1", "title": "docs-proj", "cwd": ws_paths[1], "live": true },
+            { "session_id": "sess-2", "title": "beta", "cwd": ws_paths[2], "live": true }
+        ]
+    });
+    let _ = rt.apply_live_ptyd_sessions(
+        pty_seed
             .as_object()
-            .ok_or("obj")?,
-    )?;
+            .ok_or_else(|| "pty seed object".to_owned())?,
+    );
 
-    let valid_frame = json!({
+    let mut engine = WorkspaceDataEngine::new(probe.clone(), clock.clone());
+    engine.set_tcc_home_override(Some(fake_home.clone()));
+    engine.set_tcc_dr_state(TccDrState::Stable);
+    engine.set_active_workspace("sess-0", ws_paths[0].clone());
+
+    let _ = rt
+        .apply_config_map(
+            json!({ "display.biome": "ancient-temple", "display.audio": true })
+                .as_object()
+                .ok_or_else(|| "cfg map".to_owned())?,
+        )
+        .map_err(|e| e.to_string())?;
+    let valid_boot = json!({
         "game_id": "crabby-jump",
         "tick": 1,
         "score": 10,
@@ -1251,87 +1430,782 @@ fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestRe
         "jumping": true,
         "obstacles": []
     });
-    let _ = shm_writer.write_slot(valid_frame.to_string().as_bytes(), 1)?;
-    let lkg_scene = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
-    assert!(!lkg_scene.0.quads.is_empty());
-
-    let adversarial_payloads: [&[u8]; 5] = [
-        b"OWOS\x01\x00",
-        b"OWOS\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x3c\x00\xff\xff",
-        b"{not valid json!!!",
-        b"\x00\xff\xfe\xfd\x80\x81\x82",
-        b"{\"player_y\": \"not-a-number\"}",
-    ];
-    for payload in adversarial_payloads {
-        let _ = shm_writer.write_slot(payload, 1)?;
-        let (scene, rects) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
-        assert_eq!(rects, lkg_scene.1, "layout invariant must survive corrupt shm fuzzing");
-        assert!(!scene.quads.is_empty(), "LKG frame must survive corrupt shm payload");
+    let _ = shm_writer
+        .write_slot(valid_boot.to_string().as_bytes(), 1)
+        .map_err(|e| e.to_string())?;
+    let (boot_scene, lkg_rects) = rt
+        .build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)
+        .map_err(|e| e.to_string())?;
+    if boot_scene.quads.is_empty() {
+        return Err("boot LKG scene had 0 quads".into());
     }
-    let st = rt.status();
-    assert_eq!(
-        st.get("corrupt_shm_frames").and_then(Value::as_u64),
-        Some(5),
-        "all 5 corrupt shm frames must be counted without spin-looping"
-    );
 
-    let bad_biome = rt.apply_config_map(
-        json!({ "display.biome": "../../etc/passwd" })
-            .as_object()
-            .ok_or("obj")?,
-    );
-    assert!(bad_biome.is_err(), "invalid display.biome must fail closed");
+    let core_region_rects = |rects: &[owo_ctl::LayoutRect]| -> Vec<(&'static str, f64, f64, f64, f64)> {
+        [
+            "top_bar",
+            "left_rail",
+            "habitat_stage",
+            "terminal_viewport",
+            "right_panel",
+        ]
+        .into_iter()
+        .filter_map(|id| {
+            rects
+                .iter()
+                .find(|r| r.id == id)
+                .map(|r| (id, r.x, r.y, r.width, r.height))
+        })
+        .collect()
+    };
+    let lkg_core_rects = core_region_rects(&lkg_rects);
+    if lkg_core_rects.len() != 5 {
+        return Err("boot LKG scene missing core Variant #16 layout_rects".into());
+    }
 
-    let huge_ambient = format!("{{\"pack_rev\":1,\"frame_seq\":2,\"pad\":\"{}\"}}", "A".repeat(5_000));
-    let mut standalone_store = owo_mux::display_pack_store::DisplayPackStore::new();
-    assert!(
-        standalone_store.apply_ambient_json(huge_ambient.as_bytes()).is_err(),
-        "oversized > 4 KiB ambient JSON must be rejected fail-closed"
-    );
-
-    rt.apply_state_delta(
-        Some("speak"),
-        "speak.state",
-        false,
-        json!({ "listening": true }).as_object(),
-    );
-    let _ = rt.apply_event(
-        "buddy.audio.cmd",
-        json!({ "cmd": { "op": "play_sfx", "slug": "jump", "volume": 0.9 } })
-            .as_object()
-            .ok_or("obj")?,
-    );
-    let st_muted = rt.status();
-    assert_eq!(st_muted.get("audio_muted"), Some(&Value::Bool(true)));
-
-    let symlink_target = tmp.path().join("outside-target.png");
-    let symlink_path = tmp.path().join("global").join("captures").join("escape-link.png");
-    fs::create_dir_all(tmp.path().join("global").join("captures"))?;
+    let symlink_target = base_dir.join("outside-target.png");
+    let symlink_path = base_dir
+        .join("global")
+        .join("captures")
+        .join("escape-link.png");
+    fs::create_dir_all(base_dir.join("global").join("captures"))
+        .map_err(|e| format!("create captures dir: {e}"))?;
+    let _ = fs::remove_file(&symlink_target);
+    let _ = fs::remove_file(&symlink_path);
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&symlink_target, &symlink_path)?;
-    let cap_traversal = rt.capture(&owo_ctl::CaptureRequest {
-        surface: Some("mux".into()),
-        out_path: Some("../escape.png".into()),
-        width: Some(DEFAULT_CAPTURE_WIDTH),
-        height: Some(DEFAULT_CAPTURE_HEIGHT),
-        scale: Some(1.0),
-        include_layout_rects: false,
-        host_id: None,
-        extra: Map::new(),
-    });
-    assert!(cap_traversal.is_err(), "traversal capture out_path must fail closed");
-    let cap_symlink = rt.capture(&owo_ctl::CaptureRequest {
-        surface: Some("mux".into()),
-        out_path: Some(symlink_path.to_string_lossy().into_owned()),
-        width: Some(DEFAULT_CAPTURE_WIDTH),
-        height: Some(DEFAULT_CAPTURE_HEIGHT),
-        scale: Some(1.0),
-        include_layout_rects: false,
-        host_id: None,
-        extra: Map::new(),
-    });
-    assert!(cap_symlink.is_err(), "symlink capture out_path must fail closed");
-    assert!(!symlink_target.exists(), "symlink target must never be created");
+    std::os::unix::fs::symlink(&symlink_target, &symlink_path)
+        .map_err(|e| format!("symlink: {e}"))?;
 
+    let mut standalone_store = owo_mux::display_pack_store::DisplayPackStore::new();
+
+    // Independent oracle state.
+    let mut expected_corrupt_shm: u64 = 0;
+    let mut pending_corrupt_slot = false;
+    let mut expected_biome = "ancient-temple".to_owned();
+    let mut active_slot: usize = 0;
+    let mut expected_tickets: [Vec<String>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut expected_artifacts: [Vec<String>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut docs_latched = false;
+    let mut docs_dr_state = TccDrState::Stable;
+    let mut eperm_latch_hits: usize = 0;
+    let mut unlock_successes: usize = 0;
+    let mut unlock_refusals: usize = 0;
+
+    for (step_idx, op) in ops.iter().enumerate() {
+        match op {
+            FuzzOp::WriteValidShm {
+                tick,
+                score,
+                jumping,
+            } => {
+                let frame = json!({
+                    "game_id": "crabby-jump",
+                    "tick": tick,
+                    "score": score,
+                    "player_x": 120,
+                    "player_y": 240,
+                    "jumping": jumping,
+                    "obstacles": []
+                });
+                let _ = shm_writer
+                    .write_slot(frame.to_string().as_bytes(), 1)
+                    .map_err(|e| format!("step {step_idx} write valid shm: {e}"))?;
+                pending_corrupt_slot = false;
+                let (scene, rects) = rt
+                    .build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)
+                    .map_err(|e| format!("step {step_idx} build_scene: {e}"))?;
+                if scene.quads.is_empty() {
+                    return Err(format!("step {step_idx}: valid SHM wiped scene quads"));
+                }
+                if core_region_rects(&rects) != lkg_core_rects {
+                    return Err(format!("step {step_idx}: valid SHM broke §3.4 layout_rects"));
+                }
+                let got_corrupt = rt
+                    .status()
+                    .get("corrupt_shm_frames")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(u64::MAX);
+                if got_corrupt != expected_corrupt_shm {
+                    return Err(format!(
+                        "step {step_idx}: valid SHM unexpectedly changed corrupt_shm_frames ({got_corrupt} != {expected_corrupt_shm})"
+                    ));
+                }
+            }
+            FuzzOp::WriteAdversarialShm { kind, noise } => {
+                let mut dynamic_noise = Vec::with_capacity(24);
+                dynamic_noise.extend_from_slice(&noise.to_le_bytes());
+                dynamic_noise.extend_from_slice(&(!noise).to_be_bytes());
+                let payload: &[u8] = match kind % 6 {
+                    0 => b"OWOS\x01\x00",
+                    1 => b"OWOS\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x3c\x00\xff\xff",
+                    2 => b"{not valid json!!!",
+                    3 => &dynamic_noise,
+                    4 => b"{\"player_y\": \"not-a-number\"}",
+                    _ => b"{\"game_id\": 12345, \"tick\": -9}",
+                };
+                let (_, rects_before_corrupt) = rt
+                    .build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)
+                    .map_err(|e| format!("step {step_idx} build_scene pre-corrupt: {e}"))?;
+                let _ = shm_writer
+                    .write_slot(payload, 1)
+                    .map_err(|e| format!("step {step_idx} write corrupt shm: {e}"))?;
+                let (scene, rects) = rt
+                    .build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)
+                    .map_err(|e| format!("step {step_idx} build_scene corrupt: {e}"))?;
+                if expected_biome != "minimal" {
+                    expected_corrupt_shm += 1;
+                    pending_corrupt_slot = false;
+                } else {
+                    // Biome #1 (`minimal`) intentionally parks buddy SHM reads (`#596`).
+                    pending_corrupt_slot = true;
+                }
+                if scene.quads.is_empty() {
+                    return Err(format!("step {step_idx}: corrupt SHM wiped LKG quads"));
+                }
+                if core_region_rects(&rects) != lkg_core_rects || rects != rects_before_corrupt {
+                    return Err(format!("step {step_idx}: corrupt SHM broke §3.4 layout_rects"));
+                }
+                let got_corrupt = rt
+                    .status()
+                    .get("corrupt_shm_frames")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(u64::MAX);
+                if got_corrupt != expected_corrupt_shm {
+                    return Err(format!(
+                        "step {step_idx}: corrupt SHM oracle mismatch (got {got_corrupt}, expected {expected_corrupt_shm}, biome={expected_biome})"
+                    ));
+                }
+            }
+            FuzzOp::SwitchWorkspace { slot } => {
+                let idx = usize::from(*slot % 3);
+                active_slot = idx;
+                let sid = session_ids[idx];
+                let _ = rt
+                    .inject(&InjectBatchParams {
+                        surface: Some("mux".into()),
+                        events: vec![
+                            InjectEvent::KeyTap {
+                                key: "Escape".into(),
+                                modifiers: Vec::new(),
+                                count: 1,
+                            },
+                            InjectEvent::PointerClick {
+                                x: 0.0,
+                                y: 0.0,
+                                button: Some("left".into()),
+                                count: 1,
+                                target_id: Some(format!("session_tile_{sid}")),
+                                meta: false,
+                            },
+                        ],
+                        extra: Map::new(),
+                    })
+                    .map_err(|e| format!("step {step_idx} switch session {sid}: {e}"))?;
+                let actual_sid = rt.shell().left_rail().active_session_id();
+                if actual_sid != sid {
+                    return Err(format!(
+                        "step {step_idx}: session switch missing effect (active={actual_sid}, expected={sid})"
+                    ));
+                }
+                // Independent zero-bleed check: Right Panel tickets & artifacts MUST match the
+                // active session's expected IDs, never a sibling session's items.
+                let actual_ticket_ids: Vec<String> = rt
+                    .shell()
+                    .right_panel()
+                    .tickets
+                    .iter()
+                    .map(|t| t.id.clone())
+                    .collect();
+                if actual_ticket_ids != expected_tickets[idx] {
+                    return Err(format!(
+                        "step {step_idx}: cross-session ticket bleed on {sid}: got {actual_ticket_ids:?}, expected {:?}",
+                        expected_tickets[idx]
+                    ));
+                }
+                let actual_art_titles: Vec<String> = rt
+                    .shell()
+                    .right_panel()
+                    .artifacts
+                    .iter()
+                    .map(|a| a.title.clone())
+                    .collect();
+                if actual_art_titles != expected_artifacts[idx] {
+                    return Err(format!(
+                        "step {step_idx}: cross-session artifact bleed on {sid}: got {actual_art_titles:?}, expected {:?}",
+                        expected_artifacts[idx]
+                    ));
+                }
+            }
+            FuzzOp::DeliverSessionTickets { slot, count } => {
+                let idx = usize::from(*slot % 3);
+                let sid = session_ids[idx];
+                let n = usize::from(*count % 4);
+                let tickets: Vec<TicketEntry> = (0..n)
+                    .map(|i| TicketEntry {
+                        id: format!("#{idx}{i}"),
+                        repo: format!("org/ws-{idx}"),
+                        title: format!("Ticket {idx}-{i}"),
+                        status: "open".into(),
+                        labels: vec!["fuzz".into()],
+                        body: "seeded".into(),
+                        url: None,
+                    })
+                    .collect();
+                expected_tickets[idx] = tickets.iter().map(|t| t.id.clone()).collect();
+                rt.apply_live_data_update(LiveDataUpdate::SessionGithubIssues {
+                    session_id: sid.to_owned(),
+                    cwd: ws_paths[idx].clone(),
+                    refresh: IssuesRefresh {
+                        tickets,
+                        empty_message: String::new(),
+                    },
+                    updated_unix_ms: clock.now_ms(),
+                });
+                let actual_ids: Vec<String> = rt
+                    .shell()
+                    .right_panel()
+                    .tickets
+                    .iter()
+                    .map(|t| t.id.clone())
+                    .collect();
+                if actual_ids != expected_tickets[active_slot] {
+                    return Err(format!(
+                        "step {step_idx}: ticket update bled across sessions (active={active_slot}, got {actual_ids:?}, expected {:?})",
+                        expected_tickets[active_slot]
+                    ));
+                }
+            }
+            FuzzOp::DeliverSessionArtifacts { slot, count } => {
+                let idx = usize::from(*slot % 3);
+                let sid = session_ids[idx];
+                let n = usize::from(*count % 4);
+                let files: Vec<ArtifactEntry> = (0..n)
+                    .map(|i| ArtifactEntry {
+                        title: format!("s{idx}-a{i}.md"),
+                        path: Some(ws_paths[idx].join(format!("s{idx}-a{i}.md"))),
+                        kind: "Markdown".into(),
+                        updated_label: "just now".into(),
+                        preview: String::new(),
+                        remote_ref: None,
+                    })
+                    .collect();
+                expected_artifacts[idx] = files.iter().map(|a| a.title.clone()).collect();
+                rt.apply_live_data_update(LiveDataUpdate::SessionArtifacts {
+                    session_id: sid.to_owned(),
+                    cwd: ws_paths[idx].clone(),
+                    files,
+                });
+                let actual_titles: Vec<String> = rt
+                    .shell()
+                    .right_panel()
+                    .artifacts
+                    .iter()
+                    .map(|a| a.title.clone())
+                    .collect();
+                if actual_titles != expected_artifacts[active_slot] {
+                    return Err(format!(
+                        "step {step_idx}: artifact update bled across sessions (active={active_slot}, got {actual_titles:?}, expected {:?})",
+                        expected_artifacts[active_slot]
+                    ));
+                }
+            }
+            FuzzOp::TccTransition { mode } => match mode % 5 {
+                0 => {
+                    docs_dr_state = TccDrState::Unaudited;
+                    engine.set_tcc_dr_state(docs_dr_state);
+                }
+                1 => {
+                    docs_dr_state = TccDrState::Unstable;
+                    engine.set_tcc_dr_state(docs_dr_state);
+                }
+                2 => {
+                    docs_dr_state = TccDrState::Stable;
+                    let granted = json!({
+                        "items": [
+                            { "bundle_id": "dev.owo.mux", "id": "code_signing", "status": "granted", "dr_stable": true },
+                            { "bundle_id": "dev.owo.mux", "id": "documents_folder", "status": "granted", "dr_stable": true }
+                        ]
+                    });
+                    let _ = engine.apply_permissions_projection(
+                        granted.as_object().ok_or_else(|| "perm obj".to_owned())?,
+                        true,
+                    );
+                }
+                3 => {
+                    // Latch Documents folder via REAL EPERM on canonicalize/read_dir when DR is
+                    // Stable and folder permission is granted.
+                    probe.set_path_error(&ws_paths[1], Some(io::ErrorKind::PermissionDenied));
+                    let is_latched = matches!(
+                        engine.gate_workspace_path(&ws_paths[1]),
+                        owo_ctl::TccGateDecision::Paused {
+                            reason: owo_ctl::TccGateBlockReason::EpermLatched,
+                            ..
+                        }
+                    );
+                    if docs_dr_state == TccDrState::Stable && !is_latched {
+                        let granted = json!({
+                            "items": [
+                                { "bundle_id": "dev.owo.mux", "id": "code_signing", "status": "granted", "dr_stable": true },
+                                { "bundle_id": "dev.owo.mux", "id": "documents_folder", "status": "granted", "dr_stable": true }
+                            ]
+                        });
+                        let _ = engine.apply_permissions_projection(
+                            granted.as_object().ok_or_else(|| "perm obj".to_owned())?,
+                            true,
+                        );
+                        engine.set_active_workspace("sess-1", ws_paths[1].clone());
+                        engine.trigger_refresh();
+                        let _ = engine.tick();
+                        let now_latched = matches!(
+                            engine.gate_workspace_path(&ws_paths[1]),
+                            owo_ctl::TccGateDecision::Paused {
+                                reason: owo_ctl::TccGateBlockReason::EpermLatched,
+                                ..
+                            }
+                        );
+                        if !now_latched {
+                            return Err(format!(
+                                "step {step_idx}: EPERM on Documents under Stable+Granted failed to latch EpermLatched"
+                            ));
+                        }
+                        docs_latched = true;
+                        eperm_latch_hits += 1;
+                    }
+                }
+                _ => {
+                    // Explicit user unlock MUST succeed iff DR is Stable; refuses fail-closed otherwise.
+                    let unlocked = engine.unlock_tcc_scope(TccProtectedFolder::Documents);
+                    let expected_unlocked = docs_dr_state == TccDrState::Stable;
+                    if unlocked != expected_unlocked {
+                        return Err(format!(
+                            "step {step_idx}: unlock_tcc_scope returned {unlocked}, expected {expected_unlocked} (dr={docs_dr_state:?})"
+                        ));
+                    }
+                    if unlocked {
+                        probe.set_path_error(&ws_paths[1], None);
+                        docs_latched = false;
+                        unlock_successes += 1;
+                    } else {
+                        unlock_refusals += 1;
+                    }
+                }
+            },
+            FuzzOp::TickWorkspaceEngine { advance_ms } => {
+                clock.advance_ms(*advance_ms);
+                engine.set_active_workspace(
+                    session_ids[active_slot],
+                    ws_paths[active_slot].clone(),
+                );
+                let docs_probes_before = probe.path_probe_count(&ws_paths[1]);
+                let blocked_before =
+                    docs_latched || docs_dr_state != TccDrState::Stable;
+                let _ = engine.tick();
+                if fault_mode == FuzzFaultMode::ProbeLatchedDocsFolder && docs_latched {
+                    // Deliberate fault for shrinker self-test: poke the EPERM-latched Documents folder!
+                    let _ = owo_mux::host_probe::HostProbePort::read_dir(&probe, &ws_paths[1]);
+                }
+                let docs_probes_after = probe.path_probe_count(&ws_paths[1]);
+                if blocked_before && docs_probes_after > docs_probes_before {
+                    return Err(format!(
+                        "step {step_idx}: TCC-blocked Documents folder was probed ({docs_probes_before} -> {docs_probes_after}; dr={docs_dr_state:?}, latched={docs_latched})"
+                    ));
+                }
+            }
+            FuzzOp::SetValidBiome { idx } => {
+                let biome = ["minimal", "ancient-temple", "deep-ocean"][usize::from(*idx % 3)];
+                let _ = rt
+                    .apply_config_map(
+                        json!({ "display.biome": biome })
+                            .as_object()
+                            .ok_or_else(|| "biome obj".to_owned())?,
+                    )
+                    .map_err(|e| format!("step {step_idx} valid biome {biome}: {e}"))?;
+                expected_biome = biome.to_owned();
+                if rt.active_biome_id() != expected_biome {
+                    return Err(format!(
+                        "step {step_idx}: biome switch missing effect (got {}, expected {expected_biome})",
+                        rt.active_biome_id()
+                    ));
+                }
+                let (_, rects) = rt
+                    .build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)
+                    .map_err(|e| format!("step {step_idx} biome scene: {e}"))?;
+                if expected_biome != "minimal" && pending_corrupt_slot {
+                    // Resuming a Pixel biome drains the latest unread SHM slot once.
+                    expected_corrupt_shm += 1;
+                    pending_corrupt_slot = false;
+                }
+                if core_region_rects(&rects) != lkg_core_rects {
+                    return Err(format!(
+                        "step {step_idx}: biome {biome} broke §3.4 layout_rects"
+                    ));
+                }
+            }
+            FuzzOp::SetInvalidBiome { idx } => {
+                let bad = [
+                    "../../etc/passwd",
+                    "INVALID/BIOME",
+                    "biome\0null",
+                ][usize::from(*idx % 3)];
+                if rt
+                    .apply_config_map(
+                        json!({ "display.biome": bad })
+                            .as_object()
+                            .ok_or_else(|| "bad biome obj".to_owned())?,
+                    )
+                    .is_ok()
+                {
+                    return Err(format!(
+                        "step {step_idx}: invalid display.biome '{bad}' failed OPEN"
+                    ));
+                }
+                if rt.active_biome_id() != expected_biome {
+                    return Err(format!(
+                        "step {step_idx}: rejected display.biome mutated active biome to {}",
+                        rt.active_biome_id()
+                    ));
+                }
+            }
+            FuzzOp::ApplyOversizedAmbient { extra_bytes } => {
+                let huge = format!(
+                    "{{\"pack_rev\":1,\"frame_seq\":2,\"pad\":\"{}\"}}",
+                    "A".repeat(*extra_bytes)
+                );
+                if standalone_store.apply_ambient_json(huge.as_bytes()).is_ok() {
+                    return Err(format!(
+                        "step {step_idx}: oversized ambient JSON ({} B) failed OPEN",
+                        huge.len()
+                    ));
+                }
+            }
+            FuzzOp::SpeakListeningAudio { listening } => {
+                let expected_audio_muted = *listening;
+                rt.apply_state_delta(
+                    Some("speak"),
+                    "speak.state",
+                    false,
+                    json!({ "listening": *listening }).as_object(),
+                );
+                let play_payload = serde_json::to_value(owo_ctl::AudioCmd::PlayCue {
+                    cue_id: "minigame.jump".into(),
+                    gain: Some(0.9),
+                    pack_id: None,
+                })
+                .map_err(|e| format!("encode AudioCmd: {e}"))?;
+                let play_map = play_payload
+                    .as_object()
+                    .ok_or_else(|| "audio cmd obj".to_owned())?;
+                let clips_before = rt.audio_engine_mut().backend().enqueued_clips.len();
+                if fault_mode == FuzzFaultMode::DuplicateAudioWhileMuted && *listening {
+                    // REAL leaf-level fault for shrinker self-test: leak an audio clip directly
+                    // into MockAudioBackend while Speak hard-mute is active (final `audio_muted`
+                    // stays `true`, proving the leaf-counter oracle catches silent leaks!).
+                    rt.audio_engine_mut().set_display_audio_enabled(true);
+                    rt.audio_engine_mut().set_speak_listening(false);
+                    let _ = rt.apply_event("buddy.audio.cmd", play_map);
+                    rt.audio_engine_mut().set_speak_listening(true);
+                } else {
+                    let _ = rt.apply_event("buddy.audio.cmd", play_map);
+                }
+                let clips_after = rt.audio_engine_mut().backend().enqueued_clips.len();
+                let observed_muted = rt
+                    .status()
+                    .get("audio_muted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if observed_muted != expected_audio_muted {
+                    return Err(format!(
+                        "step {step_idx}: audio mute oracle mismatch (got {observed_muted}, expected {expected_audio_muted})"
+                    ));
+                }
+                if *listening && clips_after > clips_before {
+                    return Err(format!(
+                        "step {step_idx}: audio backend enqueued clip while Speak muted ({clips_before} -> {clips_after})"
+                    ));
+                }
+            }
+            FuzzOp::InjectUiBatch { kind } => {
+                let event = match kind % 4 {
+                    0 => InjectEvent::KeyTap {
+                        key: ",".into(),
+                        modifiers: vec!["cmd".into()],
+                        count: 1,
+                    },
+                    1 => InjectEvent::KeyTap {
+                        key: "m".into(),
+                        modifiers: vec!["cmd".into()],
+                        count: 1,
+                    },
+                    2 => InjectEvent::KeyTap {
+                        key: "Escape".into(),
+                        modifiers: Vec::new(),
+                        count: 1,
+                    },
+                    _ => InjectEvent::PointerClick {
+                        x: 0.0,
+                        y: 0.0,
+                        button: Some("left".into()),
+                        count: 1,
+                        target_id: Some("right_tab_files".into()),
+                        meta: false,
+                    },
+                };
+                let outcome = rt
+                    .inject(&InjectBatchParams {
+                        surface: Some("mux".into()),
+                        events: vec![event],
+                        extra: Map::new(),
+                    })
+                    .map_err(|e| format!("step {step_idx} valid inject: {e}"))?;
+                if outcome.dispatched.len() != 1 {
+                    return Err(format!(
+                        "step {step_idx}: inject missing/duplicate dispatch count {} != 1",
+                        outcome.dispatched.len()
+                    ));
+                }
+            }
+            FuzzOp::AdversarialCapture { symlink } => {
+                let out_path = if *symlink {
+                    symlink_path.to_string_lossy().into_owned()
+                } else {
+                    "../escape.png".to_owned()
+                };
+                if rt
+                    .capture(&owo_ctl::CaptureRequest {
+                        surface: Some("mux".into()),
+                        out_path: Some(out_path.clone()),
+                        width: Some(DEFAULT_CAPTURE_WIDTH),
+                        height: Some(DEFAULT_CAPTURE_HEIGHT),
+                        scale: Some(1.0),
+                        include_layout_rects: false,
+                        host_id: None,
+                        extra: Map::new(),
+                    })
+                    .is_ok()
+                {
+                    return Err(format!(
+                        "step {step_idx}: adversarial capture out_path '{out_path}' failed OPEN"
+                    ));
+                }
+                if symlink_target.exists() {
+                    return Err(format!(
+                        "step {step_idx}: symlink target was created despite rejection"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(FuzzSequenceStats {
+        eperm_latch_hits,
+        unlock_successes,
+        unlock_refusals,
+    })
+}
+
+/// Delta-debugger minimal-sequence shrinker (`ddmin` + 1-minimal backward pass).
+/// Reduces any failing `FuzzOp` sequence to a 1-minimal reproducer under `predicate`.
+fn shrink_failing_sequence(
+    initial: &[FuzzOp],
+    mut fails: impl FnMut(&[FuzzOp]) -> bool,
+) -> Vec<FuzzOp> {
+    let mut best = initial.to_vec();
+    if best.len() <= 1 || !fails(&best) {
+        return best;
+    }
+    // Phase 1: coarse chunk removal (halving granularity).
+    let mut chunk = best.len() / 2;
+    while chunk >= 1 {
+        let mut i = 0;
+        let mut shrunk_in_round = false;
+        while i < best.len() && best.len() > 1 {
+            let end = (i + chunk).min(best.len());
+            let mut candidate = Vec::with_capacity(best.len() - (end - i));
+            candidate.extend_from_slice(&best[..i]);
+            candidate.extend_from_slice(&best[end..]);
+            if !candidate.is_empty() && fails(&candidate) {
+                best = candidate;
+                shrunk_in_round = true;
+            } else {
+                i += chunk;
+            }
+        }
+        if !shrunk_in_round {
+            chunk /= 2;
+        }
+    }
+    // Phase 2: 1-minimal pass until fixpoint.
+    loop {
+        let mut removed = false;
+        let mut idx = best.len();
+        while idx > 0 && best.len() > 1 {
+            idx -= 1;
+            let mut candidate = best.clone();
+            candidate.remove(idx);
+            if fails(&candidate) {
+                best = candidate;
+                removed = true;
+                break;
+            }
+        }
+        if !removed {
+            break;
+        }
+    }
+    best
+}
+
+#[test]
+fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestResult {
+    let tmp = TempDir::new("tier4-fuzz")?;
+    common::stage_shipped_packs_in_owo_home(tmp.path())?;
+
+    let base_seed: u64 = env::var("OWO_FUZZ_SEED")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0x0000_0604_CAFE_BABE);
+    let mut master_rng = SplitMix64::new(base_seed);
+    let sequence_count: usize = 220;
+    let mut op_coverage = [0usize; 13];
+    let mut total_ops = 0usize;
+    let mut total_eperm_latch_hits = 0usize;
+    let mut total_unlock_successes = 0usize;
+    let mut total_unlock_refusals = 0usize;
+
+    for seq_idx in 0..sequence_count {
+        let seq_seed = master_rng.next_u64();
+        let mut seq_rng = SplitMix64::new(seq_seed);
+        let len = 12 + seq_rng.next_usize(13); // 12..=24 ops per sequence
+        let ops = generate_fuzz_sequence(&mut seq_rng, len);
+        for op in &ops {
+            let bucket = match op {
+                FuzzOp::WriteValidShm { .. } => 0,
+                FuzzOp::WriteAdversarialShm { .. } => 1,
+                FuzzOp::SwitchWorkspace { .. } => 2,
+                FuzzOp::DeliverSessionTickets { .. } => 3,
+                FuzzOp::DeliverSessionArtifacts { .. } => 4,
+                FuzzOp::TccTransition { .. } => 5,
+                FuzzOp::TickWorkspaceEngine { .. } => 6,
+                FuzzOp::SetValidBiome { .. } => 7,
+                FuzzOp::SetInvalidBiome { .. } => 8,
+                FuzzOp::ApplyOversizedAmbient { .. } => 9,
+                FuzzOp::SpeakListeningAudio { .. } => 10,
+                FuzzOp::InjectUiBatch { .. } => 11,
+                FuzzOp::AdversarialCapture { .. } => 12,
+            };
+            op_coverage[bucket] += 1;
+            total_ops += 1;
+        }
+
+        match run_tier4_fuzz_sequence(tmp.path(), &ops, FuzzFaultMode::None) {
+            Ok(stats) => {
+                total_eperm_latch_hits += stats.eperm_latch_hits;
+                total_unlock_successes += stats.unlock_successes;
+                total_unlock_refusals += stats.unlock_refusals;
+            }
+            Err(err) => {
+                let minimal = shrink_failing_sequence(&ops, |cand| {
+                    run_tier4_fuzz_sequence(tmp.path(), cand, FuzzFaultMode::None).is_err()
+                });
+                return Err(format!(
+                    "Tier 4 seeded fuzzer failed on seq={seq_idx} (base_seed={base_seed:#x}, seq_seed={seq_seed:#x}): {err}\n  original_len={} -> shrunk_len={}\n  minimal_reproducer={minimal:?}",
+                    ops.len(),
+                    minimal.len()
+                )
+                .into());
+            }
+        }
+    }
+
+    assert!(
+        total_ops >= 3_000,
+        "expected >= 3,000 fuzzed stateful operations, got {total_ops}"
+    );
+    assert!(
+        total_eperm_latch_hits > 0,
+        "Tier 4 fuzzer must exercise real EpermLatched transitions (got 0)"
+    );
+    assert!(
+        total_unlock_successes > 0 && total_unlock_refusals > 0,
+        "Tier 4 fuzzer must exercise both Stable unlock successes ({total_unlock_successes}) and non-Stable fail-closed refusals ({total_unlock_refusals})"
+    );
+    for (bucket, count) in op_coverage.iter().enumerate() {
+        assert!(
+            *count > 0,
+            "Tier 4 fuzzer op bucket {bucket} had 0 coverage across {sequence_count} sequences"
+        );
+    }
+    println!(
+        "{}",
+        json!({
+            "tier": 4,
+            "base_seed": format!("{base_seed:#x}"),
+            "sequences": sequence_count,
+            "total_ops": total_ops,
+            "op_coverage": op_coverage,
+            "eperm_latch_hits": total_eperm_latch_hits,
+            "unlock_successes": total_unlock_successes,
+            "unlock_refusals": total_unlock_refusals,
+            "status": "verified"
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn tier4_fuzzer_shrinker_reduces_seeded_fault_to_minimal_reproducer() -> TestResult {
+    let tmp = TempDir::new("tier4-shrink")?;
+    common::stage_shipped_packs_in_owo_home(tmp.path())?;
+
+    // 1. Seed a 19-step noise sequence containing a REAL EpermLatched probe fault: oracle must
+    //    catch it and delta-shrinker must reduce it to <= 2 ops (`[TccTransition(3), TickWorkspaceEngine]`).
+    let mut rng = SplitMix64::new(0xDEAD_BEEF_0604);
+    let mut long_tcc_seq = generate_fuzz_sequence(&mut rng, 15);
+    long_tcc_seq.push(FuzzOp::TccTransition { mode: 2 }); // Stable + Granted
+    long_tcc_seq.push(FuzzOp::TccTransition { mode: 3 }); // Real EPERM -> EpermLatched
+    long_tcc_seq.push(FuzzOp::TickWorkspaceEngine { advance_ms: 2_000 });
+    long_tcc_seq.push(FuzzOp::SetValidBiome { idx: 1 });
+    assert!(
+        run_tier4_fuzz_sequence(tmp.path(), &long_tcc_seq, FuzzFaultMode::ProbeLatchedDocsFolder)
+            .is_err(),
+        "oracle MUST reject deliberate probe against EpermLatched Documents folder"
+    );
+    let shrunk_tcc = shrink_failing_sequence(&long_tcc_seq, |cand| {
+        run_tier4_fuzz_sequence(tmp.path(), cand, FuzzFaultMode::ProbeLatchedDocsFolder).is_err()
+    });
+    assert!(
+        shrunk_tcc.len() <= 2,
+        "shrinker must reduce 19-step EpermLatched fault to <= 2 ops; got len={} ({shrunk_tcc:?})",
+        shrunk_tcc.len()
+    );
+    assert!(
+        shrunk_tcc
+            .iter()
+            .any(|op| matches!(op, FuzzOp::TccTransition { mode } if mode % 5 == 3))
+            && shrunk_tcc
+                .iter()
+                .any(|op| matches!(op, FuzzOp::TickWorkspaceEngine { .. })),
+        "shrunk EpermLatched reproducer must contain TccTransition(mode=3) and TickWorkspaceEngine: {shrunk_tcc:?}"
+    );
+
+    // 2. Seed a 16-step sequence containing a REAL audio-clip leak while muted: shrinker must
+    //    reduce it to the exact 1-op minimal reproducer (`[SpeakListeningAudio { listening: true }]`).
+    let mut long_audio_seq = generate_fuzz_sequence(&mut rng, 15);
+    long_audio_seq.push(FuzzOp::SpeakListeningAudio { listening: true });
+    assert!(
+        run_tier4_fuzz_sequence(
+            tmp.path(),
+            &long_audio_seq,
+            FuzzFaultMode::DuplicateAudioWhileMuted
+        )
+        .is_err(),
+        "oracle MUST reject real audio clip enqueued while Speak muted"
+    );
+    let shrunk_audio = shrink_failing_sequence(&long_audio_seq, |cand| {
+        run_tier4_fuzz_sequence(tmp.path(), cand, FuzzFaultMode::DuplicateAudioWhileMuted).is_err()
+    });
+    assert_eq!(
+        shrunk_audio,
+        vec![FuzzOp::SpeakListeningAudio { listening: true }],
+        "shrinker must reduce 16-step real audio leak fault to exact 1-op reproducer"
+    );
     Ok(())
 }
