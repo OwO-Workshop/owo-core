@@ -490,6 +490,7 @@ const NS_EVENT_MODIFIER_MASK: usize = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 
 static UI_HANDLER_PTR: AtomicUsize = AtomicUsize::new(0);
 
 fn dispatch_ui_refresh() {
+    let _pool = AutoreleasePool::push();
     let handler = UI_HANDLER_PTR.load(Ordering::Acquire);
     if handler == 0 {
         return;
@@ -1783,7 +1784,7 @@ impl EmbeddedBuddyServiceHost {
         }
     }
 
-    fn ensure_started(&mut self, session_shutdown: &AtomicBool) -> bool {
+    fn ensure_started(&mut self, session_shutdown: &Arc<AtomicBool>) -> bool {
         if session_shutdown.load(Ordering::Acquire) || !self.config.embed_service {
             return false;
         }
@@ -1797,12 +1798,17 @@ impl EmbeddedBuddyServiceHost {
         if self.worker.is_none() {
             let mut svc_cfg = BuddyServiceConfig::new(self.config.buddy_root.clone());
             svc_cfg.initial_brain = self.config.initial_brain;
-            let Ok(svc) = BuddyService::new_live(svc_cfg) else {
-                return false;
+            let svc = match BuddyService::new_live(svc_cfg) {
+                Ok(svc) => svc,
+                Err(err) => {
+                    eprintln!("owo-buddy-app: failed to start embedded BuddyService: {err}");
+                    return false;
+                }
             };
             let shared = Arc::new(Mutex::new(svc));
             let sock = self.config.socket_path.clone();
-            let worker_stop = Arc::new(AtomicBool::new(false));
+            // Share `session_shutdown` directly so `session.shutdown()` stops both workers concurrently.
+            let worker_stop = Arc::clone(session_shutdown);
             let loop_stop = Arc::clone(&worker_stop);
             let wake_pipe = owo_ctl::WakePipe::new().ok();
             let wake_waker = wake_pipe.as_ref().map(owo_ctl::WakePipe::waker);
@@ -2123,15 +2129,24 @@ pub fn run_buddy_app(mut config: BuddyAppLaunchConfig) -> Result<(), BuddyError>
     let socket_path = config.socket_path.clone();
     let mut embedded_host = EmbeddedBuddyServiceHost::new(config);
 
-    // Publish the ObjC handler pointer before starting the background session so early updates
-    // delivered via `dispatch_ui_refresh` are picked up as soon as the run loop enters.
-    UI_HANDLER_PTR.store(handler_ptr.as_ptr() as usize, Ordering::Release);
+    // RAII teardown declared AFTER `_owned_handler` and `_owned_panel` so Rust drop order
+    // guarantees `UI_HANDLER_PTR` is cleared and `StudioControlSession` (plus any embedded
+    // `BuddyService` thread) joins BEFORE `objc_release(handler_ptr)` on every normal and `?` path.
+    struct UiTeardownGuard;
+    impl Drop for UiTeardownGuard {
+        fn drop(&mut self) {
+            UI_HANDLER_PTR.store(0, Ordering::Release);
+            UI_STATE.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+    let _ui_teardown = UiTeardownGuard;
+
     let session = StudioControlSession::start(
         StudioSessionConfig::new(socket_path)
-            .with_on_update(Arc::new(dispatch_ui_refresh))
-            .with_ensure_embedded_service(Box::new(move |shutdown| {
-                embedded_host.ensure_started(shutdown)
-            })),
+            .with_on_update(dispatch_ui_refresh)
+            .with_ensure_embedded_service(move |shutdown| embedded_host.ensure_started(shutdown)),
     )?;
 
     let mut state = MainThreadUiState {
@@ -2164,17 +2179,14 @@ pub fn run_buddy_app(mut config: BuddyAppLaunchConfig) -> Result<(), BuddyError>
     UI_STATE.with(|cell| {
         *cell.borrow_mut() = Some(state);
     });
+    // Expose handler pointer ONLY after `UI_STATE` is installed, then kick one immediate UI
+    // refresh so any update published during startup is rendered without waiting for another event.
+    UI_HANDLER_PTR.store(handler_ptr.as_ptr() as usize, Ordering::Release);
+    dispatch_ui_refresh();
 
     // Enter AppKit run loop until Quit (idle Studio records 0 timer wakeups).
     unsafe {
         msg_send!(app, get_sel(c"run")? => ());
     }
-
-    UI_HANDLER_PTR.store(0, Ordering::Release);
-    // Dropping `MainThreadUiState` shuts down `StudioControlSession` and joins both the session
-    // worker and any embedded `BuddyService` thread cleanly.
-    UI_STATE.with(|cell| {
-        *cell.borrow_mut() = None;
-    });
     Ok(())
 }

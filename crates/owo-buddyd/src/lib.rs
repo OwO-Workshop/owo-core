@@ -82,16 +82,13 @@ pub use service::{
     MAX_SHM_STREAMS, STATE_KEY_AMBIENT, STATE_KEY_MINIGAME, STATE_KEY_PACK_INDEX,
 };
 pub use studio::{
-    build_config_set_batch_params, display_buddy_root, minimal_focus_config_entries,
-    project_studio_snapshot, render_pixel_head_template_rgba, render_studio_heart_rgba,
+    display_buddy_root, render_pixel_head_template_rgba, render_studio_heart_rgba,
     render_studio_heart_rgba_for_palette, should_close_on_status_click, summarize_fleet_health,
     BuddyListItem, BuddyStatusBarPresentation, BuddyStudioLayout, BuddyStudioPalette,
-    BuddyStudioSnapshot, BuddyStudioTab, BuddyStudioViewModel, EnsureEmbeddedServiceFn,
-    FleetHealthSummary, GearPackItem, SavedStudioConfig, SessionWakeCallback, StudioCommand,
-    StudioConnectionState, StudioControlSession, StudioRect, StudioSessionConfig,
-    StudioSessionUpdate, StudioSyncOutcome, BUDDY_APP_BUNDLE_NAME, DEFAULT_STUDIO_BIOME,
-    MAX_STUDIO_COMMAND_QUEUE, STUDIO_POLL_TIMEOUT, STUDIO_RECONNECT_BACKOFF, STUDIO_RPC_TIMEOUT,
-    WINDOW_LEVEL_FLOATING, WINDOW_LEVEL_NORMAL,
+    BuddyStudioSnapshot, BuddyStudioTab, BuddyStudioViewModel, FleetHealthSummary, GearPackItem,
+    SavedStudioConfig, StudioCommand, StudioConnectionState, StudioControlSession, StudioRect,
+    StudioSessionConfig, StudioSessionUpdate, StudioSyncOutcome, BUDDY_APP_BUNDLE_NAME,
+    DEFAULT_STUDIO_BIOME, STUDIO_POLL_TIMEOUT, WINDOW_LEVEL_FLOATING, WINDOW_LEVEL_NORMAL,
 };
 pub use watcher::{
     is_model_watch_path, is_pack_watch_path, validate_single_file_buddy_dir, verify_png_complete,

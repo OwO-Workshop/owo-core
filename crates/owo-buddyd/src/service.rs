@@ -1713,14 +1713,6 @@ impl BuddyService {
         })
     }
 
-    fn restore_brain_local(&mut self, kind: BrainKind) -> Result<(), BuddyError> {
-        self.brain.set_kind(kind);
-        if let Some(ref db) = self.db {
-            db.kv_set("buddy.brain", &Value::String(kind.as_str().to_owned()))?;
-        }
-        Ok(())
-    }
-
     fn action_care(&mut self, args: &Map<String, Value>) -> Result<BuddyActionOutcome, BuddyError> {
         let action_str = args
             .get("action")
@@ -2789,11 +2781,18 @@ pub fn run_owod_service_loop_with_wake(
     Ok(final_exit_reason)
 }
 
+/// Live `owod.sock` session state owned by [`run_owod_service_loop_with_wake`].
 struct BuddyLiveSession {
+    /// Persistent full-duplex `owod.sock` connection host.
     host: DaemonHost<std::os::unix::net::UnixStream>,
+    /// In-flight asynchronous outbound requests keyed by odd request ID.
     pending_reqs: HashMap<u64, PendingOutboundReq>,
+    /// Hub-assigned client ID used to suppress our own `config.changed` echoes.
     self_client_id: String,
+    /// Highest `config_rev` observed or committed on this session.
     last_applied_config_rev: u64,
+    /// Tracks whether `owod` `config_kv` held `buddy.brain` so `config.undo` deletion reverts to default.
+    saw_hub_brain_key: bool,
 }
 
 fn connect_buddy_session(
@@ -2807,7 +2806,6 @@ fn connect_buddy_session(
         &["commands", "state", "events", "config.set"],
         &[FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS],
     );
-    let self_client_id = hello.client.instance_id.clone();
     let mut host = DaemonHost::connect(
         socket_path,
         Duration::from_secs(5),
@@ -2815,6 +2813,11 @@ fn connect_buddy_session(
         &hello,
         SyncCursor::new(),
     )?;
+    let self_client_id = host
+        .hello()
+        .client_id
+        .clone()
+        .unwrap_or_else(|| hello.client.instance_id.clone());
 
     // 1. Fetch initial config before registering so biome / buddy.enabled / brain are live,
     //    preserving any HW lease release / audio stop effects on reconnect.
@@ -2824,7 +2827,9 @@ fn connect_buddy_session(
         .get("config_rev")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let mut saw_hub_brain_key = false;
     if let Some(Value::Object(cfg_map)) = cfg_res.get("config") {
+        saw_hub_brain_key = cfg_map.contains_key("buddy.brain");
         let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
         let cfg_eff = guard.apply_config_map(cfg_map)?;
         startup_hw_effects.hw_calls.extend(cfg_eff.hw_calls);
@@ -2912,6 +2917,7 @@ fn connect_buddy_session(
         pending_reqs,
         self_client_id,
         last_applied_config_rev,
+        saw_hub_brain_key,
     })
 }
 
@@ -2954,6 +2960,8 @@ fn send_clean_self_stop(host: &mut DaemonHost<std::os::unix::net::UnixStream>) {
     }
 }
 
+/// Returns `true` when an incoming `config.changed` notification is an echo of our own
+/// already-applied `config.set` at or below `last_applied_config_rev`.
 fn is_self_config_changed_echo(
     method: &str,
     params: &Map<String, Value>,
@@ -2977,6 +2985,27 @@ fn is_self_config_changed_echo(
     origin == Some(self_client_id) && rev.is_some_and(|r| r <= last_applied_config_rev)
 }
 
+/// Validates owner-side hub `config.set` entries before mutating local daemon state (`PROG-064`).
+fn validate_owner_config_write(
+    action: &str,
+    arguments: &Map<String, Value>,
+) -> Result<Vec<(String, Value)>, BuddyError> {
+    let stripped = action.strip_prefix("buddy.").unwrap_or(action);
+    if stripped != "set_brain" {
+        return Ok(Vec::new());
+    }
+    let raw = arguments
+        .get("brain")
+        .and_then(Value::as_str)
+        .ok_or_else(|| BuddyError::InvalidParams("missing string 'brain'".into()))?;
+    let kind = BrainKind::parse(raw)?;
+    Ok(vec![(
+        "buddy.brain".to_owned(),
+        Value::String(kind.as_str().to_owned()),
+    )])
+}
+
+/// Serializes owner-scoped `config.set` parameters tagged with `client_id` for echo suppression.
 fn build_owner_config_set_params(
     entries: &[(String, Value)],
     client_id: &str,
@@ -3002,6 +3031,7 @@ fn serve_buddy_session_inner(
     let pending_reqs = &mut session.pending_reqs;
     let self_client_id = session.self_client_id.as_str();
     let last_applied_config_rev = &mut session.last_applied_config_rev;
+    let saw_hub_brain_key = &mut session.saw_hub_brain_key;
     const TOK_STREAM: usize = 1;
     const TOK_WAKE: usize = 2;
 
@@ -3181,53 +3211,77 @@ fn serve_buddy_session_inner(
                         }
                     };
 
-                    let (prev_brain, dispatch_res) = {
+                    // Validate and commit hub-owned `buddy.*` config BEFORE mutating local
+                    // brain/weights or `buddy.db` (`PROG-064`) so a rejected `config.set` leaves
+                    // local state completely untouched and never triggers spurious model unloads.
+                    let pre_config_entries = match validate_owner_config_write(&action, &arguments)
+                    {
+                        Ok(entries) => entries,
+                        Err(err) => {
+                            host.reply_err(id, err.to_error_object())?;
+                            continue;
+                        }
+                    };
+                    let mut need_config_resync = false;
+                    if !pre_config_entries.is_empty() {
+                        let cfg_params =
+                            build_owner_config_set_params(&pre_config_entries, self_client_id);
+                        match host.call("config.set", cfg_params) {
+                            Ok(cfg_res) => {
+                                *saw_hub_brain_key = true;
+                                if let Some(rev) =
+                                    cfg_res.get("config_rev").and_then(Value::as_u64)
+                                {
+                                    let prev_rev = *last_applied_config_rev;
+                                    *last_applied_config_rev = prev_rev.max(rev);
+                                    if rev > prev_rev.saturating_add(1)
+                                        || pending_reqs
+                                            .values()
+                                            .any(|p| matches!(p, PendingOutboundReq::ConfigGet))
+                                    {
+                                        need_config_resync = true;
+                                    }
+                                }
+                            }
+                            Err(owo_ctl::CtlError::Remote(err_obj)) => {
+                                host.reply_err(id, err_obj)?;
+                                continue;
+                            }
+                            Err(err) => {
+                                if host.has_pending() {
+                                    if let Ok(HostEvent::Exit(exit)) = host.next_event() {
+                                        if matches!(exit, owo_ctl::SessionExit::Shutdown) {
+                                            let (_, shut_effects) = {
+                                                let mut guard = service
+                                                    .lock()
+                                                    .map_err(|_| BuddyError::LockPoisoned)?;
+                                                guard.shutdown_cleanly()?
+                                            };
+                                            let _ = flush_effects(
+                                                host,
+                                                service,
+                                                &shut_effects,
+                                                pending_reqs,
+                                            );
+                                            *exit_reason = DaemonExitReason::ShutdownSignal;
+                                        }
+                                        return Ok(exit);
+                                    }
+                                }
+                                return Err(BuddyError::Ctl(err));
+                            }
+                        }
+                    }
+
+                    let dispatch_res = {
                         let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                        let prev = guard.brain.kind();
-                        let res = guard.dispatch_action(&action, &arguments);
-                        (prev, res)
+                        guard.dispatch_action(&action, &arguments)
                     };
 
                     match dispatch_res {
-                        Ok(outcome) => {
-                            if !outcome.effects.config_set_entries.is_empty() {
-                                let cfg_params = build_owner_config_set_params(
-                                    &outcome.effects.config_set_entries,
-                                    self_client_id,
-                                );
-                                match host.call("config.set", cfg_params) {
-                                    Ok(cfg_res) => {
-                                        if let Some(rev) =
-                                            cfg_res.get("config_rev").and_then(Value::as_u64)
-                                        {
-                                            *last_applied_config_rev =
-                                                (*last_applied_config_rev).max(rev);
-                                        }
-                                    }
-                                    Err(owo_ctl::CtlError::Remote(err_obj)) => {
-                                        if matches!(
-                                            action.strip_prefix("buddy.").unwrap_or(&action),
-                                            "set_brain"
-                                        ) {
-                                            if let Ok(mut guard) = service.lock() {
-                                                let _ = guard.restore_brain_local(prev_brain);
-                                            }
-                                        }
-                                        host.reply_err(id, err_obj)?;
-                                        continue;
-                                    }
-                                    Err(err) => {
-                                        if matches!(
-                                            action.strip_prefix("buddy.").unwrap_or(&action),
-                                            "set_brain"
-                                        ) {
-                                            if let Ok(mut guard) = service.lock() {
-                                                let _ = guard.restore_brain_local(prev_brain);
-                                            }
-                                        }
-                                        return Err(BuddyError::Ctl(err));
-                                    }
-                                }
+                        Ok(mut outcome) => {
+                            if need_config_resync {
+                                outcome.effects.refresh_config = true;
                             }
                             flush_effects(host, service, &outcome.effects, pending_reqs)?;
                             host.reply_ok(id, outcome.result)?;
@@ -3250,6 +3304,16 @@ fn serve_buddy_session_inner(
                 Some(PendingOutboundReq::ConfigGet) => {
                     let rev = result.get("config_rev").and_then(Value::as_u64);
                     if rev.is_some_and(|r| r < *last_applied_config_rev) {
+                        // A concurrent external change may sit between `r` and our partial owner
+                        // `config.set`; re-fetch once at `>= last_applied_config_rev` so no
+                        // external key is ever dropped.
+                        if !pending_reqs
+                            .values()
+                            .any(|p| matches!(p, PendingOutboundReq::ConfigGet))
+                        {
+                            let req_id = host.send_request("config.get", Map::new())?;
+                            pending_reqs.insert(req_id, PendingOutboundReq::ConfigGet);
+                        }
                         continue;
                     }
                     if let Some(r) = rev {
@@ -3258,7 +3322,22 @@ fn serve_buddy_session_inner(
                     if let Some(Value::Object(cfg_map)) = result.get("config") {
                         let effects = {
                             let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                            guard.apply_config_map(cfg_map)?
+                            if cfg_map.contains_key("buddy.brain") {
+                                *saw_hub_brain_key = true;
+                                guard.apply_config_map(cfg_map)?
+                            } else if *saw_hub_brain_key {
+                                // `buddy.brain` was explicitly removed from `config_kv` (e.g.
+                                // `owo config undo` / `config.rollback 0`): revert to default `code`.
+                                *saw_hub_brain_key = false;
+                                let mut defaulted = cfg_map.clone();
+                                defaulted.insert(
+                                    "buddy.brain".into(),
+                                    Value::String(BrainKind::Code.as_str().to_owned()),
+                                );
+                                guard.apply_config_map(&defaulted)?
+                            } else {
+                                guard.apply_config_map(cfg_map)?
+                            }
                         };
                         flush_effects(host, service, &effects, pending_reqs)?;
                     }
@@ -3940,9 +4019,16 @@ mod tests {
         );
         assert_eq!(svc.status().brain, BrainKind::Off);
 
-        // Rollback helper restores local state without emitting config_set loops.
-        svc.restore_brain_local(BrainKind::Code)?;
-        assert_eq!(svc.status().brain, BrainKind::Code);
+        // Pre-commit validator catches invalid brain before any remote `config.set` or mutation.
+        assert!(matches!(
+            validate_owner_config_write("set_brain", &bad).err(),
+            Some(BuddyError::InvalidParams(_))
+        ));
+        assert_eq!(
+            validate_owner_config_write("buddy.set_brain", &off)?,
+            vec![("buddy.brain".to_owned(), json!("off"))]
+        );
+        assert!(validate_owner_config_write("care", &Map::new())?.is_empty());
         Ok(())
     }
 

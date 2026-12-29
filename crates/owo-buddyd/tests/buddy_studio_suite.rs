@@ -186,23 +186,43 @@ fn workspace_root() -> PathBuf {
         .join("..")
 }
 
-fn wait_for_connected_update(
+fn test_session_config(socket_path: &Path) -> StudioSessionConfig {
+    StudioSessionConfig::new(socket_path.to_path_buf())
+        .with_timeouts(Duration::from_secs(2), Duration::from_secs(2))
+        .with_reconnect_backoff(Duration::from_millis(50))
+}
+
+fn wait_for_update_matching<F>(
     session: &StudioControlSession,
     rev: &mut u64,
     timeout: Duration,
-) -> Result<StudioSessionUpdate, Box<dyn std::error::Error>> {
+    mut predicate: F,
+) -> Result<StudioSessionUpdate, Box<dyn std::error::Error>>
+where
+    F: FnMut(&StudioSessionUpdate) -> bool,
+{
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             break;
         };
         if let Some(upd) = session.wait_for_update(rev, remaining.min(Duration::from_millis(100))) {
-            if matches!(upd.outcome, StudioSyncOutcome::Connected(_)) {
+            if predicate(&upd) {
                 return Ok(upd);
             }
         }
     }
-    Err("timed out waiting for StudioControlSession Connected update".into())
+    Err("timed out waiting for matching StudioControlSession update".into())
+}
+
+fn wait_for_connected_update(
+    session: &StudioControlSession,
+    rev: &mut u64,
+    timeout: Duration,
+) -> Result<StudioSessionUpdate, Box<dyn std::error::Error>> {
+    wait_for_update_matching(session, rev, timeout, |u| {
+        matches!(u.outcome, StudioSyncOutcome::Connected(_))
+    })
 }
 
 fn wait_for_disconnected_update(
@@ -210,18 +230,91 @@ fn wait_for_disconnected_update(
     rev: &mut u64,
     timeout: Duration,
 ) -> Result<StudioSessionUpdate, Box<dyn std::error::Error>> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            break;
-        };
-        if let Some(upd) = session.wait_for_update(rev, remaining.min(Duration::from_millis(100))) {
-            if matches!(upd.outcome, StudioSyncOutcome::Disconnected(_)) {
-                return Ok(upd);
+    wait_for_update_matching(session, rev, timeout, |u| {
+        matches!(u.outcome, StudioSyncOutcome::Disconnected(_))
+    })
+}
+
+fn spawn_mock_buddy(
+    socket_path: &Path,
+    instance_prefix: &str,
+    initial_ambient: Option<Value>,
+    status_payload: Value,
+) -> Result<(Arc<AtomicBool>, thread::JoinHandle<()>), Box<dyn std::error::Error>> {
+    let mut mock_buddy = CtlClient::connect_with_policy(
+        socket_path,
+        Duration::from_secs(2),
+        &PeerAuthPolicy::default(),
+    )?;
+    let pid = std::process::id().max(1);
+    let _ = mock_buddy.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Product,
+        client: ClientIdentity {
+            service_id: Some("buddy".to_owned()),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid,
+            instance_id: format!("{instance_prefix}-{pid}"),
+        },
+        capabilities: vec!["commands".into(), "state".into()],
+        features: vec![FEATURE_RPC_CANCEL.into()],
+        required_features: Vec::new(),
+    })?;
+    let reg = owo_ctl::RegisterParams {
+        service_id: BUDDY_SERVICE_ID.to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        abilities: owo_buddyd::build_ability_manifest(),
+        capabilities: vec!["commands".into(), "state".into()],
+        pid,
+        host_id: None,
+        extra: Map::new(),
+    };
+    if let Value::Object(reg_map) = serde_json::to_value(&reg)? {
+        let _ = mock_buddy.call("service.register", reg_map)?;
+    }
+    if let Some(ambient) = initial_ambient {
+        let mut sp = Map::new();
+        sp.insert("service_id".into(), json!(BUDDY_SERVICE_ID));
+        sp.insert("key".into(), json!("buddy.ambient"));
+        sp.insert("payload".into(), ambient);
+        let _ = mock_buddy.call("state.publish", sp)?;
+    }
+    let mut mock_stream = mock_buddy.into_inner();
+    mock_stream.set_read_timeout(Some(Duration::from_millis(50)))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+    let responder = thread::spawn(move || {
+        while !stop_c.load(Ordering::Acquire) {
+            if let Ok(owo_ctl::Envelope::Req { id, method, params }) =
+                owo_ctl::read_frame(&mut mock_stream, MAX_FRAME_BYTES)
+            {
+                if method == "service.call" {
+                    let cmd = params
+                        .get("action")
+                        .or_else(|| params.get("command"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let payload = match cmd {
+                        "status" | "buddy.status" => status_payload.clone(),
+                        "list" | "buddy.list" => json!({ "buddies": [], "gear": [] }),
+                        _ => json!({}),
+                    };
+                    if let Value::Object(result) = payload {
+                        let _ = owo_ctl::write_frame(
+                            &mut mock_stream,
+                            &owo_ctl::Envelope::ResOk { id, result },
+                            MAX_FRAME_BYTES,
+                        );
+                    }
+                }
             }
         }
-    }
-    Err("timed out waiting for StudioControlSession Disconnected update".into())
+    });
+    Ok((stop, responder))
 }
 
 fn run_studio_cmd(
@@ -238,17 +331,21 @@ fn run_studio_cmd(
 
 fn resolve_owo_cli_bin() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let buddyd_bin = PathBuf::from(env!("CARGO_BIN_EXE_owo-buddyd"));
-    let sibling = buddyd_bin
+    let parent = buddyd_bin
         .parent()
-        .ok_or("missing parent dir for owo-buddyd binary")?
-        .join("owo");
+        .ok_or("missing parent dir for owo-buddyd binary")?;
+    let sibling = parent.join("owo");
     if sibling.is_file() {
         return Ok(sibling);
+    }
+    let mut build_args = vec!["build", "--locked", "--bin", "owo"];
+    if parent.file_name().and_then(|n| n.to_str()) == Some("release") {
+        build_args.push("--release");
     }
     let cargo = env!("CARGO");
     let status = Command::new(cargo)
         .current_dir(workspace_root())
-        .args(["build", "--locked", "--bin", "owo"])
+        .args(&build_args)
         .status()?;
     if !status.success() || !sibling.is_file() {
         return Err(format!("failed to build owo CLI binary at {}", sibling.display()).into());
@@ -798,35 +895,31 @@ fn studio_sync_reconnects_after_owod_restart_and_updates_when_closed(
     let ensure_allow = Arc::clone(&allow_spawn);
     let ensure_workers = Arc::clone(&active_workers);
     let session = StudioControlSession::start(
-        StudioSessionConfig::new(socket_path.clone())
-            .with_timeouts(Duration::from_secs(2), Duration::from_secs(2))
-            .with_reconnect_backoff(Duration::from_millis(50))
-            .with_ensure_embedded_service(Box::new(move |shutdown| {
-                if shutdown.load(Ordering::Acquire) || !ensure_allow.load(Ordering::Acquire) {
-                    return false;
-                }
-                ensure_counter.fetch_add(1, Ordering::AcqRel);
-                let mut svc_cfg = BuddyServiceConfig::new(ensure_root.clone());
-                svc_cfg.display_biome = "ancient-temple".to_owned();
-                svc_cfg.buddy_enabled = true;
-                svc_cfg.active_buddy_id = Some("pincer".to_owned());
-                let Ok((svc, _)) =
-                    BuddyService::new_manual(svc_cfg, Arc::new(UptimeClock::new()))
-                else {
-                    return false;
-                };
-                let shared = Arc::new(Mutex::new(svc));
-                let stop = Arc::new(AtomicBool::new(false));
-                let s = ensure_sock.clone();
-                let st = Arc::clone(&stop);
-                let handle = thread::spawn(move || {
-                    let _ = run_owod_service_loop(&s, shared, st);
-                });
-                if let Ok(mut guard) = ensure_workers.lock() {
-                    guard.push((stop, handle));
-                }
-                true
-            })),
+        test_session_config(&socket_path).with_ensure_embedded_service(move |shutdown| {
+            if shutdown.load(Ordering::Acquire) || !ensure_allow.load(Ordering::Acquire) {
+                return false;
+            }
+            ensure_counter.fetch_add(1, Ordering::AcqRel);
+            let mut svc_cfg = BuddyServiceConfig::new(ensure_root.clone());
+            svc_cfg.display_biome = "ancient-temple".to_owned();
+            svc_cfg.buddy_enabled = true;
+            svc_cfg.active_buddy_id = Some("pincer".to_owned());
+            let Ok((svc, _)) = BuddyService::new_manual(svc_cfg, Arc::new(UptimeClock::new()))
+            else {
+                return false;
+            };
+            let shared = Arc::new(Mutex::new(svc));
+            let stop = Arc::new(AtomicBool::new(false));
+            let s = ensure_sock.clone();
+            let st = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                let _ = run_owod_service_loop(&s, shared, st);
+            });
+            if let Ok(mut guard) = ensure_workers.lock() {
+                guard.push((stop, handle));
+            }
+            true
+        }),
     )?;
 
     let mut rev = 0;
@@ -865,20 +958,9 @@ fn studio_sync_reconnects_after_owod_restart_and_updates_when_closed(
     let hub2 = MicrokernelHub::open(HubConfig::in_dir(&hub_root))?;
     let mut server2 = HubServer::bind(&socket_path, hub2)?;
     let _ = session.enqueue(StudioCommand::Refresh)?;
-    let mut saw_not_registered = false;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if let Some(u) = session.wait_for_update(&mut rev, Duration::from_millis(100)) {
-            if matches!(u.outcome, StudioSyncOutcome::Disconnected(ref msg) if msg.contains("not yet registered")) {
-                saw_not_registered = true;
-                break;
-            }
-        }
-    }
-    assert!(
-        saw_not_registered,
-        "expected Disconnected(not yet registered) when ensure_embedded_service returns false"
-    );
+    let _ = wait_for_update_matching(&session, &mut rev, Duration::from_secs(3), |u| {
+        matches!(u.outcome, StudioSyncOutcome::Disconnected(ref msg) if msg.contains("not yet registered"))
+    })?;
 
     // Next sync spawns embedded BuddyService #2 and recovers cleanly to Connected on the single session.
     allow_spawn.store(true, Ordering::Release);
@@ -924,28 +1006,24 @@ fn studio_stays_online_on_minimal_biome_and_default_config(
     let ensure_sock = socket_path.clone();
     let ensure_root = buddy_root.clone();
     let session = StudioControlSession::start(
-        StudioSessionConfig::new(socket_path.clone())
-            .with_timeouts(Duration::from_secs(2), Duration::from_secs(2))
-            .with_reconnect_backoff(Duration::from_millis(50))
-            .with_ensure_embedded_service(Box::new(move |_| {
-                let svc_cfg = BuddyServiceConfig::new(ensure_root.clone());
-                let Ok((svc, _)) =
-                    BuddyService::new_manual(svc_cfg, Arc::new(UptimeClock::new()))
-                else {
-                    return false;
-                };
-                let shared = Arc::new(Mutex::new(svc));
-                let stop = Arc::new(AtomicBool::new(false));
-                let s = ensure_sock.clone();
-                let st = Arc::clone(&stop);
-                let handle = thread::spawn(move || {
-                    let _ = run_owod_service_loop(&s, shared, st);
-                });
-                if let Ok(mut guard) = ensure_slot.lock() {
-                    *guard = Some((stop, handle));
-                }
-                true
-            })),
+        test_session_config(&socket_path).with_ensure_embedded_service(move |_| {
+            let svc_cfg = BuddyServiceConfig::new(ensure_root.clone());
+            let Ok((svc, _)) = BuddyService::new_manual(svc_cfg, Arc::new(UptimeClock::new()))
+            else {
+                return false;
+            };
+            let shared = Arc::new(Mutex::new(svc));
+            let stop = Arc::new(AtomicBool::new(false));
+            let s = ensure_sock.clone();
+            let st = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                let _ = run_owod_service_loop(&s, shared, st);
+            });
+            if let Ok(mut guard) = ensure_slot.lock() {
+                *guard = Some((stop, handle));
+            }
+            true
+        }),
     )?;
     let mut rev = 0;
     let upd = wait_for_connected_update(&session, &mut rev, Duration::from_secs(4))?;
@@ -1008,12 +1086,18 @@ fn studio_enqueue_is_non_blocking_on_hung_socket() -> Result<(), Box<dyn std::er
     // Allow worker thread to enter connect/handshake against the hung listener.
     thread::sleep(Duration::from_millis(30));
 
+    // Enqueue 5 commands against the hung socket: all must enqueue in < 5 ms and batch-fail within
+    // ~1x connect_timeout instead of stalling 5x connect_timeout (`Correctness #14`).
     let started = Instant::now();
+    let _c1 = session.enqueue(StudioCommand::Care(CareAction::Pet))?;
+    let _c2 = session.enqueue(StudioCommand::Care(CareAction::Pet))?;
+    let _c3 = session.enqueue(StudioCommand::Care(CareAction::Pet))?;
+    let _c4 = session.enqueue(StudioCommand::Care(CareAction::Pet))?;
     let cmd_id = session.enqueue(StudioCommand::Care(CareAction::Pet))?;
     let enqueue_elapsed = started.elapsed();
     assert!(
         enqueue_elapsed < Duration::from_millis(5),
-        "StudioControlSession::enqueue must return in < 5 ms even on a hung socket, took {enqueue_elapsed:?}"
+        "5 StudioControlSession::enqueue calls must return in < 5 ms even on a hung socket, took {enqueue_elapsed:?}"
     );
 
     let wait_started = Instant::now();
@@ -1024,8 +1108,8 @@ fn studio_enqueue_is_non_blocking_on_hung_socket() -> Result<(), Box<dyn std::er
         "hung socket command must resolve to Disconnected, got {upd:?}"
     );
     assert!(
-        wait_elapsed < Duration::from_millis(1_200),
-        "hung socket connect timeout must stay bounded well below 3s, took {wait_elapsed:?}"
+        wait_elapsed < Duration::from_millis(1_000),
+        "batch-failed hung socket commands must resolve near 1x connect_timeout, took {wait_elapsed:?}"
     );
 
     drop(session);
@@ -1514,89 +1598,18 @@ fn studio_palette_and_oled_use_canonical_panel_token_and_mixed_version_habitat_f
         "stats": { "happiness": 80, "energy": 80, "focus_xp": 0, "hearts": 3 },
         "hearts": 3
     });
-    let mut mock_buddy = CtlClient::connect_with_policy(
+    let (stop, responder) = spawn_mock_buddy(
         &socket_path,
-        Duration::from_secs(2),
-        &PeerAuthPolicy::default(),
+        "legacy-buddy",
+        Some(old_ambient),
+        json!({
+            "display_biome": "ancient-temple",
+            "buddy_enabled": true,
+            "active_buddy_id": "pincer"
+        }),
     )?;
-    let pid = std::process::id().max(1);
-    let _ = mock_buddy.handshake(&HelloParams {
-        protocol: PROTOCOL_NAME.to_owned(),
-        protocol_version: PROTOCOL_VERSION,
-        min_protocol_version: MIN_PROTOCOL_VERSION,
-        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
-        max_frame_bytes: MAX_FRAME_BYTES as u32,
-        role: PeerRole::Product,
-        client: ClientIdentity {
-            service_id: Some("buddy".to_owned()),
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-            pid,
-            instance_id: format!("legacy-buddy-{pid}"),
-        },
-        capabilities: vec!["commands".into(), "state".into()],
-        features: vec![FEATURE_RPC_CANCEL.into()],
-        required_features: Vec::new(),
-    })?;
-    let reg = owo_ctl::RegisterParams {
-        service_id: BUDDY_SERVICE_ID.to_owned(),
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-        abilities: owo_buddyd::build_ability_manifest(),
-        capabilities: vec!["commands".into(), "state".into()],
-        pid,
-        host_id: None,
-        extra: Map::new(),
-    };
-    if let Value::Object(reg_map) = serde_json::to_value(&reg)? {
-        let _ = mock_buddy.call("service.register", reg_map)?;
-    }
-    let mut sp = Map::new();
-    sp.insert("service_id".into(), json!(BUDDY_SERVICE_ID));
-    sp.insert("key".into(), json!("buddy.ambient"));
-    sp.insert("payload".into(), old_ambient);
-    let _ = mock_buddy.call("state.publish", sp)?;
-    let mut mock_stream = mock_buddy.into_inner();
-    mock_stream.set_read_timeout(Some(Duration::from_millis(50)))?;
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_c = Arc::clone(&stop);
-    let responder = thread::spawn(move || {
-        while !stop_c.load(Ordering::Acquire) {
-            if let Ok(owo_ctl::Envelope::Req { id, method, params }) =
-                owo_ctl::read_frame(&mut mock_stream, MAX_FRAME_BYTES)
-            {
-                if method == "service.call" {
-                    let cmd = params
-                        .get("action")
-                        .or_else(|| params.get("command"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let payload = match cmd {
-                        "status" | "buddy.status" => json!({
-                            "display_biome": "ancient-temple",
-                            "buddy_enabled": true,
-                            "active_buddy_id": "pincer"
-                        }),
-                        "list" | "buddy.list" => json!({ "buddies": [] }),
-                        "gear_list" | "buddy.gear_list" => json!({ "gear": [] }),
-                        _ => json!({}),
-                    };
-                    if let Value::Object(result) = payload {
-                        let _ = owo_ctl::write_frame(
-                            &mut mock_stream,
-                            &owo_ctl::Envelope::ResOk { id, result },
-                            MAX_FRAME_BYTES,
-                        );
-                    }
-                }
-            }
-        }
-    });
-
-    let session = StudioControlSession::start(
-        StudioSessionConfig::new(socket_path.clone())
-            .with_timeouts(Duration::from_secs(2), Duration::from_secs(2))
-            .with_reconnect_backoff(Duration::from_millis(50)),
-    )?;
+    let session = StudioControlSession::start(test_session_config(&socket_path))?;
     let mut rev = 0;
     let upd = wait_for_connected_update(&session, &mut rev, Duration::from_secs(3))?;
     let StudioSyncOutcome::Connected(snap) = upd.outcome else {
@@ -1641,85 +1654,20 @@ fn fetch_snapshot_preserves_running_status_when_saved_config_drifts(
         let _ = admin.call("config.set", set_map)?;
     }
 
-    let mut mock_buddy = CtlClient::connect_with_policy(
+    let (stop, responder) = spawn_mock_buddy(
         &socket_path,
-        Duration::from_secs(2),
-        &PeerAuthPolicy::default(),
+        "drift-buddy",
+        None,
+        json!({
+            "display_biome": "ancient-temple",
+            "buddy_enabled": true,
+            "habitat_active": true,
+            "audio": { "display_audio_enabled": false },
+            "active_buddy_id": "pincer"
+        }),
     )?;
-    let pid = std::process::id().max(1);
-    let _ = mock_buddy.handshake(&HelloParams {
-        protocol: PROTOCOL_NAME.to_owned(),
-        protocol_version: PROTOCOL_VERSION,
-        min_protocol_version: MIN_PROTOCOL_VERSION,
-        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
-        max_frame_bytes: MAX_FRAME_BYTES as u32,
-        role: PeerRole::Product,
-        client: ClientIdentity {
-            service_id: Some("buddy".to_owned()),
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-            pid,
-            instance_id: format!("drift-buddy-{pid}"),
-        },
-        capabilities: vec!["commands".into(), "state".into()],
-        features: vec![FEATURE_RPC_CANCEL.into()],
-        required_features: Vec::new(),
-    })?;
-    let reg = owo_ctl::RegisterParams {
-        service_id: BUDDY_SERVICE_ID.to_owned(),
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-        abilities: owo_buddyd::build_ability_manifest(),
-        capabilities: vec!["commands".into(), "state".into()],
-        pid,
-        host_id: None,
-        extra: Map::new(),
-    };
-    if let Value::Object(reg_map) = serde_json::to_value(&reg)? {
-        let _ = mock_buddy.call("service.register", reg_map)?;
-    }
-    let mut mock_stream = mock_buddy.into_inner();
-    mock_stream.set_read_timeout(Some(Duration::from_millis(50)))?;
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_c = Arc::clone(&stop);
-    let responder = thread::spawn(move || {
-        while !stop_c.load(Ordering::Acquire) {
-            if let Ok(owo_ctl::Envelope::Req { id, method, params }) =
-                owo_ctl::read_frame(&mut mock_stream, MAX_FRAME_BYTES)
-            {
-                if method == "service.call" {
-                    let cmd = params
-                        .get("action")
-                        .or_else(|| params.get("command"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let payload = match cmd {
-                        "status" | "buddy.status" => json!({
-                            "display_biome": "ancient-temple",
-                            "buddy_enabled": true,
-                            "habitat_active": true,
-                            "audio": { "display_audio_enabled": false },
-                            "active_buddy_id": "pincer"
-                        }),
-                        "list" | "buddy.list" => json!({ "buddies": [], "gear": [] }),
-                        _ => json!({}),
-                    };
-                    if let Value::Object(result) = payload {
-                        let _ = owo_ctl::write_frame(
-                            &mut mock_stream,
-                            &owo_ctl::Envelope::ResOk { id, result },
-                            MAX_FRAME_BYTES,
-                        );
-                    }
-                }
-            }
-        }
-    });
-
-    let session = StudioControlSession::start(
-        StudioSessionConfig::new(socket_path.clone())
-            .with_timeouts(Duration::from_secs(2), Duration::from_secs(2))
-            .with_reconnect_backoff(Duration::from_millis(50)),
-    )?;
+    let session = StudioControlSession::start(test_session_config(&socket_path))?;
     let mut rev = 0;
     let upd = wait_for_connected_update(&session, &mut rev, Duration::from_secs(3))?;
     let StudioSyncOutcome::Connected(snap) = upd.outcome else {
@@ -1973,6 +1921,7 @@ struct BuddyParityObservation {
     equipped_hat: Option<String>,
     status_brain: String,
     config_brain: String,
+    config_rev_delta: u64,
     db_brain: Option<String>,
     restarted_status_brain: String,
     hearts: u8,
@@ -2062,16 +2011,16 @@ fn tier5_control_parity_studio_cli_mcp_for_buddy_mutations(
         }
         assert!(ready, "buddy did not register for Tier 5 surface {}", surface.label());
 
-        let initial_pack_rev = call_buddy_rpc(&mut inspector, "status", Map::new())?["pack_index"]["pack_rev"]
+        let initial_pack_rev =
+            call_buddy_rpc(&mut inspector, "status", Map::new())?["pack_index"]["pack_rev"]
+                .as_u64()
+                .ok_or("missing initial pack_rev")?;
+        let initial_config_rev = inspector.call("config.get", Map::new())?["config_rev"]
             .as_u64()
-            .ok_or("missing initial pack_rev")?;
+            .ok_or("missing initial config_rev")?;
 
         let mut studio_opt = if matches!(surface, ParitySurface::Studio) {
-            let s = StudioControlSession::start(
-                StudioSessionConfig::new(socket_path.clone())
-                    .with_timeouts(Duration::from_secs(2), Duration::from_secs(2))
-                    .with_reconnect_backoff(Duration::from_millis(50)),
-            )?;
+            let s = StudioControlSession::start(test_session_config(&socket_path))?;
             let mut rev = 0;
             let init = wait_for_connected_update(&s, &mut rev, Duration::from_secs(4))?;
             let mut vm = BuddyStudioViewModel::new(buddy_root.to_string_lossy().into_owned());
@@ -2126,7 +2075,10 @@ fn tier5_control_parity_studio_cli_mcp_for_buddy_mutations(
             Ok(())
         };
 
-        // 1. Fail-closed invalid inputs produce zero state mutations.
+        // 1. Fail-closed invalid inputs produce zero state mutations (`PROG-019`, `PROG-104`).
+        //    Note: Studio's `StudioCommand::SetBrain(BrainKind)` and `Care(CareAction)` make
+        //    invalid brain/care verbs unrepresentable at compile time, so Studio tests invalid
+        //    `buddy.brain` via `SetConfigBatch` while CLI/MCP exercise raw invalid JSON arguments.
         invoke(
             "select",
             json!({"buddy_id": "missing-buddy"}),
@@ -2148,6 +2100,36 @@ fn tier5_control_parity_studio_cli_mcp_for_buddy_mutations(
             StudioCommand::SetConfigBatch(vec![("buddy.brain".into(), json!("telepathy"))]),
             false,
         )?;
+        if !matches!(surface, ParitySurface::Studio) {
+            invoke(
+                "care",
+                json!({"action": "teleport"}),
+                StudioCommand::Refresh,
+                false,
+            )?;
+        }
+
+        // Assert ALL rejected calls left owner state, config_rev, and buddy.db untouched.
+        let status_after_reject = call_buddy_rpc(&mut inspector, "status", Map::new())?;
+        let list_after_reject = call_buddy_rpc(&mut inspector, "list", Map::new())?;
+        let cfg_after_reject = inspector.call("config.get", Map::new())?;
+        assert_eq!(status_after_reject["active_buddy_id"], json!("pincer"));
+        assert_eq!(status_after_reject["brain"], json!("code"));
+        assert_eq!(list_after_reject["equipped_gear"], json!({}));
+        assert_eq!(cfg_after_reject["config"]["buddy.brain"], json!("code"));
+        assert_eq!(
+            cfg_after_reject["config_rev"].as_u64(),
+            Some(initial_config_rev),
+            "rejected calls must not increment config_rev"
+        );
+        {
+            let db = BuddyDb::open_readonly(&buddy_root.join(BUDDY_DB_FILENAME))?;
+            assert_eq!(
+                db.recent_ledger("pincer", 10)?.len(),
+                0,
+                "rejected calls must write 0 ledger rows"
+            );
+        }
 
         // 2. Valid mutations: select -> equip -> set_brain -> care -> pack_reload.
         invoke(
@@ -2235,6 +2217,9 @@ fn tier5_control_parity_studio_cli_mcp_for_buddy_mutations(
             .ok_or("missing restarted brain")?
             .to_owned();
 
+        let config_rev_after = cfg["config_rev"]
+            .as_u64()
+            .ok_or("missing post-mutation config_rev")?;
         let obs = BuddyParityObservation {
             active_buddy_id: status["active_buddy_id"]
                 .as_str()
@@ -2249,6 +2234,7 @@ fn tier5_control_parity_studio_cli_mcp_for_buddy_mutations(
                 .as_str()
                 .ok_or("missing config buddy.brain")?
                 .to_owned(),
+            config_rev_delta: config_rev_after.saturating_sub(initial_config_rev),
             db_brain,
             restarted_status_brain,
             hearts: u8::try_from(ambient["hearts"].as_u64().ok_or("missing hearts")?)?,
@@ -2274,6 +2260,7 @@ fn tier5_control_parity_studio_cli_mcp_for_buddy_mutations(
         equipped_hat: Some("wizard-hat".to_owned()),
         status_brain: "off".to_owned(),
         config_brain: "off".to_owned(),
+        config_rev_delta: 1,
         db_brain: Some("off".to_owned()),
         restarted_status_brain: "off".to_owned(),
         hearts: 3,
@@ -2315,5 +2302,259 @@ fn tier5_control_parity_studio_cli_mcp_for_buddy_mutations(
             })
         );
     }
+    Ok(())
+}
+
+#[test]
+fn studio_session_ignores_unrelated_ptyd_stats_and_mux_config_storms(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("no-storm")?;
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
+    let hub_root = tmp.path().join("hub");
+    fs::create_dir_all(&hub_root)?;
+    let buddy_root = tmp.path().join("buddy");
+    write_test_buddy_pack(&buddy_root, "pincer", "Pincer")?;
+    let socket_path = tmp.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_root))?;
+    let mut server = HubServer::bind(&socket_path, hub)?;
+
+    let (svc, _) = BuddyService::new_manual(
+        BuddyServiceConfig::new(buddy_root),
+        Arc::new(UptimeClock::new()),
+    )?;
+    let shared_svc = Arc::new(Mutex::new(svc));
+    let stop_svc = Arc::new(AtomicBool::new(false));
+    let svc_handle = {
+        let sock = socket_path.clone();
+        let s = Arc::clone(&shared_svc);
+        let st = Arc::clone(&stop_svc);
+        thread::spawn(move || run_owod_service_loop(&sock, s, st))
+    };
+
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_c = Arc::clone(&wake_count);
+    let session = StudioControlSession::start(
+        test_session_config(&socket_path).with_on_update(move || {
+            wake_c.fetch_add(1, Ordering::AcqRel);
+        }),
+    )?;
+    let mut rev = 0;
+    let _ = wait_for_connected_update(&session, &mut rev, Duration::from_secs(4))?;
+    thread::sleep(Duration::from_millis(80));
+    let wakes_before = wake_count.load(Ordering::Acquire);
+
+    // Publish 20 unrelated `stats` state deltas + unrelated `mux.skin` config writes.
+    let mut stats_peer = CtlClient::connect_with_policy(
+        &socket_path,
+        Duration::from_secs(2),
+        &PeerAuthPolicy::default(),
+    )?;
+    let pid = std::process::id().max(1);
+    let _ = stats_peer.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Product,
+        client: ClientIdentity {
+            service_id: Some("stats".to_owned()),
+            version: "2.0.0".into(),
+            pid,
+            instance_id: format!("storm-stats-{pid}"),
+        },
+        capabilities: vec!["state".into()],
+        features: Vec::new(),
+        required_features: Vec::new(),
+    })?;
+    let reg = owo_ctl::RegisterParams {
+        service_id: "stats".to_owned(),
+        version: "2.0.0".into(),
+        abilities: owo_ctl::AbilityManifest::default(),
+        capabilities: vec!["state".into()],
+        pid,
+        host_id: None,
+        extra: Map::new(),
+    };
+    if let Value::Object(rmap) = serde_json::to_value(&reg)? {
+        let _ = stats_peer.call("service.register", rmap)?;
+    }
+    for i in 0..20_u64 {
+        let mut sp = Map::new();
+        sp.insert("service_id".into(), json!("stats"));
+        sp.insert("key".into(), json!("stats.card"));
+        sp.insert("payload".into(), json!({ "cpu_pct": i }));
+        let _ = stats_peer.call("state.publish", sp)?;
+    }
+    let mut admin = connect_inspector(&socket_path)?;
+    for skin in ["dark-a", "dark-b", "dark-c"] {
+        let mut cm = Map::new();
+        cm.insert(
+            "entries".into(),
+            json!([{ "key": "mux.skin", "value": skin }]),
+        );
+        let _ = admin.call("config.set", cm)?;
+    }
+
+    thread::sleep(Duration::from_millis(200));
+    let wakes_after = wake_count.load(Ordering::Acquire);
+    assert_eq!(
+        wakes_after, wakes_before,
+        "unrelated stats state.delta and mux.* config.changed must trigger 0 Studio wakeups"
+    );
+
+    drop(session);
+    stop_svc.store(true, Ordering::Release);
+    let _ = svc_handle.join();
+    server.stop();
+    Ok(())
+}
+
+#[test]
+fn studio_session_recovers_when_buddy_restarts_while_owod_stays_up(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("buddy-bounce")?;
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
+    let hub_root = tmp.path().join("hub");
+    fs::create_dir_all(&hub_root)?;
+    let buddy_root = tmp.path().join("buddy");
+    write_test_buddy_pack(&buddy_root, "pincer", "Pincer")?;
+    let socket_path = tmp.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_root))?;
+    let mut server = HubServer::bind(&socket_path, hub)?;
+
+    let spawn_buddy = |root: &Path, sock: &Path| -> Result<WorkerHandle, Box<dyn std::error::Error>> {
+        let (svc, _) = BuddyService::new_manual(
+            BuddyServiceConfig::new(root.to_path_buf()),
+            Arc::new(UptimeClock::new()),
+        )?;
+        let shared = Arc::new(Mutex::new(svc));
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = sock.to_path_buf();
+        let st = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let _ = run_owod_service_loop(&s, shared, st);
+        });
+        Ok((stop, handle))
+    };
+
+    let (stop1, handle1) = spawn_buddy(&buddy_root, &socket_path)?;
+    let session = StudioControlSession::start(test_session_config(&socket_path))?;
+    let mut rev = 0;
+    let _ = wait_for_connected_update(&session, &mut rev, Duration::from_secs(4))?;
+    assert_eq!(session.connect_count(), 1);
+
+    // Stop ONLY BuddyService (keep `owod` alive) -> refresh reports Disconnected.
+    stop1.store(true, Ordering::Release);
+    let _ = handle1.join();
+    let _ = session.enqueue(StudioCommand::Refresh)?;
+    let _ = wait_for_disconnected_update(&session, &mut rev, Duration::from_secs(3))?;
+
+    // Restart BuddyService on the SAME live `owod` -> session must recover to Connected without
+    // wedging in Disconnected AND without dialing a new `owod.sock` connection.
+    let (stop2, handle2) = spawn_buddy(&buddy_root, &socket_path)?;
+    let _ = wait_for_connected_update(&session, &mut rev, Duration::from_secs(4))?;
+    assert_eq!(
+        session.connect_count(),
+        1,
+        "recovering from BuddyService restart while owod stays up must reuse the same connection"
+    );
+
+    drop(session);
+    stop2.store(true, Ordering::Release);
+    let _ = handle2.join();
+    server.stop();
+    Ok(())
+}
+
+#[test]
+fn studio_session_backs_off_on_persistent_remote_status_errors(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("err-backoff")?;
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
+    let hub_root = tmp.path().join("hub");
+    fs::create_dir_all(&hub_root)?;
+    let socket_path = tmp.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_root))?;
+    let mut server = HubServer::bind(&socket_path, hub)?;
+
+    let status_calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&status_calls);
+    let mut mock_buddy = CtlClient::connect_with_policy(
+        &socket_path,
+        Duration::from_secs(2),
+        &PeerAuthPolicy::default(),
+    )?;
+    let pid = std::process::id().max(1);
+    let _ = mock_buddy.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Product,
+        client: ClientIdentity {
+            service_id: Some("buddy".to_owned()),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid,
+            instance_id: format!("err-buddy-{pid}"),
+        },
+        capabilities: vec!["commands".into(), "state".into()],
+        features: vec![FEATURE_RPC_CANCEL.into()],
+        required_features: Vec::new(),
+    })?;
+    let reg = owo_ctl::RegisterParams {
+        service_id: BUDDY_SERVICE_ID.to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        abilities: owo_buddyd::build_ability_manifest(),
+        capabilities: vec!["commands".into(), "state".into()],
+        pid,
+        host_id: None,
+        extra: Map::new(),
+    };
+    if let Value::Object(rmap) = serde_json::to_value(&reg)? {
+        let _ = mock_buddy.call("service.register", rmap)?;
+    }
+    let mut mock_stream = mock_buddy.into_inner();
+    mock_stream.set_read_timeout(Some(Duration::from_millis(50)))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+    let responder = thread::spawn(move || {
+        while !stop_c.load(Ordering::Acquire) {
+            if let Ok(owo_ctl::Envelope::Req { id, method, .. }) =
+                owo_ctl::read_frame(&mut mock_stream, MAX_FRAME_BYTES)
+            {
+                if method == "service.call" {
+                    calls_c.fetch_add(1, Ordering::AcqRel);
+                    let err = owo_ctl::ErrorObject::new(
+                        owo_ctl::ErrorCode::InternalError,
+                        "synthetic status failure",
+                    );
+                    let _ = owo_ctl::write_frame(
+                        &mut mock_stream,
+                        &owo_ctl::Envelope::ResErr { id, error: err },
+                        MAX_FRAME_BYTES,
+                    );
+                }
+            }
+        }
+    });
+
+    let session = StudioControlSession::start(
+        StudioSessionConfig::new(socket_path.clone())
+            .with_timeouts(Duration::from_secs(2), Duration::from_secs(2))
+            .with_reconnect_backoff(Duration::from_millis(120)),
+    )?;
+    thread::sleep(Duration::from_millis(320));
+    let total_calls = status_calls.load(Ordering::Acquire);
+    assert!(
+        (1..=6).contains(&total_calls),
+        "persistent remote status errors must back off instead of spinning at 100% CPU, saw {total_calls} calls in 320 ms"
+    );
+
+    drop(session);
+    stop.store(true, Ordering::Release);
+    let _ = responder.join();
+    server.stop();
     Ok(())
 }

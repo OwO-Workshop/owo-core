@@ -4177,27 +4177,6 @@ fn action_set_brain_converges_hub_config_kv_and_survives_restart(
         Ok(client)
     };
 
-    let call_buddy = |client: &mut CtlClient<UnixStream>,
-                      action: &str,
-                      arguments: Map<String, Value>|
-     -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
-        let params = ServiceCallParams {
-            service_id: BUDDY_SERVICE_ID.to_owned(),
-            action: action.to_owned(),
-            arguments,
-            timeout_ms: Some(2_000),
-            call_stack: Vec::new(),
-            deadline_unix_ms: None,
-            idempotency_key: None,
-            target_host: None,
-            approval_token: None,
-        };
-        let Value::Object(map) = serde_json::to_value(&params)? else {
-            return Err("ServiceCallParams must serialize to object".into());
-        };
-        Ok(client.call("service.call", map)?)
-    };
-
     // 1. Seed hub `config_kv["buddy.brain"] = "code"`.
     {
         let mut admin = connect_client("seed-609")?;
@@ -4312,6 +4291,36 @@ fn action_set_brain_converges_hub_config_kv_and_survives_restart(
         );
     }
 
+    // 2d. Interleaving external `config.set("display.biome", "space")` right alongside
+    // `buddy.set_brain("code")` must converge BOTH keys without dropping the external change.
+    {
+        let mut ext_set = Map::new();
+        ext_set.insert(
+            "entries".into(),
+            json!([{ "key": "display.biome", "value": "space" }]),
+        );
+        let _ = client.call("config.set", ext_set)?;
+        let mut code_args = Map::new();
+        code_args.insert("brain".into(), json!("code"));
+        let _ = call_buddy(&mut client, "set_brain", code_args)?;
+        let mut both_converged = false;
+        for _ in 0..80 {
+            let st = call_buddy(&mut client, "status", Map::new())?;
+            if st["display_biome"] == json!("space") && st["brain"] == json!("code") {
+                both_converged = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            both_converged,
+            "interleaved external display.biome config.set and buddy.set_brain must both converge"
+        );
+        let mut off_final = Map::new();
+        off_final.insert("brain".into(), json!("off"));
+        let _ = call_buddy(&mut client, "set_brain", off_final)?;
+    }
+
     // 3. Restart BuddyService #2 against the SAME hub + buddy.db: brain MUST remain "off".
     stop1.store(true, Ordering::Release);
     let _ = handle1.join();
@@ -4337,6 +4346,91 @@ fn action_set_brain_converges_hub_config_kv_and_survives_restart(
 
     stop2.store(true, Ordering::Release);
     let _ = handle2.join();
+    hub_server.stop();
+    Ok(())
+}
+
+#[test]
+fn config_undo_after_set_brain_on_unseeded_hub_reverts_live_brain_to_code(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("undo609");
+    let hub_root = tmp.path().join("hub");
+    fs::create_dir_all(&hub_root)?;
+    let buddy_root = tmp.path().join("buddy");
+    let _ = write_pincer_buddy(&buddy_root, 2)?;
+    let sock_path = tmp.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_root))?;
+    let mut hub_server = HubServer::bind(&sock_path, hub)?;
+
+    let cfg = BuddyServiceConfig::new(buddy_root.clone());
+    let (svc, _) = BuddyService::new_manual(cfg, Arc::new(owo_ctl::UptimeClock::new()))?;
+    let shared = Arc::new(Mutex::new(svc));
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = {
+        let s = sock_path.clone();
+        let st = Arc::clone(&stop);
+        thread::spawn(move || run_owod_service_loop(&s, shared, st))
+    };
+
+    let mut client = CtlClient::connect_with_policy(
+        &sock_path,
+        Duration::from_secs(5),
+        &PeerAuthPolicy::default(),
+    )?;
+    let pid = std::process::id().max(1);
+    let _ = client.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: None,
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: "2.0.0".into(),
+            pid,
+            instance_id: format!("undo-client-{pid}"),
+        },
+        capabilities: vec!["commands".into(), "state".into(), "config.set".into()],
+        features: Vec::new(),
+        required_features: Vec::new(),
+    })?;
+    let mut ready = false;
+    for _ in 0..80 {
+        if call_buddy(&mut client, "status", Map::new()).is_ok() {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ready, "buddy did not register");
+
+    let mut off_args = Map::new();
+    off_args.insert("brain".into(), json!("off"));
+    let _ = call_buddy(&mut client, "set_brain", off_args)?;
+    assert_eq!(call_buddy(&mut client, "status", Map::new())?["brain"], json!("off"));
+
+    // Undo deletes `buddy.brain` from unseeded `config_kv`; live BuddyService must revert to `"code"`.
+    let _ = client.call("config.undo", Map::new())?;
+    let mut reverted = false;
+    for _ in 0..80 {
+        if call_buddy(&mut client, "status", Map::new())?["brain"] == json!("code") {
+            reverted = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        reverted,
+        "config.undo deleting buddy.brain must revert live BuddyService back to default 'code'"
+    );
+    {
+        let db = BuddyDb::open_readonly(&buddy_root.join(BUDDY_DB_FILENAME))?;
+        assert_eq!(db.kv_get("buddy.brain")?, Some(json!("code")));
+    }
+
+    stop.store(true, Ordering::Release);
+    let _ = handle.join();
     hub_server.stop();
     Ok(())
 }

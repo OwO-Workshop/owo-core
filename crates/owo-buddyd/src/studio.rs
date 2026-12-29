@@ -16,9 +16,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    drain_wake_fd, wait_ready, ClientIdentity, CtlError, DaemonHost, ErrorCode, FdPoller,
-    HelloParams, HostEvent, PeerAuthPolicy, PeerRole, PollEvent, PollInterest, ServiceCallParams,
-    SyncCursor, WakePipe, WakePipeWaker, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
+    drain_stream_fd, drain_wake_fd, read_frame, wait_ready, ClientIdentity, CtlError, DaemonHost,
+    Envelope, ErrorCode, ErrorReason, FdPoller, HelloParams, HostEvent, PeerAuthPolicy, PeerRole,
+    PollEvent, PollInterest, ServiceCallParams, StateWatchParams, StreamFdKind, SyncCursor,
+    WakePipe, WakePipeWaker, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
     MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,8 @@ use crate::brain::{resolve_available_biomes, BrainKind, BUDDY_SERVICE_ID};
 use crate::care::{CareAction, TamagotchiStats, HEARTS_MAX, PIXEL_HEART_GRID};
 use crate::error::BuddyError;
 use crate::service::{
-    AmbientBuddyState, PublishedBiomePalette, FALLBACK_BUDDY_ID, STATE_KEY_AMBIENT,
+    AmbientBuddyState, PublishedBiomePalette, EVENT_TOPIC_PACK_UPDATED, FALLBACK_BUDDY_ID,
+    STATE_KEY_AMBIENT, STATE_KEY_PACK_INDEX,
 };
 
 /// Canonical macOS `.app` bundle name for the optional Option A Buddy companion app.
@@ -41,22 +43,48 @@ pub const WINDOW_LEVEL_NORMAL: i64 = 0;
 pub const WINDOW_LEVEL_FLOATING: i64 = 3;
 
 /// Default RPC timeout for interactive Studio UI Control mutations against `owod.sock`.
-pub const STUDIO_RPC_TIMEOUT: Duration = Duration::from_secs(3);
+const STUDIO_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Short bounded timeout for initial connect/handshake so unreachable or wedged sockets never stall shutdown.
 pub const STUDIO_POLL_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Default reconnect backoff when `owod` or `buddy` is offline.
-pub const STUDIO_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
+const STUDIO_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Lower clamp for Studio connect and RPC timeouts (`50 ms` prevents accidental zero-timeout busy spins).
+const MIN_STUDIO_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Lower clamp for Studio reconnect backoff (`20 ms` prevents hot retry loops in tests and prod).
+const MIN_STUDIO_RECONNECT_BACKOFF: Duration = Duration::from_millis(20);
+
+/// Fallback RPC timeout in milliseconds when `Duration::as_millis()` exceeds `u64::MAX`.
+const STUDIO_RPC_TIMEOUT_FALLBACK_MS: u64 = 3_000;
+
+/// Lower clamp for wire `service.call` `timeout_ms` (`100 ms`).
+const MIN_STUDIO_RPC_TIMEOUT_MS: u64 = 100;
+
+/// Upper clamp for wire `service.call` `timeout_ms` (`30 s`).
+const MAX_STUDIO_RPC_TIMEOUT_MS: u64 = 30_000;
 
 /// Maximum queued Studio intents waiting on the background session worker.
-pub const MAX_STUDIO_COMMAND_QUEUE: usize = 64;
+const MAX_STUDIO_COMMAND_QUEUE: usize = 64;
 
 /// Bounded wait polls (`40 × 25 ms = 1 s`) for an embedded `BuddyService` to register after spawn.
 const EMBEDDED_REGISTER_POLL_ATTEMPTS: usize = 40;
 
 /// Delay between embedded `BuddyService` registration checks.
 const EMBEDDED_REGISTER_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Targeted additive `state.watch` filters subscribed by [`StudioControlSession`] (6 << 32 cap)
+/// so unrelated high-frequency `ptyd`/`stats` deltas never trigger Studio refresh storms.
+const STUDIO_WATCH_FILTERS: &[(Option<&str>, Option<&str>)] = &[
+    (Some(BUDDY_SERVICE_ID), Some(STATE_KEY_AMBIENT)),
+    (Some(BUDDY_SERVICE_ID), Some(STATE_KEY_PACK_INDEX)),
+    (Some("auth"), Some("fleet.health")),
+    (Some("auth"), Some("permissions.local")),
+    (Some("updater"), Some("status")),
+    (None, Some("permissions")),
+];
 
 /// Minimal 3-tab navigation matching `OwO Speak` and `OwO Macros` Variant C Studio Window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -852,14 +880,19 @@ fn commits_match(a: &str, b: &str) -> bool {
 /// running [`BuddyStudioSnapshot`] fields so saved-vs-running drift remains visible.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SavedStudioConfig {
+    /// Monotonic `owod` `config_rev` captured from `config.get`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_rev: Option<u64>,
+    /// Saved `display.biome` value in `owod` `config_kv`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_biome: Option<String>,
+    /// Saved `buddy.enabled` value in `owod` `config_kv`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buddy_enabled: Option<bool>,
+    /// Saved `display.audio` value in `owod` `config_kv`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_audio: Option<bool>,
+    /// Saved `buddy.brain` value in `owod` `config_kv`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brain: Option<BrainKind>,
 }
@@ -963,16 +996,26 @@ impl BuddyStudioSnapshot {
 /// Typed user intent enqueued non-blockingly onto [`StudioControlSession`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StudioCommand {
+    /// Re-fetches the live snapshot from `owod` without issuing a mutation.
     Refresh,
+    /// Selects active buddy `buddy_id` via `buddy.select`.
     SelectBuddy(String),
+    /// Equips or clears `gear_id` on `slot` via `buddy.equip`.
     EquipGear {
+        /// Target equipment slot slug (e.g. `"hat"`, `"eyes"`).
         slot: String,
+        /// Gear pack ID to equip, or `None` to clear the slot.
         gear_id: Option<String>,
     },
+    /// Switches active `BuddyBrain` mode via single-owner `buddy.set_brain`.
     SetBrain(BrainKind),
+    /// Applies a Tamagotchi care action via `buddy.care`.
     Care(CareAction),
+    /// Reloads `~/.owo/buddy/` packs via `buddy.pack_reload`.
     PackReload,
+    /// Writes one or more `owod` config keys in a single atomic `config.set` transaction.
     SetConfigBatch(Vec<(String, Value)>),
+    /// Atomically sets `display.biome = "slate-dark"` and `buddy.enabled = false`.
     SetMinimalFocusMode,
 }
 
@@ -998,100 +1041,77 @@ impl StudioCommand {
         )])
     }
 
-    /// Returns optimistic pending status text shown while this command executes off the UI thread.
+    /// Formats optimistic pending (`pending = true`) or committed (`pending = false`) UI feedback.
     #[must_use]
-    pub fn pending_feedback(&self) -> Option<String> {
-        match self {
-            Self::Refresh => None,
-            Self::SelectBuddy(id) => Some(format!("Selecting {id}…")),
-            Self::EquipGear { slot, gear_id } => Some(match gear_id {
-                Some(id) => format!("Equipping {id} ({slot})…"),
-                None => format!("Clearing {slot}…"),
-            }),
-            Self::SetBrain(brain) => Some(format!("Switching brain to {}…", brain.as_str())),
-            Self::Care(action) => Some(
-                match action {
-                    CareAction::Pet => "Petting buddy…",
-                    CareAction::Feed => "Feeding buddy…",
-                    CareAction::Play => "Playing with buddy…",
-                    CareAction::Nap => "Tucking buddy in…",
-                    CareAction::Wake => "Waking buddy up…",
-                }
-                .to_owned(),
-            ),
-            Self::PackReload => Some("Reloading ~/.owo/buddy packs…".to_owned()),
-            Self::SetConfigBatch(entries) => {
-                if entries.len() == 1 {
-                    match (entries[0].0.as_str(), &entries[0].1) {
-                        ("buddy.enabled", Value::Bool(true)) => Some("Enabling buddy…".to_owned()),
-                        ("buddy.enabled", Value::Bool(false)) => Some("Hiding buddy…".to_owned()),
-                        ("display.audio", Value::Bool(true)) => {
-                            Some("Enabling buddy audio…".to_owned())
-                        }
-                        ("display.audio", Value::Bool(false)) => {
-                            Some("Muting buddy audio…".to_owned())
-                        }
-                        ("display.biome", Value::String(biome)) => {
-                            Some(format!("Switching biome to {biome}…"))
-                        }
-                        (key, _) => Some(format!("Updating {key}…")),
-                    }
+    fn feedback(&self, pending: bool) -> Option<String> {
+        let msg = match self {
+            Self::Refresh => return None,
+            Self::SelectBuddy(id) => {
+                if pending {
+                    format!("Selecting {id}…")
                 } else {
-                    Some("Updating settings…".to_owned())
+                    format!("Selected {id}")
                 }
             }
-            Self::SetMinimalFocusMode => Some("Switching to minimal clean focus…".to_owned()),
-        }
-    }
-
-    /// Returns completion feedback shown once this command commits on `owod`.
-    #[must_use]
-    pub fn completed_feedback(&self) -> Option<String> {
-        match self {
-            Self::Refresh => None,
-            Self::SelectBuddy(id) => Some(format!("Selected {id}")),
-            Self::EquipGear { slot, gear_id } => Some(match gear_id {
-                Some(id) => format!("Equipped {id} ({slot})"),
-                None => format!("Cleared {slot}"),
-            }),
-            Self::SetBrain(brain) => Some(format!("Brain: {}", brain.as_str())),
-            Self::Care(action) => Some(
-                match action {
-                    CareAction::Pet => "Petted buddy",
-                    CareAction::Feed => "Fed buddy",
-                    CareAction::Play => "Played with buddy",
-                    CareAction::Nap => "Tucked buddy in",
-                    CareAction::Wake => "Woke buddy up",
+            Self::EquipGear { slot, gear_id } => match (pending, gear_id) {
+                (true, Some(id)) => format!("Equipping {id} ({slot})…"),
+                (false, Some(id)) => format!("Equipped {id} ({slot})"),
+                (true, None) => format!("Clearing {slot}…"),
+                (false, None) => format!("Cleared {slot}"),
+            },
+            Self::SetBrain(brain) => {
+                if pending {
+                    format!("Switching brain to {}…", brain.as_str())
+                } else {
+                    format!("Brain: {}", brain.as_str())
                 }
-                .to_owned(),
-            ),
-            Self::PackReload => Some("Reloaded ~/.owo/buddy packs".to_owned()),
+            }
+            Self::Care(action) => match (pending, action) {
+                (true, _) => "Updating buddy care…".to_owned(),
+                (false, CareAction::Pet) => "Petted buddy".to_owned(),
+                (false, CareAction::Feed) => "Fed buddy".to_owned(),
+                (false, CareAction::Play) => "Played with buddy".to_owned(),
+                (false, CareAction::Nap) => "Tucked buddy in".to_owned(),
+                (false, CareAction::Wake) => "Woke buddy up".to_owned(),
+            },
+            Self::PackReload => {
+                if pending {
+                    "Reloading ~/.owo/buddy packs…".to_owned()
+                } else {
+                    "Reloaded ~/.owo/buddy packs".to_owned()
+                }
+            }
             Self::SetConfigBatch(entries) => {
-                if entries.len() == 1 {
+                if pending {
+                    "Updating settings…".to_owned()
+                } else if entries.len() == 1 {
                     match (entries[0].0.as_str(), &entries[0].1) {
-                        ("buddy.enabled", Value::Bool(true)) => Some("Buddy enabled".to_owned()),
-                        ("buddy.enabled", Value::Bool(false)) => Some("Buddy hidden".to_owned()),
-                        ("display.audio", Value::Bool(true)) => Some("Buddy audio on".to_owned()),
-                        ("display.audio", Value::Bool(false)) => {
-                            Some("Buddy audio muted".to_owned())
-                        }
-                        ("display.biome", Value::String(biome)) => Some(format!("Biome: {biome}")),
-                        (key, _) => Some(format!("Updated {key}")),
+                        ("buddy.enabled", Value::Bool(true)) => "Buddy enabled".to_owned(),
+                        ("buddy.enabled", Value::Bool(false)) => "Buddy hidden".to_owned(),
+                        ("display.audio", Value::Bool(true)) => "Buddy audio on".to_owned(),
+                        ("display.audio", Value::Bool(false)) => "Buddy audio muted".to_owned(),
+                        ("display.biome", Value::String(biome)) => format!("Biome: {biome}"),
+                        (key, _) => format!("Updated {key}"),
                     }
                 } else {
-                    Some(format!("Updated {} settings", entries.len()))
+                    format!("Updated {} settings", entries.len())
                 }
             }
             Self::SetMinimalFocusMode => {
-                Some("Minimal clean focus (slate-dark, Buddy hidden; Helper online)".to_owned())
+                if pending {
+                    "Switching to minimal clean focus…".to_owned()
+                } else {
+                    "Minimal clean focus (slate-dark, Buddy hidden; Helper online)".to_owned()
+                }
             }
-        }
+        };
+        Some(msg)
     }
 }
 
 /// Canonical atomic multi-key entries for `SetMinimalFocusMode`.
 #[must_use]
-pub fn minimal_focus_config_entries() -> Vec<(String, Value)> {
+fn minimal_focus_config_entries() -> Vec<(String, Value)> {
     vec![
         (
             "display.biome".to_owned(),
@@ -1102,7 +1122,7 @@ pub fn minimal_focus_config_entries() -> Vec<(String, Value)> {
 }
 
 /// Validates and serializes a single atomic `config.set` batch payload (`PROG-064`).
-pub fn build_config_set_batch_params(
+fn build_config_set_batch_params(
     entries: &[(String, Value)],
 ) -> Result<Map<String, Value>, BuddyError> {
     if entries.is_empty() {
@@ -1134,7 +1154,7 @@ pub fn build_config_set_batch_params(
 /// Projects live `buddy.status`, `buddy.list`, `config.get`, `service.health`, and `state.get`
 /// responses into a [`BuddyStudioSnapshot`] without overwriting running fields with saved config.
 #[must_use]
-pub fn project_studio_snapshot(
+fn project_studio_snapshot(
     status: &Map<String, Value>,
     list: &Map<String, Value>,
     cfg_res: Option<&Map<String, Value>>,
@@ -1379,31 +1399,43 @@ pub enum StudioSyncOutcome {
 /// Versioned update published by [`StudioControlSession`] back to the UI thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StudioSessionUpdate {
+    /// Strictly increasing update revision for `take_update` / `wait_for_update`.
     pub revision: u64,
+    /// Highest command ID completed when this update was published.
     pub completed_command_id: u64,
+    /// Latest connected snapshot or disconnect diagnostic.
     pub outcome: StudioSyncOutcome,
+    /// Completion feedback for `completed_command_id`, preserved across passive watch refreshes.
     pub feedback: Option<String>,
+    /// Error text for `completed_command_id`, preserved across passive watch refreshes.
     pub command_error: Option<String>,
 }
 
 /// Callback invoked off the UI thread whenever [`StudioControlSession`] publishes a fresh update.
-pub type SessionWakeCallback = Arc<dyn Fn() + Send + Sync>;
+type SessionWakeCallback = Box<dyn Fn() + Send + Sync>;
 
 /// Optional callback invoked on the background worker thread when `owod` is reachable but
 /// `service_id = "buddy"` is not yet registered.
-pub type EnsureEmbeddedServiceFn = Box<dyn FnMut(&AtomicBool) -> bool + Send>;
+type EnsureEmbeddedServiceFn = Box<dyn FnMut(&Arc<AtomicBool>) -> bool + Send>;
 
 /// Configuration for launching a persistent background [`StudioControlSession`].
 pub struct StudioSessionConfig {
-    pub socket_path: PathBuf,
-    pub connect_timeout: Duration,
-    pub rpc_timeout: Duration,
-    pub reconnect_backoff: Duration,
-    pub on_update: Option<SessionWakeCallback>,
-    pub ensure_embedded_service: Option<EnsureEmbeddedServiceFn>,
+    /// Target `owod.sock` path.
+    socket_path: PathBuf,
+    /// Bounded connect + handshake timeout.
+    connect_timeout: Duration,
+    /// Bounded per-RPC read/write timeout.
+    rpc_timeout: Duration,
+    /// Bounded delay between reconnect/retry attempts.
+    reconnect_backoff: Duration,
+    /// Optional UI wake callback triggered when published state changes.
+    on_update: Option<SessionWakeCallback>,
+    /// Optional hook to start an embedded `BuddyService` when none is registered on `owod`.
+    ensure_embedded_service: Option<EnsureEmbeddedServiceFn>,
 }
 
 impl StudioSessionConfig {
+    /// Creates a config with standard Studio connect, RPC, and reconnect timeouts.
     #[must_use]
     pub fn new(socket_path: PathBuf) -> Self {
         Self {
@@ -1416,60 +1448,84 @@ impl StudioSessionConfig {
         }
     }
 
+    /// Overrides connect and RPC timeouts, clamping both to `>= MIN_STUDIO_TIMEOUT`.
     #[must_use]
     pub fn with_timeouts(mut self, connect_timeout: Duration, rpc_timeout: Duration) -> Self {
-        self.connect_timeout = connect_timeout.max(Duration::from_millis(50));
-        self.rpc_timeout = rpc_timeout.max(Duration::from_millis(50));
+        self.connect_timeout = connect_timeout.max(MIN_STUDIO_TIMEOUT);
+        self.rpc_timeout = rpc_timeout.max(MIN_STUDIO_TIMEOUT);
         self
     }
 
+    /// Overrides reconnect backoff, clamping to `>= MIN_STUDIO_RECONNECT_BACKOFF`.
     #[must_use]
     pub fn with_reconnect_backoff(mut self, reconnect_backoff: Duration) -> Self {
-        self.reconnect_backoff = reconnect_backoff.max(Duration::from_millis(20));
+        self.reconnect_backoff = reconnect_backoff.max(MIN_STUDIO_RECONNECT_BACKOFF);
         self
     }
 
+    /// Registers a wake callback invoked whenever a new [`StudioSessionUpdate`] is published.
     #[must_use]
-    pub fn with_on_update(mut self, on_update: SessionWakeCallback) -> Self {
-        self.on_update = Some(on_update);
+    pub fn with_on_update<F>(mut self, on_update: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.on_update = Some(Box::new(on_update));
         self
     }
 
+    /// Registers an optional embedded-service starter invoked when `buddy` is absent on `owod`.
     #[must_use]
-    pub fn with_ensure_embedded_service(mut self, ensure: EnsureEmbeddedServiceFn) -> Self {
-        self.ensure_embedded_service = Some(ensure);
+    pub fn with_ensure_embedded_service<F>(mut self, ensure: F) -> Self
+    where
+        F: FnMut(&Arc<AtomicBool>) -> bool + Send + 'static,
+    {
+        self.ensure_embedded_service = Some(Box::new(ensure));
         self
     }
 }
 
+/// Lock-protected mailbox and command queue shared between UI caller and worker thread.
 struct StudioSessionState {
+    shutdown: bool,
     next_command_id: u64,
     queue: VecDeque<(u64, StudioCommand)>,
     revision: u64,
     completed_command_id: u64,
+    last_cmd_feedback: Option<String>,
+    last_cmd_error: Option<String>,
+    completed_outcomes: VecDeque<(u64, StudioSessionUpdate)>,
     latest: Option<StudioSessionUpdate>,
 }
 
+/// Shared state backing [`StudioControlSession`].
 struct StudioSessionShared {
     state: Mutex<StudioSessionState>,
     condvar: Condvar,
     shutdown: Arc<AtomicBool>,
-    connect_count: Arc<AtomicU64>,
+    connect_count: AtomicU64,
     wake_waker: WakePipeWaker,
     on_update: Option<SessionWakeCallback>,
 }
 
 impl StudioSessionShared {
-    fn publish(
+    /// Publishes an explicit command completion outcome (recording its exact per-command result).
+    fn publish_command(
         &self,
-        completed_command_id: u64,
+        cmd_ids: &[u64],
         outcome: StudioSyncOutcome,
         feedback: Option<String>,
         command_error: Option<String>,
     ) {
+        let mut published = false;
         if let Ok(mut guard) = self.state.lock() {
-            guard.revision = guard.revision.saturating_add(1);
-            guard.completed_command_id = guard.completed_command_id.max(completed_command_id);
+            if let Some(next_rev) = guard.revision.checked_add(1) {
+                guard.revision = next_rev;
+            }
+            if let Some(&max_id) = cmd_ids.iter().max() {
+                guard.completed_command_id = guard.completed_command_id.max(max_id);
+            }
+            guard.last_cmd_feedback.clone_from(&feedback);
+            guard.last_cmd_error.clone_from(&command_error);
             let update = StudioSessionUpdate {
                 revision: guard.revision,
                 completed_command_id: guard.completed_command_id,
@@ -1477,18 +1533,75 @@ impl StudioSessionShared {
                 feedback,
                 command_error,
             };
+            for &cmd_id in cmd_ids {
+                if guard.completed_outcomes.len() >= MAX_STUDIO_COMMAND_QUEUE {
+                    let _ = guard.completed_outcomes.pop_front();
+                }
+                guard.completed_outcomes.push_back((cmd_id, update.clone()));
+            }
             guard.latest = Some(update);
             self.condvar.notify_all();
+            published = true;
         }
-        if let Some(ref cb) = self.on_update {
-            cb();
+        if published {
+            if let Some(ref cb) = self.on_update {
+                cb();
+            }
         }
     }
 
+    /// Publishes a passive watch/sync update while preserving any latched command feedback/error.
+    fn publish_watch(&self, outcome: StudioSyncOutcome) {
+        let mut published = false;
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(next_rev) = guard.revision.checked_add(1) {
+                guard.revision = next_rev;
+            }
+            let update = StudioSessionUpdate {
+                revision: guard.revision,
+                completed_command_id: guard.completed_command_id,
+                outcome,
+                feedback: guard.last_cmd_feedback.clone(),
+                command_error: guard.last_cmd_error.clone(),
+            };
+            guard.latest = Some(update);
+            self.condvar.notify_all();
+            published = true;
+        }
+        if published {
+            if let Some(ref cb) = self.on_update {
+                cb();
+            }
+        }
+    }
+
+    /// Marks shutdown under the mutex before waking the condvar and worker pipe (`Correctness #8`).
+    fn mark_shutdown(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.shutdown = true;
+            self.shutdown.store(true, Ordering::Release);
+            self.condvar.notify_all();
+        } else {
+            self.shutdown.store(true, Ordering::Release);
+            self.condvar.notify_all();
+        }
+        let _ = self.wake_waker.wake();
+    }
+
+    /// Pops the oldest queued command in FIFO order.
     fn pop_command(&self) -> Option<(u64, StudioCommand)> {
         self.state.lock().ok()?.queue.pop_front()
     }
 
+    /// Drains all currently queued command IDs so an outage fails them in one batch.
+    fn drain_queued_command_ids(&self) -> Vec<u64> {
+        let Ok(mut guard) = self.state.lock() else {
+            return Vec::new();
+        };
+        guard.queue.drain(..).map(|(id, _)| id).collect()
+    }
+
+    /// Returns `true` when at least one command is queued.
     fn has_queued_commands(&self) -> bool {
         self.state
             .lock()
@@ -1497,10 +1610,15 @@ impl StudioSessionShared {
     }
 }
 
+/// Computes `Instant::now() + timeout` without panicking on `Duration` overflow (`PROG-072`).
+fn checked_deadline(timeout: Duration) -> Option<Instant> {
+    Instant::now().checked_add(timeout)
+}
+
 /// Persistent background `owod.sock` control session for `OwO Buddy.app` Studio UI and headless tests.
 ///
 /// Owns a single reused full-duplex [`DaemonHost`] on one background thread driven by [`FdPoller`]
-/// and [`WakePipe`]: `0 Hz` idle wakeups when connected, reactive `state.watch` + `events.subscribe`,
+/// and [`WakePipe`]: `0 Hz` idle wakeups when connected, targeted `state.watch` + `events.subscribe`,
 /// FIFO serialized mutations, and strictly non-blocking [`Self::enqueue`] on the caller thread.
 pub struct StudioControlSession {
     shared: Arc<StudioSessionShared>,
@@ -1515,15 +1633,19 @@ impl StudioControlSession {
         let wake_waker = wake_pipe.waker();
         let shared = Arc::new(StudioSessionShared {
             state: Mutex::new(StudioSessionState {
+                shutdown: false,
                 next_command_id: 1,
                 queue: VecDeque::new(),
                 revision: 0,
                 completed_command_id: 0,
+                last_cmd_feedback: None,
+                last_cmd_error: None,
+                completed_outcomes: VecDeque::new(),
                 latest: None,
             }),
             condvar: Condvar::new(),
             shutdown: Arc::new(AtomicBool::new(false)),
-            connect_count: Arc::new(AtomicU64::new(0)),
+            connect_count: AtomicU64::new(0),
             wake_waker,
             on_update: config.on_update,
         });
@@ -1553,28 +1675,39 @@ impl StudioControlSession {
     /// Returns the monotonic command ID assigned to this intent. Fails closed with
     /// [`BuddyError::Conflict`] if the session is shutting down or the bounded queue is full.
     pub fn enqueue(&self, cmd: StudioCommand) -> Result<u64, BuddyError> {
-        if self.shared.shutdown.load(Ordering::Acquire) {
-            return Err(BuddyError::Conflict(
-                "studio control session is shutting down".into(),
-            ));
-        }
         let cmd_id = {
             let mut guard = self
                 .shared
                 .state
                 .lock()
                 .map_err(|_| BuddyError::LockPoisoned)?;
+            if guard.shutdown || self.shared.shutdown.load(Ordering::Acquire) {
+                return Err(BuddyError::Conflict(
+                    "studio control session is shutting down".into(),
+                ));
+            }
             if guard.queue.len() >= MAX_STUDIO_COMMAND_QUEUE {
                 return Err(BuddyError::Conflict(format!(
                     "studio command queue full (max {MAX_STUDIO_COMMAND_QUEUE})"
                 )));
             }
             let id = guard.next_command_id;
-            guard.next_command_id = id.saturating_add(1);
+            guard.next_command_id = id
+                .checked_add(1)
+                .ok_or_else(|| BuddyError::Conflict("studio command id exhausted".into()))?;
             guard.queue.push_back((id, cmd));
             id
         };
-        let _ = self.shared.wake_waker.wake();
+        if let Err(err) = self.shared.wake_waker.wake() {
+            if let Ok(mut guard) = self.shared.state.lock() {
+                if guard.queue.back().is_some_and(|(id, _)| *id == cmd_id) {
+                    let _ = guard.queue.pop_back();
+                }
+            }
+            return Err(BuddyError::Conflict(format!(
+                "studio control session worker unavailable: {err}"
+            )));
+        }
         Ok(cmd_id)
     }
 
@@ -1588,50 +1721,55 @@ impl StudioControlSession {
         guard.latest.clone()
     }
 
-    /// Returns the most recently published update, if any.
-    #[must_use]
-    pub fn latest_update(&self) -> Option<StudioSessionUpdate> {
-        self.shared.state.lock().ok()?.latest.clone()
-    }
-
-    /// Waits on the session condvar until `completed_command_id >= cmd_id` or `timeout` elapses.
+    /// Waits on the session condvar until `cmd_id` completes or `timeout` elapses.
     pub fn wait_for_command(
         &self,
         cmd_id: u64,
         timeout: Duration,
     ) -> Result<StudioSessionUpdate, BuddyError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = checked_deadline(timeout);
         let mut guard = self
             .shared
             .state
             .lock()
             .map_err(|_| BuddyError::LockPoisoned)?;
         loop {
+            if let Some((_, recorded)) = guard
+                .completed_outcomes
+                .iter()
+                .find(|(id, _)| *id == cmd_id)
+            {
+                return Ok(recorded.clone());
+            }
             if guard.completed_command_id >= cmd_id {
                 if let Some(ref latest) = guard.latest {
                     return Ok(latest.clone());
                 }
             }
-            if self.shared.shutdown.load(Ordering::Acquire) {
+            if guard.shutdown || self.shared.shutdown.load(Ordering::Acquire) {
                 return Err(BuddyError::Conflict(
                     "studio control session shut down before command completed".into(),
                 ));
             }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Err(BuddyError::Ctl(CtlError::io(
-                    "wait_for_command timeout",
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        format!("timed out waiting for studio command #{cmd_id}"),
-                    ),
-                )));
-            };
-            let (next_guard, _) = self
-                .shared
-                .condvar
-                .wait_timeout(guard, remaining)
-                .map_err(|_| BuddyError::LockPoisoned)?;
-            guard = next_guard;
+            if let Some(dl) = deadline {
+                let Some(remaining) = dl.checked_duration_since(Instant::now()) else {
+                    return Err(BuddyError::Ctl(CtlError::Timeout(format!(
+                        "timed out waiting for studio command #{cmd_id}"
+                    ))));
+                };
+                let (next_guard, _) = self
+                    .shared
+                    .condvar
+                    .wait_timeout(guard, remaining)
+                    .map_err(|_| BuddyError::LockPoisoned)?;
+                guard = next_guard;
+            } else {
+                guard = self
+                    .shared
+                    .condvar
+                    .wait(guard)
+                    .map_err(|_| BuddyError::LockPoisoned)?;
+            }
         }
     }
 
@@ -1641,19 +1779,23 @@ impl StudioControlSession {
         last_seen_rev: &mut u64,
         timeout: Duration,
     ) -> Option<StudioSessionUpdate> {
-        let deadline = Instant::now() + timeout;
+        let deadline = checked_deadline(timeout);
         let mut guard = self.shared.state.lock().ok()?;
         loop {
             if guard.revision > *last_seen_rev {
                 *last_seen_rev = guard.revision;
                 return guard.latest.clone();
             }
-            if self.shared.shutdown.load(Ordering::Acquire) {
+            if guard.shutdown || self.shared.shutdown.load(Ordering::Acquire) {
                 return None;
             }
-            let remaining = deadline.checked_duration_since(Instant::now())?;
-            let (next_guard, _) = self.shared.condvar.wait_timeout(guard, remaining).ok()?;
-            guard = next_guard;
+            if let Some(dl) = deadline {
+                let remaining = dl.checked_duration_since(Instant::now())?;
+                let (next_guard, _) = self.shared.condvar.wait_timeout(guard, remaining).ok()?;
+                guard = next_guard;
+            } else {
+                guard = self.shared.condvar.wait(guard).ok()?;
+            }
         }
     }
 
@@ -1671,9 +1813,7 @@ impl StudioControlSession {
 
     /// Signals the background worker thread to stop promptly.
     pub fn shutdown(&self) {
-        self.shared.shutdown.store(true, Ordering::Release);
-        let _ = self.shared.wake_waker.wake();
-        self.shared.condvar.notify_all();
+        self.shared.mark_shutdown();
     }
 }
 
@@ -1686,18 +1826,78 @@ impl Drop for StudioControlSession {
     }
 }
 
+/// Active persistent `owod.sock` connection held by [`StudioSessionWorker`].
 struct PersistentStudioConn {
     host: DaemonHost<UnixStream>,
     stream_fd: RawFd,
-    buddy_registered: bool,
 }
 
+/// Explicit worker lifecycle phase preventing invalid combinations of connection/sync flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerPhase {
+    Disconnected,
+    WaitingForBuddy,
+    NeedsSync,
+    Ready,
+}
+
+/// Outcome of draining buffered or readable frames from the persistent control socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamDrainOutcome {
     Idle,
-    EventsSeen,
+    RelevantNotify,
     Exited,
 }
 
+/// Returns `true` when an incoming notification affects Buddy Studio state or fleet health.
+fn is_relevant_studio_notify(method: &str, params: &Map<String, Value>) -> bool {
+    match method {
+        "state.lagged" | "event.lagged" => true,
+        "state.delta" => {
+            let svc = params.get("service_id").and_then(Value::as_str);
+            let key = params.get("key").and_then(Value::as_str);
+            STUDIO_WATCH_FILTERS.iter().any(|&(want_svc, want_key)| {
+                want_svc.is_none_or(|s| svc == Some(s)) && want_key.is_none_or(|k| key == Some(k))
+            })
+        }
+        "config.changed" => config_changed_affects_studio(params),
+        "events.event" | "event.emit" | "events.emit" => {
+            let topic = params
+                .get("topic")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if topic == EVENT_TOPIC_PACK_UPDATED {
+                return true;
+            }
+            if topic == "config.changed" {
+                return params
+                    .get("payload")
+                    .and_then(Value::as_object)
+                    .is_none_or(config_changed_affects_studio);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if a `config.changed` payload omits `changed_keys` or touches `buddy.*`/`display.*`.
+fn config_changed_affects_studio(payload: &Map<String, Value>) -> bool {
+    let Some(keys) = payload.get("changed_keys").and_then(Value::as_array) else {
+        return true;
+    };
+    if keys.is_empty() {
+        return true;
+    }
+    keys.iter().filter_map(Value::as_str).any(|k| {
+        k == "buddy"
+            || k.starts_with("buddy.")
+            || k == "display"
+            || k.starts_with("display.")
+    })
+}
+
+/// Opens one persistent `owod.sock` connection and registers targeted watch/event subscriptions.
 fn connect_persistent_session(
     socket_path: &Path,
     connect_timeout: Duration,
@@ -1734,9 +1934,28 @@ fn connect_persistent_session(
         SyncCursor::new(),
     )?;
     host.set_drain_unexpected_stream_fds(true);
-    let _ = host.call("state.watch", Map::new())?;
+    for &(svc, key) in STUDIO_WATCH_FILTERS {
+        let watch = StateWatchParams {
+            service_id: svc.map(ToOwned::to_owned),
+            key: key.map(ToOwned::to_owned),
+            host_id: None,
+            hub_epoch: None,
+            since_seq: None,
+        };
+        let Value::Object(watch_map) = serde_json::to_value(&watch)
+            .map_err(|err| BuddyError::json("serialize state.watch", err))?
+        else {
+            return Err(BuddyError::InvalidParams(
+                "state.watch params must serialize as JSON object".into(),
+            ));
+        };
+        let _ = host.call("state.watch", watch_map)?;
+    }
     let mut ev_params = Map::new();
-    ev_params.insert("topics".into(), json!(["buddy.*", "config.changed"]));
+    ev_params.insert(
+        "topics".into(),
+        json!([EVENT_TOPIC_PACK_UPDATED, "config.changed"]),
+    );
     let _ = host.call("events.subscribe", ev_params)?;
     host.stream_mut()
         .set_read_timeout(Some(rpc_timeout))
@@ -1749,13 +1968,10 @@ fn connect_persistent_session(
             "studio control host missing raw fd".into(),
         ))
     })?;
-    Ok(PersistentStudioConn {
-        host,
-        stream_fd,
-        buddy_registered: false,
-    })
+    Ok(PersistentStudioConn { host, stream_fd })
 }
 
+/// Calls a `buddy` service action over the persistent `DaemonHost`.
 fn call_buddy_on_host(
     host: &mut DaemonHost<UnixStream>,
     action: &str,
@@ -1763,8 +1979,8 @@ fn call_buddy_on_host(
     timeout: Duration,
 ) -> Result<Map<String, Value>, BuddyError> {
     let timeout_ms = u64::try_from(timeout.as_millis())
-        .unwrap_or(3_000)
-        .clamp(100, 30_000);
+        .unwrap_or(STUDIO_RPC_TIMEOUT_FALLBACK_MS)
+        .clamp(MIN_STUDIO_RPC_TIMEOUT_MS, MAX_STUDIO_RPC_TIMEOUT_MS);
     let params = ServiceCallParams {
         service_id: BUDDY_SERVICE_ID.to_owned(),
         action: action.to_owned(),
@@ -1789,6 +2005,27 @@ fn call_buddy_on_host(
     Ok(host.call("service.call", map)?)
 }
 
+/// Calls an optional read-only RPC, propagating transport/draining errors while returning `Ok(None)`
+/// only for benign non-disconnect remote RPC rejections (`RULE-025`).
+fn call_optional_on_host(
+    host: &mut DaemonHost<UnixStream>,
+    method: &str,
+    params: Map<String, Value>,
+) -> Result<Option<Map<String, Value>>, BuddyError> {
+    match host.call(method, params) {
+        Ok(res) => Ok(Some(res)),
+        Err(ctl_err) => {
+            let err = BuddyError::Ctl(ctl_err);
+            if is_transport_disconnect_error(&err) {
+                Err(err)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Queries `service.discover` on the persistent connection to check if `buddy` is registered.
 fn is_buddy_registered_on_host(host: &mut DaemonHost<UnixStream>) -> Result<bool, BuddyError> {
     let res = host.call("service.discover", Map::new())?;
     let found = res
@@ -1802,6 +2039,7 @@ fn is_buddy_registered_on_host(host: &mut DaemonHost<UnixStream>) -> Result<bool
     Ok(found)
 }
 
+/// Fetches a full [`BuddyStudioSnapshot`] over the single reused persistent connection.
 fn fetch_snapshot_on_host(
     host: &mut DaemonHost<UnixStream>,
     rpc_timeout: Duration,
@@ -1809,10 +2047,8 @@ fn fetch_snapshot_on_host(
     let status = call_buddy_on_host(host, "status", Map::new(), rpc_timeout)?;
     let list = call_buddy_on_host(host, "list", Map::new(), rpc_timeout)?;
     let cfg_res = host.call("config.get", Map::new())?;
-    let health_res = host.call("service.health", Map::new()).ok();
-    let all_state_entries: Vec<Value> = host
-        .call("state.get", Map::new())
-        .ok()
+    let health_res = call_optional_on_host(host, "service.health", Map::new())?;
+    let all_state_entries: Vec<Value> = call_optional_on_host(host, "state.get", Map::new())?
         .and_then(|res| res.get("entries").and_then(Value::as_array).cloned())
         .unwrap_or_default();
     Ok(project_studio_snapshot(
@@ -1824,6 +2060,7 @@ fn fetch_snapshot_on_host(
     ))
 }
 
+/// Executes one [`StudioCommand`] mutation RPC on the persistent connection.
 fn execute_studio_command_on_host(
     host: &mut DaemonHost<UnixStream>,
     cmd: &StudioCommand,
@@ -1882,498 +2119,519 @@ fn execute_studio_command_on_host(
     }
 }
 
+/// Fail-closed classifier: returns `true` for every transport, framing, timeout, stream,
+/// security, or hub-draining error that requires closing and re-establishing the session.
 fn is_transport_disconnect_error(err: &BuddyError) -> bool {
     match err {
-        BuddyError::Ctl(ctl) => {
-            ctl.is_peer_closed()
-                || owo_ctl::is_security_error(ctl)
-                || matches!(ctl, CtlError::Io { .. } | CtlError::InvalidFrame(_))
-        }
+        BuddyError::Ctl(ctl) => match ctl {
+            CtlError::InvalidParams(_) => false,
+            CtlError::Remote(obj) => {
+                owo_ctl::is_security_error(ctl) || obj.reason() == Some(ErrorReason::Draining)
+            }
+            _ => true,
+        },
         BuddyError::Io { .. } => true,
         _ => false,
     }
 }
 
+/// Returns `true` when the hub is healthy but `service_id = "buddy"` is offline/unavailable.
 fn is_buddy_unavailable_error(err: &BuddyError) -> bool {
     match err {
-        BuddyError::Ctl(CtlError::Remote(obj)) => matches!(obj.code, ErrorCode::Unavailable),
+        BuddyError::Ctl(CtlError::Remote(obj)) => {
+            matches!(obj.code, ErrorCode::Unavailable) && obj.reason() != Some(ErrorReason::Draining)
+        }
         _ => false,
     }
 }
 
+/// Drains buffered `DaemonHost` events and readable wire frames without blocking on lone `Ping`,
+/// `Pong`, or drained `stream.open` frames (`Correctness #4`).
 fn drain_buffered_or_readable_events(
     host: &mut DaemonHost<UnixStream>,
     stream_fd: RawFd,
     read_one_from_wire: bool,
 ) -> StreamDrainOutcome {
-    let mut saw_notify = false;
+    let mut saw_relevant = false;
     let mut force_first = read_one_from_wire;
+    let max_frame_bytes = host.max_frame_bytes();
+
     loop {
-        if !force_first && !host.has_pending() {
+        if host.has_pending() {
+            force_first = false;
+            match host.next_event() {
+                Ok(HostEvent::Exit(_)) => return StreamDrainOutcome::Exited,
+                Ok(HostEvent::Notify { method, params, .. }) => {
+                    if is_relevant_studio_notify(&method, &params) {
+                        saw_relevant = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => return StreamDrainOutcome::Exited,
+            }
+            continue;
+        }
+
+        if !force_first {
             match wait_ready(stream_fd, PollInterest::Readable, Duration::ZERO) {
                 Ok(ready) if ready.readable => {}
-                Ok(ready) if ready.hangup => {
-                    return StreamDrainOutcome::Exited;
-                }
+                Ok(ready) if ready.hangup => return StreamDrainOutcome::Exited,
                 _ => break,
             }
         }
         force_first = false;
-        match host.next_event() {
-            Ok(HostEvent::Exit(_)) => return StreamDrainOutcome::Exited,
-            Ok(HostEvent::Notify { .. }) => saw_notify = true,
+
+        match read_frame(host.stream_mut(), max_frame_bytes) {
+            Ok(Envelope::Ping { ts_ms }) => {
+                if host.send_envelope(&Envelope::Pong { ts_ms }).is_err() {
+                    return StreamDrainOutcome::Exited;
+                }
+            }
+            Ok(Envelope::Pong { .. }) => {}
+            Ok(Envelope::Notify {
+                method,
+                seq,
+                params,
+                ..
+            }) => {
+                if method == "hub.draining" || method == "lifecycle.quit" {
+                    return StreamDrainOutcome::Exited;
+                }
+                if method == "stream.open" {
+                    let is_inband = params
+                        .get("transport")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t == "inband");
+                    if !is_inband {
+                        let kind = match params.get("fd_kind").and_then(Value::as_str) {
+                            Some("shm") => StreamFdKind::Shm,
+                            Some("blob") => StreamFdKind::Blob,
+                            _ => StreamFdKind::Socket,
+                        };
+                        if drain_stream_fd(stream_fd, kind).is_err() {
+                            return StreamDrainOutcome::Exited;
+                        }
+                    }
+                    continue;
+                }
+                let _ = host.cursor_mut().observe_notify(&method, seq, &params);
+                if is_relevant_studio_notify(&method, &params) {
+                    saw_relevant = true;
+                }
+            }
             Ok(_) => {}
             Err(_) => return StreamDrainOutcome::Exited,
         }
     }
-    if saw_notify {
-        StreamDrainOutcome::EventsSeen
+
+    if saw_relevant {
+        StreamDrainOutcome::RelevantNotify
     } else {
         StreamDrainOutcome::Idle
     }
 }
 
-fn teardown_conn(poller: &mut FdPoller, conn: &mut Option<PersistentStudioConn>) {
-    if let Some(old) = conn.take() {
-        let _ = poller.deregister(old.stream_fd);
+/// Ensures any early worker exit signals shutdown so waiters never hang (`Correctness #13`).
+struct WorkerExitGuard {
+    shared: Arc<StudioSessionShared>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        self.shared.mark_shutdown();
     }
 }
 
-fn wait_wake_or_backoff(
-    poller: &mut FdPoller,
-    events: &mut Vec<PollEvent>,
-    wake_fd: RawFd,
-    tok_wake: usize,
-    backoff: Duration,
-) {
-    if poller.wait(events, Some(backoff)).is_ok() {
-        for ev in events.iter() {
-            if ev.token == tok_wake {
-                let _ = drain_wake_fd(wake_fd);
-            }
-        }
-    }
-}
-
-fn run_studio_session_worker(
+/// Cohesive background worker state machine driving one persistent `owod.sock` connection.
+struct StudioSessionWorker {
     socket_path: PathBuf,
     connect_timeout: Duration,
     rpc_timeout: Duration,
     reconnect_backoff: Duration,
-    mut ensure_embedded_service: Option<EnsureEmbeddedServiceFn>,
-    wake_pipe: WakePipe,
+    ensure_embedded_service: Option<EnsureEmbeddedServiceFn>,
+    poller: FdPoller,
+    wake_fd: RawFd,
+    events: Vec<PollEvent>,
+    conn: Option<PersistentStudioConn>,
+    phase: WorkerPhase,
+    last_published_snapshot: Option<BuddyStudioSnapshot>,
     shared: Arc<StudioSessionShared>,
-) {
+}
+
+impl StudioSessionWorker {
     const TOK_WAKE: usize = 1;
     const TOK_STREAM: usize = 2;
 
-    let Ok(mut poller) = FdPoller::new() else {
-        shared.publish(
-            0,
-            StudioSyncOutcome::Disconnected("failed to create studio FdPoller".into()),
-            None,
-            Some("failed to create studio FdPoller".into()),
-        );
-        return;
-    };
-    let wake_fd = wake_pipe.read_fd();
-    if poller.register_read(wake_fd, TOK_WAKE).is_err() {
-        return;
+    /// Drops the active connection, deregisters its fd, and resets worker phase to `Disconnected`.
+    fn teardown_conn(&mut self) {
+        if let Some(old) = self.conn.take() {
+            let _ = self.poller.deregister(old.stream_fd);
+        }
+        self.phase = WorkerPhase::Disconnected;
+        self.last_published_snapshot = None;
     }
 
-    let mut conn: Option<PersistentStudioConn> = None;
-    let mut initial_sync_done = false;
-    let mut dirty_from_watch = false;
-    let mut completed_cmd_id: u64 = 0;
-    let mut events: Vec<PollEvent> = Vec::with_capacity(8);
+    /// Fails an active command plus all queued intents in one `Disconnected` publish (`Correctness #14`).
+    fn fail_disconnected(&mut self, active_cmd_id: Option<u64>, msg: String) {
+        self.last_published_snapshot = None;
+        let mut failed_ids = Vec::new();
+        if let Some(id) = active_cmd_id {
+            failed_ids.push(id);
+        }
+        failed_ids.extend(self.shared.drain_queued_command_ids());
+        if failed_ids.is_empty() {
+            self.shared
+                .publish_watch(StudioSyncOutcome::Disconnected(msg));
+        } else {
+            self.shared.publish_command(
+                &failed_ids,
+                StudioSyncOutcome::Disconnected(msg.clone()),
+                None,
+                Some(msg),
+            );
+        }
+    }
 
-    while !shared.shutdown.load(Ordering::Acquire) {
-        let next_cmd = shared.pop_command();
-
-        if conn.is_none() {
-            match connect_persistent_session(&socket_path, connect_timeout, rpc_timeout) {
-                Ok(new_conn) => {
-                    if poller.register_read(new_conn.stream_fd, TOK_STREAM).is_err() {
-                        if let Some((cmd_id, _)) = next_cmd {
-                            completed_cmd_id = completed_cmd_id.max(cmd_id);
-                        }
-                        shared.publish(
-                            completed_cmd_id,
-                            StudioSyncOutcome::Disconnected(
-                                "failed to register studio socket on FdPoller".into(),
-                            ),
-                            None,
-                            None,
-                        );
-                        wait_wake_or_backoff(
-                            &mut poller,
-                            &mut events,
-                            wake_fd,
-                            TOK_WAKE,
-                            reconnect_backoff,
-                        );
-                        continue;
-                    }
-                    shared.connect_count.fetch_add(1, Ordering::AcqRel);
-                    conn = Some(new_conn);
-                    initial_sync_done = false;
-                    dirty_from_watch = false;
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    let cmd_err = next_cmd.as_ref().map(|_| msg.clone());
-                    if let Some((cmd_id, _)) = next_cmd {
-                        completed_cmd_id = completed_cmd_id.max(cmd_id);
-                    }
-                    shared.publish(
-                        completed_cmd_id,
-                        StudioSyncOutcome::Disconnected(msg),
-                        None,
-                        cmd_err,
-                    );
-                    if shared.has_queued_commands() {
-                        continue;
-                    }
-                    if !shared.shutdown.load(Ordering::Acquire) {
-                        wait_wake_or_backoff(
-                            &mut poller,
-                            &mut events,
-                            wake_fd,
-                            TOK_WAKE,
-                            reconnect_backoff,
-                        );
-                    }
-                    continue;
-                }
-            }
+    /// Waits on `FdPoller` for wake-pipe, socket events, or optional timeout, handling errors cleanly.
+    fn poll_wait(&mut self, timeout: Option<Duration>) {
+        if self.shared.shutdown.load(Ordering::Acquire) {
+            return;
         }
-
-        // Ensure `service_id = "buddy"` is registered on the live persistent connection.
-        let mut need_backoff_wait = false;
-        let mut dropped_conn = false;
-        if let Some(active) = conn.as_mut() {
-            if !active.buddy_registered {
-                match is_buddy_registered_on_host(&mut active.host) {
-                    Ok(true) => {
-                        active.buddy_registered = true;
-                    }
-                    Ok(false) => {
-                        let spawned = ensure_embedded_service
-                            .as_mut()
-                            .is_some_and(|f| f(&shared.shutdown));
-                        if spawned {
-                            for _ in 0..EMBEDDED_REGISTER_POLL_ATTEMPTS {
-                                if shared.shutdown.load(Ordering::Acquire) {
-                                    break;
-                                }
-                                match is_buddy_registered_on_host(&mut active.host) {
-                                    Ok(true) => {
-                                        active.buddy_registered = true;
-                                        break;
-                                    }
-                                    Ok(false) => {
-                                        thread::sleep(EMBEDDED_REGISTER_POLL_INTERVAL);
-                                    }
-                                    Err(err) => {
-                                        dropped_conn = true;
-                                        let msg = err.to_string();
-                                        let cmd_err = next_cmd.as_ref().map(|_| msg.clone());
-                                        if let Some((cmd_id, _)) = next_cmd {
-                                            completed_cmd_id = completed_cmd_id.max(cmd_id);
-                                        }
-                                        shared.publish(
-                                            completed_cmd_id,
-                                            StudioSyncOutcome::Disconnected(msg),
-                                            None,
-                                            cmd_err,
-                                        );
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if !dropped_conn && !active.buddy_registered {
-                            let msg = "buddy service is not yet registered on owod".to_owned();
-                            let cmd_err = next_cmd.as_ref().map(|_| msg.clone());
-                            if let Some((cmd_id, _)) = next_cmd {
-                                completed_cmd_id = completed_cmd_id.max(cmd_id);
-                            }
-                            shared.publish(
-                                completed_cmd_id,
-                                StudioSyncOutcome::Disconnected(msg),
-                                None,
-                                cmd_err,
-                            );
-                            need_backoff_wait = true;
-                        }
-                    }
-                    Err(err) => {
-                        dropped_conn = true;
-                        let msg = err.to_string();
-                        let cmd_err = next_cmd.as_ref().map(|_| msg.clone());
-                        if let Some((cmd_id, _)) = next_cmd {
-                            completed_cmd_id = completed_cmd_id.max(cmd_id);
-                        }
-                        shared.publish(
-                            completed_cmd_id,
-                            StudioSyncOutcome::Disconnected(msg),
-                            None,
-                            cmd_err,
-                        );
-                    }
-                }
-            }
+        if self.poller.wait(&mut self.events, timeout).is_err() {
+            // Bounded sleep prevents a 100% CPU spin on persistent OS poller errors.
+            thread::sleep(self.reconnect_backoff);
+            return;
         }
-        if dropped_conn {
-            teardown_conn(&mut poller, &mut conn);
-            if !shared.shutdown.load(Ordering::Acquire) && !shared.has_queued_commands() {
-                wait_wake_or_backoff(
-                    &mut poller,
-                    &mut events,
-                    wake_fd,
-                    TOK_WAKE,
-                    reconnect_backoff,
-                );
-            }
-            continue;
-        }
-        if need_backoff_wait {
-            if !shared.shutdown.load(Ordering::Acquire) && !shared.has_queued_commands() {
-                let _ = poller.wait(&mut events, Some(reconnect_backoff));
-                let mut stream_exited = false;
-                for ev in &events {
-                    if ev.token == TOK_WAKE {
-                        let _ = drain_wake_fd(wake_fd);
-                    } else if ev.token == TOK_STREAM {
-                        if let Some(active) = conn.as_mut() {
-                            if matches!(
-                                drain_buffered_or_readable_events(
-                                    &mut active.host,
-                                    active.stream_fd,
-                                    ev.readable,
-                                ),
-                                StreamDrainOutcome::Exited
-                            ) {
-                                stream_exited = true;
-                            }
-                        }
-                    }
-                }
-                if stream_exited {
-                    teardown_conn(&mut poller, &mut conn);
-                }
-            }
-            continue;
-        }
-
-        // Execute queued command or pending snapshot refresh on the single persistent connection.
-        let mut disconnect_after_step = false;
-        if let Some(active) = conn.as_mut() {
-            if let Some((cmd_id, cmd)) = next_cmd {
-                completed_cmd_id = completed_cmd_id.max(cmd_id);
-                let exec_res = execute_studio_command_on_host(&mut active.host, &cmd, rpc_timeout);
-                match exec_res {
-                    Ok(()) => {
-                        // Drain notifications buffered during the mutation RPC itself before
-                        // fetching the snapshot; any notification arriving DURING the read-only
-                        // `fetch_snapshot_on_host` below represents a newer state change and marks
-                        // `dirty_from_watch = true` so async `config.set -> buddy` updates never get lost.
-                        let pre_drain = drain_buffered_or_readable_events(
-                            &mut active.host,
-                            active.stream_fd,
-                            false,
-                        );
-                        if matches!(pre_drain, StreamDrainOutcome::Exited) {
-                            disconnect_after_step = true;
-                            shared.publish(
-                                completed_cmd_id,
-                                StudioSyncOutcome::Disconnected("owod connection closed".into()),
-                                None,
-                                Some("owod connection closed".into()),
-                            );
-                        } else {
-                            match fetch_snapshot_on_host(&mut active.host, rpc_timeout) {
-                                Ok(snap) => {
-                                    initial_sync_done = true;
-                                    match drain_buffered_or_readable_events(
-                                        &mut active.host,
-                                        active.stream_fd,
-                                        false,
-                                    ) {
-                                        StreamDrainOutcome::Idle => dirty_from_watch = false,
-                                        StreamDrainOutcome::EventsSeen => dirty_from_watch = true,
-                                        StreamDrainOutcome::Exited => {
-                                            dirty_from_watch = false;
-                                            disconnect_after_step = true;
-                                        }
-                                    }
-                                    shared.publish(
-                                        completed_cmd_id,
-                                        StudioSyncOutcome::Connected(Box::new(snap)),
-                                        cmd.completed_feedback(),
-                                        None,
-                                    );
-                                }
-                                Err(err) => {
-                                    let msg = err.to_string();
-                                    if is_transport_disconnect_error(&err) {
-                                        disconnect_after_step = true;
-                                    } else if is_buddy_unavailable_error(&err) {
-                                        active.buddy_registered = false;
-                                    }
-                                    shared.publish(
-                                        completed_cmd_id,
-                                        StudioSyncOutcome::Disconnected(msg.clone()),
-                                        None,
-                                        Some(msg),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        if is_transport_disconnect_error(&err) {
-                            disconnect_after_step = true;
-                            shared.publish(
-                                completed_cmd_id,
-                                StudioSyncOutcome::Disconnected(msg.clone()),
-                                None,
-                                Some(msg),
-                            );
-                        } else if is_buddy_unavailable_error(&err) {
-                            active.buddy_registered = false;
-                            shared.publish(
-                                completed_cmd_id,
-                                StudioSyncOutcome::Disconnected(msg.clone()),
-                                None,
-                                Some(msg),
-                            );
-                        } else {
-                            // Domain/validation error on a healthy connection: keep the persistent
-                            // socket alive and surface the error without claiming disconnect.
-                            match fetch_snapshot_on_host(&mut active.host, rpc_timeout) {
-                                Ok(snap) => {
-                                    initial_sync_done = true;
-                                    shared.publish(
-                                        completed_cmd_id,
-                                        StudioSyncOutcome::Connected(Box::new(snap)),
-                                        None,
-                                        Some(msg),
-                                    );
-                                }
-                                Err(fetch_err) => {
-                                    if is_transport_disconnect_error(&fetch_err) {
-                                        disconnect_after_step = true;
-                                    } else if is_buddy_unavailable_error(&fetch_err) {
-                                        active.buddy_registered = false;
-                                    }
-                                    shared.publish(
-                                        completed_cmd_id,
-                                        StudioSyncOutcome::Disconnected(fetch_err.to_string()),
-                                        None,
-                                        Some(msg),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if !initial_sync_done || dirty_from_watch {
-                match fetch_snapshot_on_host(&mut active.host, rpc_timeout) {
-                    Ok(snap) => {
-                        initial_sync_done = true;
-                        match drain_buffered_or_readable_events(
-                            &mut active.host,
-                            active.stream_fd,
-                            false,
-                        ) {
-                            StreamDrainOutcome::Idle => dirty_from_watch = false,
-                            StreamDrainOutcome::EventsSeen => dirty_from_watch = true,
-                            StreamDrainOutcome::Exited => {
-                                dirty_from_watch = false;
-                                disconnect_after_step = true;
-                            }
-                        }
-                        shared.publish(
-                            completed_cmd_id,
-                            StudioSyncOutcome::Connected(Box::new(snap)),
-                            None,
-                            None,
-                        );
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        if is_transport_disconnect_error(&err) {
-                            disconnect_after_step = true;
-                        } else if is_buddy_unavailable_error(&err) {
-                            active.buddy_registered = false;
-                        }
-                        shared.publish(
-                            completed_cmd_id,
-                            StudioSyncOutcome::Disconnected(msg),
-                            None,
-                            None,
-                        );
-                    }
-                }
-            }
-        }
-        if disconnect_after_step {
-            teardown_conn(&mut poller, &mut conn);
-            continue;
-        }
-
-        if dirty_from_watch
-            || !initial_sync_done
-            || shared.has_queued_commands()
-            || shared.shutdown.load(Ordering::Acquire)
-        {
-            continue;
-        }
-
-        // Idle wait: `None` (0 Hz idle CPU) when connected with `buddy` online; bounded backoff otherwise.
-        let wait_timeout = match conn.as_ref() {
-            Some(c) if c.buddy_registered => None,
-            _ => Some(reconnect_backoff),
-        };
-        if poller.wait(&mut events, wait_timeout).is_err() {
-            continue;
-        }
-        let mut stream_disconnected = false;
-        for ev in &events {
-            if ev.token == TOK_WAKE {
-                let _ = drain_wake_fd(wake_fd);
-            } else if ev.token == TOK_STREAM {
+        let mut stream_exited = false;
+        let mut saw_notify = false;
+        for ev in &self.events {
+            if ev.token == Self::TOK_WAKE {
+                let _ = drain_wake_fd(self.wake_fd);
+            } else if ev.token == Self::TOK_STREAM {
                 if ev.hangup && !ev.readable {
-                    stream_disconnected = true;
-                } else if let Some(active) = conn.as_mut() {
+                    stream_exited = true;
+                } else if let Some(active) = self.conn.as_mut() {
                     match drain_buffered_or_readable_events(
                         &mut active.host,
                         active.stream_fd,
                         ev.readable,
                     ) {
                         StreamDrainOutcome::Idle => {}
-                        StreamDrainOutcome::EventsSeen => dirty_from_watch = true,
-                        StreamDrainOutcome::Exited => stream_disconnected = true,
+                        StreamDrainOutcome::RelevantNotify => saw_notify = true,
+                        StreamDrainOutcome::Exited => stream_exited = true,
                     }
                 }
             }
         }
-        if stream_disconnected {
-            teardown_conn(&mut poller, &mut conn);
-            shared.publish(
-                completed_cmd_id,
-                StudioSyncOutcome::Disconnected("owod connection closed".into()),
-                None,
-                None,
-            );
+        if stream_exited {
+            self.teardown_conn();
+            self.fail_disconnected(None, "owod connection closed".into());
+        } else if saw_notify && self.phase == WorkerPhase::Ready {
+            self.phase = WorkerPhase::NeedsSync;
         }
     }
 
-    teardown_conn(&mut poller, &mut conn);
-    let _ = poller.deregister(wake_fd);
-    drop(ensure_embedded_service);
+    /// Establishes the persistent `owod.sock` connection if currently disconnected.
+    fn ensure_connected(&mut self, active_cmd_id: Option<u64>) -> bool {
+        if self.conn.is_some() {
+            return true;
+        }
+        match connect_persistent_session(&self.socket_path, self.connect_timeout, self.rpc_timeout)
+        {
+            Ok(new_conn) => {
+                if let Err(err) = self
+                    .poller
+                    .register_read(new_conn.stream_fd, Self::TOK_STREAM)
+                {
+                    let msg = format!("failed to register studio socket on FdPoller: {err}");
+                    self.fail_disconnected(active_cmd_id, msg);
+                    self.poll_wait(Some(self.reconnect_backoff));
+                    return false;
+                }
+                self.shared.connect_count.fetch_add(1, Ordering::AcqRel);
+                self.conn = Some(new_conn);
+                self.phase = WorkerPhase::WaitingForBuddy;
+                true
+            }
+            Err(err) => {
+                self.fail_disconnected(active_cmd_id, err.to_string());
+                self.poll_wait(Some(self.reconnect_backoff));
+                false
+            }
+        }
+    }
+
+    /// Verifies `service_id = "buddy"` is registered on the live connection, invoking
+    /// `ensure_embedded_service` when configured.
+    fn ensure_buddy_registered(&mut self, active_cmd_id: Option<u64>) -> bool {
+        if self.phase != WorkerPhase::WaitingForBuddy {
+            return true;
+        }
+        let Some(active) = self.conn.as_mut() else {
+            return false;
+        };
+        match is_buddy_registered_on_host(&mut active.host) {
+            Ok(true) => {
+                self.phase = WorkerPhase::NeedsSync;
+                true
+            }
+            Ok(false) => {
+                let spawned = self
+                    .ensure_embedded_service
+                    .as_mut()
+                    .is_some_and(|f| f(&self.shared.shutdown));
+                if spawned {
+                    for _ in 0..EMBEDDED_REGISTER_POLL_ATTEMPTS {
+                        if self.shared.shutdown.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        match is_buddy_registered_on_host(&mut active.host) {
+                            Ok(true) => {
+                                self.phase = WorkerPhase::NeedsSync;
+                                return true;
+                            }
+                            Ok(false) => thread::sleep(EMBEDDED_REGISTER_POLL_INTERVAL),
+                            Err(err) => {
+                                self.teardown_conn();
+                                self.fail_disconnected(active_cmd_id, err.to_string());
+                                self.poll_wait(Some(self.reconnect_backoff));
+                                return false;
+                            }
+                        }
+                    }
+                }
+                self.fail_disconnected(
+                    active_cmd_id,
+                    "buddy service is not yet registered on owod".into(),
+                );
+                self.poll_wait(Some(self.reconnect_backoff));
+                false
+            }
+            Err(err) => {
+                self.teardown_conn();
+                self.fail_disconnected(active_cmd_id, err.to_string());
+                self.poll_wait(Some(self.reconnect_backoff));
+                false
+            }
+        }
+    }
+
+    /// Fetches a snapshot, drains trailing frames, and publishes either a command or watch update.
+    /// Returns `true` when backoff is required before the next iteration.
+    fn fetch_and_publish(
+        &mut self,
+        cmd_id: Option<u64>,
+        feedback: Option<String>,
+        domain_error: Option<String>,
+    ) -> bool {
+        let Some(active) = self.conn.as_mut() else {
+            return true;
+        };
+        match fetch_snapshot_on_host(&mut active.host, self.rpc_timeout) {
+            Ok(snap) => {
+                let drain =
+                    drain_buffered_or_readable_events(&mut active.host, active.stream_fd, false);
+                match drain {
+                    StreamDrainOutcome::Exited => {
+                        self.teardown_conn();
+                        let msg = domain_error.unwrap_or_else(|| "owod connection closed".into());
+                        self.fail_disconnected(cmd_id, msg);
+                        return true;
+                    }
+                    StreamDrainOutcome::RelevantNotify => self.phase = WorkerPhase::NeedsSync,
+                    StreamDrainOutcome::Idle => self.phase = WorkerPhase::Ready,
+                }
+                if let Some(id) = cmd_id {
+                    self.last_published_snapshot = Some(snap.clone());
+                    self.shared.publish_command(
+                        &[id],
+                        StudioSyncOutcome::Connected(Box::new(snap)),
+                        feedback,
+                        domain_error,
+                    );
+                } else if self.last_published_snapshot.as_ref() != Some(&snap) {
+                    self.last_published_snapshot = Some(snap.clone());
+                    self.shared
+                        .publish_watch(StudioSyncOutcome::Connected(Box::new(snap)));
+                }
+                false
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let disconnect_err = is_transport_disconnect_error(&err);
+                let buddy_offline = is_buddy_unavailable_error(&err);
+                if disconnect_err {
+                    self.teardown_conn();
+                } else if buddy_offline {
+                    self.phase = WorkerPhase::WaitingForBuddy;
+                }
+                let reported_err = domain_error.unwrap_or_else(|| msg.clone());
+                self.fail_disconnected(cmd_id, reported_err);
+                true
+            }
+        }
+    }
+
+    /// Runs the persistent worker event loop until shutdown.
+    fn run(&mut self) {
+        while !self.shared.shutdown.load(Ordering::Acquire) {
+            let next_cmd = self.shared.pop_command();
+            let active_cmd_id = next_cmd.as_ref().map(|(id, _)| *id);
+
+            if !self.ensure_connected(active_cmd_id) {
+                continue;
+            }
+            if !self.ensure_buddy_registered(active_cmd_id) {
+                continue;
+            }
+
+            let need_backoff = if let Some((cmd_id, cmd)) = next_cmd {
+                let exec_res = match self.conn.as_mut() {
+                    Some(active) => {
+                        execute_studio_command_on_host(&mut active.host, &cmd, self.rpc_timeout)
+                    }
+                    None => Err(BuddyError::io(
+                        "studio connection missing",
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotConnected,
+                            "owod connection closed",
+                        ),
+                    )),
+                };
+                match exec_res {
+                    Ok(()) => {
+                        let pre_exited = self.conn.as_mut().is_some_and(|active| {
+                            matches!(
+                                drain_buffered_or_readable_events(
+                                    &mut active.host,
+                                    active.stream_fd,
+                                    false,
+                                ),
+                                StreamDrainOutcome::Exited
+                            )
+                        });
+                        if pre_exited {
+                            self.teardown_conn();
+                            self.fail_disconnected(Some(cmd_id), "owod connection closed".into());
+                            true
+                        } else {
+                            self.fetch_and_publish(Some(cmd_id), cmd.feedback(false), None)
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if is_transport_disconnect_error(&err) {
+                            self.teardown_conn();
+                            self.fail_disconnected(Some(cmd_id), msg);
+                            true
+                        } else if is_buddy_unavailable_error(&err) {
+                            self.phase = WorkerPhase::WaitingForBuddy;
+                            self.fail_disconnected(Some(cmd_id), msg);
+                            true
+                        } else {
+                            // Domain/validation error on a healthy connection: keep the persistent
+                            // socket alive and surface the error without claiming disconnect.
+                            self.fetch_and_publish(Some(cmd_id), None, Some(msg))
+                        }
+                    }
+                }
+            } else if self.phase == WorkerPhase::NeedsSync {
+                self.fetch_and_publish(None, None, None)
+            } else {
+                false
+            };
+
+            if need_backoff {
+                self.poll_wait(Some(self.reconnect_backoff));
+                continue;
+            }
+
+            let has_pending_frames = self.conn.as_ref().is_some_and(|c| c.host.has_pending());
+            if has_pending_frames {
+                if let Some(active) = self.conn.as_mut() {
+                    match drain_buffered_or_readable_events(
+                        &mut active.host,
+                        active.stream_fd,
+                        false,
+                    ) {
+                        StreamDrainOutcome::Exited => {
+                            self.teardown_conn();
+                            self.fail_disconnected(None, "owod connection closed".into());
+                            self.poll_wait(Some(self.reconnect_backoff));
+                            continue;
+                        }
+                        StreamDrainOutcome::RelevantNotify => {
+                            self.phase = WorkerPhase::NeedsSync;
+                            continue;
+                        }
+                        StreamDrainOutcome::Idle => {}
+                    }
+                }
+            }
+
+            if self.phase != WorkerPhase::Ready
+                || self.shared.has_queued_commands()
+                || self.shared.shutdown.load(Ordering::Acquire)
+            {
+                continue;
+            }
+
+            // Connected and caught up: block indefinitely (`0 Hz` idle CPU) until WakePipe or watch delta.
+            self.poll_wait(None);
+        }
+
+        self.teardown_conn();
+        let _ = self.poller.deregister(self.wake_fd);
+    }
+}
+
+/// Entrypoint for the persistent background [`StudioControlSession`] worker thread.
+fn run_studio_session_worker(
+    socket_path: PathBuf,
+    connect_timeout: Duration,
+    rpc_timeout: Duration,
+    reconnect_backoff: Duration,
+    ensure_embedded_service: Option<EnsureEmbeddedServiceFn>,
+    wake_pipe: WakePipe,
+    shared: Arc<StudioSessionShared>,
+) {
+    let _exit_guard = WorkerExitGuard {
+        shared: Arc::clone(&shared),
+    };
+    let Ok(mut poller) = FdPoller::new() else {
+        shared.publish_watch(StudioSyncOutcome::Disconnected(
+            "failed to create studio FdPoller".into(),
+        ));
+        return;
+    };
+    let wake_fd = wake_pipe.read_fd();
+    if poller
+        .register_read(wake_fd, StudioSessionWorker::TOK_WAKE)
+        .is_err()
+    {
+        shared.publish_watch(StudioSyncOutcome::Disconnected(
+            "failed to register studio wake pipe on FdPoller".into(),
+        ));
+        return;
+    }
+
+    let mut worker = StudioSessionWorker {
+        socket_path,
+        connect_timeout,
+        rpc_timeout,
+        reconnect_backoff,
+        ensure_embedded_service,
+        poller,
+        wake_fd,
+        events: Vec::with_capacity(8),
+        conn: None,
+        phase: WorkerPhase::Disconnected,
+        last_published_snapshot: None,
+        shared,
+    };
+    worker.run();
+    drop(worker);
+    drop(wake_pipe);
 }
 
 fn is_fallback_minimal_biome(slug: &str) -> bool {
@@ -2397,6 +2655,7 @@ pub struct BuddyStudioViewModel {
     pub last_error: Option<String>,
     pub buddy_root_display: String,
     pub pending_command_id: Option<u64>,
+    last_applied_command_id: u64,
 }
 
 impl BuddyStudioViewModel {
@@ -2413,11 +2672,12 @@ impl BuddyStudioViewModel {
             last_error: None,
             buddy_root_display,
             pending_command_id: None,
+            last_applied_command_id: 0,
         }
     }
 
     #[must_use]
-    pub const fn is_mutation_pending(&self) -> bool {
+    const fn is_mutation_pending(&self) -> bool {
         self.pending_command_id.is_some()
     }
 
@@ -2477,18 +2737,18 @@ impl BuddyStudioViewModel {
         if self.connection_state == StudioConnectionState::Disconnected {
             return "Disconnected from owod (retrying…)";
         }
+        if self.connection_state == StudioConnectionState::Connected
+            && !self.is_mutation_pending()
+            && self.snapshot.has_saved_running_drift()
+        {
+            return "Syncing saved settings…";
+        }
         if let Some(fb) = self.last_feedback.as_deref() {
             return fb;
         }
         match self.connection_state {
             StudioConnectionState::Connecting => "Connecting to owod…",
-            StudioConnectionState::Connected => {
-                if self.snapshot.has_saved_running_drift() {
-                    "Syncing saved settings…"
-                } else {
-                    "Synced via owod"
-                }
-            }
+            StudioConnectionState::Connected => "Synced via owod",
             StudioConnectionState::Disconnected => "Disconnected from owod (retrying…)",
         }
     }
@@ -2630,10 +2890,17 @@ impl BuddyStudioViewModel {
     }
 
     /// Builds an explicit `buddy.enabled` toggle intent, guarded against stale flips while a
-    /// prior mutation is still in flight.
+    /// prior mutation is in flight or `buddy.enabled` has pending saved-vs-running drift.
     #[must_use]
     pub fn next_toggle_enabled_command(&self) -> Option<StudioCommand> {
-        if self.connection_state != StudioConnectionState::Connected || self.is_mutation_pending() {
+        if self.connection_state != StudioConnectionState::Connected
+            || self.is_mutation_pending()
+            || self
+                .snapshot
+                .saved_config
+                .buddy_enabled
+                .is_some_and(|saved| saved != self.snapshot.buddy_enabled)
+        {
             return None;
         }
         Some(StudioCommand::set_buddy_enabled(
@@ -2642,10 +2909,17 @@ impl BuddyStudioViewModel {
     }
 
     /// Builds an explicit `display.audio` toggle intent, guarded against stale flips while a
-    /// prior mutation is still in flight.
+    /// prior mutation is in flight or `display.audio` has pending saved-vs-running drift.
     #[must_use]
     pub fn next_toggle_audio_command(&self) -> Option<StudioCommand> {
-        if self.connection_state != StudioConnectionState::Connected || self.is_mutation_pending() {
+        if self.connection_state != StudioConnectionState::Connected
+            || self.is_mutation_pending()
+            || self
+                .snapshot
+                .saved_config
+                .display_audio
+                .is_some_and(|saved| saved != self.snapshot.display_audio)
+        {
             return None;
         }
         Some(StudioCommand::set_display_audio(
@@ -2654,22 +2928,29 @@ impl BuddyStudioViewModel {
     }
 
     /// Builds an explicit next-biome intent, guarded against stale cycling while a prior
-    /// mutation is still in flight.
+    /// mutation is in flight or `display.biome` has pending saved-vs-running drift.
     #[must_use]
     pub fn next_cycle_biome_command(&self) -> Option<StudioCommand> {
-        if self.connection_state != StudioConnectionState::Connected || self.is_mutation_pending() {
+        if self.connection_state != StudioConnectionState::Connected
+            || self.is_mutation_pending()
+            || self
+                .snapshot
+                .saved_config
+                .display_biome
+                .as_deref()
+                .is_some_and(|saved| !saved.eq_ignore_ascii_case(&self.snapshot.display_biome))
+        {
             return None;
         }
         let biomes = &self.snapshot.available_biomes;
         if biomes.is_empty() {
             return None;
         }
-        let cur_idx = biomes
+        let next_idx = biomes
             .iter()
-            .position(|b| b == &self.snapshot.display_biome)
-            .unwrap_or(0);
-        let next_biome = biomes[(cur_idx + 1) % biomes.len()].clone();
-        Some(StudioCommand::set_display_biome(next_biome))
+            .position(|b| b.eq_ignore_ascii_case(&self.snapshot.display_biome))
+            .map_or(0, |idx| (idx + 1) % biomes.len());
+        Some(StudioCommand::set_display_biome(biomes[next_idx].clone()))
     }
 
     /// Builds an explicit equip/unequip intent for gear row `index`, guarded against stale flips
@@ -2697,11 +2978,11 @@ impl BuddyStudioViewModel {
     }
 
     /// Records optimistic pending state for an already-enqueued command ID.
-    pub fn begin_pending_command(&mut self, cmd_id: u64, cmd: &StudioCommand) {
+    fn begin_pending_command(&mut self, cmd_id: u64, cmd: &StudioCommand) {
         if !matches!(cmd, StudioCommand::Refresh) {
             self.pending_command_id = Some(cmd_id);
         }
-        if let Some(fb) = cmd.pending_feedback() {
+        if let Some(fb) = cmd.feedback(true) {
             self.last_feedback = Some(fb);
         }
         if self.connection_state == StudioConnectionState::Connected {
@@ -2723,7 +3004,7 @@ impl BuddyStudioViewModel {
     }
 
     /// Applies one background sync outcome without self-exiting on minimal biomes.
-    pub fn apply_sync_outcome(&mut self, outcome: StudioSyncOutcome) {
+    fn apply_sync_outcome(&mut self, outcome: StudioSyncOutcome) {
         match outcome {
             StudioSyncOutcome::Connected(snap) => {
                 self.snapshot = *snap;
@@ -2747,13 +3028,19 @@ impl BuddyStudioViewModel {
         {
             self.pending_command_id = None;
         }
+        let is_new_command_completion = update.completed_command_id > self.last_applied_command_id;
+        if is_new_command_completion {
+            self.last_applied_command_id = update.completed_command_id;
+        }
         self.apply_sync_outcome(update.outcome);
-        if let Some(err) = update.command_error {
-            self.last_error = Some(err);
-        } else if self.connection_state == StudioConnectionState::Connected {
-            self.last_error = None;
-            if let Some(fb) = update.feedback {
-                self.last_feedback = Some(fb);
+        if is_new_command_completion {
+            if let Some(err) = update.command_error {
+                self.last_error = Some(err);
+            } else if self.connection_state == StudioConnectionState::Connected {
+                self.last_error = None;
+                if let Some(fb) = update.feedback {
+                    self.last_feedback = Some(fb);
+                }
             }
         }
     }
@@ -2860,12 +3147,21 @@ mod tests {
         vm.apply_sync_outcome(StudioSyncOutcome::Connected(Box::new(snap)));
         assert_eq!(vm.header_feedback_text(), "Syncing saved settings…");
 
-        // Once saved and running converge, drift clears.
+        // Drift stays visible even after prior user feedback was recorded.
+        vm.last_feedback = Some("Biome: space".into());
+        assert_eq!(vm.header_feedback_text(), "Syncing saved settings…");
+        assert_eq!(vm.next_toggle_enabled_command(), None);
+        assert_eq!(vm.next_toggle_audio_command(), None);
+        assert_eq!(vm.next_cycle_biome_command(), None);
+
+        // Once saved and running converge, drift clears and normal feedback returns.
         vm.snapshot.display_biome = "space".into();
         vm.snapshot.buddy_enabled = false;
         vm.snapshot.display_audio = true;
         vm.snapshot.brain = BrainKind::Off;
         assert!(!vm.snapshot.has_saved_running_drift());
+        assert_eq!(vm.header_feedback_text(), "Biome: space");
+        vm.last_feedback = None;
         assert_eq!(vm.header_feedback_text(), "Synced via owod");
     }
 
@@ -2874,7 +3170,7 @@ mod tests {
         let mut vm = BuddyStudioViewModel::new("~/.owo/buddy".into());
         let mut snap = BuddyStudioSnapshot {
             connected: true,
-            display_biome: "ancient-temple".into(),
+            display_biome: "slate-dark".into(),
             buddy_enabled: true,
             display_audio: false,
             available_biomes: vec!["ancient-temple".into(), "space".into()],
@@ -2887,6 +3183,12 @@ mod tests {
             ..BuddyStudioSnapshot::default()
         };
         vm.apply_sync_outcome(StudioSyncOutcome::Connected(Box::new(snap.clone())));
+
+        // Cycling from an unlisted biome (`slate-dark`) starts at index 0 (`ancient-temple`).
+        assert_eq!(
+            vm.next_cycle_biome_command(),
+            Some(StudioCommand::set_display_biome("ancient-temple"))
+        );
 
         let cmd1 = vm.next_toggle_enabled_command();
         assert_eq!(cmd1, Some(StudioCommand::set_buddy_enabled(false)));
@@ -2914,6 +3216,7 @@ mod tests {
 
         // Once cmd #1 completes with the updated snapshot, toggles unlock with fresh target state.
         snap.buddy_enabled = false;
+        snap.display_biome = "ancient-temple".into();
         vm.apply_session_update(StudioSessionUpdate {
             revision: 3,
             completed_command_id: 1,
@@ -2941,5 +3244,273 @@ mod tests {
                 gear_id: Some("wizard-hat".into()),
             })
         );
+    }
+
+    #[test]
+    fn transport_disconnect_classifier_fails_closed_on_stream_timeout_and_draining() {
+        let mut draining_data = Map::new();
+        draining_data.insert("reason".into(), json!("draining"));
+        let draining_remote = owo_ctl::ErrorObject::new(ErrorCode::Unavailable, "hub draining")
+            .with_data(draining_data);
+        let offline_remote = owo_ctl::ErrorObject::new(ErrorCode::Unavailable, "buddy offline");
+        let domain_remote = owo_ctl::ErrorObject::new(ErrorCode::InvalidParams, "bad buddy");
+
+        assert!(is_transport_disconnect_error(&BuddyError::Ctl(
+            CtlError::Timeout("rpc timeout".into())
+        )));
+        assert!(is_transport_disconnect_error(&BuddyError::Ctl(
+            CtlError::stream(ErrorCode::Unavailable, "draining")
+        )));
+        assert!(is_transport_disconnect_error(&BuddyError::Ctl(
+            CtlError::FrameTooLarge {
+                len: 9_999_999,
+                max: 1_048_576,
+            }
+        )));
+        assert!(is_transport_disconnect_error(&BuddyError::Ctl(
+            CtlError::JsonDepthExceeded { max_depth: 32 }
+        )));
+        assert!(is_transport_disconnect_error(&BuddyError::Ctl(
+            CtlError::InvalidUtf8("bad utf8".into())
+        )));
+        assert!(is_transport_disconnect_error(&BuddyError::Ctl(
+            CtlError::Remote(draining_remote.clone())
+        )));
+        assert!(!is_buddy_unavailable_error(&BuddyError::Ctl(
+            CtlError::Remote(draining_remote)
+        )));
+        assert!(!is_transport_disconnect_error(&BuddyError::Ctl(
+            CtlError::Remote(offline_remote.clone())
+        )));
+        assert!(is_buddy_unavailable_error(&BuddyError::Ctl(
+            CtlError::Remote(offline_remote)
+        )));
+        assert!(!is_transport_disconnect_error(&BuddyError::Ctl(
+            CtlError::Remote(domain_remote)
+        )));
+        assert!(!is_transport_disconnect_error(&BuddyError::Ctl(
+            CtlError::InvalidParams("bad arg".into())
+        )));
+    }
+
+    #[test]
+    fn watch_refresh_preserves_command_error_and_feedback_and_wait_timeout_is_typed(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let wake_pipe = WakePipe::new()?;
+        let shared = Arc::new(StudioSessionShared {
+            state: Mutex::new(StudioSessionState {
+                shutdown: false,
+                next_command_id: 1,
+                queue: VecDeque::new(),
+                revision: 0,
+                completed_command_id: 0,
+                last_cmd_feedback: None,
+                last_cmd_error: None,
+                completed_outcomes: VecDeque::new(),
+                latest: None,
+            }),
+            condvar: Condvar::new(),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            connect_count: AtomicU64::new(0),
+            wake_waker: wake_pipe.waker(),
+            on_update: None,
+        });
+
+        let snap = BuddyStudioSnapshot {
+            connected: true,
+            ..BuddyStudioSnapshot::default()
+        };
+        shared.publish_command(
+            &[1],
+            StudioSyncOutcome::Connected(Box::new(snap.clone())),
+            None,
+            Some("INVALID_PARAMS: bad gear".into()),
+        );
+        // Immediate watch-only refresh must NOT clobber command #1's recorded error.
+        shared.publish_watch(StudioSyncOutcome::Connected(Box::new(snap)));
+        let (rev, latest) = {
+            let guard = shared.state.lock().map_err(|_| "lock")?;
+            (
+                guard.revision,
+                guard.latest.clone().ok_or("missing latest")?,
+            )
+        };
+        assert_eq!(rev, 2);
+        assert_eq!(latest.completed_command_id, 1);
+        assert_eq!(
+            latest.command_error.as_deref(),
+            Some("INVALID_PARAMS: bad gear")
+        );
+
+        // Once applied to ViewModel and dismissed by tab switch, a subsequent watch refresh for
+        // the SAME `completed_command_id` does not resurrect the dismissed error.
+        let mut vm = BuddyStudioViewModel::new("~/.owo/buddy".into());
+        vm.apply_session_update(latest.clone());
+        assert_eq!(vm.last_error.as_deref(), Some("INVALID_PARAMS: bad gear"));
+        vm.select_tab(BuddyStudioTab::Gear);
+        assert!(vm.last_error.is_none());
+        vm.apply_session_update(StudioSessionUpdate {
+            revision: 3,
+            ..latest
+        });
+        assert!(vm.last_error.is_none());
+
+        // Queue overflow and post-shutdown enqueue fail closed with `BuddyError::Conflict`, and
+        // `wait_for_command` returns typed `ErrorCode::Timeout`.
+        let session = StudioControlSession {
+            shared: Arc::clone(&shared),
+            worker: None,
+        };
+        let timeout_err = session
+            .wait_for_command(99, Duration::from_millis(10))
+            .err()
+            .ok_or("expected timeout error")?;
+        assert_eq!(timeout_err.error_code(), ErrorCode::Timeout);
+
+        for _ in 0..MAX_STUDIO_COMMAND_QUEUE {
+            let _ = session.enqueue(StudioCommand::Refresh)?;
+        }
+        assert!(matches!(
+            session.enqueue(StudioCommand::Refresh).err(),
+            Some(BuddyError::Conflict(_))
+        ));
+        session.shutdown();
+        assert!(matches!(
+            session.enqueue(StudioCommand::Refresh).err(),
+            Some(BuddyError::Conflict(_))
+        ));
+        drop(wake_pipe);
+        Ok(())
+    }
+
+    #[test]
+    fn drain_handles_lone_ping_immediately_without_stalling_or_disconnecting(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (client_sock, mut server_sock) = UnixStream::pair()?;
+        client_sock.set_read_timeout(Some(Duration::from_secs(2)))?;
+        server_sock.set_read_timeout(Some(Duration::from_secs(2)))?;
+
+        let server_thread = thread::spawn(move || -> Result<UnixStream, String> {
+            let Envelope::Req { id, .. } =
+                read_frame(&mut server_sock, MAX_FRAME_BYTES).map_err(|e| e.to_string())?
+            else {
+                return Err("expected hello".into());
+            };
+            let res: Map<String, Value> = serde_json::from_value(json!({
+                "protocol": PROTOCOL_NAME,
+                "negotiated_protocol_version": PROTOCOL_VERSION_STR,
+                "server_protocol_version": PROTOCOL_VERSION_STR,
+                "server_min_protocol_version": PROTOCOL_VERSION_STR,
+                "daemon_version": "2.0.0",
+                "session_id": "ses_0123456789abcdef",
+                "max_frame_bytes": MAX_FRAME_BYTES,
+                "ping_interval_ms": 0,
+                "idle_timeout_ms": 45000,
+                "capabilities": [],
+                "snapshot": { "config_rev": 1 },
+                "features": [],
+                "hub_epoch": 1
+            }))
+            .map_err(|e| e.to_string())?;
+            owo_ctl::write_frame(
+                &mut server_sock,
+                &Envelope::ResOk { id, result: res },
+                MAX_FRAME_BYTES,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(server_sock)
+        });
+
+        let peer = owo_ctl::VerifiedPeer {
+            euid: 501,
+            egid: 20,
+            pid: 100,
+            pidversion: 1,
+            audit_token: [501, 501, 20, 501, 20, 100, 1, 1],
+            origin: owo_ctl::CallerOrigin::LocalCli,
+            code_signing: None,
+        };
+        let hello = HelloParams::product("studio-test", "2.0.0", &["commands"], &[]);
+        let mut host = DaemonHost::from_client(
+            owo_ctl::CtlClient::from_stream(client_sock, peer),
+            &hello,
+            SyncCursor::new(),
+        )?
+        .with_unix_fd();
+        let mut peer_sock = server_thread.join().map_err(|_| "server panicked")??;
+
+        // Send a lone `Ping` and assert draining responds `Pong` and returns `Idle` in < 100 ms.
+        owo_ctl::write_frame(
+            &mut peer_sock,
+            &Envelope::Ping { ts_ms: 42_000 },
+            MAX_FRAME_BYTES,
+        )?;
+        let fd = host.raw_fd().ok_or("missing raw fd")?;
+        let started = Instant::now();
+        let outcome = drain_buffered_or_readable_events(&mut host, fd, true);
+        assert_eq!(outcome, StreamDrainOutcome::Idle);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "draining lone Ping must not block on rpc_timeout, took {:?}",
+            started.elapsed()
+        );
+        let reply = read_frame(&mut peer_sock, MAX_FRAME_BYTES)?;
+        assert_eq!(reply, Envelope::Pong { ts_ms: 42_000 });
+
+        // Wire-level `hub.draining` notification must return `Exited` immediately.
+        let mut drain_params = Map::new();
+        drain_params.insert("reconnect_after_ms".into(), json!(500));
+        owo_ctl::write_frame(
+            &mut peer_sock,
+            &Envelope::Notify {
+                method: "hub.draining".into(),
+                params: drain_params,
+                seq: None,
+                ts_ms: None,
+            },
+            MAX_FRAME_BYTES,
+        )?;
+        let drain_outcome = drain_buffered_or_readable_events(&mut host, fd, true);
+        assert_eq!(drain_outcome, StreamDrainOutcome::Exited);
+        Ok(())
+    }
+
+    #[test]
+    fn relevant_studio_notify_filters_unrelated_ptyd_stats_and_mux_config() {
+        let ptyd_delta: Map<String, Value> = match json!({
+            "service_id": "ptyd",
+            "key": "telemetry"
+        }) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        assert!(!is_relevant_studio_notify("state.delta", &ptyd_delta));
+
+        let buddy_delta: Map<String, Value> = match json!({
+            "service_id": "buddy",
+            "key": "buddy.ambient"
+        }) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        assert!(is_relevant_studio_notify("state.delta", &buddy_delta));
+
+        let mux_cfg: Map<String, Value> = match json!({
+            "topic": "config.changed",
+            "payload": { "changed_keys": ["mux.skin"] }
+        }) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        assert!(!is_relevant_studio_notify("event.emit", &mux_cfg));
+
+        let biome_cfg: Map<String, Value> = match json!({
+            "topic": "config.changed",
+            "payload": { "changed_keys": ["display.biome"] }
+        }) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        assert!(is_relevant_studio_notify("event.emit", &biome_cfg));
     }
 }
