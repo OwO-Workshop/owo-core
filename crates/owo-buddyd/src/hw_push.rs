@@ -1674,6 +1674,7 @@ fn sanitize_oled_text(input: &str, max_chars: usize) -> String {
 
 /// Appends a crisp `9x8` Minecraft-style pixel heart on the 600x450 OLED using merged horizontal
 /// `FillRect` spans so each frame stays compact and under the `< 2 KB` COBS budget.
+// Why: OLED heart painter takes geometry, fill state, and biome palette colors as separate draw inputs.
 #[allow(clippy::too_many_arguments)]
 fn append_oled_pixel_heart(
     commands: &mut Vec<DrawCmd>,
