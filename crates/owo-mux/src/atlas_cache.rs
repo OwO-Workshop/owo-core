@@ -1161,6 +1161,8 @@ pub struct BuddyStyle<'a> {
     pub badge: BuddyBadge,
     pub biome_id: &'a str,
     pub z_layer: u8,
+    /// Optional theme-derived rim glow override (when `None`, falls back to [`biome_rim_glow_color`]).
+    pub rim_glow: Option<ColorRgba>,
 }
 
 impl<'a> BuddyStyle<'a> {
@@ -1173,7 +1175,14 @@ impl<'a> BuddyStyle<'a> {
             badge: BuddyBadge::None,
             biome_id,
             z_layer,
+            rim_glow: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_rim_glow(mut self, rim_glow: Option<ColorRgba>) -> Self {
+        self.rim_glow = rim_glow;
+        self
     }
 }
 
@@ -1674,22 +1683,6 @@ impl BuddyCatalog {
         rect: Rect,
         style: BuddyStyle<'_>,
     ) {
-        self.push_buddy_composite_with_rim_glow(scene, id, buddy_id, pose_frame, rect, style, None);
-    }
-
-    /// Pushes a buddy sprite composite with an explicit optional theme-derived rim glow color
-    /// (so custom biome packs render their derived accent glow instead of a hardcoded default).
-    #[allow(clippy::too_many_arguments)]
-    pub fn push_buddy_composite_with_rim_glow(
-        &self,
-        scene: &mut RenderScene,
-        id: &str,
-        buddy_id: &str,
-        pose_frame: (BuddyPose, u32),
-        rect: Rect,
-        style: BuddyStyle<'_>,
-        rim_glow: Option<ColorRgba>,
-    ) {
         let (pose, frame_idx) = pose_frame;
         let (resolved_id, frame) = match self.frame_rgba_with_dims(buddy_id, pose, frame_idx) {
             Some(f) => (buddy_id, Some(f)),
@@ -1700,7 +1693,9 @@ impl BuddyCatalog {
         };
         if let Some((fw, fh, rgba)) = frame {
             if scene.chrome_style == ChromeStyle::Pixel {
-                let rim = rim_glow.unwrap_or_else(|| biome_rim_glow_color(style.biome_id));
+                let rim = style
+                    .rim_glow
+                    .unwrap_or_else(|| biome_rim_glow_color(style.biome_id));
                 let rim_radius = (rect.width * 0.62).clamp(14.0, 28.0);
                 scene.push_glow(SceneGlow::new(
                     format!("{id}_rim_glow"),

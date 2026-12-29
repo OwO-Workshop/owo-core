@@ -6309,6 +6309,7 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
                 badge: BuddyBadge::None,
                 biome_id: "cyber-arcade",
                 z_layer: Z_PANEL,
+                rim_glow: None,
             },
         );
         let shadow = sc
@@ -6358,6 +6359,7 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
             badge: BuddyBadge::None,
             biome_id: "ancient-temple",
             z_layer: Z_PANEL,
+            rim_glow: None,
         },
     );
     let mut alarm_r = RenderScene::new(
@@ -6381,6 +6383,7 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
             badge: BuddyBadge::None,
             biome_id: "ancient-temple",
             z_layer: Z_PANEL,
+            rim_glow: None,
         },
     );
     let hat_l = alarm_l

@@ -2990,7 +2990,7 @@ impl RightPanelState {
             let ctx_seed = derive_anim_seed(sink.scene.anim_seed, "ctx_agent_buddy");
             let frame_idx =
                 ctx_anim.step(sink.scene.frame_time_ms, ctx_seed, 8, self.reduce_motion) as u32;
-            buddy_catalog.push_buddy_composite_with_rim_glow(
+            buddy_catalog.push_buddy_composite(
                 sink.scene,
                 "right_ctx_agent_buddy",
                 &self.speak_buddy_id,
@@ -3003,8 +3003,8 @@ impl RightPanelState {
                     biome_id: &theme.palette_id,
                     flip_x: false,
                     z_layer: Z_PANEL,
+                    rim_glow: Some(theme.presentation().rim_glow),
                 },
-                Some(theme.presentation().rim_glow),
             );
             rx + 36.0
         } else {

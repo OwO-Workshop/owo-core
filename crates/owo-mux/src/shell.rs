@@ -10664,15 +10664,15 @@ impl BoringShell {
                 badge,
                 biome_id: &theme.palette_id,
                 z_layer: z,
+                rim_glow: Some(theme.presentation().rim_glow),
             };
-            self.pack_store.buddies().push_buddy_composite_with_rim_glow(
+            self.pack_store.buddies().push_buddy_composite(
                 scene,
                 "session_drag_ghost_buddy",
                 &sess.buddy_id,
                 (pose, frame_idx),
                 Rect::new(gx + 14.0, gy + 5.0, 40.0, 40.0),
                 style,
-                Some(theme.presentation().rim_glow),
             );
         } else {
             scene.push_quad(
@@ -11820,7 +11820,7 @@ impl BoringShell {
             let helper_anim = OrganicAnim::new(pose.frame_duration_ms().saturating_mul(8), 10);
             let helper_seed = derive_anim_seed(scene.anim_seed, "helper_modal_buddy");
             let col = helper_anim.step(now_ms, helper_seed, 8, self.reduce_motion()) as u32;
-            self.pack_store.buddies().push_buddy_composite_with_rim_glow(
+            self.pack_store.buddies().push_buddy_composite(
                 scene,
                 "helper_hallway_buddy",
                 hab.helper_buddy_id(),
@@ -11837,8 +11837,8 @@ impl BoringShell {
                     badge,
                     biome_id: &theme.palette_id,
                     z_layer: Z_MODAL + 2,
+                    rim_glow: Some(theme.presentation().rim_glow),
                 },
-                Some(theme.presentation().rim_glow),
             );
 
             if let Some(bubble_txt) = hab
@@ -13915,7 +13915,7 @@ impl BoringShell {
             theme.biome_art(),
             self.mux_buddy_gear(),
         );
-        self.pack_store.buddies().push_buddy_composite_with_rim_glow(
+        self.pack_store.buddies().push_buddy_composite(
             scene,
             "buddy_picker_spotlight_sprite",
             &spec.id,
@@ -13933,8 +13933,8 @@ impl BoringShell {
                 badge: preview_badge,
                 biome_id: &theme.palette_id,
                 z_layer: Z_MODAL + 1,
+                rim_glow: Some(theme.presentation().rim_glow),
             },
-            Some(theme.presentation().rim_glow),
         );
         if let Some((ref anim_name, _)) = self.helper_named_anim {
             let lbl = format!("anim: {anim_name}");
@@ -14390,14 +14390,14 @@ impl BoringShell {
                         );
                     }
 
-                    self.pack_store.buddies().push_buddy_composite_with_rim_glow(
+                    self.pack_store.buddies().push_buddy_composite(
                         scene,
                         &format!("{oid}_spr"),
                         &b.id,
                         (BuddyPose::Typing, 0),
                         Rect::new(cx + (cell_w - 32.0) * 0.5, cy + 5.0, 32.0, 32.0),
-                        BuddyStyle::plain(&theme.palette_id, Z_MODAL),
-                        Some(theme.presentation().rim_glow),
+                        BuddyStyle::plain(&theme.palette_id, Z_MODAL)
+                            .with_rim_glow(Some(theme.presentation().rim_glow)),
                     );
                     scene.push_text(SceneText {
                         id: format!("{oid}_name"),

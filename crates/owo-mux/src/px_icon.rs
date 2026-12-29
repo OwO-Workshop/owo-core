@@ -940,7 +940,8 @@ pub fn status_pip_sprite(
     )
 }
 
-/// Builds a crisp `8x8` semantic lamp sprite using an already-resolved [`BiomePresentation`].
+/// Builds a crisp `8x8` semantic lamp sprite using an already-resolved
+/// [`crate::display_pack_store::BiomePresentation`].
 #[must_use]
 pub fn status_pip_sprite_for_presentation(
     id: &str,

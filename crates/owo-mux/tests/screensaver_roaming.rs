@@ -147,7 +147,7 @@ fn screensaver_roaming_entry_exit_poof_no_duplication_zero_ms_wake_and_fun_borin
         idle_scene
             .sprites
             .iter()
-            .any(|s| s.id == "habitat_buddy_sprite" || s.id == "buddy_ambient_sprite"),
+            .any(|s| s.id == "habitat_buddy_sprite"),
         "Idle Fun scene must show Buddy in habitat diorama"
     );
 
@@ -176,7 +176,7 @@ fn screensaver_roaming_entry_exit_poof_no_duplication_zero_ms_wake_and_fun_borin
         entry_vanish
             .sprites
             .iter()
-            .any(|s| s.id == "habitat_buddy_sprite" || s.id == "buddy_ambient_sprite"),
+            .any(|s| s.id == "habitat_buddy_sprite"),
         "Habitat buddy remains visible before vanish cutover (25%)"
     );
     assert!(
@@ -194,7 +194,7 @@ fn screensaver_roaming_entry_exit_poof_no_duplication_zero_ms_wake_and_fun_borin
         !entry_hidden
             .sprites
             .iter()
-            .any(|s| s.id == "habitat_buddy_sprite" || s.id == "buddy_ambient_sprite"),
+            .any(|s| s.id == "habitat_buddy_sprite"),
         "Habitat buddy must be hidden during brief hidden beat"
     );
     assert!(
@@ -226,7 +226,7 @@ fn screensaver_roaming_entry_exit_poof_no_duplication_zero_ms_wake_and_fun_borin
         !entry_reappear
             .sprites
             .iter()
-            .any(|s| s.id == "habitat_buddy_sprite" || s.id == "buddy_ambient_sprite"),
+            .any(|s| s.id == "habitat_buddy_sprite"),
         "Habitat buddy must remain hidden when roaming Buddy reappears (no duplication)"
     );
 
@@ -250,14 +250,14 @@ fn screensaver_roaming_entry_exit_poof_no_duplication_zero_ms_wake_and_fun_borin
         !roam_scene
             .sprites
             .iter()
-            .any(|s| s.id == "habitat_buddy_sprite" || s.id == "buddy_ambient_sprite"),
+            .any(|s| s.id == "habitat_buddy_sprite"),
         "Buddy must never be duplicated in habitat during roaming"
     );
     assert!(
         !roam_scene
             .quads
             .iter()
-            .any(|q| q.id == "buddy_ambient_sprite" || q.id == "habitat_buddy_shadow"),
+            .any(|q| q.id == "habitat_buddy_shadow"),
         "Habitat buddy fallback quad and shadow must be hidden during roaming"
     );
     // Strict Fun/Boring layout identity: roaming emits zero hit_rects, canonical_rects match bit-for-bit.
@@ -334,7 +334,7 @@ fn screensaver_roaming_entry_exit_poof_no_duplication_zero_ms_wake_and_fun_borin
         !exit_vanish
             .sprites
             .iter()
-            .any(|s| s.id == "habitat_buddy_sprite" || s.id == "buddy_ambient_sprite"),
+            .any(|s| s.id == "habitat_buddy_sprite"),
         "Habitat buddy must stay hidden during ExitPoof vanish stage"
     );
 
@@ -352,7 +352,7 @@ fn screensaver_roaming_entry_exit_poof_no_duplication_zero_ms_wake_and_fun_borin
         !exit_hidden
             .sprites
             .iter()
-            .any(|s| s.id == "habitat_buddy_sprite" || s.id == "buddy_ambient_sprite"),
+            .any(|s| s.id == "habitat_buddy_sprite"),
         "Habitat buddy must stay hidden during ExitPoof hidden beat"
     );
 
@@ -370,7 +370,7 @@ fn screensaver_roaming_entry_exit_poof_no_duplication_zero_ms_wake_and_fun_borin
         exit_reappear
             .sprites
             .iter()
-            .any(|s| s.id == "habitat_buddy_sprite" || s.id == "buddy_ambient_sprite"),
+            .any(|s| s.id == "habitat_buddy_sprite"),
         "ExitPoof reappear stage (>= 72%) must restore Buddy in habitat diorama"
     );
     assert!(
@@ -389,7 +389,7 @@ fn screensaver_roaming_entry_exit_poof_no_duplication_zero_ms_wake_and_fun_borin
         done_scene
             .sprites
             .iter()
-            .any(|s| s.id == "habitat_buddy_sprite" || s.id == "buddy_ambient_sprite"),
+            .any(|s| s.id == "habitat_buddy_sprite"),
         "After ExitPoof finishes, Buddy must be restored in habitat diorama"
     );
     assert!(
@@ -527,7 +527,7 @@ fn screensaver_poof_teleport_has_zero_mid_air_flight_across_entry_relocation_and
         let hab = scene
             .sprites
             .iter()
-            .filter(|s| s.id == "habitat_buddy_sprite" || s.id == "buddy_ambient_sprite")
+            .filter(|s| s.id == "habitat_buddy_sprite")
             .count();
         let roam = scene
             .sprites

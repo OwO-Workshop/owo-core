@@ -5,7 +5,7 @@
 //! 1. Bounded `<= 4 KiB` (`4_096` B, matching `owo_ctl::MAX_STATE_PAYLOAD_BYTES`) `StateTable`
 //!    ambient descriptors.
 //! 2. `30–60 Hz` `stream.open` seqlock `ShmRegion` frame buffers (compact binary `OWOS`, JSON
-//!    [`ShmSlotFrame`], or [`ShmMinigameFrameView`] JSON).
+//!    [`ShmSlotFrame`], or `ShmMinigameFrameView` JSON).
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -619,7 +619,7 @@ impl SlotCanvas {
 
     /// Polls the attached `ShmRegion` seqlock without allocating when the sequence is unchanged.
     ///
-    /// Decodes `OWOS` binary frames, JSON [`ShmSlotFrame`]s, and [`ShmMinigameFrameView`] JSON
+    /// Decodes `OWOS` binary frames, JSON [`ShmSlotFrame`]s, and `ShmMinigameFrameView` JSON
     /// directly into `last_shm_frame`. On transient writer contention or corrupt/unrecognized
     /// payloads, advances `last_shm_seq` (avoiding spin-loops), preserves the Last-Known-Good
     /// frame, increments [`Self::corrupt_shm_frames`] on decode faults, and returns `Ok(false)`.

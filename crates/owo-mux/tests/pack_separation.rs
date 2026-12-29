@@ -368,7 +368,7 @@ fn runtime_packs_discover_validate_and_render_custom_biome_and_buddy() -> TestRe
     let hab_sprite = fun_scene
         .sprites
         .iter()
-        .find(|s| s.id == "habitat_buddy_sprite" || s.id == "buddy_ambient_sprite")
+        .find(|s| s.id == "habitat_buddy_sprite")
         .ok_or("expected rendered custom buddy sprite in Fun scene")?;
     assert_eq!(hab_sprite.tex_w, 64);
     assert_eq!(hab_sprite.tex_h, 64);

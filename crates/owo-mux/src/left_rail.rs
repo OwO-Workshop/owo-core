@@ -3798,7 +3798,7 @@ impl LeftRailState {
             Some(c) => c,
             None => empty_buddy_catalog(),
         };
-        catalog.push_buddy_composite_with_rim_glow(
+        catalog.push_buddy_composite(
             scene,
             "habitat_buddy_sprite",
             self.habitat.helper_buddy_id(),
@@ -3811,8 +3811,8 @@ impl LeftRailState {
                 badge,
                 biome_id: &theme.palette_id,
                 z_layer: Z_PANEL,
+                rim_glow: Some(theme.presentation().rim_glow),
             },
-            Some(theme.presentation().rim_glow),
         );
 
         push_hit(
@@ -4840,7 +4840,7 @@ impl LeftRailState {
                 Some(c) => c,
                 None => empty_buddy_catalog(),
             };
-            catalog.push_buddy_composite_with_rim_glow(
+            catalog.push_buddy_composite(
                 scene,
                 &format!("session_sprite_{}", sess.id),
                 &sess.buddy_id,
@@ -4853,8 +4853,8 @@ impl LeftRailState {
                     badge,
                     biome_id: &theme.palette_id,
                     z_layer: Z_PANEL,
+                    rim_glow: Some(theme.presentation().rim_glow),
                 },
-                Some(theme.presentation().rim_glow),
             );
         } else {
             let mono = opts

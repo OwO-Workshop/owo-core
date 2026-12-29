@@ -1016,7 +1016,7 @@ impl ScreensaverRoamState {
         }
         let col = self.pose.col_index(params.now_ms, false);
         let rect = Rect::new(bx, by, ROAM_BUDDY_SIZE, ROAM_BUDDY_SIZE);
-        params.buddy_catalog.push_buddy_composite_with_rim_glow(
+        params.buddy_catalog.push_buddy_composite(
             scene,
             "screensaver_buddy_sprite",
             params.buddy_id,
@@ -1029,8 +1029,8 @@ impl ScreensaverRoamState {
                 badge: self.badge,
                 biome_id: params.biome_id,
                 z_layer: Z_SCREENSAVER_OVERLAY,
+                rim_glow: params.rim_glow,
             },
-            params.rim_glow,
         );
     }
 }
