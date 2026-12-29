@@ -25,7 +25,6 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 
 use owo_ctl::{CaptureRequest, Clock, InjectBatchParams, InjectEvent, LayoutRect};
 use owo_mux::clock::ManualClock;
@@ -40,11 +39,11 @@ use owo_mux::left_rail::{
 };
 use owo_mux::palette::{PaletteRegistry, DEFAULT_BIOME};
 use owo_mux::render_target::{
-    ColorRgba, MetalOffscreenTarget, MuxSlotBridge, RenderError, SceneQuad, SlotDescriptor,
-    DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
+    MetalOffscreenTarget, RenderError, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
 };
 use owo_mux::settings_view::{SettingScope, SettingWidget, SettingsError, SettingsViewState};
-use owo_mux::shell::{BoringShell, MuxSlotId, WindowSurfaceSeam};
+use owo_mux::shell::{BoringShell, WindowSurfaceSeam};
+use owo_mux::slot_canvas::{AmbientSlotDescriptor, CanvasQuadSpec};
 use owo_mux::terminal_workspace::{TerminalError, TerminalSession};
 use owo_mux::top_bar::{AuthProviderStatus, AuthSwitchOutcome, TOP_BAR_ITEM_COUNT};
 use owo_mux::ChromeStyle;
@@ -109,51 +108,22 @@ fn assert_valid_png(bytes: &[u8], expected_w: u32, expected_h: u32) {
     assert_eq!(height, expected_h);
 }
 
-struct CountingSlotBridge {
-    slot: &'static str,
-    fun_calls: Arc<AtomicU64>,
-}
-
-impl MuxSlotBridge for CountingSlotBridge {
-    fn slot_id(&self) -> &str {
-        self.slot
-    }
-
-    fn sync_frame(
-        &mut self,
-        _now_ms: u64,
-        habitat_active: bool,
-    ) -> Result<Option<SlotDescriptor>, RenderError> {
-        if !habitat_active {
-            return Ok(None);
-        }
-        let seq = self.fun_calls.fetch_add(1, Ordering::Relaxed) + 1;
-        Ok(Some(SlotDescriptor {
-            slot_id: self.slot.to_owned(),
-            bounds: LayoutRect {
-                id: format!("slot_{}", self.slot),
-                x: 0.0,
-                y: TOP_BAR_HEIGHT,
-                width: LEFT_RAIL_WIDTH,
-                height: STATUS_STRIP_HEIGHT,
-                kind: Some("slot".into()),
-                extra: serde_json::Map::new(),
-            },
-            pack_rev: 1,
-            chrome_style: ChromeStyle::Pixel,
-            frame_seq: seq,
-            quads: vec![SceneQuad::new(
-                "slot_fun_marker",
-                "slot_layer",
-                12.0,
-                TOP_BAR_HEIGHT + 12.0,
-                24.0,
-                24.0,
-                ColorRgba::rgb(255, 159, 28),
-            )],
-            sprites: Vec::new(),
-        }))
-    }
+fn fun_marker_ambient_json(pack_rev: u64) -> Vec<u8> {
+    let desc = AmbientSlotDescriptor {
+        pack_rev,
+        frame_seq: 1,
+        sprites: Vec::new(),
+        quads: vec![CanvasQuadSpec {
+            id: "slot_fun_marker".into(),
+            kind: "slot_layer".into(),
+            x: 12.0,
+            y: 12.0,
+            width: 24.0,
+            height: 24.0,
+            color: [255, 159, 28, 255],
+        }],
+    };
+    serde_json::to_vec(&desc).unwrap_or_default()
 }
 
 #[test]
@@ -190,15 +160,10 @@ fn variant_16_geometry_and_strict_layout_invariance_via_metal_capture() -> Resul
     let mut host = HeadlessMuxHost::new(target, clock).with_owo_home(tmp.path().to_path_buf());
     let mut shell = BoringShell::new();
 
-    // Attach a Fun slot bridge on the HabitatStrip slot and verify Boring mode loads 0 Fun overlays.
-    let fun_calls = Arc::new(AtomicU64::new(0));
-    shell.register_slot_bridge(
-        MuxSlotId::HabitatStrip,
-        Box::new(CountingSlotBridge {
-            slot: "status_strip",
-            fun_calls: Arc::clone(&fun_calls),
-        }),
-    );
+    // Seed an ambient habitat descriptor directly on DisplayPackStore and verify Biome #1 renders 0 slot overlays.
+    let _ = shell
+        .pack_store_mut()
+        .apply_ambient_json(&fun_marker_ambient_json(1));
 
     let req = CaptureRequest {
         surface: Some("mux".into()),
@@ -215,7 +180,12 @@ fn variant_16_geometry_and_strict_layout_invariance_via_metal_capture() -> Resul
     assert_eq!(boring_cap.skin, DEFAULT_BORING_SKIN);
     assert_eq!(boring_cap.width, DEFAULT_CAPTURE_WIDTH);
     assert_eq!(boring_cap.height, DEFAULT_CAPTURE_HEIGHT);
-    assert_eq!(fun_calls.load(Ordering::Relaxed), 0);
+    let (boring_scene, _) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 1_000)?;
+    assert!(
+        !boring_scene.quads.iter().any(|q| q.id == "slot_fun_marker"),
+        "Minimal Biome #1 must render zero habitat slot quads"
+    );
     assert_eq!(shell.fun_assets_loaded(), 0);
 
     let png_bytes = fs::read(&boring_cap.png_path)?;
@@ -343,7 +313,12 @@ fn variant_16_geometry_and_strict_layout_invariance_via_metal_capture() -> Resul
     assert_eq!(shell.chrome_style(), ChromeStyle::Pixel);
     let fun_cap = shell.capture_with_host(&mut host, &req)?;
     assert_eq!(fun_cap.display_mode, "fun");
-    assert_eq!(fun_calls.load(Ordering::Relaxed), 1);
+    let (fun_scene, _) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 2_000)?;
+    assert!(
+        fun_scene.quads.iter().any(|q| q.id == "slot_fun_marker"),
+        "pixel mode must render DisplayPackStore ambient slot marker"
+    );
     assert_ne!(boring_cap.sha256, fun_cap.sha256);
 
     let fun_rects = fun_cap
@@ -744,20 +719,14 @@ fn step4_regression_guards_hex_vt100_slots_cmd_n_x2_and_settings(
     assert!(!gated.select_biome("nonexistent-biome"));
     assert_eq!(gated.chrome_style(), ChromeStyle::Minimal);
 
-    let hab_calls = Arc::new(AtomicU64::new(0));
-    shell.register_slot_bridge(
-        MuxSlotId::HabitatStrip,
-        Box::new(CountingSlotBridge {
-            slot: "habitat_strip",
-            fun_calls: Arc::clone(&hab_calls),
-        }),
-    );
+    shell
+        .pack_store_mut()
+        .apply_ambient_json(&fun_marker_ambient_json(1))?;
     assert!(shell.select_biome("ancient-temple"));
     let (scene, _) = shell.build_scene(1_440, 900, 1.0, 42)?;
-    assert_eq!(hab_calls.load(Ordering::Relaxed), 1);
     assert!(
         scene.quads.iter().any(|q| q.id == "slot_fun_marker"),
-        "HabitatStrip slot must render when show_habitat && buddy_enabled"
+        "DisplayPackStore habitat slot must render when show_habitat && buddy_enabled"
     );
 
     // 3. Rapid two-tap Cmd+N x2 rolls back tentative scratch session cleanly.

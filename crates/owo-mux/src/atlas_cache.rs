@@ -1116,21 +1116,11 @@ pub fn buddy_overlay_bob_offset(
     )
 }
 
-/// Returns the canonical biome rim glow RGB tint behind Fun-mode buddy sprites.
+/// Returns the canonical biome rim glow RGB tint behind pixel-mode buddy sprites
+/// via the single [`crate::display_pack_store::biome_presentation`] owner.
 #[must_use]
-pub const fn biome_rim_glow_color(biome_id: &str) -> ColorRgba {
-    match biome_id.as_bytes() {
-        b"space" => ColorRgba::rgb(0x38, 0xbd, 0xf8),
-        b"christmas" => ColorRgba::rgb(0xf8, 0x71, 0x71),
-        b"cozy-studio" => ColorRgba::rgb(0xf5, 0x9e, 0x0b),
-        b"deep-ocean" => ColorRgba::rgb(0x2d, 0xd4, 0xbf),
-        b"sakura-shrine" => ColorRgba::rgb(0xf4, 0x72, 0xb6),
-        b"cyber-arcade" => ColorRgba::rgb(0xe8, 0x79, 0xf9),
-        b"enchanted-forest" => ColorRgba::rgb(0xa3, 0xe6, 0x35),
-        b"fourth-of-july" => ColorRgba::rgb(0xf4, 0x3f, 0x5e),
-        b"halloween" => ColorRgba::rgb(0xfb, 0x92, 0x3c),
-        _ => ColorRgba::rgb(0xff, 0x9f, 0x1c),
-    }
+pub fn biome_rim_glow_color(biome_id: &str) -> ColorRgba {
+    crate::display_pack_store::biome_presentation(biome_id).rim_glow
 }
 
 fn build_silhouette_shadow(rgba: &[u8]) -> Arc<Vec<u8>> {

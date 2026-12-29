@@ -581,8 +581,8 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
     );
     assert_eq!(shell.left_rail().active_session_id(), "spec-ci");
 
-    // 10. WiredHabitatSlotBridge in Fun mode renders real 64x64 buddy sprite with zero fallback quad
-    //     and zero duplicate `habitat_buddy_sprite`.
+    // 10. DisplayPackStore in pixel mode renders a single real 64x64 `habitat_buddy_sprite` with
+    //     zero fallback quad and zero retired `buddy_ambient_sprite` splice.
     let tmp = TempDir::new("interactive-wired-habitat")?;
     common::stage_shipped_packs_in_owo_home(tmp.path())?;
     let target = SceneRasterTarget::new()?;
@@ -599,18 +599,18 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
             .quads
             .iter()
             .any(|q| q.kind.starts_with("slot_sprite_frame_")),
-        "WiredHabitatSlotBridge must decode real 512x256 buddy atlas (zero fallback quad)"
+        "DisplayPackStore must decode real 512x256 buddy atlas (zero fallback quad)"
     );
     assert!(
-        !rt_fun_scene
+        rt_fun_scene
             .sprites
             .iter()
-            .any(|s| s.id == "habitat_buddy_sprite")
-            && rt_fun_scene
+            .any(|s| s.id == "habitat_buddy_sprite" && s.tex_w == 64 && s.tex_h == 64)
+            && !rt_fun_scene
                 .sprites
                 .iter()
-                .any(|s| s.id == "buddy_ambient_sprite" && s.tex_w == 64 && s.tex_h == 64),
-        "Live SlotCanvas ambient sprite must replace static left_rail buddy sprite cleanly"
+                .any(|s| s.id == "buddy_ambient_sprite"),
+        "Single-owner DisplayPackStore must render live habitat_buddy_sprite with zero buddy_ambient_sprite splice"
     );
     Ok(())
 }
@@ -1356,7 +1356,7 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
     assert_eq!(shell.terminal().with_vt(|vt| vt.cols()), cols_before);
 
     // 3. Christmas Santa + Deep Ocean Scuba auto-hats apply both in HabitatState and under live
-    //    WiredHabitatSlotBridge ambient rendering.
+    //    DisplayPackStore habitat rendering.
     let hab = HabitatState::default();
     assert_eq!(hab.effective_hat("christmas"), BuddyHat::Santa);
     assert_eq!(hab.effective_hat("deep-ocean"), BuddyHat::Scuba);
@@ -1373,7 +1373,7 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
                 .sprites
                 .iter()
                 .any(|s| s.id == "habitat_buddy_sprite_hat"),
-            "{biome} under WiredHabitatSlotBridge must still render habitat_buddy_sprite_hat"
+            "{biome} under DisplayPackStore must render habitat_buddy_sprite_hat"
         );
     }
 
@@ -1555,13 +1555,13 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
             .ok_or("obj")?,
     )?;
 
-    // 1. Even with WiredHabitatSlotBridge mounted, autonomous roaming moves `buddy_ambient_sprite.x`!
+    // 1. Under DisplayPackStore, autonomous roaming moves `habitat_buddy_sprite.x`!
     let (s0, _) = rt.build_scene(1_440, 900, 1.0)?;
     let amb0 = s0
         .sprites
         .iter()
-        .find(|s| s.id == "buddy_ambient_sprite")
-        .ok_or("missing initial buddy_ambient_sprite")?;
+        .find(|s| s.id == "habitat_buddy_sprite")
+        .ok_or("missing initial habitat_buddy_sprite")?;
     let x0 = amb0.x;
     let pixels0 = amb0.rgba_pixels.clone();
 
@@ -1574,11 +1574,11 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
     let amb1 = s1
         .sprites
         .iter()
-        .find(|s| s.id == "buddy_ambient_sprite")
-        .ok_or("missing roaming buddy_ambient_sprite")?;
+        .find(|s| s.id == "habitat_buddy_sprite")
+        .ok_or("missing roaming habitat_buddy_sprite")?;
     assert!(
         (amb1.x - x0).abs() > 2.0,
-        "WiredHabitatSlotBridge must let habitat pet roam autonomously ({x0} -> {})",
+        "DisplayPackStore must let habitat pet roam autonomously ({x0} -> {})",
         amb1.x
     );
 
@@ -1598,7 +1598,7 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
     assert_eq!(
         live_click_res.dispatched[0].hit_target_id.as_deref(),
         Some("habitat_buddy"),
-        "clicking live moving buddy_ambient_sprite coordinates must hit habitat_buddy"
+        "clicking live moving habitat_buddy_sprite coordinates must hit habitat_buddy"
     );
     assert!(
         rt.shell().buddy_picker_open(),
@@ -1606,7 +1606,7 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
     );
     let _ = rt.inject_in_viewport(&batch(vec![key_tap("Escape", &[], 1)]), 1_440, 900)?;
 
-    // 2. Clicking ground walks the wired pet toward clicked X and updates facing flip.
+    // 2. Clicking ground walks the pet toward clicked X and updates facing flip.
     let stage = s1
         .quads
         .iter()
@@ -1634,8 +1634,8 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
     let amb_walk = s_walk
         .sprites
         .iter()
-        .find(|s| s.id == "buddy_ambient_sprite")
-        .ok_or("missing walked buddy_ambient_sprite")?;
+        .find(|s| s.id == "habitat_buddy_sprite")
+        .ok_or("missing walked habitat_buddy_sprite")?;
     assert!(
         amb_walk.x > stage.x + 120.0,
         "ground click right must walk wired pet right (got {})",
@@ -1644,7 +1644,7 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
     assert!(!amb_walk.flip_x, "walking right must face right");
 
     // 3. Single-click buddy opens Buddy Customizer WITHOUT cycling species; picking a buddy
-    //    option updates species AND rendered `buddy_ambient_sprite` pixels.
+    //    option updates species AND rendered `habitat_buddy_sprite` pixels.
     let before_species = rt
         .shell()
         .left_rail()
@@ -1672,11 +1672,11 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
     let amb_cycled = s_cycled
         .sprites
         .iter()
-        .find(|s| s.id == "buddy_ambient_sprite")
-        .ok_or("missing cycled buddy_ambient_sprite")?;
+        .find(|s| s.id == "habitat_buddy_sprite")
+        .ok_or("missing cycled habitat_buddy_sprite")?;
     assert_ne!(
         amb_cycled.rgba_pixels, pixels0,
-        "selecting a buddy species must update live buddy_ambient_sprite pixels"
+        "selecting a buddy species must update live habitat_buddy_sprite pixels"
     );
     let _ = rt.inject_in_viewport(&batch(vec![key_tap("Escape", &[], 1)]), 1_440, 900)?;
 
@@ -6441,81 +6441,6 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
         "Habitat buddy hat must bob with animation, got ys={hab_hat_ys:?}"
     );
 
-    // Ambient HabitatStrip SlotBridge override path must ALSO bob hat & preserve shadow/rim glow.
-    struct AmbientBuddyBridge;
-    impl owo_mux::render_target::MuxSlotBridge for AmbientBuddyBridge {
-        fn slot_id(&self) -> &str {
-            "habitat_strip"
-        }
-        fn sync_frame(
-            &mut self,
-            _now_ms: u64,
-            habitat_active: bool,
-        ) -> Result<
-            Option<owo_mux::render_target::SlotDescriptor>,
-            owo_mux::render_target::RenderError,
-        > {
-            if !habitat_active {
-                return Ok(None);
-            }
-            Ok(Some(owo_mux::render_target::SlotDescriptor {
-                slot_id: "habitat_strip".into(),
-                bounds: owo_ctl::LayoutRect {
-                    id: "habitat_strip".into(),
-                    x: 12.0,
-                    y: 52.0,
-                    width: 288.0,
-                    height: 92.0,
-                    kind: Some("slot".into()),
-                    extra: serde_json::Map::new(),
-                },
-                pack_rev: 1,
-                chrome_style: ChromeStyle::Pixel,
-                frame_seq: 1,
-                quads: Vec::new(),
-                sprites: vec![
-                    owo_mux::render_target::SceneSprite::new(
-                        "buddy_ambient_sprite",
-                        Rect::new(20.0, 60.0, 40.0, 40.0),
-                        1,
-                        1,
-                        std::sync::Arc::new(vec![255, 255, 255, 255]),
-                    )
-                    .with_z_layer(owo_mux::render_target::Z_CHROME_ORNAMENT),
-                ],
-            }))
-        }
-    }
-    shell.register_slot_bridge(
-        owo_mux::shell::MuxSlotId::HabitatStrip,
-        Box::new(AmbientBuddyBridge),
-    );
-    let mut amb_hat_ys = Vec::new();
-    for step in 0..8u64 {
-        let (sc, _) = shell.build_scene(1_440, 900, 1.0, step * 125)?;
-        let hat = sc
-            .sprites
-            .iter()
-            .find(|s| s.id == "habitat_buddy_sprite_hat")
-            .ok_or("missing ambient habitat_buddy_sprite_hat")?;
-        assert!(sc.sprites.iter().any(|s| s.id == "buddy_ambient_sprite"));
-        assert!(
-            sc.sprites
-                .iter()
-                .any(|s| s.id == "habitat_buddy_sprite_shadow")
-        );
-        assert!(
-            sc.glows
-                .iter()
-                .any(|g| g.id == "habitat_buddy_sprite_rim_glow")
-        );
-        amb_hat_ys.push(hat.y);
-    }
-    assert_eq!(
-        amb_hat_ys, hab_hat_ys,
-        "Ambient HabitatStrip slot hat bob must match direct habitat bob"
-    );
-
     // Open Buddy Picker modal -> Spotlight preview hat AND accessory MUST bob in lockstep!
     let _ = shell.inject_batch(&batch(vec![click_target("habitat_buddy")]), &clock)?;
     assert!(shell.buddy_picker_open());
@@ -6719,7 +6644,7 @@ fn ticket_148_buddy_hat_none_gear_roaming_and_prop_fsm_end_to_end() -> TestResul
         }]
     });
     rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, cooling.as_object());
-    assert_eq!(rt.bridge().active_buddy_id(), "pincer");
+    assert_eq!(rt.shell().pack_store().active_buddy_id(), "pincer");
     let (sc_prop_off, _) = rt.build_scene(1_440, 900, 1.0)?;
     assert!(
         !sc_prop_off

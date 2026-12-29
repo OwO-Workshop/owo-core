@@ -589,132 +589,11 @@ impl HabitatState {
         }
     }
 
-    /// Static `(left, right)` alcove prop metadata across all 10 Variant `#16` biomes
-    /// (`prototype-16.html:6315-6790`).
+    /// Static `(left, right)` alcove prop metadata resolved from the single
+    /// [`crate::display_pack_store::biome_presentation`] owner.
     #[must_use]
     pub fn biome_props(biome_id: &str) -> (HabitatPropMeta, HabitatPropMeta) {
-        match biome_id {
-            "space" => (
-                HabitatPropMeta {
-                    prop_id: "telemetry-console",
-                    label: "Telemetry Console",
-                    quip: "checking console LEDs",
-                },
-                HabitatPropMeta {
-                    prop_id: "power-core",
-                    label: "Power Core",
-                    quip: "tuning power core",
-                },
-            ),
-            "christmas" => (
-                HabitatPropMeta {
-                    prop_id: "twinkling-pine-tree",
-                    label: "Twinkling Pine Tree",
-                    quip: "admiring pine lights",
-                },
-                HabitatPropMeta {
-                    prop_id: "cozy-hearth",
-                    label: "Cozy Hearth",
-                    quip: "toasting by hearth",
-                },
-            ),
-            "cozy-studio" => (
-                HabitatPropMeta {
-                    prop_id: "brass-desk-lamp",
-                    label: "Brass Desk Lamp",
-                    quip: "adjusting desk lamp",
-                },
-                HabitatPropMeta {
-                    prop_id: "coffee-mug-succulent",
-                    label: "Coffee Mug & Succulent",
-                    quip: "sipping pixel brew",
-                },
-            ),
-            "deep-ocean" => (
-                HabitatPropMeta {
-                    prop_id: "swaying-kelp",
-                    label: "Swaying Kelp",
-                    quip: "drifting by kelp",
-                },
-                HabitatPropMeta {
-                    prop_id: "glowing-coral-anemone",
-                    label: "Glowing Coral Anemone",
-                    quip: "poking glowing coral",
-                },
-            ),
-            "sakura-shrine" => (
-                HabitatPropMeta {
-                    prop_id: "paper-lantern",
-                    label: "Paper Lantern",
-                    quip: "watching lantern glow",
-                },
-                HabitatPropMeta {
-                    prop_id: "blooming-bonsai",
-                    label: "Blooming Bonsai",
-                    quip: "sniffing bonsai petals",
-                },
-            ),
-            "cyber-arcade" => (
-                HabitatPropMeta {
-                    prop_id: "mini-arcade-cabinet",
-                    label: "Mini Arcade Cabinet",
-                    quip: "beating high score",
-                },
-                HabitatPropMeta {
-                    prop_id: "coin-dispenser",
-                    label: "Coin Dispenser",
-                    quip: "jiggling coin slot",
-                },
-            ),
-            "enchanted-forest" => (
-                HabitatPropMeta {
-                    prop_id: "glowing-mushrooms",
-                    label: "Glowing Mushrooms",
-                    quip: "poking glowing shroom",
-                },
-                HabitatPropMeta {
-                    prop_id: "fairy-tree-hollow",
-                    label: "Fairy Tree Hollow",
-                    quip: "peeking fairy hollow",
-                },
-            ),
-            "fourth-of-july" => (
-                HabitatPropMeta {
-                    prop_id: "firework-mortar",
-                    label: "Firework Mortar",
-                    quip: "lighting pixel fireworks!",
-                },
-                HabitatPropMeta {
-                    prop_id: "festive-flag-post",
-                    label: "Festive Flag Post",
-                    quip: "waving star-spangled flag!",
-                },
-            ),
-            "halloween" => (
-                HabitatPropMeta {
-                    prop_id: "flickering-jack-o-lantern",
-                    label: "Flickering Jack-o-Lantern",
-                    quip: "boo! cozy pumpkin glow",
-                },
-                HabitatPropMeta {
-                    prop_id: "haunted-tombstone",
-                    label: "Haunted Tombstone",
-                    quip: "spooky bats overhead!",
-                },
-            ),
-            _ => (
-                HabitatPropMeta {
-                    prop_id: "temple-brazier",
-                    label: "Temple Brazier",
-                    quip: "warming by the torch",
-                },
-                HabitatPropMeta {
-                    prop_id: "mossy-rune-totem",
-                    label: "Mossy Rune Totem",
-                    quip: "reading rune totem",
-                },
-            ),
-        }
+        crate::display_pack_store::biome_presentation(biome_id).props
     }
 
     /// Returns static prop metadata for `biome_id` and `side`.
@@ -727,21 +606,11 @@ impl HabitatState {
         }
     }
 
-    /// Biome-aware ambient thought quip for all 10 Variant `#16` biomes.
+    /// Biome-aware ambient thought quip resolved from the single
+    /// [`crate::display_pack_store::biome_presentation`] owner.
     #[must_use]
     pub fn biome_thought(biome_id: &str) -> &'static str {
-        match biome_id {
-            "space" => "ooh, space!",
-            "christmas" => "cozy by the tree!",
-            "cozy-studio" => "warm desk lamp...",
-            "deep-ocean" => "sonar pings look clear!",
-            "sakura-shrine" => "petals drifting by...",
-            "cyber-arcade" => "ready player one!",
-            "enchanted-forest" => "glowing shrooms!",
-            "fourth-of-july" => "fireworks tonight!",
-            "halloween" => "spooky builds ahead!",
-            _ => "ooh, temple!",
-        }
+        crate::display_pack_store::biome_presentation(biome_id).thought
     }
 }
 

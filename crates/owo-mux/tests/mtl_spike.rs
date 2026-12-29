@@ -1,6 +1,6 @@
 //! Integration spike proving real Apple Silicon offscreen `MTLTexture` rendering and CPU
 //! pixel readback under `NSApplicationActivationPolicyProhibited`, plus `mux.capture`
-//! atomic `0600` PNG output, `mux.inject`, `MuxSlotBridge`, and deterministic `Clock`
+//! atomic `0600` PNG output, `mux.inject`, `DisplayPackStore` `SlotCanvas`, and deterministic `Clock`
 //! (`OwO-Workshop/owo-core-v2#7`, `CHARTER.md` §9).
 
 mod common;
@@ -8,10 +8,9 @@ mod common;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use owo_ctl::{CaptureRequest, Clock, InjectBatchParams, InjectEvent, LayoutRect};
+use owo_ctl::{CaptureRequest, Clock, InjectBatchParams, InjectEvent, LayoutRect, ShmRegion};
 use owo_mux::clock::ManualClock;
 use owo_mux::headless::{
     AUTH_PILL_HEIGHT, HeadlessMuxHost, RIGHT_PANEL_WIDTH, SESSION_TILE_HEIGHT, STATUS_STRIP_HEIGHT,
@@ -19,11 +18,11 @@ use owo_mux::headless::{
 };
 use owo_mux::metal_renderer::MetalSceneRenderer;
 use owo_mux::render_target::{
-    ActivationPolicy, ColorRgba, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_SCALE,
-    DEFAULT_CAPTURE_WIDTH, MuxRenderTarget, MuxSlotBridge, RenderError, SceneQuad, SlotDescriptor,
-    ensure_prohibited_activation_policy,
+    ActivationPolicy, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_SCALE, DEFAULT_CAPTURE_WIDTH,
+    MuxRenderTarget, RenderError, ensure_prohibited_activation_policy,
 };
-use owo_mux::shell::{BoringShell, MuxSlotId};
+use owo_mux::shell::BoringShell;
+use owo_mux::slot_canvas::{CanvasQuadSpec, ShmSlotFrame};
 use owo_mux::{ChromeStyle, MonitorOverlay};
 
 /// RAII temporary directory under `std::env::temp_dir()` cleaned up on drop.
@@ -69,69 +68,6 @@ fn assert_valid_png(bytes: &[u8], expected_w: u32, expected_h: u32) {
         &[0, 0, 0, 0, b'I', b'E', b'N', b'D'],
         "PNG must terminate with IEND chunk"
     );
-}
-
-/// Test `MuxSlotBridge` rendering an animated bright-orange marker in Fun mode only.
-struct TestFunSlotBridge {
-    pack_rev: u64,
-    sync_calls: Arc<AtomicU64>,
-}
-
-impl TestFunSlotBridge {
-    fn new(sync_calls: Arc<AtomicU64>) -> Self {
-        Self {
-            pack_rev: 1,
-            sync_calls,
-        }
-    }
-}
-
-impl MuxSlotBridge for TestFunSlotBridge {
-    fn slot_id(&self) -> &str {
-        "habitat"
-    }
-
-    fn sync_frame(
-        &mut self,
-        now_ms: u64,
-        habitat_active: bool,
-    ) -> Result<Option<SlotDescriptor>, RenderError> {
-        let frame_seq = self.sync_calls.fetch_add(1, Ordering::Relaxed) + 1;
-        if !habitat_active {
-            return Ok(None);
-        }
-        let offset_x = 16.0 + ((now_ms / 100) % 4) as f64 * 12.0;
-        let bounds = LayoutRect {
-            id: "slot_habitat".into(),
-            x: 0.0,
-            y: 40.0,
-            width: 288.0,
-            height: 92.0,
-            kind: Some("slot".into()),
-            extra: serde_json::Map::new(),
-        };
-        Ok(Some(SlotDescriptor {
-            slot_id: "habitat".into(),
-            bounds,
-            pack_rev: self.pack_rev,
-            chrome_style: ChromeStyle::Pixel,
-            frame_seq,
-            quads: vec![SceneQuad::new(
-                "slot_habitat_sprite",
-                "slot_layer",
-                offset_x,
-                56.0,
-                40.0,
-                40.0,
-                ColorRgba::rgb(255, 140, 32),
-            )],
-            sprites: Vec::new(),
-        }))
-    }
-
-    fn on_pack_rev(&mut self, pack_rev: u64) {
-        self.pack_rev = pack_rev;
-    }
 }
 
 #[test]
@@ -389,27 +325,48 @@ fn mux_inject_and_deterministic_clock_drive_visual_state_and_layout_invariant()
         );
     }
 
-    // Attach `MuxSlotBridge`: verify Fun slot renders and animates on isolated Clock advance.
-    let sync_calls = Arc::new(AtomicU64::new(0));
-    shell.register_slot_bridge(
-        MuxSlotId::HabitatStrip,
-        Box::new(TestFunSlotBridge::new(Arc::clone(&sync_calls))),
-    );
+    // Drive direct DisplayPackStore `SlotCanvas` SHM stream: verify habitat slot renders & animates on GPU.
+    let shm_dir = tmp.path().join("shm");
+    fs::create_dir_all(&shm_dir)?;
+    fs::set_permissions(&shm_dir, fs::Permissions::from_mode(0o700))?;
+    let (writer, shm_fd) = ShmRegion::create_unlinked(&shm_dir, 16 * 1024)?;
+    shell
+        .pack_store_mut()
+        .attach_shm_fd(&shm_fd)
+        .map_err(|e| RenderError::CommandExecution(e.to_string()))?;
     shell.notify_pack_rev(42);
+    let make_shm_frame = |frame_seq: u64, offset_x: f64| -> Result<Vec<u8>, RenderError> {
+        ShmSlotFrame {
+            frame_seq,
+            target_hz: 60,
+            pack_rev: 42,
+            sprites: Vec::new(),
+            quads: vec![CanvasQuadSpec {
+                id: "slot_habitat_sprite".into(),
+                kind: "shm_quad".into(),
+                x: offset_x,
+                y: 16.0,
+                width: 40.0,
+                height: 40.0,
+                color: [255, 140, 32, 255],
+            }],
+        }
+        .encode_binary()
+        .map_err(|e| RenderError::CommandExecution(e.to_string()))
+    };
+    let _ = writer.write_slot(&make_shm_frame(1, 16.0)?, 1)?;
     let slot_cap_t0 = shell.capture_with_host(&mut host, &base_req)?;
     assert_ne!(
         slot_cap_t0.sha256, fun_cap.sha256,
-        "MuxSlotBridge quads must visibly render into offscreen MTLTexture in Fun mode"
+        "DisplayPackStore SlotCanvas quads must visibly render into offscreen MTLTexture in pixel mode"
     );
-    let syncs_before_clock = sync_calls.load(Ordering::Relaxed);
     shared_clock.advance_ms(200);
+    let _ = writer.write_slot(&make_shm_frame(2, 64.0)?, 1)?;
     let slot_cap_t1 = shell.capture_with_host(&mut host, &base_req)?;
     assert_ne!(
         slot_cap_t1.sha256, slot_cap_t0.sha256,
-        "isolated Clock advance must animate MuxSlotBridge frame on GPU"
+        "advancing SlotCanvas SHM frame must animate visibly on GPU"
     );
-    let syncs_before_inject = sync_calls.load(Ordering::Relaxed);
-    assert_eq!(syncs_before_inject, syncs_before_clock + 1);
 
     // Inject full keyboard/pointer/clock batch strictly in-process through `BoringShell`.
     let batch = InjectBatchParams {
@@ -441,11 +398,8 @@ fn mux_inject_and_deterministic_clock_drive_visual_state_and_layout_invariant()
     assert_eq!(report.monitor_overlay, MonitorOverlay::WireInspector);
     assert_eq!(report.end_clock_ms, 1_400);
     assert_eq!(shared_clock.now_ms(), 1_400);
-    assert_eq!(
-        sync_calls.load(Ordering::Relaxed),
-        syncs_before_inject,
-        "inject_batch() must not call slot_bridge.sync_frame() as a side effect"
-    );
+    assert!(shell.pack_store().is_shm_attached());
+    assert_eq!(shell.pack_store().corrupt_shm_frames(), 0);
 
     let after_inject_cap = shell.capture_with_host(&mut host, &base_req)?;
     assert_ne!(

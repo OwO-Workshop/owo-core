@@ -12,6 +12,7 @@ use owo_mux::atlas_cache::{
     AtlasSpriteSheet, BuddyCatalog, BuddyPose, DEFAULT_ATLAS_BUDGET_BYTES,
     MAX_BUDDY_DECODED_FRAMES_BYTES,
 };
+use owo_mux::display_pack_store::DisplayPackStore;
 use owo_mux::metal_renderer::{
     MetalSceneRenderer, SharedMetalRenderTarget, FRAME_BUFFER_RING_LEN,
     MAX_GPU_ATLAS_BUDGET_BYTES, MAX_METAL_DRAWABLE_COUNT,
@@ -20,9 +21,8 @@ use owo_mux::render_target::{
     CellGridStyle, ColorRgba, MuxRenderTarget, Rect, RenderScene, SceneGlow, SceneQuad,
     SceneSprite, SceneText, TextAlign, UnderlineStyle, Z_PANEL,
 };
-use owo_mux::runtime_bridge::WiredHabitatSlotBridge;
-use owo_mux::slot_canvas::SlotCanvas;
-use owo_mux::{render_target::MuxSlotBridge, ChromeStyle};
+use owo_mux::slot_canvas::{AmbientSlotDescriptor, SlotCanvas, SpriteDrawCall};
+use owo_mux::ChromeStyle;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -500,7 +500,7 @@ fn slot_canvas_and_habitat_bridge_purge_atlas_under_memory_pressure() -> TestRes
     canvas.atlas_mut().clear();
     assert_eq!(canvas.atlas_mut().used_bytes(), 0);
 
-    // 2. WiredHabitatSlotBridge::purge_atlas() clears loaded atlas bytes and Fun-mode sync_frame
+    // 2. DisplayPackStore::purge_atlas() clears loaded atlas bytes and active sync_slot_frame
     //    lazily reloads from disk so sprites recover without blank quads.
     struct TempDirGuard(std::path::PathBuf);
     impl Drop for TempDirGuard {
@@ -527,27 +527,55 @@ fn slot_canvas_and_habitat_bridge_purge_atlas_under_memory_pressure() -> TestRes
         owo_mux::headless::encode_rgba_png(512, 256, &make_checker_rgba(512, 256, 11))?;
     std::fs::write(buddy_dir.join("sheet.png"), png_bytes)?;
 
-    let mut bridge = WiredHabitatSlotBridge::new();
-    bridge.set_owo_home(tmp_guard.0.clone());
-    bridge.seed_fun_ambient_if_idle()?;
+    let mut store = DisplayPackStore::new();
+    let _ = store.reload_packs(&tmp_guard.0, 1);
+    let sheet = store
+        .active_buddy_sheet()
+        .ok_or("expected loaded owo_bot sheet")?;
+    let habitat_sheet = AtlasSpriteSheet::new_grid(
+        "buddy_habitat",
+        1,
+        sheet.width(),
+        sheet.height(),
+        sheet.cols(),
+        sheet.rows(),
+        sheet.rgba().to_vec(),
+    )?;
+    let _ = store.slot_canvas_mut().atlas_mut().insert(habitat_sheet)?;
+    let ambient = AmbientSlotDescriptor {
+        pack_rev: 1,
+        frame_seq: 1,
+        sprites: vec![SpriteDrawCall {
+            id: "slot_buddy_sprite".into(),
+            atlas_key: "buddy_habitat".into(),
+            frame_index: 0,
+            x: 20.0,
+            y: 20.0,
+            width: 40.0,
+            height: 40.0,
+            fallback_color: [125, 211, 252, 255],
+        }],
+        quads: Vec::new(),
+    };
+    store.apply_ambient_json(&serde_json::to_vec(&ambient)?)?;
     assert!(
-        bridge.atlas_used_bytes() > 0,
-        "habitat bridge should have loaded buddy_habitat sheet before purge"
+        store.atlas_used_bytes() > 0,
+        "DisplayPackStore should hold loaded habitat atlas bytes before purge"
     );
 
-    let freed = bridge.purge_atlas();
+    let freed = store.purge_atlas();
     assert!(freed > 0, "purge_atlas must free loaded habitat atlas bytes");
-    assert_eq!(bridge.atlas_used_bytes(), 0);
+    assert_eq!(store.atlas_used_bytes(), 0);
 
-    let recovered = bridge.sync_frame(1_000, true)?;
+    let recovered = store.sync_slot_frame(1_000, true)?;
     assert!(
-        bridge.atlas_used_bytes() > 0,
-        "Fun-mode sync_frame must lazily reload purged habitat atlas"
+        store.atlas_used_bytes() > 0,
+        "active sync_slot_frame must lazily reload purged habitat atlas"
     );
-    let slot = recovered.ok_or("expected Fun-mode SlotDescriptor after purge recovery")?;
+    let slot = recovered.ok_or("expected active SlotDescriptor after purge recovery")?;
     assert!(
         !slot.sprites.is_empty(),
-        "Fun-mode habitat slot must emit real sprites after atlas purge recovery"
+        "habitat slot must emit real sprites after atlas purge recovery"
     );
     Ok(())
 }

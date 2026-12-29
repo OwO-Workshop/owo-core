@@ -145,21 +145,11 @@ impl PxIcon {
         }
     }
 
-    /// Maps a canonical Fun biome slug to its multi-color `12x12` pixel-art biome icon.
+    /// Maps a canonical biome slug to its multi-color `12x12` pixel-art biome icon
+    /// via the single [`crate::display_pack_store::biome_presentation`] table.
     #[must_use]
     pub fn for_biome(biome_id: &str) -> Self {
-        match biome_id {
-            "space" => Self::BiomeSpace,
-            "christmas" => Self::BiomeChristmas,
-            "cozy-studio" => Self::BiomeCozyStudio,
-            "deep-ocean" => Self::BiomeDeepOcean,
-            "sakura-shrine" => Self::BiomeSakuraShrine,
-            "cyber-arcade" => Self::BiomeCyberArcade,
-            "enchanted-forest" => Self::BiomeEnchantedForest,
-            "fourth-of-july" => Self::BiomeFourthOfJuly,
-            "halloween" => Self::BiomeHalloween,
-            _ => Self::BiomeAncientTemple,
-        }
+        crate::display_pack_store::biome_presentation(biome_id).icon
     }
 
     #[must_use]
@@ -952,13 +942,14 @@ pub fn status_pip_sprite(
     let dim_fg = with_alpha(fg, 172);
     let glint = rgb(0xff, 0xff, 0xff);
 
-    let bg_cut = match biome_id {
-        "ancient-temple" => {
+    let pres = crate::display_pack_store::biome_presentation(biome_id);
+    let bg_cut = pres.status_pip_bg_cut;
+    match pres.status_pip {
+        crate::display_pack_store::BiomeStatusPipStyle::AncientTemple => {
             c.rect(3, 0, 2, 8, fg);
             c.rect(1, 2, 6, 4, fg);
-            rgb(0x14, 0x10, 0x0d)
         }
-        "sakura-shrine" => {
+        crate::display_pack_store::BiomeStatusPipStyle::SakuraShrine => {
             c.rect(3, 0, 2, 2, fg);
             c.rect(3, 6, 2, 2, fg);
             c.rect(0, 3, 2, 2, fg);
@@ -967,95 +958,85 @@ pub fn status_pip_sprite(
                 c.rect(2, 2, 4, 4, fg);
                 c.rect(3, 3, 2, 2, rgb(0xfd, 0xf2, 0xf8));
             }
-            rgb(0x17, 0x0d, 0x12)
         }
-        "cyber-arcade" => {
-            match kind {
-                StatusPipKind::Warn => {
-                    c.rect(3, 1, 2, 6, fg);
-                    c.rect(1, 3, 6, 2, fg);
-                }
-                StatusPipKind::Idle | StatusPipKind::Sleeping => {
-                    c.rect(1, 1, 6, 6, fg);
-                    c.rect(2, 2, 4, 4, rgb(0x0b, 0x06, 0x14));
-                }
-                StatusPipKind::Thinking => {
-                    c.rect(0, 3, 2, 2, fg);
-                    c.rect(3, 3, 2, 2, dim_fg);
-                    c.rect(6, 3, 2, 2, fg);
-                }
-                StatusPipKind::Happy => {
-                    c.rect(3, 0, 2, 8, fg);
-                    c.rect(0, 3, 8, 2, fg);
-                    c.rect(2, 2, 4, 4, fg);
-                }
-                StatusPipKind::Ok | StatusPipKind::Err => {
-                    c.rect(1, 1, 2, 2, fg);
-                    c.rect(5, 1, 2, 2, fg);
-                    c.rect(0, 2, 8, 2, fg);
-                    c.rect(1, 4, 6, 1, fg);
-                    c.rect(2, 5, 4, 1, fg);
-                    c.rect(3, 6, 2, 1, fg);
-                }
+        crate::display_pack_store::BiomeStatusPipStyle::CyberArcade => match kind {
+            StatusPipKind::Warn => {
+                c.rect(3, 1, 2, 6, fg);
+                c.rect(1, 3, 6, 2, fg);
             }
-            rgb(0x0b, 0x06, 0x14)
-        }
-        "deep-ocean" => {
+            StatusPipKind::Idle | StatusPipKind::Sleeping => {
+                c.rect(1, 1, 6, 6, fg);
+                c.rect(2, 2, 4, 4, bg_cut);
+            }
+            StatusPipKind::Thinking => {
+                c.rect(0, 3, 2, 2, fg);
+                c.rect(3, 3, 2, 2, dim_fg);
+                c.rect(6, 3, 2, 2, fg);
+            }
+            StatusPipKind::Happy => {
+                c.rect(3, 0, 2, 8, fg);
+                c.rect(0, 3, 8, 2, fg);
+                c.rect(2, 2, 4, 4, fg);
+            }
+            StatusPipKind::Ok | StatusPipKind::Err => {
+                c.rect(1, 1, 2, 2, fg);
+                c.rect(5, 1, 2, 2, fg);
+                c.rect(0, 2, 8, 2, fg);
+                c.rect(1, 4, 6, 1, fg);
+                c.rect(2, 5, 4, 1, fg);
+                c.rect(3, 6, 2, 1, fg);
+            }
+        },
+        crate::display_pack_store::BiomeStatusPipStyle::DeepOcean => {
             c.stroke_rect(0, 0, 8, 8, with_alpha(fg, 140));
             c.rect(2, 2, 4, 4, fg);
-            rgb(0x04, 0x13, 0x1a)
         }
-        "fourth-of-july" => {
+        crate::display_pack_store::BiomeStatusPipStyle::FourthOfJuly => {
             c.rect(3, 0, 2, 8, fg);
             c.rect(0, 3, 8, 2, fg);
             c.rect(2, 2, 4, 4, fg);
-            rgb(0x0b, 0x11, 0x24)
         }
-        "halloween" => {
+        crate::display_pack_store::BiomeStatusPipStyle::Halloween => {
             if is_hollow {
                 c.rect(2, 1, 4, 5, fg);
                 c.rect(1, 2, 6, 4, fg);
                 c.rect(1, 6, 2, 1, fg);
                 c.rect(5, 6, 2, 1, fg);
-                c.rect(2, 3, 1, 1, rgb(0x12, 0x0c, 0x1a));
-                c.rect(5, 3, 1, 1, rgb(0x12, 0x0c, 0x1a));
+                c.rect(2, 3, 1, 1, bg_cut);
+                c.rect(5, 3, 1, 1, bg_cut);
             } else {
                 c.rect(3, 0, 2, 2, rgb(0xa3, 0xe6, 0x35));
                 c.rect(1, 2, 6, 5, fg);
-                c.rect(2, 3, 1, 1, rgb(0x12, 0x0c, 0x1a));
-                c.rect(5, 3, 1, 1, rgb(0x12, 0x0c, 0x1a));
-                c.rect(2, 5, 4, 1, rgb(0x12, 0x0c, 0x1a));
+                c.rect(2, 3, 1, 1, bg_cut);
+                c.rect(5, 3, 1, 1, bg_cut);
+                c.rect(2, 5, 4, 1, bg_cut);
             }
-            rgb(0x12, 0x0c, 0x1a)
         }
-        "space" => {
+        crate::display_pack_store::BiomeStatusPipStyle::Space => {
             // Orbital beacon silhouette with diagonal solar wings.
             c.rect(3, 0, 2, 1, fg);
             c.rect(2, 2, 4, 4, fg);
             c.rect(1, 3, 6, 2, fg);
             c.rect(0, 5, 2, 2, with_alpha(fg, 185));
             c.rect(6, 1, 2, 2, with_alpha(fg, 185));
-            rgb(0x06, 0x0b, 0x16)
         }
-        "christmas" => {
+        crate::display_pack_store::BiomeStatusPipStyle::Christmas => {
             // Holiday bauble ornament with brass hanger cap.
             c.rect(3, 0, 2, 1, rgb(0xfb, 0xbf, 0x24));
             c.rect(2, 1, 4, 1, fg);
             c.rect(1, 2, 6, 4, fg);
             c.rect(2, 6, 4, 2, fg);
             c.rect(2, 3, 1, 2, with_alpha(glint, 160));
-            rgb(0x0d, 0x17, 0x12)
         }
-        "cozy-studio" => {
+        crate::display_pack_store::BiomeStatusPipStyle::CozyStudio => {
             // Sculpted desk-lamp shade / keycap silhouette.
             c.rect(2, 0, 4, 1, fg);
             c.rect(1, 1, 6, 4, fg);
             c.rect(0, 5, 8, 2, with_alpha(fg, 200));
             c.rect(2, 7, 4, 1, dim_fg);
             c.rect(2, 2, 2, 1, with_alpha(glint, 128));
-            rgb(0x1b, 0x14, 0x0f)
         }
-        "enchanted-forest" => {
+        crate::display_pack_store::BiomeStatusPipStyle::EnchantedForest => {
             // Glowing toadstool mushroom cap + pale stem.
             c.rect(2, 0, 4, 1, fg);
             c.rect(1, 1, 6, 2, fg);
@@ -1063,65 +1044,48 @@ pub fn status_pip_sprite(
             c.rect(2, 2, 1, 1, with_alpha(glint, 190));
             c.rect(5, 1, 1, 1, with_alpha(glint, 190));
             c.rect(3, 5, 2, 3, rgb(0xfe, 0xf3, 0xc7));
-            rgb(0x0a, 0x16, 0x0e)
         }
-        _ => {
-            match kind {
-                StatusPipKind::Ok => {
-                    c.rect(1, 1, 6, 6, fg);
-                    c.rect(2, 2, 2, 2, with_alpha(glint, 96));
-                }
-                StatusPipKind::Thinking => {
-                    c.rect(0, 3, 2, 2, fg);
-                    c.rect(3, 3, 2, 2, dim_fg);
-                    c.rect(6, 3, 2, 2, fg);
-                    c.rect(3, 1, 2, 1, dim_fg);
-                }
-                StatusPipKind::Happy => {
-                    c.rect(3, 0, 2, 8, fg);
-                    c.rect(0, 3, 8, 2, fg);
-                    c.rect(2, 2, 4, 4, fg);
-                    c.rect(3, 3, 2, 2, glint);
-                }
-                StatusPipKind::Warn => {
-                    c.rect(3, 0, 2, 8, fg);
-                    c.rect(1, 2, 6, 4, fg);
-                    c.rect(3, 2, 2, 2, glint);
-                }
-                StatusPipKind::Idle => {
-                    c.stroke_rect(1, 1, 6, 6, fg);
-                }
-                StatusPipKind::Sleeping => {
-                    c.stroke_rect(1, 2, 6, 4, fg);
-                    c.rect(2, 4, 4, 1, fg);
-                }
-                StatusPipKind::Err => {
-                    c.rect(1, 1, 2, 2, fg);
-                    c.rect(5, 1, 2, 2, fg);
-                    c.rect(3, 3, 2, 2, fg);
-                    c.rect(1, 5, 2, 2, fg);
-                    c.rect(5, 5, 2, 2, fg);
-                }
+        crate::display_pack_store::BiomeStatusPipStyle::Default => match kind {
+            StatusPipKind::Ok => {
+                c.rect(1, 1, 6, 6, fg);
+                c.rect(2, 2, 2, 2, with_alpha(glint, 96));
             }
-            CUTOUT_DARK
-        }
-    };
+            StatusPipKind::Thinking => {
+                c.rect(0, 3, 2, 2, fg);
+                c.rect(3, 3, 2, 2, dim_fg);
+                c.rect(6, 3, 2, 2, fg);
+                c.rect(3, 1, 2, 1, dim_fg);
+            }
+            StatusPipKind::Happy => {
+                c.rect(3, 0, 2, 8, fg);
+                c.rect(0, 3, 8, 2, fg);
+                c.rect(2, 2, 4, 4, fg);
+                c.rect(3, 3, 2, 2, glint);
+            }
+            StatusPipKind::Warn => {
+                c.rect(3, 0, 2, 8, fg);
+                c.rect(1, 2, 6, 4, fg);
+                c.rect(3, 2, 2, 2, glint);
+            }
+            StatusPipKind::Idle => {
+                c.stroke_rect(1, 1, 6, 6, fg);
+            }
+            StatusPipKind::Sleeping => {
+                c.stroke_rect(1, 2, 6, 4, fg);
+                c.rect(2, 4, 4, 1, fg);
+            }
+            StatusPipKind::Err => {
+                c.rect(1, 1, 2, 2, fg);
+                c.rect(5, 1, 2, 2, fg);
+                c.rect(3, 3, 2, 2, fg);
+                c.rect(1, 5, 2, 2, fg);
+                c.rect(5, 5, 2, 2, fg);
+            }
+        },
+    }
 
     // Semantic micro-cues overlaid on biome-specific shapes so all 6 states remain distinct.
-    let is_named_biome = matches!(
-        biome_id,
-        "ancient-temple"
-            | "space"
-            | "christmas"
-            | "cozy-studio"
-            | "sakura-shrine"
-            | "cyber-arcade"
-            | "deep-ocean"
-            | "enchanted-forest"
-            | "fourth-of-july"
-            | "halloween"
-    );
-    if is_named_biome {
+    if pres.status_pip != crate::display_pack_store::BiomeStatusPipStyle::Default {
         match kind {
             StatusPipKind::Ok => {}
             StatusPipKind::Thinking => {
@@ -1170,12 +1134,7 @@ pub fn status_pip_sprite(
 
 fn resolve_effective_hat(hat: BuddyHat, biome_id: &str) -> BuddyHat {
     match hat {
-        BuddyHat::Auto => match biome_id {
-            "christmas" => BuddyHat::Santa,
-            "deep-ocean" => BuddyHat::Scuba,
-            "halloween" => BuddyHat::Witch,
-            _ => BuddyHat::None,
-        },
+        BuddyHat::Auto => crate::display_pack_store::biome_presentation(biome_id).auto_hat,
         other => other,
     }
 }

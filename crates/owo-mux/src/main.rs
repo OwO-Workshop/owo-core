@@ -1,5 +1,5 @@
 //! `owo-mux` binary entrypoint wiring [`MetalSceneRenderer`], [`SceneRasterTarget`],
-//! [`MuxSlotBridge`], [`MuxSkin`], [`MuxAudioEngine`], [`FramePacer`], [`BoringShell`], and
+//! [`crate::display_pack_store::DisplayPackStore`], [`MuxSkin`], [`MuxAudioEngine`], [`FramePacer`], [`BoringShell`], and
 //! interactive macOS [`OwoMuxView`] for both headless (`--headless`, `--headless-capture`) and
 //! windowed (`--window`) execution (`OwO-Workshop/owo-core-v2#12`, `#65`, `#137`, `CHARTER.md`
 //! §§5, 9, 10).
@@ -222,7 +222,7 @@ Usage:
   owo-mux [OPTIONS]
 
 Options:
-  --headless                    Connect to owod.sock headlessly with MetalSceneRenderer (CPU fallback) + MuxSlotBridge
+  --headless                    Connect to owod.sock headlessly with MetalSceneRenderer (CPU fallback) + DisplayPackStore
   --window                      Launch interactive macOS AppKit OwoMuxView NSWindow host
   --headless-capture [out.png]  Render one offscreen Variant #16 PNG via MetalSceneRenderer (CPU fallback)
   --renderer <mode>             Headless renderer backend: auto (default), metal, raster (or cpu)
@@ -510,9 +510,8 @@ mod macos_window {
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
-                    if let Ok(rt) = ui.runtime.lock() {
-                        let _ = rt.purge_decoded_buddy_frames();
-                        let _ = rt.bridge().purge_atlas();
+                    if let Ok(mut rt) = ui.runtime.lock() {
+                        let _ = rt.purge_display_atlases();
                     }
                     // Keep purged atlases `Empty` until the next organic frame; the last
                     // presented drawable stays composited by WindowServer without re-faulting.

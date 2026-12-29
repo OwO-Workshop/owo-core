@@ -1,11 +1,11 @@
-//! Hybrid dumb slot renderer for `owo-mux` (`OwO-Workshop/owo-core-v2#11`, `CHARTER.md` §§5, 9).
+//! Hybrid dumb slot renderer for `owo-mux` (`OwO-Workshop/owo-core-v2#11`, `#603`, `CHARTER.md` §§5, 9).
 //!
-//! Supports two transports behind one data-driven primitive with zero buddy or mini-game logic:
+//! Directly owned by [`crate::display_pack_store::DisplayPackStore`], supporting two transports
+//! behind one data-driven primitive with zero buddy or mini-game domain logic:
 //! 1. Bounded `<= 4 KiB` (`4_096` B, matching `owo_ctl::MAX_STATE_PAYLOAD_BYTES`) `StateTable`
 //!    ambient descriptors.
-//! 2. `30–60 Hz` `stream.open` seqlock `ShmRegion` frame buffers (JSON or compact binary `OWOS`).
-//!
-//! Also implements [`MuxSlotBridge`] so Wave 6 (`#12`) wires directly into [`crate::shell::BoringShell`].
+//! 2. `30–60 Hz` `stream.open` seqlock `ShmRegion` frame buffers (compact binary `OWOS`, JSON
+//!    [`ShmSlotFrame`], or [`ShmMinigameFrameView`] JSON).
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -19,8 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::ChromeStyle;
 use crate::atlas_cache::{AtlasCache, PackRevSyncReport};
 use crate::render_target::{
-    ColorRgba, MuxSlotBridge, RenderError, SceneQuad, SceneSprite, SlotDescriptor,
-    ORNAMENT_PASSTHROUGH_KIND,
+    ColorRgba, SceneQuad, SceneSprite, SlotDescriptor, ORNAMENT_PASSTHROUGH_KIND,
 };
 
 /// Hard upper bound on `StateTable` ambient slot descriptors (`4_096` B, matching `owo-ctl`).
@@ -333,6 +332,124 @@ impl ShmSlotFrame {
     }
 }
 
+/// Compact obstacle DTO decoded from `owo-buddyd` minigame `ShmRegion` JSON frames.
+#[derive(Debug, Deserialize)]
+struct ShmMinigameObstacleView {
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+}
+
+/// Minigame frame JSON DTO decoded directly by [`SlotCanvas::poll_shm`] into clamped quads.
+#[derive(Debug, Deserialize)]
+struct ShmMinigameFrameView {
+    tick: Option<u64>,
+    score: Option<u64>,
+    player_x: Option<i16>,
+    player_y: Option<i16>,
+    jumping: Option<bool>,
+    obstacles: Option<Vec<ShmMinigameObstacleView>>,
+}
+
+impl ShmMinigameFrameView {
+    const fn has_any_field(&self) -> bool {
+        self.tick.is_some()
+            || self.score.is_some()
+            || self.player_x.is_some()
+            || self.player_y.is_some()
+            || self.jumping.is_some()
+            || self.obstacles.is_some()
+    }
+
+    fn into_slot_frame(self, bounds: &LayoutRect, seq: u64, pack_rev: u64) -> ShmSlotFrame {
+        let w = if bounds.width.is_finite() && bounds.width > 40.0 {
+            bounds.width
+        } else {
+            268.0
+        };
+        let h = if bounds.height.is_finite() && bounds.height > 40.0 {
+            bounds.height
+        } else {
+            92.0
+        };
+        let tick = self.tick.unwrap_or(0);
+        let score = self.score.unwrap_or(0);
+        let player_x = self.player_x.unwrap_or(0);
+        let player_y = self.player_y.unwrap_or(0);
+        let jumping = self.jumping.unwrap_or(false);
+        let obstacles = self.obstacles.unwrap_or_default();
+
+        let ground_y = h - 14.0;
+        let norm_y = f64::from(player_y.clamp(40, 328) - 40) / 288.0;
+        let sprite_y = (10.0 + norm_y * (ground_y - 34.0)).clamp(4.0, ground_y - 22.0);
+        let sprite_x =
+            ((f64::from(player_x.clamp(0, 560)) / 600.0) * (w - 40.0)).clamp(8.0, w - 36.0);
+        let crab_color = if jumping {
+            [255, 214, 10, 255]
+        } else {
+            [255, 106, 92, 255]
+        };
+
+        let mut quads = vec![
+            CanvasQuadSpec {
+                id: "shm_mg_ground".into(),
+                kind: "shm_quad".into(),
+                x: 8.0,
+                y: ground_y,
+                width: w - 16.0,
+                height: 6.0,
+                color: [46, 60, 82, 255],
+            },
+            CanvasQuadSpec {
+                id: "shm_mg_player".into(),
+                kind: "shm_quad".into(),
+                x: sprite_x,
+                y: sprite_y,
+                width: 24.0,
+                height: 24.0,
+                color: crab_color,
+            },
+        ];
+        for (idx, obs) in obstacles.iter().take(4).enumerate() {
+            let ox = ((f64::from(obs.x.clamp(0, 599)) / 600.0) * (w - 24.0)).clamp(8.0, w - 18.0);
+            let ow = (f64::from(obs.width.clamp(8, 120)) * 0.45).clamp(6.0, 28.0);
+            let oh = f64::from(obs.height.clamp(8, 120)) * 0.25;
+            let oy = ((f64::from(obs.y.clamp(0, 360)) / 360.0) * ground_y)
+                .clamp(8.0, (ground_y - oh).max(8.0));
+            quads.push(CanvasQuadSpec {
+                id: format!("shm_mg_obs_{idx}"),
+                kind: "shm_quad".into(),
+                x: ox,
+                y: oy,
+                width: ow,
+                height: oh.max(6.0),
+                color: [94, 234, 212, 255],
+            });
+        }
+        if jumping || score > 0 || tick > 0 {
+            let bar_w = (24.0 + f64::from((score.min(100) * 2) as u16)).min(w - 24.0);
+            quads.push(CanvasQuadSpec {
+                id: "shm_mg_jump_badge".into(),
+                kind: "shm_quad".into(),
+                x: 12.0,
+                y: 4.0,
+                width: bar_w,
+                height: 6.0,
+                color: [94, 234, 212, 255],
+            });
+        }
+
+        ShmSlotFrame {
+            frame_seq: seq.max(tick).max(1),
+            target_hz: MIN_SHM_STREAM_HZ,
+            pack_rev,
+            sprites: Vec::new(),
+            quads,
+        }
+    }
+}
+
 /// Active transport source feeding a [`SlotCanvas`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotTransportMode {
@@ -353,6 +470,7 @@ pub struct SlotCanvas {
     shm_scratch: Vec<u8>,
     last_shm_seq: u64,
     last_shm_frame: Option<ShmSlotFrame>,
+    corrupt_shm_frames: u64,
     reduce_motion: bool,
 }
 
@@ -375,8 +493,34 @@ impl SlotCanvas {
             shm_scratch: Vec::new(),
             last_shm_seq: 0,
             last_shm_frame: None,
+            corrupt_shm_frames: 0,
             reduce_motion: false,
         }
+    }
+
+    #[must_use]
+    pub fn slot_id(&self) -> &str {
+        &self.slot_id
+    }
+
+    #[must_use]
+    pub const fn bounds(&self) -> &LayoutRect {
+        &self.bounds
+    }
+
+    #[must_use]
+    pub const fn atlas(&self) -> &AtlasCache {
+        &self.atlas
+    }
+
+    #[must_use]
+    pub const fn is_shm_attached(&self) -> bool {
+        self.shm_region.is_some()
+    }
+
+    #[must_use]
+    pub const fn corrupt_shm_frames(&self) -> u64 {
+        self.corrupt_shm_frames
     }
 
     /// Updates slot viewport bounds on live Adapter A window resizes without dropping `atlas` or `shm`.
@@ -459,8 +603,10 @@ impl SlotCanvas {
 
     /// Polls the attached `ShmRegion` seqlock without allocating when the sequence is unchanged.
     ///
-    /// On transient writer contention (odd sequence or retry exhaustion), keeps the last-known-good
-    /// frame and returns `Ok(false)`. Returns `Ok(true)` iff a newer frame was decoded.
+    /// Decodes `OWOS` binary frames, JSON [`ShmSlotFrame`]s, and [`ShmMinigameFrameView`] JSON
+    /// directly into `last_shm_frame`. On transient writer contention or corrupt/unrecognized
+    /// payloads, advances `last_shm_seq` (avoiding spin-loops), preserves the Last-Known-Good
+    /// frame, increments [`Self::corrupt_shm_frames`] on decode faults, and returns `Ok(false)`.
     pub fn poll_shm(&mut self) -> Result<bool, SlotCanvasError> {
         let Some(region) = self.shm_region.as_ref() else {
             return Ok(false);
@@ -477,10 +623,29 @@ impl SlotCanvas {
         if seq == 0 || seq == self.last_shm_seq || self.shm_scratch.is_empty() {
             return Ok(false);
         }
-        let frame = ShmSlotFrame::decode_shm_bytes(&self.shm_scratch)?;
+
+        let active_rev = self.atlas.active_pack_rev();
+        if let Ok(frame) = ShmSlotFrame::decode_shm_bytes(&self.shm_scratch) {
+            self.last_shm_seq = seq;
+            if frame.pack_rev > 0 && frame.pack_rev < active_rev {
+                return Ok(false);
+            }
+            self.last_shm_frame = Some(frame);
+            return Ok(true);
+        }
+        if let Ok(mg) = serde_json::from_slice::<ShmMinigameFrameView>(&self.shm_scratch) {
+            if mg.has_any_field() {
+                let frame = mg.into_slot_frame(&self.bounds, seq, active_rev);
+                self.last_shm_seq = seq;
+                self.last_shm_frame = Some(frame);
+                return Ok(true);
+            }
+        }
+
+        // Corrupt or unrecognized SHM payload: advance seq to prevent spin-looping, preserve LKG.
         self.last_shm_seq = seq;
-        self.last_shm_frame = Some(frame);
-        Ok(true)
+        self.corrupt_shm_frames = self.corrupt_shm_frames.saturating_add(1);
+        Ok(false)
     }
 
     /// Returns the currently active transport source feeding this slot.
@@ -489,6 +654,11 @@ impl SlotCanvas {
         if let Some(frame) = &self.last_shm_frame {
             return SlotTransportMode::ShmStream {
                 target_hz: frame.target_hz,
+            };
+        }
+        if self.shm_region.is_some() {
+            return SlotTransportMode::ShmStream {
+                target_hz: MIN_SHM_STREAM_HZ,
             };
         }
         if self.ambient.is_some() {
@@ -601,25 +771,6 @@ impl SlotCanvas {
             quads: scene_quads,
             sprites: scene_sprites,
         }))
-    }
-}
-
-impl MuxSlotBridge for SlotCanvas {
-    fn slot_id(&self) -> &str {
-        &self.slot_id
-    }
-
-    fn sync_frame(
-        &mut self,
-        now_ms: u64,
-        habitat_active: bool,
-    ) -> Result<Option<SlotDescriptor>, RenderError> {
-        self.render(now_ms, habitat_active)
-            .map_err(|err| RenderError::CommandExecution(err.to_string()))
-    }
-
-    fn on_pack_rev(&mut self, pack_rev: u64) {
-        let _ = self.sync_pack_rev(pack_rev, None);
     }
 }
 
