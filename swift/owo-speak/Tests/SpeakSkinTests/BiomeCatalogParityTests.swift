@@ -111,7 +111,18 @@ final class BiomeCatalogParityTests: XCTestCase {
             return nil
         }
         XCTAssertFalse(sunsetTexts.contains("TEMPLE"), "custom pixel biome must not fall back to Ancient Temple tag")
-        XCTAssertTrue(sunsetTexts.contains("CUSTOM SUN"), "custom pixel biome must use its own uppercased label tag, got \(sunsetTexts)")
+        if SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
+            XCTAssertEqual(
+                sunsetTexts,
+                ["REC 00:12"],
+                "NATIVE_MINIMAL_ONLY must clamp custom pixel biome overlay to minimal REC pill"
+            )
+        } else {
+            XCTAssertTrue(
+                sunsetTexts.contains("CUSTOM SUN"),
+                "custom pixel biome must use its own uppercased label tag, got \(sunsetTexts)"
+            )
+        }
 
         // Custom minimal biome pack must render its exact custom tokens in SpeakSkinRegistry & CameraOverlayCompositor.
         let minimalDir = tmp.appendingPathComponent("packs/biomes/custom-minimal", isDirectory: true)
