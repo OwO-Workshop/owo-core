@@ -153,9 +153,14 @@ fn exercise_surface(
                         .terminal()
                         .is_attached())
                 })?;
-                let open = fixture.press_key_mods("k", &["cmd"], 2)?;
+                let mut open_and_submit = vec![InjectEvent::KeyTap {
+                    key: "k".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 2,
+                }];
+                open_and_submit.extend(submit_events("deploy now"));
+                let open = fixture.inject_typed(&open_and_submit)?;
                 assert_eq!(open["helper_modal_open"], true, "{open}");
-                let _ = fixture.inject_typed(&submit_events("deploy now"))?;
 
                 // Step 1: Wait for inline Confirm Micro-Approval Card, verify capture, press Enter.
                 until(|| {

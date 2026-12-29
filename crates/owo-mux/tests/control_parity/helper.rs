@@ -288,27 +288,52 @@ printf '{"type":"response","command":"get_session_stats","success":true,"data":{
                     .terminal()
                     .is_attached())
             })?;
-            let open = fixture.press_key_mods("k", &["cmd"], 2)?;
-            assert_eq!(open["helper_modal_open"], true, "{open}");
-            // Drive the production `helper_brain_pill` picker gesture until `BRAIN: PI`.
-            let mut selected_pi = false;
-            for _ in 0..8 {
-                let is_pi = {
-                    let mut rt = mux.lock().map_err(|_| "mux lock")?;
+            // Open Helper, cycle `helper_brain_pill` to `BRAIN: PI`, and submit atomically under
+            // the runtime lock so `run_owod_mux_loop` cannot attach a contextual PTY mid-cycle and
+            // reroute `helper_input` when `PATH` has no preinstalled agent CLIs (5 clicks vs 3).
+            {
+                let mut rt = mux.lock().map_err(|_| "mux lock")?;
+                let open = rt.inject(&owo_ctl::InjectBatchParams {
+                    surface: Some("mux".into()),
+                    events: vec![InjectEvent::KeyTap {
+                        key: "k".into(),
+                        modifiers: vec!["cmd".into()],
+                        count: 2,
+                    }],
+                    extra: serde_json::Map::new(),
+                })?;
+                assert!(open.helper_modal_open, "Cmd+K x2 must open Helper modal");
+                let mut selected_pi = false;
+                for _ in 0..8 {
                     let (scene, _) = rt.build_scene(1_280, 800, 1.0)?;
-                    scene
+                    if scene
                         .texts
                         .iter()
                         .any(|t| t.id == "helper_brain_txt" && t.text == "BRAIN: PI")
-                };
-                if is_pi {
-                    selected_pi = true;
-                    break;
+                    {
+                        selected_pi = true;
+                        break;
+                    }
+                    let _ = rt.inject(&owo_ctl::InjectBatchParams {
+                        surface: Some("mux".into()),
+                        events: vec![InjectEvent::PointerClick {
+                            x: 0.0,
+                            y: 0.0,
+                            button: Some("left".into()),
+                            count: 1,
+                            target_id: Some("helper_brain_pill".into()),
+                            meta: false,
+                        }],
+                        extra: serde_json::Map::new(),
+                    })?;
                 }
-                let _ = fixture.click_target("helper_brain_pill")?;
+                assert!(selected_pi, "helper_brain_pill must cycle to BRAIN: PI");
+                let _ = rt.inject(&owo_ctl::InjectBatchParams {
+                    surface: Some("mux".into()),
+                    events: submit_events("deploy now"),
+                    extra: serde_json::Map::new(),
+                })?;
             }
-            assert!(selected_pi, "helper_brain_pill must cycle to BRAIN: PI");
-            let _ = fixture.inject_typed(&submit_events("deploy now"))?;
 
             let ui_steps: [(&str, Vec<InjectEvent>); 4] = [
                 (
@@ -352,6 +377,20 @@ printf '{"type":"response","command":"get_session_stats","success":true,"data":{
                         .shell()
                         .helper_pending_approval()
                         .is_some_and(|a| a.title == expected_title))
+                })
+                .map_err(|e| {
+                    let diag = mux.lock().ok().map(|rt| {
+                        format!(
+                            "expected={expected_title:?} pref={:?} brain={:?} thinking={} pending={:?} lines={:?} calls={:?}",
+                            rt.helper_agent_preference(),
+                            rt.shell().helper_brain_selection(),
+                            rt.shell().is_helper_thinking(),
+                            rt.shell().helper_pending_approval().map(|a| a.title.clone()),
+                            rt.shell().helper_lines().iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
+                            fs::read_to_string(&calls_file).ok(),
+                        )
+                    });
+                    format!("{e}; {diag:?}")
                 })?;
                 let _ = fixture.inject_typed(&events)?;
             }
