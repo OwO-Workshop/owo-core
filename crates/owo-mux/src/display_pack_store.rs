@@ -28,7 +28,7 @@ use crate::headless::{
     STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
 };
 use crate::left_rail::HabitatPropMeta;
-use crate::mux_skin::{MuxSkin, MuxSkinSpec, SkinApplyOutcome, SkinOrnamentSpec};
+use crate::mux_skin::{MuxSkinSpec, SkinApplyOutcome, SkinOrnamentSpec};
 use crate::pack_loader::{load_runtime_packs, RuntimePackLoadReport};
 use crate::palette::{
     PaletteRegistry, ResolvedTheme, DEFAULT_BIOME, DEFAULT_COLOR_SCHEME,
@@ -87,7 +87,6 @@ pub struct BiomePresentation {
     pub auto_hat: BuddyHat,
     pub props: (HabitatPropMeta, HabitatPropMeta),
     pub thought: &'static str,
-    pub aliases: &'static [&'static str],
 }
 
 struct CanonicalBiomeRule {
@@ -129,7 +128,6 @@ const DEFAULT_BIOME_PRESENTATION: BiomePresentation = BiomePresentation {
     auto_hat: BuddyHat::None,
     props: DEFAULT_ANCIENT_TEMPLE_PROPS,
     thought: "ooh, temple!",
-    aliases: &[],
 };
 
 const CANONICAL_BIOME_RULES: &[CanonicalBiomeRule] = &[
@@ -144,7 +142,6 @@ const CANONICAL_BIOME_RULES: &[CanonicalBiomeRule] = &[
             auto_hat: BuddyHat::None,
             props: DEFAULT_ANCIENT_TEMPLE_PROPS,
             thought: "ooh, temple!",
-            aliases: &["ancient-temple", "temple"],
         },
         alias_triggers: &["temple", "ancient", "ruins", "brazier", "stone", "torch"],
         alias_targets: &["ancient-temple", "temple"],
@@ -179,7 +176,6 @@ const CANONICAL_BIOME_RULES: &[CanonicalBiomeRule] = &[
                 },
             ),
             thought: "ooh, space!",
-            aliases: &["space"],
         },
         alias_triggers: &[
             "space",
@@ -228,7 +224,6 @@ const CANONICAL_BIOME_RULES: &[CanonicalBiomeRule] = &[
                 },
             ),
             thought: "cozy by the tree!",
-            aliases: &["christmas", "xmas"],
         },
         alias_triggers: &[
             "christmas",
@@ -272,7 +267,6 @@ const CANONICAL_BIOME_RULES: &[CanonicalBiomeRule] = &[
                 },
             ),
             thought: "warm desk lamp...",
-            aliases: &["cozy-studio", "studio", "cozy"],
         },
         alias_triggers: &[
             "studio", "cozy", "pegboard", "warm", "cabin", "lofi", "lo-fi", "amber",
@@ -309,7 +303,6 @@ const CANONICAL_BIOME_RULES: &[CanonicalBiomeRule] = &[
                 },
             ),
             thought: "sonar pings look clear!",
-            aliases: &["deep-ocean", "ocean"],
         },
         alias_triggers: &[
             "ocean",
@@ -354,7 +347,6 @@ const CANONICAL_BIOME_RULES: &[CanonicalBiomeRule] = &[
                 },
             ),
             thought: "petals drifting by...",
-            aliases: &["sakura-shrine", "sakura", "shrine"],
         },
         alias_triggers: &[
             "sakura", "shrine", "cherry", "blossom", "pink", "lantern", "zen", "japan",
@@ -391,7 +383,6 @@ const CANONICAL_BIOME_RULES: &[CanonicalBiomeRule] = &[
                 },
             ),
             thought: "ready player one!",
-            aliases: &["cyber-arcade", "cyber", "arcade"],
         },
         alias_triggers: &[
             "cyber",
@@ -435,7 +426,6 @@ const CANONICAL_BIOME_RULES: &[CanonicalBiomeRule] = &[
                 },
             ),
             thought: "glowing shrooms!",
-            aliases: &["enchanted-forest", "forest"],
         },
         alias_triggers: &[
             "forest",
@@ -487,7 +477,6 @@ const CANONICAL_BIOME_RULES: &[CanonicalBiomeRule] = &[
                 },
             ),
             thought: "fireworks tonight!",
-            aliases: &["fourth-of-july", "july"],
         },
         alias_triggers: &[
             "july",
@@ -530,7 +519,6 @@ const CANONICAL_BIOME_RULES: &[CanonicalBiomeRule] = &[
                 },
             ),
             thought: "spooky builds ahead!",
-            aliases: &["halloween", "spooky"],
         },
         alias_triggers: &[
             "halloween",
@@ -617,7 +605,6 @@ pub fn biome_presentation_for_theme(theme: &ResolvedTheme) -> BiomePresentation 
         auto_hat: BuddyHat::None,
         props: DEFAULT_ANCIENT_TEMPLE_PROPS,
         thought: DEFAULT_BIOME_PRESENTATION.thought,
-        aliases: &[],
     }
 }
 
@@ -646,8 +633,9 @@ pub fn is_known_biome_shorthand(slug: &str) -> bool {
 /// Fuzzy-matches a user query word against canonical biome synonyms (1-2 edit tolerance).
 #[must_use]
 pub fn fuzzy_biome_alias_match(word: &str) -> Option<&'static str> {
-    // Check Halloween/non-default synonyms in deterministic canonical order.
-    for rule in CANONICAL_BIOME_RULES {
+    // Check canonical biome rules in reverse so Halloween/theme-specific synonyms win over
+    // Ancient Temple / Space defaults on 1-edit ties.
+    for rule in CANONICAL_BIOME_RULES.iter().rev() {
         if rule
             .fuzzy_synonyms
             .iter()
@@ -747,7 +735,6 @@ pub struct ResolvedDisplay<'a> {
     pub theme: ResolvedTheme,
     pub presentation: BiomePresentation,
     pub ornaments: &'a [SkinOrnamentSpec],
-    pub buddies: &'a BuddyCatalog,
     pub custom_skin_override: bool,
     pub skin_fallback_notice: Option<&'a str>,
     pub pack_rev: u64,
@@ -766,15 +753,12 @@ pub struct DisplayPackStore {
     active_color_scheme: String,
     active_custom_palette: Option<Value>,
     active_buddy_id: String,
-    reduce_motion: bool,
     /// Present whenever `mux.skin` was explicitly applied — either a validated custom spec
-    /// (`custom_skin_override == true`) or fail-closed minimal default (`skin_fallback_notice.is_some()`).
-    skin_override: Option<MuxSkin>,
-    custom_skin_override: bool,
+    /// (`skin_fallback_notice.is_none()`) or fail-closed minimal default (`skin_fallback_notice.is_some()`).
+    skin_override: Option<MuxSkinSpec>,
     skin_fallback_notice: Option<String>,
     pack_rev: u64,
     notices: Vec<String>,
-    atlas_purged: bool,
 }
 
 impl Default for DisplayPackStore {
@@ -785,7 +769,7 @@ impl Default for DisplayPackStore {
 
 impl DisplayPackStore {
     /// Creates an isolated instance-local store seeded with Biome #1 (`minimal` + 5 built-in color
-    /// schemes), empty `BuddyCatalog`, and directly owned [`SlotCanvas`].
+    /// schemes), empty `BuddyCatalog`, and directly owned [`SlotCanvas`] synchronized to `pack_rev = 1`.
     #[must_use]
     pub fn new() -> Self {
         let bounds = LayoutRect {
@@ -797,22 +781,21 @@ impl DisplayPackStore {
             kind: Some("slot".into()),
             extra: Map::new(),
         };
+        let mut slot_canvas = SlotCanvas::new(HABITAT_SLOT_ID, bounds);
+        let _ = slot_canvas.sync_pack_rev(1, None);
         Self {
             palettes: PaletteRegistry::new(),
             buddies: BuddyCatalog::new_empty(),
-            slot_canvas: SlotCanvas::new(HABITAT_SLOT_ID, bounds),
+            slot_canvas,
             owo_home: None,
             active_biome_id: DEFAULT_BIOME.to_owned(),
             active_color_scheme: DEFAULT_COLOR_SCHEME.to_owned(),
             active_custom_palette: None,
             active_buddy_id: "owo_bot".to_owned(),
-            reduce_motion: false,
             skin_override: None,
-            custom_skin_override: false,
             skin_fallback_notice: None,
             pack_rev: 1,
             notices: Vec::new(),
-            atlas_purged: false,
         }
     }
 
@@ -836,14 +819,7 @@ impl DisplayPackStore {
             &mut self.buddies,
         );
         self.notices = report.notices.clone();
-        self.atlas_purged = false;
         report
-    }
-
-    /// Convenience alias for callers reloading at the store's current `pack_rev`.
-    pub fn load_runtime_packs_from(&mut self, owo_home: &Path) -> RuntimePackLoadReport {
-        let rev = self.pack_rev;
-        self.reload_packs(owo_home, rev)
     }
 
     // ---------------------------------------------------------------------
@@ -876,6 +852,7 @@ impl DisplayPackStore {
             if self.palettes.get(canonical_id).is_some() {
                 biome_applied = true;
                 biome_changed = self.active_biome_id != canonical_id
+                    || self.skin_override.is_some()
                     || inferred
                         .as_deref()
                         .is_some_and(|s| self.active_color_scheme != s);
@@ -884,7 +861,7 @@ impl DisplayPackStore {
                     self.active_color_scheme = scheme.clone();
                 }
                 inferred_color_scheme = inferred;
-                // Selecting a biome clears any prior custom `mux.skin` override/fallback.
+                // Selecting a valid biome clears any prior custom `mux.skin` override/fallback.
                 self.clear_custom_skin_override();
             }
         }
@@ -917,23 +894,23 @@ impl DisplayPackStore {
 
         if let Some(buddy_id) = update.active_buddy_id {
             let trimmed = buddy_id.trim();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && self.active_buddy_id != trimmed {
                 self.active_buddy_id = trimmed.to_owned();
+                self.slot_canvas.atlas_mut().remove("buddy_habitat");
             }
         }
 
         if let Some(reduce) = update.reduce_motion {
-            self.reduce_motion = reduce;
             self.slot_canvas.set_reduce_motion(reduce);
         }
 
         let mut skin_outcome = None;
         if let Some(skin_opt) = update.custom_skin_json {
             match skin_opt {
-                Some(raw) => {
+                Some(raw) if !raw.trim().is_empty() => {
                     skin_outcome = Some(self.apply_custom_skin_json(&raw));
                 }
-                None => {
+                _ => {
                     self.clear_custom_skin_override();
                 }
             }
@@ -960,19 +937,35 @@ impl DisplayPackStore {
     /// non-empty fallback notice) so `RenderScene`, `CaptureResult`, and `MuxRuntime::status()`
     /// never diverge.
     pub fn apply_custom_skin_json(&mut self, skin_raw: &str) -> SkinApplyOutcome {
-        let mut skin = MuxSkin::boring_default();
-        let parsed = MuxSkinSpec::from_json(skin_raw, &self.palettes);
-        let outcome = skin.apply_spec(parsed);
-        self.skin_fallback_notice = outcome.fallback_notice.clone();
-        self.custom_skin_override = !outcome.fell_back_to_minimal;
-        self.skin_override = Some(skin);
-        outcome
+        match MuxSkinSpec::from_json(skin_raw, &self.palettes) {
+            Ok(spec) => {
+                let outcome = SkinApplyOutcome {
+                    active_skin_id: spec.id.clone(),
+                    effective_chrome_style: spec.chrome_style,
+                    fell_back_to_minimal: false,
+                    fallback_notice: None,
+                };
+                self.skin_fallback_notice = None;
+                self.skin_override = Some(spec);
+                outcome
+            }
+            Err(err) => {
+                let notice = format!("Fell back to {DEFAULT_BORING_SKIN}: {err}");
+                self.skin_fallback_notice = Some(notice.clone());
+                self.skin_override = Some(MuxSkinSpec::minimal_default());
+                SkinApplyOutcome {
+                    active_skin_id: DEFAULT_BORING_SKIN.to_owned(),
+                    effective_chrome_style: ChromeStyle::Minimal,
+                    fell_back_to_minimal: true,
+                    fallback_notice: Some(notice),
+                }
+            }
+        }
     }
 
     /// Clears any custom `mux.skin` override or fallback notice so active biome rules apply directly.
     pub fn clear_custom_skin_override(&mut self) {
         self.skin_override = None;
-        self.custom_skin_override = false;
         self.skin_fallback_notice = None;
     }
 
@@ -985,8 +978,7 @@ impl DisplayPackStore {
     #[must_use]
     pub fn resolve_display(&self) -> ResolvedDisplay<'_> {
         let (theme, ornaments): (ResolvedTheme, &[SkinOrnamentSpec]) =
-            if let Some(ref skin) = self.skin_override {
-                let spec = skin.spec();
+            if let Some(ref spec) = self.skin_override {
                 let is_pixel = spec.chrome_style == ChromeStyle::Pixel;
                 let biome_art = if is_pixel {
                     self.palettes.biome_art(&spec.palette_id).cloned()
@@ -995,6 +987,11 @@ impl DisplayPackStore {
                 };
                 let color_scheme = if is_pixel {
                     None
+                } else if let Some(alias) = owo_packs::resolve_legacy_minimal_alias(&spec.palette_id)
+                {
+                    Some(alias.to_owned())
+                } else if self.palettes.get_color_scheme(&spec.palette_id).is_some() {
+                    Some(spec.palette_id.clone())
                 } else {
                     Some(DEFAULT_COLOR_SCHEME.to_owned())
                 };
@@ -1016,7 +1013,7 @@ impl DisplayPackStore {
                     fun_assets_loaded: 0,
                 };
                 let ornaments = if is_pixel {
-                    skin.ornaments()
+                    spec.ornaments.as_slice()
                 } else {
                     &[]
                 };
@@ -1035,8 +1032,7 @@ impl DisplayPackStore {
             theme,
             presentation,
             ornaments,
-            buddies: &self.buddies,
-            custom_skin_override: self.custom_skin_override,
+            custom_skin_override: self.custom_skin_override(),
             skin_fallback_notice: self.skin_fallback_notice.as_deref(),
             pack_rev: self.pack_rev,
         }
@@ -1047,8 +1043,8 @@ impl DisplayPackStore {
     // ---------------------------------------------------------------------
 
     /// Renders the owned [`SlotCanvas`] directly (`Ok(None)` when `!habitat_active`), polling any
-    /// attached `ShmRegion` (`OWOS` binary or `ShmMinigameFrameView` JSON) and lazily recovering
-    /// purged atlases on demand.
+    /// attached `ShmRegion` (`OWOS` binary or `ShmMinigameFrameView` JSON) and lazily populating
+    /// `"buddy_habitat"` from resident in-memory buddy sheets only when referenced by a slot draw call.
     pub fn sync_slot_frame(
         &mut self,
         now_ms: u64,
@@ -1057,25 +1053,19 @@ impl DisplayPackStore {
         if !habitat_active {
             return self.slot_canvas.render(now_ms, false);
         }
-        if self.atlas_purged {
-            self.recover_purged_atlases();
-        }
+        let _ = self.slot_canvas.poll_shm()?;
+        self.ensure_slot_buddy_atlas_if_needed();
         self.slot_canvas.render(now_ms, true)
     }
 
-    fn recover_purged_atlases(&mut self) {
-        self.atlas_purged = false;
-        if let Some(home) = self.owo_home.clone() {
-            let _ = load_runtime_packs(
-                &home,
-                self.pack_rev,
-                &mut self.palettes,
-                &mut self.buddies,
-            );
+    fn ensure_slot_buddy_atlas_if_needed(&mut self) {
+        if !self.slot_canvas.references_atlas_key("buddy_habitat")
+            || self.slot_canvas.atlas().peek("buddy_habitat").is_some()
+        {
+            return;
         }
         if let Some(sheet) = self.buddies.sheet_for_id(&self.active_buddy_id) {
-            let _ = self.slot_canvas.sync_pack_rev(self.pack_rev, None);
-            if let Ok(habitat_sheet) = AtlasSpriteSheet::new_grid(
+            match AtlasSpriteSheet::new_grid(
                 "buddy_habitat",
                 self.pack_rev,
                 sheet.width(),
@@ -1084,7 +1074,14 @@ impl DisplayPackStore {
                 sheet.rows(),
                 sheet.rgba().to_vec(),
             ) {
-                let _ = self.slot_canvas.atlas_mut().insert(habitat_sheet);
+                Ok(habitat_sheet) => {
+                    if let Err(err) = self.slot_canvas.atlas_mut().insert(habitat_sheet) {
+                        eprintln!("owo-mux: failed to populate slot buddy_habitat atlas: {err}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("owo-mux: invalid buddy_habitat sprite grid: {err}");
+                }
             }
         }
     }
@@ -1125,11 +1122,8 @@ impl DisplayPackStore {
     /// Projects `buddy.ambient` StateTable updates (`active_buddy_id` / `buddy_id`, `pack_rev`)
     /// directly into the store without duplicating state behind a mutex bridge.
     ///
-    /// Returns `Ok(Some(new_rev))` when `pack_rev` advanced monotonically.
-    pub fn apply_ambient_payload(
-        &mut self,
-        payload: &Map<String, Value>,
-    ) -> Result<Option<u64>, SlotCanvasError> {
+    /// Returns `Some(new_rev)` when `pack_rev` advanced monotonically.
+    pub fn apply_ambient_payload(&mut self, payload: &Map<String, Value>) -> Option<u64> {
         let mut updated_rev = None;
         if let Some(bid) = payload
             .get("active_buddy_id")
@@ -1141,16 +1135,17 @@ impl DisplayPackStore {
         {
             if self.active_buddy_id != bid {
                 self.active_buddy_id = bid.to_owned();
+                self.slot_canvas.atlas_mut().remove("buddy_habitat");
             }
         }
         if let Some(rev) = payload.get("pack_rev").and_then(Value::as_u64) {
             if rev > self.pack_rev {
                 self.pack_rev = rev;
-                let _ = self.slot_canvas.sync_pack_rev(rev, None);
+                let _ = self.slot_canvas.sync_pack_rev(self.pack_rev, None);
                 updated_rev = Some(rev);
             }
         }
-        Ok(updated_rev)
+        updated_rev
     }
 
     /// Advances `pack_rev` monotonically on the store and its owned [`SlotCanvas`].
@@ -1158,17 +1153,16 @@ impl DisplayPackStore {
         if pack_rev > self.pack_rev {
             self.pack_rev = pack_rev;
         }
-        let _ = self.slot_canvas.sync_pack_rev(pack_rev, None);
+        let _ = self.slot_canvas.sync_pack_rev(self.pack_rev, None);
     }
 
     /// Evicts cached decoded buddy frames and `SlotCanvas` atlas textures under memory pressure;
-    /// next active habitat frame recovers lazily.
+    /// next active habitat frame recovers lazily from resident sheets with zero disk I/O.
     #[must_use]
     pub fn purge_atlas(&mut self) -> usize {
         let freed_slot = self.slot_canvas.atlas_mut().used_bytes();
         self.slot_canvas.atlas_mut().clear();
         let freed_frames = self.buddies.purge_decoded_frames();
-        self.atlas_purged = true;
         freed_slot.saturating_add(freed_frames)
     }
 
@@ -1219,10 +1213,6 @@ impl DisplayPackStore {
         self.owo_home.as_deref()
     }
 
-    pub fn set_owo_home(&mut self, root: PathBuf) {
-        self.owo_home = Some(root);
-    }
-
     #[must_use]
     pub fn active_biome_id(&self) -> &str {
         &self.active_biome_id
@@ -1251,28 +1241,12 @@ impl DisplayPackStore {
 
     #[must_use]
     pub const fn reduce_motion(&self) -> bool {
-        self.reduce_motion
-    }
-
-    pub fn set_reduce_motion(&mut self, reduce: bool) {
-        self.reduce_motion = reduce;
-        self.slot_canvas.set_reduce_motion(reduce);
+        self.slot_canvas.reduce_motion()
     }
 
     #[must_use]
     pub const fn custom_skin_override(&self) -> bool {
-        self.custom_skin_override
-    }
-
-    #[must_use]
-    pub fn skin_fallback_notice(&self) -> Option<&str> {
-        self.skin_fallback_notice.as_deref()
-    }
-
-    /// Returns the active resolved skin ID (`clean-studio`, `pixel-biome`, or custom skin ID).
-    #[must_use]
-    pub fn active_skin_id(&self) -> String {
-        self.resolve_display().theme.skin
+        self.skin_override.is_some() && self.skin_fallback_notice.is_none()
     }
 
     #[must_use]
@@ -1305,24 +1279,6 @@ impl DisplayPackStore {
             || !self.buddies.is_empty()
     }
 
-    /// Resolves `biome_id` against this instance's [`PaletteRegistry`], including its [`BiomeArtHandle`].
-    #[must_use]
-    pub fn resolve(&self, biome_id: &str) -> ResolvedTheme {
-        self.palettes.resolve(biome_id)
-    }
-
-    /// Resolves `(biome_id, color_scheme, custom_palette)` against this instance's [`PaletteRegistry`].
-    #[must_use]
-    pub fn resolve_with_scheme(
-        &self,
-        biome_id: &str,
-        color_scheme: Option<&str>,
-        custom_palette: Option<&Value>,
-    ) -> ResolvedTheme {
-        self.palettes
-            .resolve_with_scheme(biome_id, color_scheme, custom_palette)
-    }
-
     /// Returns all Biome #1 color scheme presets registered in this instance.
     #[must_use]
     pub fn color_schemes(&self) -> &[owo_packs::ColorSchemePreset] {
@@ -1330,7 +1286,7 @@ impl DisplayPackStore {
     }
 
     /// Selects a Biome #1 (`minimal`) color scheme preset (`slate-dark`, `graphite`, `paper-light`,
-    /// `nord-clean`, `high-contrast`, user preset, or `custom`).
+    /// `nord-clean`, `high-contrast`, user preset, or `custom`) via [`Self::apply_selection`].
     pub fn select_color_scheme(&mut self, scheme_id: &str) -> bool {
         let norm = scheme_id.trim().to_ascii_lowercase();
         if !owo_packs::is_valid_color_scheme_slug(&norm) {
@@ -1341,44 +1297,11 @@ impl DisplayPackStore {
         if !known {
             return false;
         }
-        self.active_biome_id = DEFAULT_BIOME.to_owned();
-        self.active_color_scheme = norm;
-        self.clear_custom_skin_override();
-        true
-    }
-
-    /// Applies `display.color_scheme` without mutating `display.biome`.
-    pub fn apply_color_scheme_from_config(&mut self, scheme_id: &str) -> bool {
-        let norm = scheme_id.trim().to_ascii_lowercase();
-        if !owo_packs::is_valid_color_scheme_slug(&norm) {
-            return false;
-        }
-        self.active_color_scheme = norm;
-        true
-    }
-
-    /// Validates and applies `display.custom_palette` fail-closed.
-    pub fn apply_custom_palette_from_config(
-        &mut self,
-        palette: Option<Value>,
-    ) -> Result<(), String> {
-        match palette {
-            None | Some(Value::Null) => {
-                self.active_custom_palette = None;
-                Ok(())
-            }
-            Some(val) => {
-                owo_packs::validate_custom_palette_value(&val)
-                    .map_err(|err| err.to_three_part_message())?;
-                self.active_custom_palette = Some(val);
-                Ok(())
-            }
-        }
-    }
-
-    /// Returns the default minimal skin ID (`clean-studio`).
-    #[must_use]
-    pub const fn default_skin_id() -> &'static str {
-        DEFAULT_BORING_SKIN
+        let out = self.apply_selection(DisplaySelectionUpdate {
+            biome_id: Some(DEFAULT_BIOME.to_owned()),
+            color_scheme: Some(norm),
+            ..DisplaySelectionUpdate::default()
+        });
+        out.color_scheme_applied
     }
 }

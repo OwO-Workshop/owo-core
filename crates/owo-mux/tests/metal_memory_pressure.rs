@@ -471,7 +471,7 @@ fn occlusion_volatile_empty_and_memory_pressure_recovery_render_identically() ->
 }
 
 #[test]
-fn slot_canvas_and_habitat_bridge_purge_atlas_under_memory_pressure() -> TestResult {
+fn slot_canvas_and_display_pack_store_purge_atlas_under_memory_pressure() -> TestResult {
     // 1. Direct SlotCanvas default AtlasCache uses the 16 MiB budget.
     let mut canvas = SlotCanvas::new(
         "habitat_strip",
@@ -501,7 +501,8 @@ fn slot_canvas_and_habitat_bridge_purge_atlas_under_memory_pressure() -> TestRes
     assert_eq!(canvas.atlas_mut().used_bytes(), 0);
 
     // 2. DisplayPackStore::purge_atlas() clears loaded atlas bytes and active sync_slot_frame
-    //    lazily reloads from disk so sprites recover without blank quads.
+    //    lazily repopulates `"buddy_habitat"` from resident in-memory buddy sheets only when
+    //    referenced — never scanning disk on the render thread and never inflating when idle.
     struct TempDirGuard(std::path::PathBuf);
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
@@ -529,19 +530,14 @@ fn slot_canvas_and_habitat_bridge_purge_atlas_under_memory_pressure() -> TestRes
 
     let mut store = DisplayPackStore::new();
     let _ = store.reload_packs(&tmp_guard.0, 1);
-    let sheet = store
-        .active_buddy_sheet()
-        .ok_or("expected loaded owo_bot sheet")?;
-    let habitat_sheet = AtlasSpriteSheet::new_grid(
-        "buddy_habitat",
-        1,
-        sheet.width(),
-        sheet.height(),
-        sheet.cols(),
-        sheet.rows(),
-        sheet.rgba().to_vec(),
-    )?;
-    let _ = store.slot_canvas_mut().atlas_mut().insert(habitat_sheet)?;
+    // Idle slot with zero sprite draw calls must NOT eagerly allocate a 512 KiB slot atlas copy.
+    assert!(store.sync_slot_frame(900, true)?.is_none());
+    assert_eq!(
+        store.atlas_used_bytes(),
+        0,
+        "idle DisplayPackStore must not inflate slot_canvas atlas bytes"
+    );
+
     let ambient = AmbientSlotDescriptor {
         pack_rev: 1,
         frame_seq: 1,
@@ -558,10 +554,18 @@ fn slot_canvas_and_habitat_bridge_purge_atlas_under_memory_pressure() -> TestRes
         quads: Vec::new(),
     };
     store.apply_ambient_json(&serde_json::to_vec(&ambient)?)?;
+    let initial = store
+        .sync_slot_frame(950, true)?
+        .ok_or("expected initial active SlotDescriptor")?;
+    assert!(!initial.sprites.is_empty());
+    let pre_purge_bytes = store.atlas_used_bytes();
     assert!(
-        store.atlas_used_bytes() > 0,
-        "DisplayPackStore should hold loaded habitat atlas bytes before purge"
+        pre_purge_bytes > 0,
+        "DisplayPackStore should hold on-demand habitat atlas bytes before purge"
     );
+
+    // Delete sheet.png on disk BEFORE purging to prove recovery does zero render-thread disk I/O.
+    std::fs::remove_file(buddy_dir.join("sheet.png"))?;
 
     let freed = store.purge_atlas();
     assert!(freed > 0, "purge_atlas must free loaded habitat atlas bytes");
@@ -569,13 +573,29 @@ fn slot_canvas_and_habitat_bridge_purge_atlas_under_memory_pressure() -> TestRes
 
     let recovered = store.sync_slot_frame(1_000, true)?;
     assert!(
-        store.atlas_used_bytes() > 0,
-        "active sync_slot_frame must lazily reload purged habitat atlas"
+        store.atlas_used_bytes() > 0 && store.atlas_used_bytes() <= pre_purge_bytes,
+        "active sync_slot_frame must lazily repopulate purged habitat atlas from memory without inflating residency"
     );
     let slot = recovered.ok_or("expected active SlotDescriptor after purge recovery")?;
     assert!(
         !slot.sprites.is_empty(),
         "habitat slot must emit real sprites after atlas purge recovery"
+    );
+
+    // Clearing the ambient slot and purging keeps atlas residency at 0 on subsequent syncs.
+    let quad_only = AmbientSlotDescriptor {
+        pack_rev: 1,
+        frame_seq: 2,
+        sprites: Vec::new(),
+        quads: Vec::new(),
+    };
+    store.apply_ambient_json(&serde_json::to_vec(&quad_only)?)?;
+    let _ = store.purge_atlas();
+    let _ = store.sync_slot_frame(1_050, true)?;
+    assert_eq!(
+        store.atlas_used_bytes(),
+        0,
+        "sync_slot_frame without buddy_habitat draw call must not re-inflate atlas_used_bytes"
     );
     Ok(())
 }

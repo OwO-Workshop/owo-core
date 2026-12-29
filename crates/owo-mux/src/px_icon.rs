@@ -930,6 +930,26 @@ pub fn status_pip_sprite(
     fg: ColorRgba,
     z_layer: u8,
 ) -> SceneSprite {
+    status_pip_sprite_for_presentation(
+        id,
+        crate::display_pack_store::biome_presentation(biome_id),
+        kind,
+        rect,
+        fg,
+        z_layer,
+    )
+}
+
+/// Builds a crisp `8x8` semantic lamp sprite using an already-resolved [`BiomePresentation`].
+#[must_use]
+pub fn status_pip_sprite_for_presentation(
+    id: &str,
+    pres: crate::display_pack_store::BiomePresentation,
+    kind: StatusPipKind,
+    rect: Rect,
+    fg: ColorRgba,
+    z_layer: u8,
+) -> SceneSprite {
     let mut c = PixelCanvas::new(8, 8);
     let is_hollow = matches!(kind, StatusPipKind::Idle | StatusPipKind::Sleeping);
     // Sleeping dims to 62% luminance (`Figma 5:243`: `--v16-idle (62%)`).
@@ -942,7 +962,6 @@ pub fn status_pip_sprite(
     let dim_fg = with_alpha(fg, 172);
     let glint = rgb(0xff, 0xff, 0xff);
 
-    let pres = crate::display_pack_store::biome_presentation(biome_id);
     let bg_cut = pres.status_pip_bg_cut;
     match pres.status_pip {
         crate::display_pack_store::BiomeStatusPipStyle::AncientTemple => {

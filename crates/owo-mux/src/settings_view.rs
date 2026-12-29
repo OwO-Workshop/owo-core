@@ -2772,14 +2772,8 @@ impl SettingsViewState {
         );
 
         let modal_border = if is_pixel { t.accent } else { t.border };
-        let modal_quad = SceneQuad::v16_modal_frame(
-            "settings_view",
-            modal_rect,
-            t.panel,
-            modal_border,
-            &theme.palette_id,
-            is_pixel,
-        );
+        let modal_quad =
+            SceneQuad::v16_modal_frame_for_theme("settings_view", modal_rect, t.panel, modal_border, theme);
         hit_rects.push(modal_quad.to_layout_rect());
         scene.push_quad(modal_quad);
 

@@ -294,21 +294,18 @@ impl SceneQuad {
         }
     }
 
-    /// Builds a Variant `#16` `.v16-frame` panel quad with per-biome double-border chrome,
-    /// bevels, and rim glow in pixel chrome (`prototype-16.html:433-507`), or clean `1px` border
-    /// + subtle shadow in minimal chrome.
+    /// Builds a Variant `#16` `.v16-frame` panel quad from explicit [`crate::display_pack_store::BiomeFrameChrome`].
     #[must_use]
-    pub fn v16_frame_for_biome(
+    pub fn v16_frame_for_chrome(
         id: impl Into<String>,
         rect: Rect,
         fill: ColorRgba,
         border: ColorRgba,
-        biome_id: &str,
+        chrome: crate::display_pack_store::BiomeFrameChrome,
         is_pixel: bool,
     ) -> Self {
         let base = Self::new(id, "panel", rect.x, rect.y, rect.width, rect.height, fill);
         if is_pixel {
-            let chrome = crate::display_pack_store::biome_presentation(biome_id).frame_chrome;
             base.with_border(border, chrome.border_width)
                 .with_outer_outline(chrome.outer_outline, 2.0)
                 .with_bevel(Some(chrome.bevel_top_left), Some(chrome.bevel_bottom_right))
@@ -321,6 +318,42 @@ impl SceneQuad {
         }
     }
 
+    /// Builds a Variant `#16` `.v16-frame` panel quad directly from a resolved theme's consolidated
+    /// presentation rules (preserving custom biome pack palette-derived frame chrome).
+    #[must_use]
+    pub fn v16_frame_for_theme(
+        id: impl Into<String>,
+        rect: Rect,
+        fill: ColorRgba,
+        border: ColorRgba,
+        theme: &crate::palette::ResolvedTheme,
+    ) -> Self {
+        Self::v16_frame_for_chrome(
+            id,
+            rect,
+            fill,
+            border,
+            theme.presentation().frame_chrome,
+            theme.is_pixel(),
+        )
+    }
+
+    /// Builds a Variant `#16` `.v16-frame` panel quad with per-biome double-border chrome,
+    /// bevels, and rim glow in pixel chrome (`prototype-16.html:433-507`), or clean `1px` border
+    /// + subtle shadow in minimal chrome.
+    #[must_use]
+    pub fn v16_frame_for_biome(
+        id: impl Into<String>,
+        rect: Rect,
+        fill: ColorRgba,
+        border: ColorRgba,
+        biome_id: &str,
+        is_pixel: bool,
+    ) -> Self {
+        let chrome = crate::display_pack_store::biome_presentation(biome_id).frame_chrome;
+        Self::v16_frame_for_chrome(id, rect, fill, border, chrome, is_pixel)
+    }
+
     /// Builds a Variant `#16` `.v16-frame` panel quad using the default Ancient Temple pixel chrome.
     #[must_use]
     pub fn v16_frame(
@@ -331,6 +364,31 @@ impl SceneQuad {
         is_pixel: bool,
     ) -> Self {
         Self::v16_frame_for_biome(id, rect, fill, border, "ancient-temple", is_pixel)
+    }
+
+    /// Builds a centered Variant `#16` modal `.v16-frame` quad directly from a resolved theme's
+    /// consolidated presentation rules.
+    #[must_use]
+    pub fn v16_modal_frame_for_theme(
+        id: impl Into<String>,
+        rect: Rect,
+        fill: ColorRgba,
+        border: ColorRgba,
+        theme: &crate::palette::ResolvedTheme,
+    ) -> Self {
+        let is_pixel = theme.is_pixel();
+        let frame = Self::v16_frame_for_theme(id, rect, fill, border, theme).with_z_layer(Z_MODAL);
+        if is_pixel {
+            frame
+                .with_border(border, 3.0)
+                .with_outer_outline(theme.presentation().frame_chrome.outer_outline, 2.0)
+                .with_shadow(8.0, 8.0, 199)
+        } else {
+            frame
+                .with_border(border, 2.0)
+                .with_soft_shadow(32.0, ColorRgba::rgba(0, 0, 0, 92))
+                .with_shadow(0.0, 4.0, 72)
+        }
     }
 
     /// Builds a centered Variant `#16` modal `.v16-frame` quad with `8px` hard pixel offset shadow

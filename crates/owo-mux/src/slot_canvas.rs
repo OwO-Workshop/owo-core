@@ -363,12 +363,12 @@ impl ShmMinigameFrameView {
     }
 
     fn into_slot_frame(self, bounds: &LayoutRect, seq: u64, pack_rev: u64) -> ShmSlotFrame {
-        let w = if bounds.width.is_finite() && bounds.width > 40.0 {
+        let w = if bounds.width.is_finite() && bounds.width >= 48.0 {
             bounds.width
         } else {
             268.0
         };
-        let h = if bounds.height.is_finite() && bounds.height > 40.0 {
+        let h = if bounds.height.is_finite() && bounds.height >= 48.0 {
             bounds.height
         } else {
             92.0
@@ -382,9 +382,9 @@ impl ShmMinigameFrameView {
 
         let ground_y = h - 14.0;
         let norm_y = f64::from(player_y.clamp(40, 328) - 40) / 288.0;
-        let sprite_y = (10.0 + norm_y * (ground_y - 34.0)).clamp(4.0, ground_y - 22.0);
+        let sprite_y = (10.0 + norm_y * (ground_y - 34.0)).clamp(4.0, (ground_y - 22.0).max(4.0));
         let sprite_x =
-            ((f64::from(player_x.clamp(0, 560)) / 600.0) * (w - 40.0)).clamp(8.0, w - 36.0);
+            ((f64::from(player_x.clamp(0, 560)) / 600.0) * (w - 40.0)).clamp(8.0, (w - 36.0).max(8.0));
         let crab_color = if jumping {
             [255, 214, 10, 255]
         } else {
@@ -397,7 +397,7 @@ impl ShmMinigameFrameView {
                 kind: "shm_quad".into(),
                 x: 8.0,
                 y: ground_y,
-                width: w - 16.0,
+                width: (w - 16.0).max(8.0),
                 height: 6.0,
                 color: [46, 60, 82, 255],
             },
@@ -412,7 +412,8 @@ impl ShmMinigameFrameView {
             },
         ];
         for (idx, obs) in obstacles.iter().take(4).enumerate() {
-            let ox = ((f64::from(obs.x.clamp(0, 599)) / 600.0) * (w - 24.0)).clamp(8.0, w - 18.0);
+            let ox = ((f64::from(obs.x.clamp(0, 599)) / 600.0) * (w - 24.0))
+                .clamp(8.0, (w - 18.0).max(8.0));
             let ow = (f64::from(obs.width.clamp(8, 120)) * 0.45).clamp(6.0, 28.0);
             let oh = f64::from(obs.height.clamp(8, 120)) * 0.25;
             let oy = ((f64::from(obs.y.clamp(0, 360)) / 360.0) * ground_y)
@@ -428,7 +429,7 @@ impl ShmMinigameFrameView {
             });
         }
         if jumping || score > 0 || tick > 0 {
-            let bar_w = (24.0 + f64::from((score.min(100) * 2) as u16)).min(w - 24.0);
+            let bar_w = (24.0 + f64::from((score.min(100) * 2) as u16)).min((w - 24.0).max(24.0));
             quads.push(CanvasQuadSpec {
                 id: "shm_mg_jump_badge".into(),
                 kind: "shm_quad".into(),
@@ -499,16 +500,6 @@ impl SlotCanvas {
     }
 
     #[must_use]
-    pub fn slot_id(&self) -> &str {
-        &self.slot_id
-    }
-
-    #[must_use]
-    pub const fn bounds(&self) -> &LayoutRect {
-        &self.bounds
-    }
-
-    #[must_use]
     pub const fn atlas(&self) -> &AtlasCache {
         &self.atlas
     }
@@ -521,6 +512,23 @@ impl SlotCanvas {
     #[must_use]
     pub const fn corrupt_shm_frames(&self) -> u64 {
         self.corrupt_shm_frames
+    }
+
+    #[must_use]
+    pub const fn reduce_motion(&self) -> bool {
+        self.reduce_motion
+    }
+
+    /// Returns `true` when the currently active SHM or ambient descriptor references `atlas_key`.
+    #[must_use]
+    pub fn references_atlas_key(&self, atlas_key: &str) -> bool {
+        self.last_shm_frame
+            .as_ref()
+            .is_some_and(|f| f.sprites.iter().any(|s| s.atlas_key == atlas_key))
+            || self
+                .ambient
+                .as_ref()
+                .is_some_and(|a| a.sprites.iter().any(|s| s.atlas_key == atlas_key))
     }
 
     /// Updates slot viewport bounds on live Adapter A window resizes without dropping `atlas` or `shm`.
@@ -562,14 +570,19 @@ impl SlotCanvas {
     }
 
     /// Parses and installs a bounded `<= 4_096` B `StateTable` ambient descriptor.
+    ///
+    /// Ignores stale descriptors stamped with `pack_rev < self.atlas.active_pack_rev()`.
     pub fn apply_ambient_json(&mut self, raw: &[u8]) -> Result<(), SlotCanvasError> {
         let desc = AmbientSlotDescriptor::parse_bounded_json(raw)?;
+        if desc.pack_rev < self.atlas.active_pack_rev() {
+            return Ok(());
+        }
         self.ambient = Some(desc);
         Ok(())
     }
 
     /// Validates and installs a pre-parsed [`AmbientSlotDescriptor`], enforcing the `<= 4_096` B
-    /// serialized `StateTable` cap fail-closed.
+    /// serialized `StateTable` cap fail-closed and ignoring stale `pack_rev` payloads.
     pub fn apply_ambient(&mut self, desc: AmbientSlotDescriptor) -> Result<(), SlotCanvasError> {
         desc.validate()?;
         let encoded_len = serde_json::to_vec(&desc)
@@ -580,6 +593,9 @@ impl SlotCanvas {
                 len: encoded_len,
                 max: MAX_AMBIENT_DESCRIPTOR_BYTES,
             });
+        }
+        if desc.pack_rev < self.atlas.active_pack_rev() {
+            return Ok(());
         }
         self.ambient = Some(desc);
         Ok(())
@@ -627,7 +643,7 @@ impl SlotCanvas {
         let active_rev = self.atlas.active_pack_rev();
         if let Ok(frame) = ShmSlotFrame::decode_shm_bytes(&self.shm_scratch) {
             self.last_shm_seq = seq;
-            if frame.pack_rev > 0 && frame.pack_rev < active_rev {
+            if frame.pack_rev < active_rev {
                 return Ok(false);
             }
             self.last_shm_frame = Some(frame);
@@ -656,13 +672,13 @@ impl SlotCanvas {
                 target_hz: frame.target_hz,
             };
         }
+        if self.ambient.is_some() {
+            return SlotTransportMode::AmbientStateTable;
+        }
         if self.shm_region.is_some() {
             return SlotTransportMode::ShmStream {
                 target_hz: MIN_SHM_STREAM_HZ,
             };
-        }
-        if self.ambient.is_some() {
-            return SlotTransportMode::AmbientStateTable;
         }
         SlotTransportMode::Idle
     }
@@ -885,5 +901,50 @@ mod tests {
             Err(SlotCanvasError::ShmDecode(_))
         ));
         Ok(())
+    }
+
+    #[test]
+    fn minigame_shm_frame_survives_narrow_and_degenerate_bounds_without_panicking() {
+        let mg = ShmMinigameFrameView {
+            tick: Some(5),
+            score: Some(20),
+            player_x: Some(300),
+            player_y: Some(200),
+            jumping: Some(true),
+            obstacles: Some(vec![ShmMinigameObstacleView {
+                x: 250,
+                y: 260,
+                width: 24,
+                height: 32,
+            }]),
+        };
+        for w in [0.0, -1.0, f64::NAN, 40.0, 40.5, 41.0, 43.9, 44.0, 48.0, 268.0] {
+            for h in [0.0, -5.0, f64::NAN, 40.0, 41.0, 48.0, 92.0] {
+                let bounds = LayoutRect {
+                    id: "slot".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    width: w,
+                    height: h,
+                    kind: None,
+                    extra: serde_json::Map::new(),
+                };
+                let frame = ShmMinigameFrameView {
+                    tick: mg.tick,
+                    score: mg.score,
+                    player_x: mg.player_x,
+                    player_y: mg.player_y,
+                    jumping: mg.jumping,
+                    obstacles: Some(vec![ShmMinigameObstacleView {
+                        x: 250,
+                        y: 260,
+                        width: 24,
+                        height: 32,
+                    }]),
+                }
+                .into_slot_frame(&bounds, 2, 1);
+                assert!(frame.validate().is_ok());
+            }
+        }
     }
 }

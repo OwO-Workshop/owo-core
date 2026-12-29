@@ -1722,10 +1722,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.shell.record_cursor_activity(now_ms);
     }
 
-    pub fn purge_decoded_buddy_frames(&self) -> usize {
-        self.shell.buddy_catalog().purge_decoded_frames()
-    }
-
     /// Evicts cached decoded buddy frames and `SlotCanvas` habitat atlas bytes under memory pressure.
     #[must_use]
     pub fn purge_display_atlases(&mut self) -> usize {
@@ -3060,9 +3056,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if self.audio.display_audio_enabled() != settings_audio {
             self.audio.set_display_audio_enabled(settings_audio);
         }
-        let reduce = self.shell.reduce_motion();
-        self.pacer.set_reduce_motion(reduce);
-        self.shell.pack_store_mut().set_reduce_motion(reduce);
+        self.pacer.set_reduce_motion(self.shell.reduce_motion());
     }
 
     /// Starts the non-blocking background [`LiveDataPoller`] thread for live host metrics and
@@ -5962,7 +5956,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if let Some(biome) = cfg.get("display.biome").and_then(Value::as_str) {
             match crate::headless::HeadlessCaptureState::validate_biome(biome) {
                 Ok(norm_biome) => {
-                    self.shell.pack_store_mut().clear_custom_skin_override();
                     if self.shell.apply_biome_from_config(&norm_biome) {
                         let canonical_biome = self.shell.active_biome_id().to_owned();
                         let _ = self.shell.settings_mut().set_value(
@@ -6074,8 +6067,28 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             }
         }
 
-        if let Some(skin_raw) = cfg.get("mux.skin").and_then(Value::as_str) {
-            let _ = self.shell.pack_store_mut().apply_custom_skin_json(skin_raw);
+        match cfg.get("mux.skin") {
+            Some(Value::Null) => {
+                let _ = self.shell.apply_custom_skin_json(None);
+            }
+            Some(Value::String(skin_raw)) => {
+                if skin_raw.trim().is_empty() {
+                    let _ = self.shell.apply_custom_skin_json(None);
+                } else if let Some(outcome) = self.shell.apply_custom_skin_json(Some(skin_raw)) {
+                    if let Some(notice) = outcome.fallback_notice {
+                        eprintln!("Mux failed closed on invalid mux.skin: {notice}");
+                    }
+                }
+            }
+            Some(other) => {
+                let raw = other.to_string();
+                if let Some(outcome) = self.shell.apply_custom_skin_json(Some(&raw)) {
+                    if let Some(notice) = outcome.fallback_notice {
+                        eprintln!("Mux failed closed on non-string mux.skin: {notice}");
+                    }
+                }
+            }
+            None => {}
         }
 
         if let Some(hosts_arr) = cfg
@@ -6150,7 +6163,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     if let Some(enabled) = obj.get("buddy_enabled").and_then(Value::as_bool) {
                         self.set_buddy_enabled(enabled);
                     }
-                    if let Ok(Some(new_rev)) =
+                    if let Some(new_rev) =
                         self.shell.pack_store_mut().apply_ambient_payload(obj)
                     {
                         self.notify_pack_rev(new_rev);
@@ -6275,8 +6288,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
         if key.starts_with("slot.ambient.") && !removed {
             if let Some(obj) = payload {
-                if let Ok(bytes) = serde_json::to_vec(obj) {
-                    let _ = self.shell.pack_store_mut().apply_ambient_json(&bytes);
+                match serde_json::to_vec(obj) {
+                    Ok(bytes) => {
+                        if let Err(err) = self.shell.pack_store_mut().apply_ambient_json(&bytes) {
+                            eprintln!("Mux rejected invalid {key} slot descriptor: {err}");
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Mux failed to serialize {key} slot descriptor: {err}");
+                    }
                 }
             }
         }
@@ -6913,10 +6933,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             Value::String(MUX_SERVICE_ID.to_owned()),
         );
         let display = self.shell.pack_store().resolve_display();
-        out.insert(
-            "biome".into(),
-            Value::String(self.active_biome_id().to_owned()),
-        );
+        out.insert("biome".into(), Value::String(display.theme.palette_id));
         out.insert(
             "chrome_style".into(),
             Value::String(chrome_style_as_str(display.theme.chrome_style).to_owned()),
@@ -12338,6 +12355,9 @@ impl ConnectedSessionState {
                             if !live.contains_key("display.custom_palette") {
                                 live.insert("display.custom_palette".into(), Value::Null);
                             }
+                            if !live.contains_key("mux.skin") {
+                                live.insert("mux.skin".into(), Value::Null);
+                            }
                         }
                         match guard.apply_config_map_with_rev(&live, rev) {
                             Ok(_) => {
@@ -15727,13 +15747,13 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut store = crate::display_pack_store::DisplayPackStore::new();
         let payload = json!({ "active_buddy_id": "pincer", "pack_rev": 2 });
-        let updated = store.apply_ambient_payload(payload.as_object().ok_or("payload obj")?)?;
+        let updated = store.apply_ambient_payload(payload.as_object().ok_or("payload obj")?);
         assert_eq!(updated, Some(2));
         assert_eq!(store.active_buddy_id(), "pincer");
         assert_eq!(store.pack_rev(), 2);
 
         let fallback = json!({ "buddy_id": "moth", "pack_rev": 3 });
-        let updated2 = store.apply_ambient_payload(fallback.as_object().ok_or("fallback obj")?)?;
+        let updated2 = store.apply_ambient_payload(fallback.as_object().ok_or("fallback obj")?);
         assert_eq!(updated2, Some(3));
         assert_eq!(store.active_buddy_id(), "moth");
         Ok(())
@@ -16004,7 +16024,7 @@ mod tests {
         assert!(!paused_scene
             .sprites
             .iter()
-            .any(|s| s.id == "habitat_buddy_sprite" || s.id == "buddy_ambient_sprite"));
+            .any(|s| s.id == "habitat_buddy_sprite"));
         assert!(paused_scene
             .texts
             .iter()

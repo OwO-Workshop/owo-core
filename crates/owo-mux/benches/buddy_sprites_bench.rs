@@ -1,4 +1,4 @@
-//! Sprite atlas LRU, hybrid `SlotCanvas`, `MuxSkin`, and ProMotion pacing micro-benchmark
+//! Sprite atlas LRU, hybrid `SlotCanvas`, `DisplayPackStore`, and ProMotion pacing micro-benchmark
 //! (`OwO-Workshop/owo-core-v2#11`).
 //!
 //! Supports `cargo bench -p owo-mux --bench buddy_sprites_bench -- --test` (fast CI smoke mode)

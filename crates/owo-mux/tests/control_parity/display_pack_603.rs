@@ -164,6 +164,7 @@ fn observe_mux(
         extra: Map::new(),
     })?;
     let (scene, _) = guard.build_scene(1440, 900, 1.0)?;
+    let resolved_palette_id = guard.shell().resolved_theme().palette_id;
     let status = guard.status();
     let ornaments = scene
         .quads
@@ -173,6 +174,7 @@ fn observe_mux(
     let rects = cap.layout_rects.ok_or("missing layout_rects")?;
     let obs = json!({
         "status_biome": status.get("biome"),
+        "resolved_palette_id": resolved_palette_id,
         "status_skin": status.get("skin"),
         "status_chrome_style": status.get("chrome_style"),
         "status_has_fallback_notice": status
@@ -186,6 +188,10 @@ fn observe_mux(
         "ornament_count": ornaments,
     });
     assert_eq!(
+        obs["status_biome"], obs["resolved_palette_id"],
+        "mux.status.biome must match resolved theme palette_id"
+    );
+    assert_eq!(
         obs["status_skin"], obs["capture_skin"],
         "mux.status.skin must match mux.capture.skin"
     );
@@ -196,234 +202,284 @@ fn observe_mux(
     Ok((obs, rects))
 }
 
-fn run_biome_trace(entry: Entry, root: &Path) -> Result<Value> {
-    stage_ancient_temple(root)?;
-    let sock_path = root.join("owod.sock");
-    let hub_cfg = HubConfig::in_dir(root);
-    let hub = MicrokernelHub::open_with_clock(hub_cfg, Arc::new(SimClock::new(100_000)))?;
-    let mut server = HubServer::bind(&sock_path, hub)?;
-    until_with(LIMIT, || Ok(sock_path.exists()))?;
+struct ParityHarness {
+    sock_path: std::path::PathBuf,
+    rt: Arc<Mutex<MuxRuntime<SceneRasterTarget, ManualClock, MockAudioBackend>>>,
+    stop: Arc<AtomicBool>,
+    server: Option<HubServer>,
+    worker: Option<thread::JoinHandle<()>>,
+}
 
-    let rt = Arc::new(Mutex::new(
-        MuxRuntime::new_demo(
-            ManualClock::new(10_000),
-            SceneRasterTarget::new()?,
-            MockAudioBackend::new(),
-        )?
-        .with_owo_home(root.to_path_buf()),
-    ));
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker = {
-        let runtime = Arc::clone(&rt);
-        let path = sock_path.clone();
-        let shutdown = Arc::clone(&stop);
-        thread::spawn(move || run_owod_mux_loop(&path, runtime, shutdown))
-    };
+impl ParityHarness {
+    fn start(root: &Path) -> Result<Self> {
+        stage_ancient_temple(root)?;
+        let sock_path = root.join("owod.sock");
+        let hub_cfg = HubConfig::in_dir(root);
+        let hub = MicrokernelHub::open_with_clock(hub_cfg, Arc::new(SimClock::new(100_000)))?;
+        let server = HubServer::bind(&sock_path, hub)?;
+        until_with(LIMIT, || Ok(sock_path.exists()))?;
 
-    let res = (|| -> Result<Value> {
+        let rt = Arc::new(Mutex::new(
+            MuxRuntime::new_demo(
+                ManualClock::new(10_000),
+                SceneRasterTarget::new()?,
+                MockAudioBackend::new(),
+            )?
+            .with_owo_home(root.to_path_buf()),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let runtime = Arc::clone(&rt);
+            let path = sock_path.clone();
+            let shutdown = Arc::clone(&stop);
+            thread::spawn(move || {
+                let _ = run_owod_mux_loop(&path, runtime, shutdown);
+            })
+        };
         let mut observer = RpcClient::connect(&sock_path, LIMIT)?;
         until_with(LIMIT, || {
             Ok(observer
                 .dispatch_dynamic("mux", "status", Map::new(), None)
                 .is_ok())
         })?;
+        Ok(Self {
+            sock_path,
+            rt,
+            stop,
+            server: Some(server),
+            worker: Some(worker),
+        })
+    }
+}
 
-        let (rev0, _) = read_config(&mut observer)?;
-        let (_, base_rects) = observe_mux(&rt)?;
-
-        // Phase 1: Switch `display.biome` -> `"ancient-temple"` via entry point.
-        match entry {
-            Entry::Settings => {
-                let mut guard = rt.lock().map_err(|_| "Mux lock")?;
-                let _ = guard.inject(&click_batch("top_bar_palette_picker")?)?;
-                let _ = guard.inject(&click_batch("palette_opt_ancient-temple")?)?;
-            }
-            Entry::Cli => {
-                let mut cli = RpcClient::connect(&sock_path, LIMIT)?;
-                let mut params = Map::new();
-                params.insert(
-                    "entries".into(),
-                    json!([{ "key": "display.biome", "value": "ancient-temple" }]),
-                );
-                let _ = cli.call_raw("config.set", params)?;
-            }
-            Entry::Mcp => {
-                let mut mcp = McpServer::new(RpcClient::connect(&sock_path, LIMIT)?);
-                let resp = call_mcp_tool(
-                    &mut mcp,
-                    1,
-                    "owo_config_set",
-                    json!({ "entries": [{ "key": "display.biome", "value": "ancient-temple" }] }),
-                )?;
-                assert_eq!(resp["result"]["isError"], Value::Bool(false), "{resp}");
-            }
-            other => return Err(format!("unsupported entry {other:?}").into()),
+impl Drop for ParityHarness {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(mut server) = self.server.take() {
+            server.stop();
         }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
 
-        until_with(LIMIT, || {
-            let (rev, cfg) = read_config(&mut observer)?;
-            let synced = rt.lock().map_err(|_| "Mux lock")?.active_biome_id() == "ancient-temple";
-            Ok(rev == rev0 + 1
-                && cfg.get("display.biome") == Some(&json!("ancient-temple"))
-                && synced)
-        })?;
-        let (rev1, _) = read_config(&mut observer)?;
-        assert_eq!(rev1, rev0 + 1, "{entry:?}: expected +1 config_rev");
-        let (biome_obs, biome_rects) = observe_mux(&rt)?;
-        assert_eq!(base_rects, biome_rects, "{entry:?}: layout invariant drifted");
+fn run_biome_trace(entry: Entry, root: &Path) -> Result<Value> {
+    let harness = ParityHarness::start(root)?;
+    let mut observer = RpcClient::connect(&harness.sock_path, LIMIT)?;
+    let (rev0, _) = read_config(&mut observer)?;
+    let (_, base_rects) = observe_mux(&harness.rt)?;
 
-        // Phase 2: Rejected invalid biome type / unknown biome must cause 0 mutations.
-        let rejected_bad_biome = match entry {
-            Entry::Settings => {
-                let mut guard = rt.lock().map_err(|_| "Mux lock")?;
-                !guard.shell_mut().select_biome("../../etc/passwd")
-            }
-            Entry::Cli => {
-                let mut cli = RpcClient::connect(&sock_path, LIMIT)?;
-                let mut params = Map::new();
-                params.insert(
-                    "entries".into(),
-                    json!([{ "key": "display.biome", "value": 999 }]),
-                );
-                cli.call_raw("config.set", params).is_err()
-            }
-            Entry::Mcp => {
-                let mut mcp = McpServer::new(RpcClient::connect(&sock_path, LIMIT)?);
-                let resp = call_mcp_tool(
-                    &mut mcp,
-                    2,
-                    "owo_config_set",
-                    json!({ "entries": [{ "key": "display.biome", "value": 999 }] }),
-                )?;
-                resp["result"]["isError"] == Value::Bool(true)
-            }
-            other => return Err(format!("unsupported entry {other:?}").into()),
-        };
-        assert!(rejected_bad_biome, "{entry:?}: bad biome must fail closed");
-        let (rev_after_bad, _) = read_config(&mut observer)?;
-        assert_eq!(rev_after_bad, rev1, "{entry:?}: rejected biome must produce 0 rev bumps");
+    // Phase 1: Switch `display.biome` -> `"ancient-temple"` via entry point.
+    match entry {
+        Entry::Settings => {
+            let mut guard = harness.rt.lock().map_err(|_| "Mux lock")?;
+            let _ = guard.inject(&click_batch("top_bar_palette_picker")?)?;
+            let _ = guard.inject(&click_batch("palette_opt_ancient-temple")?)?;
+        }
+        Entry::Cli => {
+            let mut cli = RpcClient::connect(&harness.sock_path, LIMIT)?;
+            let mut params = Map::new();
+            params.insert(
+                "entries".into(),
+                json!([{ "key": "display.biome", "value": "ancient-temple" }]),
+            );
+            let _ = cli.call_raw("config.set", params)?;
+        }
+        Entry::Mcp => {
+            let mut mcp = McpServer::new(RpcClient::connect(&harness.sock_path, LIMIT)?);
+            let resp = call_mcp_tool(
+                &mut mcp,
+                1,
+                "owo_config_set",
+                json!({ "entries": [{ "key": "display.biome", "value": "ancient-temple" }] }),
+            )?;
+            assert_eq!(resp["result"]["isError"], Value::Bool(false), "{resp}");
+        }
+        other => return Err(format!("unsupported entry {other:?}").into()),
+    }
 
-        Ok(json!({
-            "biome_rev_delta": rev1 - rev0,
-            "biome_obs": biome_obs,
-            "bad_biome_rejected": rejected_bad_biome,
-            "bad_rev_delta": rev_after_bad - rev1,
-        }))
-    })();
+    until_with(LIMIT, || {
+        let (rev, cfg) = read_config(&mut observer)?;
+        let synced = harness
+            .rt
+            .lock()
+            .map_err(|_| "Mux lock")?
+            .active_biome_id()
+            == "ancient-temple";
+        Ok(rev == rev0 + 1
+            && cfg.get("display.biome") == Some(&json!("ancient-temple"))
+            && synced)
+    })?;
+    let (rev1, _) = read_config(&mut observer)?;
+    assert_eq!(rev1, rev0 + 1, "{entry:?}: expected +1 config_rev");
+    let (biome_obs, biome_rects) = observe_mux(&harness.rt)?;
+    assert_eq!(base_rects, biome_rects, "{entry:?}: layout invariant drifted");
 
-    stop.store(true, Ordering::SeqCst);
-    server.stop();
-    let _ = worker.join();
-    res
+    // Phase 2: Invalid biome input must fail closed with 0 `config_rev` bumps and 0 active biome change.
+    let rejected_bad_biome = match entry {
+        Entry::Settings => {
+            let mut guard = harness.rt.lock().map_err(|_| "Mux lock")?;
+            let _ = guard.inject(&click_batch("top_bar_palette_picker")?)?;
+            let res = guard.inject(&click_batch("palette_opt_../../etc/passwd")?);
+            let unchanged = guard.active_biome_id() == "ancient-temple";
+            res.is_err() && unchanged
+        }
+        Entry::Cli => {
+            let mut cli = RpcClient::connect(&harness.sock_path, LIMIT)?;
+            let mut params = Map::new();
+            params.insert(
+                "entries".into(),
+                json!([{ "key": "display.biome", "value": 999 }]),
+            );
+            cli.call_raw("config.set", params).is_err()
+        }
+        Entry::Mcp => {
+            let mut mcp = McpServer::new(RpcClient::connect(&harness.sock_path, LIMIT)?);
+            let resp = call_mcp_tool(
+                &mut mcp,
+                2,
+                "owo_config_set",
+                json!({ "entries": [{ "key": "display.biome", "value": 999 }] }),
+            )?;
+            resp["result"]["isError"] == Value::Bool(true)
+        }
+        other => return Err(format!("unsupported entry {other:?}").into()),
+    };
+    assert!(rejected_bad_biome, "{entry:?}: bad biome must fail closed");
+    let (rev_after_bad, _) = read_config(&mut observer)?;
+    assert_eq!(
+        rev_after_bad, rev1,
+        "{entry:?}: rejected biome must produce 0 rev bumps"
+    );
+
+    Ok(json!({
+        "biome_rev_delta": rev1 - rev0,
+        "biome_obs": biome_obs,
+        "bad_biome_rejected": rejected_bad_biome,
+        "bad_rev_delta": rev_after_bad - rev1,
+    }))
 }
 
 fn run_skin_trace(entry: Entry, root: &Path) -> Result<Value> {
-    stage_ancient_temple(root)?;
-    let sock_path = root.join("owod.sock");
-    let hub_cfg = HubConfig::in_dir(root);
-    let hub = MicrokernelHub::open_with_clock(hub_cfg, Arc::new(SimClock::new(100_000)))?;
-    let mut server = HubServer::bind(&sock_path, hub)?;
-    until_with(LIMIT, || Ok(sock_path.exists()))?;
+    let harness = ParityHarness::start(root)?;
+    let mut observer = RpcClient::connect(&harness.sock_path, LIMIT)?;
+    let (_, base_rects) = observe_mux(&harness.rt)?;
 
-    let rt = Arc::new(Mutex::new(
-        MuxRuntime::new_demo(
-            ManualClock::new(10_000),
-            SceneRasterTarget::new()?,
-            MockAudioBackend::new(),
-        )?
-        .with_owo_home(root.to_path_buf()),
-    ));
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker = {
-        let runtime = Arc::clone(&rt);
-        let path = sock_path.clone();
-        let shutdown = Arc::clone(&stop);
-        thread::spawn(move || run_owod_mux_loop(&path, runtime, shutdown))
+    let set_key = |key: &str, val: &str, req_id: u64| -> Result {
+        match entry {
+            Entry::Cli => {
+                let mut cli = RpcClient::connect(&harness.sock_path, LIMIT)?;
+                let mut params = Map::new();
+                params.insert("entries".into(), json!([{ "key": key, "value": val }]));
+                let _ = cli.call_raw("config.set", params)?;
+                Ok(())
+            }
+            Entry::Mcp => {
+                let mut mcp = McpServer::new(RpcClient::connect(&harness.sock_path, LIMIT)?);
+                let resp = call_mcp_tool(
+                    &mut mcp,
+                    req_id,
+                    "owo_config_set",
+                    json!({ "entries": [{ "key": key, "value": val }] }),
+                )?;
+                assert_eq!(resp["result"]["isError"], Value::Bool(false), "{resp}");
+                Ok(())
+            }
+            other => Err(format!("unsupported skin entry {other:?}").into()),
+        }
     };
 
-    let res = (|| -> Result<Value> {
-        let mut observer = RpcClient::connect(&sock_path, LIMIT)?;
-        until_with(LIMIT, || {
-            Ok(observer
-                .dispatch_dynamic("mux", "status", Map::new(), None)
-                .is_ok())
-        })?;
-        let (_, base_rects) = observe_mux(&rt)?;
+    // 0. Activate pixel biome `ancient-temple` first so fail-closed fallback visibly transitions
+    //    from Pixel -> Minimal `clean-studio` / `slate-dark` (AC 3).
+    let (rev0, _) = read_config(&mut observer)?;
+    set_key("display.biome", "ancient-temple", 9)?;
+    until_with(LIMIT, || {
+        let (rev, _) = read_config(&mut observer)?;
+        let synced = harness
+            .rt
+            .lock()
+            .map_err(|_| "Mux lock")?
+            .active_biome_id()
+            == "ancient-temple";
+        Ok(rev == rev0 + 1 && synced)
+    })?;
 
-        let set_skin = |skin_str: &str, req_id: u64| -> Result {
-            match entry {
-                Entry::Cli => {
-                    let mut cli = RpcClient::connect(&sock_path, LIMIT)?;
-                    let mut params = Map::new();
-                    params.insert(
-                        "entries".into(),
-                        json!([{ "key": "mux.skin", "value": skin_str }]),
-                    );
-                    let _ = cli.call_raw("config.set", params)?;
-                    Ok(())
-                }
-                Entry::Mcp => {
-                    let mut mcp = McpServer::new(RpcClient::connect(&sock_path, LIMIT)?);
-                    let resp = call_mcp_tool(
-                        &mut mcp,
-                        req_id,
-                        "owo_config_set",
-                        json!({ "entries": [{ "key": "mux.skin", "value": skin_str }] }),
-                    )?;
-                    assert_eq!(resp["result"]["isError"], Value::Bool(false), "{resp}");
-                    Ok(())
-                }
-                other => Err(format!("unsupported skin entry {other:?}").into()),
-            }
-        };
+    // 1. Valid `mux.skin` with z_index=25, pointer_events=false ornament.
+    set_key("mux.skin", &valid_skin_json(), 10)?;
+    until_with(LIMIT, || {
+        let (rev, _) = read_config(&mut observer)?;
+        let skin_active = harness
+            .rt
+            .lock()
+            .map_err(|_| "Mux lock")?
+            .status()
+            .get("skin")
+            .and_then(Value::as_str)
+            == Some("parity-temple-skin");
+        Ok(rev == rev0 + 2 && skin_active)
+    })?;
+    let (valid_obs, valid_rects) = observe_mux(&harness.rt)?;
+    assert_eq!(
+        base_rects, valid_rects,
+        "valid mux.skin must preserve layout_rects"
+    );
+    assert_eq!(valid_obs["ornament_count"], json!(1));
+    assert_eq!(valid_obs["status_biome"], json!("ancient-temple"));
 
-        // 1. Valid `mux.skin` with z_index=25, pointer_events=false ornament.
-        let (rev0, _) = read_config(&mut observer)?;
-        set_skin(&valid_skin_json(), 10)?;
-        until_with(LIMIT, || {
-            let (rev, _) = read_config(&mut observer)?;
-            let skin_active = rt
-                .lock()
-                .map_err(|_| "Mux lock")?
-                .status()
-                .get("skin")
-                .and_then(Value::as_str)
-                == Some("parity-temple-skin");
-            Ok(rev == rev0 + 1 && skin_active)
-        })?;
-        let (valid_obs, valid_rects) = observe_mux(&rt)?;
-        assert_eq!(base_rects, valid_rects, "valid mux.skin must preserve layout_rects");
-        assert_eq!(valid_obs["ornament_count"], json!(1));
+    // 2. Invalid `mux.skin` (`pointer_events: true`) fails closed to minimal `clean-studio` /
+    //    `slate-dark` with 0 ornaments and non-empty fallback notice across status + capture.
+    set_key("mux.skin", &invalid_skin_json(), 11)?;
+    until_with(LIMIT, || {
+        let (rev, _) = read_config(&mut observer)?;
+        let fell_back = harness
+            .rt
+            .lock()
+            .map_err(|_| "Mux lock")?
+            .status()
+            .get("skin")
+            .and_then(Value::as_str)
+            == Some(DEFAULT_BORING_SKIN);
+        Ok(rev == rev0 + 3 && fell_back)
+    })?;
+    let (invalid_obs, invalid_rects) = observe_mux(&harness.rt)?;
+    assert_eq!(
+        base_rects, invalid_rects,
+        "fallback skin must preserve layout_rects"
+    );
+    assert_eq!(invalid_obs["ornament_count"], json!(0));
+    assert_eq!(invalid_obs["status_biome"], json!("minimal"));
+    assert_eq!(invalid_obs["status_chrome_style"], json!("minimal"));
+    assert_eq!(invalid_obs["status_has_fallback_notice"], json!(true));
 
-        // 2. Invalid `mux.skin` (`pointer_events: true`) fails closed to minimal `clean-studio`
-        //    with 0 ornaments and non-empty fallback notice across status + capture.
-        set_skin(&invalid_skin_json(), 11)?;
-        until_with(LIMIT, || {
-            let (rev, _) = read_config(&mut observer)?;
-            let fell_back = rt
-                .lock()
-                .map_err(|_| "Mux lock")?
-                .status()
-                .get("skin")
-                .and_then(Value::as_str)
-                == Some(DEFAULT_BORING_SKIN);
-            Ok(rev == rev0 + 2 && fell_back)
-        })?;
-        let (invalid_obs, invalid_rects) = observe_mux(&rt)?;
-        assert_eq!(base_rects, invalid_rects, "fallback skin must preserve layout_rects");
-        assert_eq!(invalid_obs["ornament_count"], json!(0));
-        assert_eq!(invalid_obs["status_has_fallback_notice"], json!(true));
+    // 3. Clearing `mux.skin` via `""` cleanly exits fail-closed fallback and restores `ancient-temple`.
+    set_key("mux.skin", "", 12)?;
+    until_with(LIMIT, || {
+        let (rev, _) = read_config(&mut observer)?;
+        let restored = harness
+            .rt
+            .lock()
+            .map_err(|_| "Mux lock")?
+            .status()
+            .get("chrome_style")
+            .and_then(Value::as_str)
+            == Some("pixel");
+        Ok(rev == rev0 + 4 && restored)
+    })?;
+    let (cleared_obs, cleared_rects) = observe_mux(&harness.rt)?;
+    assert_eq!(
+        base_rects, cleared_rects,
+        "clearing mux.skin must preserve layout_rects"
+    );
+    assert_eq!(cleared_obs["status_biome"], json!("ancient-temple"));
+    assert_eq!(cleared_obs["status_chrome_style"], json!("pixel"));
+    assert_eq!(cleared_obs["status_has_fallback_notice"], json!(false));
 
-        Ok(json!({
-            "valid_skin_obs": valid_obs,
-            "invalid_skin_obs": invalid_obs,
-        }))
-    })();
-
-    stop.store(true, Ordering::SeqCst);
-    server.stop();
-    let _ = worker.join();
-    res
+    Ok(json!({
+        "valid_skin_obs": valid_obs,
+        "invalid_skin_obs": invalid_obs,
+        "cleared_skin_obs": cleared_obs,
+    }))
 }
 
 pub fn display_pack_store_biome_and_skin_parity() -> Result {
@@ -440,15 +496,15 @@ pub fn display_pack_store_biome_and_skin_parity() -> Result {
         all_equal(&biome_traces),
         "Tier 5 display.biome parity mismatch across UI / CLI / MCP: {biome_traces:?}"
     );
-    // Divergent observation negative check (`PROG-104`).
-    let mut divergent = biome_traces.clone();
-    divergent[0]["biome_obs"]["status_skin"] = json!("divergent-stale-mirror");
+    // Divergent observation negative check (`PROG-104`) on biome traces.
+    let mut divergent_biome = biome_traces.clone();
+    divergent_biome[0]["biome_obs"]["status_skin"] = json!("divergent-stale-mirror");
     assert!(
-        !all_equal(&divergent),
+        !all_equal(&divergent_biome),
         "parity comparator must detect a divergent status_skin observation"
     );
 
-    // 2. `mux.skin` valid + fail-closed parity across CLI & MCP (no raw-JSON UI widget exists).
+    // 2. `mux.skin` valid + fail-closed + clear parity across CLI & MCP (no raw-JSON UI widget exists).
     let mut skin_traces = Vec::new();
     for entry in [Entry::Cli, Entry::Mcp] {
         let tmp = TempDirGuard::new(&format!("parity-603-skin-{entry:?}"))?;
@@ -459,6 +515,13 @@ pub fn display_pack_store_biome_and_skin_parity() -> Result {
     assert!(
         all_equal(&skin_traces),
         "Tier 5 mux.skin parity mismatch across CLI / MCP: {skin_traces:?}"
+    );
+    // Divergent observation negative check (`PROG-104`) on skin traces.
+    let mut divergent_skin = skin_traces.clone();
+    divergent_skin[0]["invalid_skin_obs"]["status_biome"] = json!("ancient-temple");
+    assert!(
+        !all_equal(&divergent_skin),
+        "parity comparator must detect a divergent status_biome observation on skin fallback"
     );
 
     println!(

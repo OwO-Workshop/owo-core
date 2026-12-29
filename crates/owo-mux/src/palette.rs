@@ -96,6 +96,13 @@ impl ResolvedTheme {
     pub fn biome_art(&self) -> Option<&BiomeArtHandle> {
         self.biome_art.as_ref()
     }
+
+    /// Resolves consolidated per-biome presentation rules (frame chrome, rim glow, icon, status
+    /// pip, props, thought) for this theme via [`crate::display_pack_store`].
+    #[must_use]
+    pub fn presentation(&self) -> crate::display_pack_store::BiomePresentation {
+        crate::display_pack_store::biome_presentation_for_theme(self)
+    }
 }
 
 /// Errors returned when parsing custom minimal palette JSON files.

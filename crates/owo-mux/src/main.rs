@@ -1,5 +1,5 @@
 //! `owo-mux` binary entrypoint wiring [`MetalSceneRenderer`], [`SceneRasterTarget`],
-//! [`crate::display_pack_store::DisplayPackStore`], [`MuxSkin`], [`MuxAudioEngine`], [`FramePacer`], [`BoringShell`], and
+//! [`owo_mux::display_pack_store::DisplayPackStore`], [`MuxAudioEngine`], [`FramePacer`], [`BoringShell`], and
 //! interactive macOS [`OwoMuxView`] for both headless (`--headless`, `--headless-capture`) and
 //! windowed (`--window`) execution (`OwO-Workshop/owo-core-v2#12`, `#65`, `#137`, `CHARTER.md`
 //! §§5, 9, 10).
@@ -249,7 +249,7 @@ mod macos_window {
     use std::time::{Duration, Instant};
 
     use owo_ctl::{InjectBatchParams, InjectEvent, UptimeClock};
-    use owo_mux::atlas_cache::{BuddyCatalog, BuddyPose};
+    use owo_mux::atlas_cache::BuddyPose;
     use owo_mux::audio_queue::CoreAudioBackend;
     use owo_mux::drop_stage::{
         cleanup_promise_dir, is_transient_screenshot_path, prepare_promise_dir,
@@ -506,7 +506,6 @@ mod macos_window {
     }
 
     fn handle_memory_pressure_on_main_thread() {
-        let _ = BuddyCatalog::global().purge_decoded_frames();
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {

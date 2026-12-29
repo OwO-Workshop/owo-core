@@ -108,7 +108,7 @@ fn assert_valid_png(bytes: &[u8], expected_w: u32, expected_h: u32) {
     assert_eq!(height, expected_h);
 }
 
-fn fun_marker_ambient_json(pack_rev: u64) -> Vec<u8> {
+fn fun_marker_ambient_json(pack_rev: u64) -> Result<Vec<u8>, serde_json::Error> {
     let desc = AmbientSlotDescriptor {
         pack_rev,
         frame_seq: 1,
@@ -123,7 +123,7 @@ fn fun_marker_ambient_json(pack_rev: u64) -> Vec<u8> {
             color: [255, 159, 28, 255],
         }],
     };
-    serde_json::to_vec(&desc).unwrap_or_default()
+    serde_json::to_vec(&desc)
 }
 
 #[test]
@@ -161,9 +161,12 @@ fn variant_16_geometry_and_strict_layout_invariance_via_metal_capture() -> Resul
     let mut shell = BoringShell::new();
 
     // Seed an ambient habitat descriptor directly on DisplayPackStore and verify Biome #1 renders 0 slot overlays.
-    let _ = shell
+    let marker_json =
+        fun_marker_ambient_json(1).map_err(|e| RenderError::Io(std::io::Error::other(e)))?;
+    shell
         .pack_store_mut()
-        .apply_ambient_json(&fun_marker_ambient_json(1));
+        .apply_ambient_json(&marker_json)
+        .map_err(|e| RenderError::Io(std::io::Error::other(e)))?;
 
     let req = CaptureRequest {
         surface: Some("mux".into()),
@@ -719,9 +722,8 @@ fn step4_regression_guards_hex_vt100_slots_cmd_n_x2_and_settings(
     assert!(!gated.select_biome("nonexistent-biome"));
     assert_eq!(gated.chrome_style(), ChromeStyle::Minimal);
 
-    shell
-        .pack_store_mut()
-        .apply_ambient_json(&fun_marker_ambient_json(1))?;
+    let marker_json = fun_marker_ambient_json(1)?;
+    shell.pack_store_mut().apply_ambient_json(&marker_json)?;
     assert!(shell.select_biome("ancient-temple"));
     let (scene, _) = shell.build_scene(1_440, 900, 1.0, 42)?;
     assert!(

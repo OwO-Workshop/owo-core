@@ -17,7 +17,8 @@ use crate::biome_art::{
 use crate::headless::{SESSION_TILE_HEIGHT, STATUS_STRIP_HEIGHT};
 use crate::palette::ResolvedTheme;
 use crate::px_icon::{
-    push_px_icon, status_pip_sprite, BuddyAccessory, BuddyHat, PxIcon, StatusPipKind,
+    push_px_icon, status_pip_sprite_for_presentation, BuddyAccessory, BuddyHat, PxIcon,
+    StatusPipKind,
 };
 use crate::render_target::{
     push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneGlow, SceneQuad,
@@ -395,12 +396,7 @@ pub fn resolve_habitat_hat_with_art(
             if let Some(slug) = crate::biome_art::biome_auto_hat_slug(art) {
                 return BuddyHat::from_id(slug);
             }
-            match biome_id {
-                "christmas" => BuddyHat::Santa,
-                "deep-ocean" => BuddyHat::Scuba,
-                "halloween" => BuddyHat::Witch,
-                _ => BuddyHat::None,
-            }
+            crate::display_pack_store::biome_presentation(biome_id).auto_hat
         }
         BuddyHat::Auto => BuddyHat::None,
         other => other,
@@ -3661,15 +3657,8 @@ impl LeftRailState {
         let t = &theme.tokens;
 
         scene.push_quad(
-            SceneQuad::v16_frame_for_biome(
-                "left_rail",
-                bounds,
-                t.panel,
-                t.border,
-                &theme.palette_id,
-                is_pixel,
-            )
-            .with_z_layer(Z_PANEL),
+            SceneQuad::v16_frame_for_theme("left_rail", bounds, t.panel, t.border, theme)
+                .with_z_layer(Z_PANEL),
         );
         if is_pixel {
             append_biome_frame_texture(scene, theme.biome_art(), bounds, Z_PANEL);
@@ -3807,9 +3796,9 @@ impl LeftRailState {
 
         let catalog: &BuddyCatalog = match opts.buddy_catalog {
             Some(c) => c,
-            None => BuddyCatalog::global(),
+            None => empty_buddy_catalog(),
         };
-        catalog.push_buddy_composite(
+        catalog.push_buddy_composite_with_rim_glow(
             scene,
             "habitat_buddy_sprite",
             self.habitat.helper_buddy_id(),
@@ -3823,6 +3812,7 @@ impl LeftRailState {
                 biome_id: &theme.palette_id,
                 z_layer: Z_PANEL,
             },
+            Some(theme.presentation().rim_glow),
         );
 
         push_hit(
@@ -4848,9 +4838,9 @@ impl LeftRailState {
             let col = buddy_anim.step(opts.now_ms, buddy_seed, 8, opts.reduce_motion) as u32;
             let catalog: &BuddyCatalog = match opts.buddy_catalog {
                 Some(c) => c,
-                None => BuddyCatalog::global(),
+                None => empty_buddy_catalog(),
             };
-            catalog.push_buddy_composite(
+            catalog.push_buddy_composite_with_rim_glow(
                 scene,
                 &format!("session_sprite_{}", sess.id),
                 &sess.buddy_id,
@@ -4864,6 +4854,7 @@ impl LeftRailState {
                     biome_id: &theme.palette_id,
                     z_layer: Z_PANEL,
                 },
+                Some(theme.presentation().rim_glow),
             );
         } else {
             let mono = opts
@@ -4885,10 +4876,10 @@ impl LeftRailState {
         }
 
         // Biome-native 8x8 pixel status pip sprite (`9x9` logical)
-        let pip_biome = if is_pixel {
-            theme.palette_id.as_str()
+        let pip_pres = if is_pixel {
+            theme.presentation()
         } else {
-            "boring"
+            crate::display_pack_store::biome_presentation("boring")
         };
         let is_warn_pip = sess.status == SessionStatus::NeedsAttention
             || (sess.is_disconnected() && sess.status != SessionStatus::Error);
@@ -4943,9 +4934,9 @@ impl LeftRailState {
                 pip_z,
             ));
         }
-        scene.push_sprite(status_pip_sprite(
+        scene.push_sprite(status_pip_sprite_for_presentation(
             &format!("session_pip_{}", sess.id),
-            pip_biome,
+            pip_pres,
             pip_kind,
             pip_rect,
             pip_color,
@@ -5617,6 +5608,11 @@ fn prop_state_is_active(state: &str, animation: &str) -> bool {
         s.as_str(),
         "idle" | "smoldering" | "unlit" | "off" | "resting" | "dormant" | "closed" | "calm"
     )
+}
+
+fn empty_buddy_catalog() -> &'static BuddyCatalog {
+    static EMPTY: OnceLock<BuddyCatalog> = OnceLock::new();
+    EMPTY.get_or_init(BuddyCatalog::new_empty)
 }
 
 fn resolve_prop_side_for_biome(biome_id: &str, prop_id: &str) -> HabitatPropSide {

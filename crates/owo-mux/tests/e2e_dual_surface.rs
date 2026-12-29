@@ -1140,7 +1140,7 @@ impl WindowSurfaceSeam for MockWindowSurface {
 }
 
 #[test]
-fn mux_slot_bridge_serves_both_windowed_and_headless_modes() -> TestResult {
+fn display_pack_store_serves_both_windowed_and_headless_modes() -> TestResult {
     let tmp = TempDir::new("window-and-cli")?;
     common::stage_shipped_packs_in_owo_home(tmp.path())?;
     let shot_path = tmp.path().join("mux-cli-shot.png");

@@ -1663,7 +1663,7 @@ impl BuddyCatalog {
         shadow
     }
 
-    /// Pushes a buddy sprite together with Fun-mode `2px` drop shadow, subtle biome rim glow,
+    /// Pushes a buddy sprite together with pixel-mode `2px` drop shadow, subtle biome rim glow,
     /// and pose-synced accessory, hat, and status badge (`zZ` / `!` / `?`).
     pub fn push_buddy_composite(
         &self,
@@ -1673,6 +1673,22 @@ impl BuddyCatalog {
         pose_frame: (BuddyPose, u32),
         rect: Rect,
         style: BuddyStyle<'_>,
+    ) {
+        self.push_buddy_composite_with_rim_glow(scene, id, buddy_id, pose_frame, rect, style, None);
+    }
+
+    /// Pushes a buddy sprite composite with an explicit optional theme-derived rim glow color
+    /// (so custom biome packs render their derived accent glow instead of a hardcoded default).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_buddy_composite_with_rim_glow(
+        &self,
+        scene: &mut RenderScene,
+        id: &str,
+        buddy_id: &str,
+        pose_frame: (BuddyPose, u32),
+        rect: Rect,
+        style: BuddyStyle<'_>,
+        rim_glow: Option<ColorRgba>,
     ) {
         let (pose, frame_idx) = pose_frame;
         let (resolved_id, frame) = match self.frame_rgba_with_dims(buddy_id, pose, frame_idx) {
@@ -1684,7 +1700,7 @@ impl BuddyCatalog {
         };
         if let Some((fw, fh, rgba)) = frame {
             if scene.chrome_style == ChromeStyle::Pixel {
-                let rim = biome_rim_glow_color(style.biome_id);
+                let rim = rim_glow.unwrap_or_else(|| biome_rim_glow_color(style.biome_id));
                 let rim_radius = (rect.width * 0.62).clamp(14.0, 28.0);
                 scene.push_glow(SceneGlow::new(
                     format!("{id}_rim_glow"),

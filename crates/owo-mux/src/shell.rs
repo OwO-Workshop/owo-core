@@ -890,23 +890,6 @@ pub enum RefreshRequest {
     ForceBinaryReload,
 }
 
-/// Active biome/buddy slot identifier owned by [`DisplayPackStore`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MuxSlotId {
-    HabitatStrip = 0,
-}
-
-impl MuxSlotId {
-    pub const ALL: [Self; 1] = [Self::HabitatStrip];
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::HabitatStrip => "status_strip",
-        }
-    }
-}
-
 /// Keyboard panel focus target (`Cmd+ArrowLeft` / `Cmd+ArrowRight`), cleared on mouse click.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelFocus {
@@ -2423,10 +2406,33 @@ impl BoringShell {
         let _ = self
             .settings
             .set_value("display.reduce_motion", json!(reduce), ts_ms);
-        self.pack_store.set_reduce_motion(reduce);
+        let _ = self.pack_store.apply_selection(DisplaySelectionUpdate {
+            reduce_motion: Some(reduce),
+            ..DisplaySelectionUpdate::default()
+        });
         self.monitor_wire.set_constellation_clock_ms(ts_ms);
         self.monitor_wire.set_reduce_motion(reduce);
         self.right_panel.reduce_motion = reduce;
+    }
+
+    /// Applies or clears declarative `mux.skin` JSON through [`DisplayPackStore::apply_selection`],
+    /// keeping `left_rail` biome, `BuddyPicker` overlay visibility, and terminal OSC 10/11/12
+    /// colors synchronized without a post-pass.
+    pub fn apply_custom_skin_json(
+        &mut self,
+        skin_raw: Option<&str>,
+    ) -> Option<crate::mux_skin::SkinApplyOutcome> {
+        let outcome = self.pack_store.apply_selection(DisplaySelectionUpdate {
+            custom_skin_json: Some(skin_raw.map(str::to_owned)),
+            ..DisplaySelectionUpdate::default()
+        });
+        let theme = self.resolved_theme();
+        self.left_rail.set_habitat_biome(&theme.palette_id);
+        if !theme.show_habitat {
+            self.clear_buddy_picker_overlay();
+        }
+        self.sync_terminal_theme_colors();
+        outcome.skin_outcome
     }
 
     #[must_use]
@@ -2511,7 +2517,11 @@ impl BoringShell {
     /// Applies a persisted/remote `display.color_scheme` value without mutating `display.biome`.
     pub fn apply_color_scheme_from_config(&mut self, scheme_id: &str) -> bool {
         let prev = self.pack_store.active_color_scheme().to_owned();
-        if !self.pack_store.apply_color_scheme_from_config(scheme_id) {
+        let outcome = self.pack_store.apply_selection(DisplaySelectionUpdate {
+            color_scheme: Some(scheme_id.to_owned()),
+            ..DisplaySelectionUpdate::default()
+        });
+        if !outcome.color_scheme_applied {
             return false;
         }
         if self.pack_store.active_color_scheme() != prev {
@@ -2527,7 +2537,13 @@ impl BoringShell {
         palette: Option<Value>,
     ) -> Result<(), String> {
         let had = self.pack_store.active_custom_palette().is_some();
-        self.pack_store.apply_custom_palette_from_config(palette)?;
+        let outcome = self.pack_store.apply_selection(DisplaySelectionUpdate {
+            custom_palette: Some(palette),
+            ..DisplaySelectionUpdate::default()
+        });
+        if let Some(err) = outcome.custom_palette_error {
+            return Err(err);
+        }
         if had || self.pack_store.active_custom_palette().is_some() {
             self.sync_terminal_theme_colors();
         }
@@ -2646,6 +2662,10 @@ impl BoringShell {
         }
 
         let reduce = self.settings.reduce_motion();
+        let _ = self.pack_store.apply_selection(DisplaySelectionUpdate {
+            reduce_motion: Some(reduce),
+            ..DisplaySelectionUpdate::default()
+        });
         self.monitor_wire.set_reduce_motion(reduce);
         self.right_panel.reduce_motion = reduce;
 
@@ -4710,6 +4730,10 @@ impl BoringShell {
                     .map(|s| s.id)
                     .unwrap_or(norm);
                 self.left_rail.habitat_mut().set_helper_buddy_id(&resolved);
+                let _ = self.pack_store.apply_selection(DisplaySelectionUpdate {
+                    active_buddy_id: Some(resolved.clone()),
+                    ..DisplaySelectionUpdate::default()
+                });
                 self.lock_outbox()
                     .buddy_actions
                     .push(BuddyShellAction::Select { buddy_id: resolved });
@@ -5645,9 +5669,9 @@ impl BoringShell {
             &self.last_hit_rects,
             now_ms,
         );
-        let poof_ms = biome_art::biome_poof_duration_ms(
-            self.pack_store.biome_art(self.pack_store.active_biome_id()),
-        );
+        let effective_biome = self.resolved_theme().palette_id;
+        let poof_ms =
+            biome_art::biome_poof_duration_ms(self.pack_store.biome_art(&effective_biome));
         let changed = self.screensaver_roam.sync_phase(
             phase,
             poof_ms,
@@ -5671,7 +5695,7 @@ impl BoringShell {
     pub fn tick_screensaver_roam(&mut self, now_ms: u64) -> bool {
         let viewport = self.last_viewport;
         let hit_rects = std::mem::take(&mut self.last_hit_rects);
-        let biome_id = self.pack_store.active_biome_id().to_owned();
+        let biome_id = self.resolved_theme().palette_id;
         let active = self.sync_and_tick_screensaver_roam(viewport, &hit_rects, now_ms, &biome_id);
         self.last_hit_rects = hit_rects;
         active
@@ -6424,7 +6448,8 @@ impl BoringShell {
     /// runtime packs (`$OWO_HOME/packs/`, `$OWO_HOME/buddy/global/buddies/`,
     /// `$OWO_HOME/buddy/products/mux/`).
     pub fn load_runtime_packs_from(&mut self, owo_home: &Path) -> RuntimePackLoadReport {
-        let report = self.pack_store.load_runtime_packs_from(owo_home);
+        let rev = self.pack_store.pack_rev();
+        let report = self.pack_store.reload_packs(owo_home, rev);
         let biome_ids: Vec<String> = self
             .pack_store
             .palettes()
@@ -6560,6 +6585,10 @@ impl BoringShell {
     pub fn select_helper_buddy(&mut self, buddy_id: &str) -> bool {
         if self.pack_store.buddies().has_buddy(buddy_id) {
             self.left_rail.habitat_mut().set_helper_buddy_id(buddy_id);
+            let _ = self.pack_store.apply_selection(DisplaySelectionUpdate {
+                active_buddy_id: Some(buddy_id.to_owned()),
+                ..DisplaySelectionUpdate::default()
+            });
             true
         } else {
             false
@@ -7852,6 +7881,10 @@ impl BoringShell {
         if let Some(ref bid) = ws.habitat_buddy_id {
             if let Some(spec) = ALL_BUDDIES.iter().find(|b| b.id == bid) {
                 self.left_rail.habitat_mut().helper_buddy_idx = spec.index;
+                let _ = self.pack_store.apply_selection(DisplaySelectionUpdate {
+                    active_buddy_id: Some(spec.id.to_owned()),
+                    ..DisplaySelectionUpdate::default()
+                });
             }
         }
         if let Some(ref hat_id) = ws.habitat_hat {
@@ -8800,6 +8833,10 @@ impl BoringShell {
                 hab.set_helper_buddy_id(&next_buddy);
                 hab.hat = next_hat;
                 hab.accessory = next_acc;
+                let _ = self.pack_store.apply_selection(DisplaySelectionUpdate {
+                    active_buddy_id: Some(next_buddy.clone()),
+                    ..DisplaySelectionUpdate::default()
+                });
                 if buddy_id.is_some() && next_buddy != cur_buddy {
                     self.lock_outbox()
                         .buddy_actions
@@ -9525,6 +9562,10 @@ impl BoringShell {
                         || s.title.to_ascii_lowercase().contains(&norm)
                 }) {
                     self.left_rail.habitat_mut().set_helper_buddy_id(&spec.id);
+                    let _ = self.pack_store.apply_selection(DisplaySelectionUpdate {
+                        active_buddy_id: Some(spec.id),
+                        ..DisplaySelectionUpdate::default()
+                    });
                 } else {
                     if !is_slash && self.can_route_to_helper_brain() {
                         self.queue_helper_agent_request(raw_cmd);
@@ -9935,7 +9976,7 @@ impl BoringShell {
                 label: format!("Cycle Biome ({})", theme.label),
                 category: "BIOME",
                 shortcut: "NEXT",
-                icon: PxIcon::for_biome(self.pack_store.active_biome_id()),
+                icon: PxIcon::for_biome(&theme.palette_id),
             },
         ]);
 
@@ -10624,13 +10665,14 @@ impl BoringShell {
                 biome_id: &theme.palette_id,
                 z_layer: z,
             };
-            self.pack_store.buddies().push_buddy_composite(
+            self.pack_store.buddies().push_buddy_composite_with_rim_glow(
                 scene,
                 "session_drag_ghost_buddy",
                 &sess.buddy_id,
                 (pose, frame_idx),
                 Rect::new(gx + 14.0, gy + 5.0, 40.0, 40.0),
                 style,
+                Some(theme.presentation().rim_glow),
             );
         } else {
             scene.push_quad(
@@ -11028,13 +11070,12 @@ impl BoringShell {
         let my = menu.anchor_y.clamp(edge, max_y).floor();
         let card_rect = Rect::new(mx, my, menu_w, menu_h);
 
-        let mut frame = SceneQuad::v16_frame_for_biome(
+        let mut frame = SceneQuad::v16_frame_for_theme(
             "left_rail_context_menu",
             card_rect,
             t.panel,
             t.border_hi,
-            &theme.palette_id,
-            is_pixel,
+            theme,
         )
         .with_z_layer(Z_POPOVER);
         frame.kind = "popover".to_owned();
@@ -11169,13 +11210,12 @@ impl BoringShell {
         );
 
         let modal_border = if is_pixel { t.accent } else { t.border };
-        let mut modal = SceneQuad::v16_modal_frame(
+        let mut modal = SceneQuad::v16_modal_frame_for_theme(
             "command_palette",
             modal_rect,
             t.panel,
             modal_border,
-            &theme.palette_id,
-            is_pixel,
+            theme,
         );
         modal.kind = "overlay".to_owned();
         hit_rects.push(modal.to_layout_rect());
@@ -11597,13 +11637,12 @@ impl BoringShell {
         );
 
         let modal_border = if is_pixel { t.accent } else { t.border };
-        let mut modal = SceneQuad::v16_modal_frame(
+        let mut modal = SceneQuad::v16_modal_frame_for_theme(
             "helper_modal",
             modal_rect,
             t.panel,
             modal_border,
-            &theme.palette_id,
-            is_pixel,
+            theme,
         );
         modal.kind = "overlay".to_owned();
         hit_rects.push(modal.to_layout_rect());
@@ -11781,7 +11820,7 @@ impl BoringShell {
             let helper_anim = OrganicAnim::new(pose.frame_duration_ms().saturating_mul(8), 10);
             let helper_seed = derive_anim_seed(scene.anim_seed, "helper_modal_buddy");
             let col = helper_anim.step(now_ms, helper_seed, 8, self.reduce_motion()) as u32;
-            self.pack_store.buddies().push_buddy_composite(
+            self.pack_store.buddies().push_buddy_composite_with_rim_glow(
                 scene,
                 "helper_hallway_buddy",
                 hab.helper_buddy_id(),
@@ -11799,6 +11838,7 @@ impl BoringShell {
                     biome_id: &theme.palette_id,
                     z_layer: Z_MODAL + 2,
                 },
+                Some(theme.presentation().rim_glow),
             );
 
             if let Some(bubble_txt) = hab
@@ -12471,13 +12511,12 @@ impl BoringShell {
         );
 
         let modal_border = if is_pixel { t.accent } else { t.border };
-        let mut modal = SceneQuad::v16_modal_frame(
+        let mut modal = SceneQuad::v16_modal_frame_for_theme(
             "session_picker",
             modal_rect,
             t.panel,
             modal_border,
-            &theme.palette_id,
-            is_pixel,
+            theme,
         );
         modal.kind = "overlay".to_owned();
         hit_rects.push(modal.to_layout_rect());
@@ -13757,13 +13796,12 @@ impl BoringShell {
             .with_z_layer(Z_MODAL_SCRIM),
         );
 
-        let mut modal = SceneQuad::v16_modal_frame(
+        let mut modal = SceneQuad::v16_modal_frame_for_theme(
             "buddy_picker",
             modal_rect,
             t.panel,
             t.accent,
-            &theme.palette_id,
-            true,
+            theme,
         );
         modal.kind = "overlay".to_owned();
         hit_rects.push(modal.to_layout_rect());
@@ -13877,7 +13915,7 @@ impl BoringShell {
             theme.biome_art(),
             self.mux_buddy_gear(),
         );
-        self.pack_store.buddies().push_buddy_composite(
+        self.pack_store.buddies().push_buddy_composite_with_rim_glow(
             scene,
             "buddy_picker_spotlight_sprite",
             &spec.id,
@@ -13896,6 +13934,7 @@ impl BoringShell {
                 biome_id: &theme.palette_id,
                 z_layer: Z_MODAL + 1,
             },
+            Some(theme.presentation().rim_glow),
         );
         if let Some((ref anim_name, _)) = self.helper_named_anim {
             let lbl = format!("anim: {anim_name}");
@@ -14351,13 +14390,14 @@ impl BoringShell {
                         );
                     }
 
-                    self.pack_store.buddies().push_buddy_composite(
+                    self.pack_store.buddies().push_buddy_composite_with_rim_glow(
                         scene,
                         &format!("{oid}_spr"),
                         &b.id,
                         (BuddyPose::Typing, 0),
                         Rect::new(cx + (cell_w - 32.0) * 0.5, cy + 5.0, 32.0, 32.0),
                         BuddyStyle::plain(&theme.palette_id, Z_MODAL),
+                        Some(theme.presentation().rim_glow),
                     );
                     scene.push_text(SceneText {
                         id: format!("{oid}_name"),
@@ -14551,6 +14591,10 @@ impl BoringShell {
         self.last_shell_now_ms = self.last_shell_now_ms.max(now_ms);
         self.top_bar.sync_biomes(self.pack_store.palettes());
         let reduce = self.reduce_motion();
+        let _ = self.pack_store.apply_selection(DisplaySelectionUpdate {
+            reduce_motion: Some(reduce),
+            ..DisplaySelectionUpdate::default()
+        });
         let _ = self.expire_keycap_flash(now_ms);
         let _ = self.poll_active_hold_delete(now_ms);
         self.monitor_wire.set_reduce_motion(reduce);
@@ -14705,6 +14749,10 @@ impl BoringShell {
                         s.id != "habitat_buddy_sprite"
                             && !s.id.starts_with("habitat_buddy_sprite_")
                     });
+                    scene.quads.retain(|q| q.id != "habitat_buddy_shadow");
+                    scene
+                        .glows
+                        .retain(|g| g.id != "habitat_buddy_sprite_rim_glow");
                 }
                 scene.quads.extend(desc.quads);
                 scene.sprites.extend(desc.sprites);
@@ -14781,6 +14829,7 @@ impl BoringShell {
                         reduce_motion: reduce,
                         now_ms,
                         biome_id: &theme.palette_id,
+                        rim_glow: Some(theme.presentation().rim_glow),
                         biome_art: theme.biome_art(),
                         buddy_id: hab.helper_buddy_id(),
                         hat: hab.effective_hat_with_gear_and_art(
@@ -14865,16 +14914,26 @@ impl BoringShell {
                 }
             }
         }
+        let display = self.pack_store.resolve_display();
         let mut h = Fnv(0xcbf2_9ce4_8422_2325);
         h.u64(u64::from(logical_width));
         h.u64(u64::from(logical_height));
-        h.u64(self.chrome_style() as u64);
-        h.u64(u64::from(self.show_habitat()));
+        h.u64(display.theme.chrome_style as u64);
+        h.u64(u64::from(display.theme.show_habitat));
         h.u64(u64::from(self.buddy_enabled));
-        h.bytes(self.pack_store.active_biome_id().as_bytes());
-        h.bytes(self.pack_store.active_color_scheme().as_bytes());
+        h.bytes(display.theme.palette_id.as_bytes());
+        h.bytes(display.theme.skin.as_bytes());
+        h.bytes(
+            display
+                .theme
+                .color_scheme
+                .as_deref()
+                .unwrap_or_default()
+                .as_bytes(),
+        );
         h.u64(u64::from(self.pack_store.active_custom_palette().is_some()));
-        h.u64(u64::from(self.pack_store.custom_skin_override()));
+        h.u64(u64::from(display.custom_skin_override));
+        h.u64(u64::from(display.skin_fallback_notice.is_some()));
         h.u64(self.pack_store.color_schemes().len() as u64);
         h.u64(u64::from(self.live_workspace));
         match &self.active_overlay {
