@@ -172,13 +172,13 @@ public final class SpeakStudioViewModel {
         return !isDictating
     }
 
-    /// Canonical + installed custom `BiomePack` slugs selectable in Studio Settings
-    /// (restricted to minimal packs when `NATIVE_MINIMAL_ONLY` is enforced).
+    /// Canonical + installed custom Biome #1 color schemes and pixel biomes selectable in Studio Settings
+    /// (restricted to Biome #1 color schemes when `NATIVE_MINIMAL_ONLY` is enforced).
     public var availableDisplayBiomes: [String] {
         let catalog = SpeakRuntimeConfig.currentCatalog()
         return isNativeMinimalOnlyEnforced
-            ? catalog.minimalIDs
-            : catalog.allIDs
+            ? catalog.colorSchemeIDs
+            : (catalog.colorSchemeIDs + catalog.allDescriptors.filter(\.isPixel).map(\.id))
     }
 
     public var cameraExtensionStatusLabel: String {
@@ -1381,15 +1381,20 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate, N
         biomePopup.target = self
         biomePopup.action = #selector(handleDisplayBiomeChanged(_:))
         let catalog = SpeakRuntimeConfig.currentCatalog()
-        let available = viewModel.isNativeMinimalOnlyEnforced ? catalog.minimalIDs : catalog.allIDs
+        let available = viewModel.availableDisplayBiomes
         for slug in available {
             let item = NSMenuItem(title: catalog.displayName(for: slug), action: nil, keyEquivalent: "")
             item.representedObject = slug
             biomePopup.menu?.addItem(item)
         }
-        let activeSlug = (viewModel.isNativeMinimalOnlyEnforced && catalog.isPixel(viewModel.config.displayBiome))
-            ? viewModel.config.displayPalette
-            : viewModel.config.displayBiome
+        let activeSlug: String
+        if viewModel.isNativeMinimalOnlyEnforced && catalog.isPixel(viewModel.config.displayBiome) {
+            activeSlug = viewModel.config.displayPalette
+        } else if viewModel.config.displayBiome == BiomeCatalog.defaultBiomeID {
+            activeSlug = viewModel.config.displayColorScheme
+        } else {
+            activeSlug = viewModel.config.displayBiome
+        }
         if let idx = available.firstIndex(of: activeSlug) {
             biomePopup.selectItem(at: idx)
         }

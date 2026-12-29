@@ -22,11 +22,19 @@ mod validate;
 use std::path::PathBuf;
 
 pub use catalog::{
-    builtin_all_biomes, builtin_biome_by_id, builtin_minimal_biomes, default_biome_descriptor,
-    is_builtin_minimal_biome, resolve_biome_descriptor, resolve_biome_palette, BiomeDescriptor,
-    ResolvedBiomePalette, Rgba8, DEFAULT_BIOME_ID,
+    builtin_all_biomes, builtin_biome_by_id, builtin_color_scheme_by_id, builtin_color_schemes,
+    builtin_minimal_biome, builtin_minimal_biomes, builtin_pixel_biomes, default_biome_descriptor,
+    is_builtin_minimal_biome, is_valid_color_scheme_slug, parse_named_custom_palette_json,
+    resolve_biome_descriptor, resolve_biome_palette, resolve_biome_with_scheme,
+    resolve_legacy_minimal_alias, resolve_minimal_biome_with_scheme,
+    validate_custom_palette_value, BiomeDescriptor, ColorSchemePreset, ResolvedBiomePalette,
+    Rgba8, CUSTOM_COLOR_SCHEME_ID, DEFAULT_BIOME_ID, DEFAULT_COLOR_SCHEME_ID,
+    MAX_CUSTOM_PALETTE_JSON_BYTES,
 };
-pub use color::{parse_color, wcag_contrast_ratio, Rgba};
+pub use color::{
+    check_palette_wcag_aa, check_rgba_wcag_aa, parse_color, wcag_contrast_ratio,
+    wcag_contrast_rgba8, Rgba,
+};
 pub use error::PackError;
 pub use fs_safe::install_pack;
 pub use model::*;

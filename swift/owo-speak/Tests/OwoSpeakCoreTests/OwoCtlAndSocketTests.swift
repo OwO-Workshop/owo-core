@@ -703,18 +703,23 @@ final class OwoCtlAndSocketTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
-        // 0. Default display.biome is "slate-dark" -> native-minimal, and all 15 canonical packs map cleanly.
-        XCTAssertEqual(SpeakRuntimeConfig.defaultDisplayBiome, "slate-dark")
-        XCTAssertEqual(SpeakRuntimeConfig.defaultConfig.displayBiome, "slate-dark")
+        // 0. Default display.biome is Biome #1 ("minimal") with color_scheme "slate-dark" -> native-minimal.
+        XCTAssertEqual(SpeakRuntimeConfig.defaultDisplayBiome, "minimal")
+        XCTAssertEqual(SpeakRuntimeConfig.defaultDisplayColorScheme, "slate-dark")
+        XCTAssertEqual(SpeakRuntimeConfig.defaultConfig.displayBiome, "minimal")
+        XCTAssertEqual(SpeakRuntimeConfig.defaultConfig.displayColorScheme, "slate-dark")
         XCTAssertEqual(SpeakRuntimeConfig.defaultConfig.skin, "native-minimal")
-        XCTAssertEqual(SpeakRuntimeConfig.supportedMinimalBiomes.count, 5)
+        XCTAssertEqual(SpeakRuntimeConfig.canonicalMinimalBiomes, ["minimal"])
+        XCTAssertEqual(SpeakRuntimeConfig.canonicalColorSchemes.count, 5)
+        XCTAssertEqual(SpeakRuntimeConfig.supportedMinimalBiomes.count, 6)
         XCTAssertEqual(SpeakRuntimeConfig.supportedPixelBiomes.count, 10)
-        XCTAssertEqual(SpeakRuntimeConfig.supportedBiomes.count, 15)
+        XCTAssertEqual(SpeakRuntimeConfig.supportedBiomes.count, 16)
+        XCTAssertTrue(SpeakRuntimeConfig.supportedMinimalBiomes.contains("minimal"))
         XCTAssertTrue(SpeakRuntimeConfig.supportedMinimalBiomes.contains("high-contrast"))
         for slug in SpeakRuntimeConfig.supportedMinimalBiomes {
             let cfg = SpeakRuntimeConfig(displayBiome: slug)
             XCTAssertEqual(cfg.displayBiome, slug)
-            XCTAssertEqual(cfg.displayPalette, slug)
+            XCTAssertEqual(cfg.displayPalette, slug == "minimal" ? "slate-dark" : slug)
             XCTAssertEqual(cfg.skin, "native-minimal", "minimal pack '\(slug)' must map to native-minimal")
         }
         for slug in SpeakRuntimeConfig.supportedPixelBiomes {
@@ -769,13 +774,14 @@ final class OwoCtlAndSocketTests: XCTestCase {
         XCTAssertFalse(nestedCfg.reduceMotion)
         XCTAssertEqual(nestedCfg.skin, "native-minimal")
 
-        // 4. Unknown values fall back safely to canonical defaults ("slate-dark").
+        // 4. Unknown values fall back safely to canonical defaults ("minimal" + "slate-dark").
         let unknownCfg = SpeakRuntimeConfig.parse(fromConfigResult: [
             "display.biome": .string("unknown-biome"),
             "display.palette": .string("nord-clean"),
             "speak.skin": .string("unknown-skin"),
         ])
-        XCTAssertEqual(unknownCfg.displayBiome, "slate-dark", "present invalid display.biome must not fall through to legacy display.palette")
+        XCTAssertEqual(unknownCfg.displayBiome, "minimal", "present invalid display.biome must not fall through to legacy display.palette")
+        XCTAssertEqual(unknownCfg.displayColorScheme, "slate-dark")
         XCTAssertEqual(unknownCfg.displayPalette, "slate-dark")
         XCTAssertNil(unknownCfg.skinOverride)
         XCTAssertEqual(unknownCfg.skin, "native-minimal")
@@ -811,7 +817,8 @@ final class OwoCtlAndSocketTests: XCTestCase {
         let decodedLegacy = try XCTUnwrap(try SpeakRuntimeConfig.loadLKG(from: legacyURL))
         XCTAssertEqual(decodedLegacy.skin, "native-minimal")
         XCTAssertEqual(decodedLegacy.skinOverride, "pixel-biome")
-        XCTAssertEqual(decodedLegacy.displayBiome, "slate-dark")
+        XCTAssertEqual(decodedLegacy.displayBiome, "minimal")
+        XCTAssertEqual(decodedLegacy.displayColorScheme, "slate-dark")
         XCTAssertEqual(decodedLegacy.displayPalette, "slate-dark")
         XCTAssertFalse(decodedLegacy.reduceMotion)
 

@@ -1855,3 +1855,49 @@ fn cluster_aware_pe_cpu_activity_monitor_ram_and_cobs_card_budget() -> TestResul
     }
     Ok(())
 }
+
+#[test]
+fn ticket_596_stats_card_resolves_biome1_presets_and_custom_palette() -> Result<(), Box<dyn std::error::Error>> {
+    let snap = StatsSnapshot::compose(
+        2_000,
+        HostMetrics {
+            cpu_pct: 22.0,
+            p_cpu_pct: Some(28.0),
+            e_cpu_pct: Some(12.0),
+            ram_pct: 48.0,
+            ram_used_bytes: 16 * 1024 * 1024 * 1024,
+            ram_total_bytes: 32 * 1024 * 1024 * 1024,
+        },
+        UsageMetrics::default(),
+        &SessionsSummary::default(),
+    );
+
+    let slate = owo_stats::StatsCardPalette::resolve("minimal", Some("slate-dark"), None);
+    let paper = owo_stats::StatsCardPalette::resolve("minimal", Some("paper-light"), None);
+    let custom_val = json!({
+        "bg": "#10141c",
+        "surface": "#161c28",
+        "chrome": "#1c2434",
+        "text": "#f8fafc",
+        "accent": "#10b981"
+    });
+    let custom = owo_stats::StatsCardPalette::resolve("minimal", Some("custom"), Some(&custom_val));
+    assert_ne!(slate.bg, paper.bg);
+    assert_eq!(custom.accent, owo_stats::rgb8_to_rgb565(0x10, 0xb9, 0x81));
+
+    let frame = StatsCardFrame::from_snapshot_with_palette(7, snap, custom);
+    assert!(frame.draw_commands.iter().any(|c| matches!(
+        c,
+        DrawCmd::DrawText { text, .. } if text == "OWO STATS | SYSTEM METRICS"
+    )));
+    assert!(frame.draw_commands.iter().all(|c| !matches!(
+        c,
+        DrawCmd::DrawText { text, .. } if text.contains("BORING")
+    )));
+    let packets = encode_draw_batch_cobs(&frame.draw_commands)?;
+    assert!(!packets.is_empty());
+    assert!(packets
+        .iter()
+        .all(|p| p.len() < owo_hw_broker::MAX_COBS_PACKET_BYTES));
+    Ok(())
+}

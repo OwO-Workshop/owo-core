@@ -1,0 +1,65 @@
+{
+  "schema": "owo.biome-pack.v2",
+  "id": "minimal",
+  "name": "Minimal",
+  "short_label": "Minimal",
+  "tag": "CLASSIC · METRICS",
+  "chrome_style": "minimal",
+  "slot_mode": "metrics",
+  "show_habitat": false,
+  "default_color_scheme": "slate-dark",
+  "palette": {
+    "bg": "#0f1117",
+    "surface": "#12151d",
+    "panel": "#161922",
+    "chrome": "#1a1e29",
+    "panel2": "#1e222e",
+    "term_bg": "#0c0e13",
+    "border": "#2b3242",
+    "border_hi": "#424d66",
+    "text": "#e6eaf2",
+    "muted": "#8b95a8",
+    "accent": "#5b8def",
+    "accent2": "#38bdf8",
+    "ok": "#34d399",
+    "warn": "#f59e0b",
+    "err": "#f87171",
+    "idle": "#6b7280",
+    "glow": "#5b8def2e"
+  },
+  "color_schemes": [
+    {
+      "id": "slate-dark",
+      "name": "Slate Dark",
+      "tag": "DEFAULT DARK",
+      "border_width": 1,
+      "palette": {
+        "bg": "#0f1117",
+        "surface": "#12151d",
+        "panel": "#161922",
+        "chrome": "#1a1e29",
+        "panel2": "#1e222e",
+        "term_bg": "#0c0e13",
+        "border": "#2b3242",
+        "border_hi": "#424d66",
+        "text": "#e6eaf2",
+        "muted": "#8b95a8",
+        "accent": "#5b8def",
+        "accent2": "#38bdf8",
+        "ok": "#34d399",
+        "warn": "#f59e0b",
+        "err": "#f87171",
+        "idle": "#6b7280",
+        "glow": "#5b8def2e"
+      }
+    }
+  ],
+  "frame_style": {
+    "border_width": 1,
+    "border_radius": 4
+  },
+  "backdrop_fx": {
+    "preset": "none"
+  },
+  "speak_pill_skin": "minimal"
+}

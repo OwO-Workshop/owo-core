@@ -427,22 +427,39 @@ fn boring_mode_workspace_status_monograms_and_zero_fun_buddy_sprites() -> TestRe
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 860.0),
         &theme,
-        LeftRailRenderOptions::new(true).with_pack_rev(43),
+        LeftRailRenderOptions::new(true)
+            .with_pack_rev(43)
+            .with_system_metrics(owo_mux::left_rail::SystemMetricsStripSnapshot {
+                cpu_pct: 37,
+                cpu_p_core_pct: Some(44),
+                cpu_e_core_pct: Some(21),
+                ram_used_gb: 22.0,
+                ram_total_gb: 64.0,
+                ram_pct: 34,
+                ssd_used_gb: 148.0,
+                ssd_total_gb: 228.0,
+                ssd_pct: 65,
+                live_sessions: 3,
+                ctx_pct: Some(34),
+                pace_5h_pct: Some(28),
+                scheme_label: Some("Slate Dark"),
+                is_live_sampled: true,
+            }),
         &mut parked_scene,
         &mut parked_hits,
     );
 
     for expected in [
-        "WORKSPACE STATUS",
-        "Host",
-        "Mode",
-        "clean-studio",
-        "owod",
-        "0.0% idle",
-        "buddyd",
-        "0 MB",
-        "owo-buddy: parked",
-        "rev #43",
+        "SYSTEM METRICS",
+        "SLATE DARK",
+        "CPU",
+        "37% P44 E21",
+        "RAM",
+        "22/64G 34%",
+        "SSD",
+        "148/228G 65%",
+        "3 live · CTX 34% · 5H 28%",
+        "⌘M",
         "CLA",
         "SHE",
         "COD",
@@ -450,7 +467,13 @@ fn boring_mode_workspace_status_monograms_and_zero_fun_buddy_sprites() -> TestRe
     ] {
         assert!(
             parked_scene.texts.iter().any(|t| t.text == expected),
-            "missing Minimal text '{expected}'"
+            "missing Minimal System Metrics text '{expected}'"
+        );
+    }
+    for retired_placeholder in ["clean-studio", "0.0% idle", "0 MB", "owo-buddy: paused"] {
+        assert!(
+            !parked_scene.texts.iter().any(|t| t.text == retired_placeholder),
+            "retired static placeholder '{retired_placeholder}' must not appear in System Metrics strip"
         );
     }
 
@@ -471,7 +494,7 @@ fn boring_mode_workspace_status_monograms_and_zero_fun_buddy_sprites() -> TestRe
         "Minimal biome must not emit buddy picker hit targets"
     );
 
-    // Case B: buddy_enabled = false -> "owo-buddy: paused".
+    // Case B: unsampled live metrics -> truthful em-dash omission (no fake zeros or placeholder copy).
     let mut paused_scene = RenderScene::new(
         308,
         900,
@@ -491,8 +514,9 @@ fn boring_mode_workspace_status_monograms_and_zero_fun_buddy_sprites() -> TestRe
     assert!(paused_scene
         .texts
         .iter()
-        .any(|t| t.text == "owo-buddy: paused"));
-    assert!(paused_scene.texts.iter().any(|t| t.text == "rev #7"));
+        .any(|t| t.text == "SYSTEM METRICS"));
+    assert!(paused_scene.texts.iter().any(|t| t.text == "—"));
+    assert!(paused_scene.texts.iter().any(|t| t.text == "⌘M"));
 
     Ok(())
 }

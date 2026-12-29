@@ -11,7 +11,7 @@ This charter is the single enforceable specification for **`OwO-Workshop/owo-cor
 > **Single Canonical Source:** This section is the sole enforceable list of The OwO Line v2's **Six Core Tenets**; the local-first, Apple Silicon, FOSS, parity, and UX guarantees are enforced across §§1–2 below.
 
 1. **One Control Plane, One Interface (Control = Agent = User Parity):** Every capability routes through `owod` (`owo-ctl` over `0600` `AF_UNIX`) and is equally reachable by UI (`OwO Mux`), CLI (`owo`), and coding agents (`owo mcp`).
-2. **Playfully Powerful (Pure Display-Only Unified Biomes):** Core daemons are 100% display-blind. Unified display-layer `BiomePack`s (`minimal` clean themes and `pixel` biomes) are driven by `display.biome` (default `"slate-dark"`, `buddy.enabled = false`) via standard `config.*` keys.
+2. **Playfully Powerful (Unified Biomes, Display-Blind Core):** Core daemons are 100% display-blind. Minimal/Classic is **Biome #1** (`display.biome = "minimal"`) alongside the 10 pixel biomes (#2–#11), pairing selectable presets and WCAG-AA validated custom color schemes (`display.color_scheme`, `display.custom_palette`) with a live `268×92` System Metrics strip (default `buddy.enabled = false`) via standard `config.*` keys.
 3. **Zero-Friction, Self-Healing Local Software:** Every product "Just Works" out of the box with prefix-relative `owo-component.json` manifests, transparent cold-start, and 3-part plain-English errors (`Error` / `Cause` / `Fix`).
 4. **Fail-Closed Host Security, 100% Permissive v2.0 Owner Control:** Host boundaries (Zone B1 zero-network, `0600`/`0700` permissions, `LOCAL_PEERTOKEN` Mach `audit_token_t`) fail closed; the verified local machine owner has unrestricted control by default in v2.0.
 5. **Reversible by Default:** Every config write is versioned from Genesis (`config_history`), and every control-plane action is recorded for `< 1 ms` deterministic replay (`⌘M` Wire Inspector).
@@ -54,16 +54,16 @@ All OwO Line user data, databases, packs, plugins, sockets, and harness state li
 
 ```text
 ~/.owo/                                 (0700 — single master root / $OWO_HOME)
-├── global/                             (core control plane & shared Boring UI data)
+├── global/                             (core control plane & shared UI data)
 │   ├── db/
 │   │   ├── owo.db                      (0600 — config_kv, config_history, components, hosts, workspaces; fullfsync=ON)
 │   │   └── owo-log.db                  (0600 — unified FTS5 log bus & deterministic wire replay; 64 MiB cap)
-│   ├── palettes/                       (Boring color palettes — parsed only by UI skins)
+│   ├── palettes/                       (User-saved Biome #1 color schemes — validated fail-closed for WCAG AA)
 │   ├── components/                     (Drop-in prefix-relative owo-component.json manifests)
 │   ├── captures/                       (0700 — atomic 0600 headless PNG screenshots; kept outside volatile run/)
 │   ├── run/                            (0700 — owod.sock only, zero side sockets; DARWIN_USER_TEMP_DIR fallback if >103B)
 │   └── releases/                       (Verify-before-touch atomic upgrade staging & rollback roots)
-├── buddy/                              (single optional Fun root — absent in 100% Boring installs)
+├── buddy/                              (optional Buddy & Habitat pack root — absent in minimal installs)
 │   ├── buddy.db                        (0600 WAL — buddy state, soft-floor Tamagotchi care, unlocks, mini-game scores)
 │   ├── models/                         (Optional local LLM weights for LocalLlm BuddyBrain)
 │   ├── global/
@@ -72,9 +72,9 @@ All OwO Line user data, databases, packs, plugins, sockets, and harness state li
 │   │   ├── audio/                      (Opt-in WAV/Opus OGG cues & tones.json)
 │   │   └── minigames/                  (Declarative JSON FSM & post-v2 wasmi mini-game packs)
 │   └── products/
-│       ├── mux/                        (Fun biome packs & ornaments for OwO Mux)
-│       ├── speak/                      (Fun skin packs for OwO Speak)
-│       └── hardware/                   (Fun sprite/biome packs for OwO Hardware)
+│       ├── mux/                        (Habitat biome packs & ornaments for OwO Mux)
+│       ├── speak/                      (Visual skin packs for OwO Speak)
+│       └── hardware/                   (Visual sprite/biome packs for OwO Hardware)
 └── products/                           (per-product 0600/0700 private state & data)
     ├── ptyd/
     ├── authd/
@@ -87,10 +87,15 @@ All OwO Line user data, databases, packs, plugins, sockets, and harness state li
 
 ---
 
-## 5. Pure Display-Only Fun/Boring, Option A `owo-buddy` Plugin & Unified Packs
+## 5. Unified Biome Model (Biome #1 Minimal + Biomes #2–#11), Option A `owo-buddy` Plugin & Unified Packs
 
-- **Display-Blind Control Plane (Unified `display.biome` + Boring-by-Default):** `owod` and `owo-ctl` have **zero** visual tables (`global_visual`, `boring_palettes`, `fun_biomes`) and **zero** `theme.set` / `visual.*` RPCs. Canonical display preferences are generic `config_kv` keys: `display.biome` (default `"slate-dark"`), `buddy.enabled` (default `false`), `buddy.brain`, and `display.audio` (`display.mode` and `display.palette` are retained only as deprecated compatibility aliases during rollout). World (`display.biome`) and Actor (`buddy.enabled`) remain independently composable across all biomes (`minimal` and `pixel`).
-- **Boring-by-Default Base & Option A `owo-buddy` Plugin:** Base OwO (`OwO Mux`, `OwO Speak`, `OwO Hardware`) boots Boring-by-default (`display.biome = "slate-dark"`, `buddy.enabled = false`) with **`0` Fun sprites or audio required on disk**. `owo-buddy` (`service_id = "buddy"`, optional `owo-component.json` plugin with a `BuddyBrain` trait: `Code` \| `LocalLlm` \| `Off`) owns all Buddy logic and packs under `~/.owo/buddy/` and serves as a Helper brain regardless of active biome (including `minimal` clean themes). `owo-buddyd` enforces **lazy `0 MB` GGUF weight loading**: model weights stay unloaded at `0 MB` until `LocalLlm` inference is actually invoked and are evicted under macOS memory pressure.
+- **Display-Blind Control Plane (Unified `display.biome` + `display.color_scheme` + `display.custom_palette`):** `owod` and `owo-ctl` have **zero** visual tables (`global_visual`, `boring_palettes`, `fun_biomes`) and **zero** `theme.set` / `visual.*` RPCs. Canonical display preferences are generic versioned `config_kv` keys:
+  - `display.biome` (default `"minimal"`, Biome #1; stands alongside the 10 pixel biomes #2–#11 and open-slug custom biome packs — zero Fun vs. Boring mode split);
+  - `display.color_scheme` (default `"slate-dark"` — built-in Biome #1 presets `slate-dark`, `graphite`, `paper-light`, `nord-clean`, `high-contrast`, user palettes under `~/.owo/global/palettes/<id>.json`, or `"custom"`);
+  - `display.custom_palette` (optional JSON token override object for Biome #1's "Build Your Own" color scheme, validated fail-closed via `owo-packs` for strict CSS color syntax and WCAG AA `>= 4.5:1` contrast before mutating `config_kv` or `config_rev`);
+  - `buddy.enabled` (default `false`), `buddy.brain`, and `display.audio`.
+  World (`display.biome`), Biome #1 Color Scheme (`display.color_scheme` / `display.custom_palette`), and Actor (`buddy.enabled`) remain independently composable across all biomes.
+- **Biome #1 Default & Option A `owo-buddy` Plugin:** Base OwO (`OwO Mux`, `OwO Speak`, `OwO Macros`, `OwO Hardware`) boots on **Biome #1** (`display.biome = "minimal"`, `display.color_scheme = "slate-dark"`, `buddy.enabled = false`) with **`0` pixel sprites or audio required on disk** and renders a live **System Metrics strip** (CPU/RAM/SSD/sessions, clicking opens `⌘M`, `0.0%` idle CPU when hidden/paused) inside the exact `268×92` left-rail slot (`STATUS_STRIP_HEIGHT = 92.0`). `owo-buddy` (`service_id = "buddy"`, optional `owo-component.json` plugin with a `BuddyBrain` trait: `Code` \| `LocalLlm` \| `Off`) owns all Buddy logic and packs under `~/.owo/buddy/` and serves as a Helper brain regardless of active biome (including Biome #1). `owo-buddyd` enforces **lazy `0 MB` GGUF weight loading**: model weights stay unloaded at `0 MB` until `LocalLlm` inference is actually invoked and are evicted under macOS memory pressure.
 - **Strict 1-Manifest Buddy Isolation:** Strictly **1 `buddy.json` per buddy** (with optional `voice_prompt` for `LocalLlm`); zero cross-buddy borrowing and zero overlay folders.
 - **Unified `owo.sprite.v1` Asset Contract, Props, Care & Tiered Mini-Games:**
   - All animated packs follow the unified **`owo.sprite.v1`** contract (PNG-32 sprite strips + JSON metadata, open slugs retiring closed 8-item gear enums and the 2-color cap), with debounced `FSEvents` Last-Known-Good (LKG) hot-reload.
@@ -146,7 +151,7 @@ All OwO Line user data, databases, packs, plugins, sockets, and harness state li
   1. **Stage:** Allocate and write raw capture output strictly inside `~/.owo/global/captures/` (`0700` dir, `O_NOFOLLOW`, `0600` atomic temp+rename, kept outside volatile `run/`). Sandboxed and Java writers (including RuneLite `ScreenshotCaptureHandler`) stay permanently jailed to `~/.owo/global/captures/`.
   2. **Validate:** Verify a regular non-symlink `0600` file `<= 16 MiB` with valid PNG magic, unique 13-byte `IHDR`, chunk CRC-32, `IDAT`, zero-length `IEND`, and compute SHA-256.
   3. **Promote:** When a caller supplies an external `--out` path outside `~/.owo/global/captures/`, validate it upfront before rendering or staging (absolute `.png`, no `.`/`..`, no target or ancestor symlinks outside macOS top-level `/tmp`/`/var`, non-world-writable parent), atomically promote `0600` via dirfd-pinned `renameat` (or dirfd `0600` temp+rename on `EXDEV`), and remove the staging file on completion or error. Unsafe `--out` paths fail closed without creating or modifying the target.
-  `<surface>.capture` returns `{ png_path, width, height, scale, sha256, skin, display_mode, render_ms, layout_rects? }` — retaining `display_mode` derived directly from the active `BiomePack`'s `chrome_style` (`"boring"` when `chrome_style == minimal`, `"fun"` when `chrome_style == pixel`) — so CI and coding agents mechanically enforce the Strict Layout Invariant (`26px` pills, `62px` tiles, identical hit-targets across `pixel-biome` and `clean-studio`) alongside Figma pixel diffs.
+  `<surface>.capture` returns `{ png_path, width, height, scale, sha256, skin, display_mode, chrome_style?, slot_mode?, color_scheme?, render_ms, layout_rects? }` — exposing canonical `chrome_style` (`"minimal"` \| `"pixel"`), `slot_mode` (`"metrics"` \| `"habitat"`), and `color_scheme` while retaining `display_mode` as a deprecated wire-compatibility alias (`"boring"` for `minimal`, `"fun"` for `pixel`) — so CI and coding agents mechanically enforce the Strict Layout Invariant (`26px` pills, `62px` tiles, `268×92` left-rail slot, identical hit-targets across Biome #1 and Habitat Biomes #2–#11) alongside Figma pixel diffs.
 - **Wave 3 Risk Gate (Resolved):** `crates/owo-mux` ships a hand-rolled Apple Silicon `MetalSceneRenderer` (`CAMetalLayer` + offscreen `MTLTexture` + CPU `SceneRasterTarget` fallback, zero `gpui` dependency; see [`docs/adr/metal-gpu-renderer.md`](docs/adr/metal-gpu-renderer.md)) verifying zero-window readback on local Apple Silicon and macOS CI runners.
 
 ---

@@ -158,6 +158,8 @@ fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_mi
         clear_color: ColorRgba::rgb(0, 0, 0),
         skin: DEFAULT_BORING_SKIN.into(),
         chrome_style: ChromeStyle::Minimal,
+        slot_mode: owo_packs::SlotMode::Metrics,
+        color_scheme: None,
         frame_time_ms: 0,
         anim_seed: 0,
         terminal_font_family: None,

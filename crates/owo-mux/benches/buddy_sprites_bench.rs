@@ -151,6 +151,8 @@ fn run_bench(iterations: usize) -> Result<(), String> {
         clear_color: ColorRgba::rgb(0, 0, 0),
         skin: DEFAULT_BORING_SKIN.into(),
         chrome_style: ChromeStyle::Minimal,
+        slot_mode: owo_packs::SlotMode::Metrics,
+        color_scheme: Some(owo_packs::DEFAULT_COLOR_SCHEME_ID.into()),
         frame_time_ms: 0,
         anim_seed: 0,
         terminal_font_family: None,

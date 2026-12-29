@@ -26,7 +26,7 @@ pub const OWO_LOG_DB_FILENAME: &str = "owo-log.db";
 pub const DB_VERSIONS_FILENAME: &str = "db-versions.json";
 
 /// Current `PRAGMA user_version` schema version for `owo.db`.
-pub const OWO_DB_SCHEMA_VERSION: u32 = 2;
+pub const OWO_DB_SCHEMA_VERSION: u32 = 3;
 
 /// Default SQLite busy timeout in milliseconds for single-writer connections.
 pub const DEFAULT_BUSY_TIMEOUT_MS: u32 = 5_000;
@@ -247,7 +247,10 @@ pub struct DbVersionRecord {
 ///   `components`, `hosts`, `workspaces`).
 /// - `v2`: Unify legacy `display.mode` / `display.palette` into canonical `display.biome`
 ///   with a single compensating `config_history` revision when any row changes.
-const OWO_DB_MIGRATIONS: [Migration; 2] = [
+/// - `v3`: Unify pre-v3 minimal `display.biome` preset slugs (`slate-dark`, `graphite`,
+///   `paper-light`, `nord-clean`, `high-contrast`, legacy aliases) into Biome #1
+///   (`display.biome = "minimal"`) + `display.color_scheme = <preset>` in one atomic batch.
+const OWO_DB_MIGRATIONS: [Migration; 3] = [
     Migration {
         version: 1,
         name: "genesis_config_and_registry",
@@ -448,6 +451,124 @@ FROM _owo_v2_mig
 WHERE remove_palette = 1;
 
 DROP TABLE _owo_v2_mig;
+"#,
+    },
+    Migration {
+        version: 3,
+        name: "unify_minimal_biome_and_color_scheme_v3",
+        sql: r#"
+CREATE TEMP TABLE _owo_v3_mig AS
+WITH raw AS (
+    SELECT
+        (SELECT value_json FROM config_kv WHERE key = 'display.biome') AS biome_raw,
+        (SELECT value_json FROM config_kv WHERE key = 'display.color_scheme') AS scheme_raw,
+        (SELECT current_rev FROM config_meta WHERE id = 1) AS cur_rev,
+        MAX(0, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)) AS ts_ms
+),
+parsed AS (
+    SELECT
+        biome_raw,
+        scheme_raw,
+        cur_rev,
+        ts_ms,
+        CASE
+            WHEN biome_raw IS NOT NULL AND json_valid(biome_raw) AND json_type(biome_raw) = 'text'
+            THEN lower(trim(json_extract(biome_raw, '$')))
+            ELSE NULL
+        END AS biome_str,
+        CASE
+            WHEN scheme_raw IS NOT NULL AND json_valid(scheme_raw) AND json_type(scheme_raw) = 'text'
+            THEN lower(trim(json_extract(scheme_raw, '$')))
+            ELSE NULL
+        END AS scheme_str
+    FROM raw
+),
+plan AS (
+    SELECT
+        biome_raw,
+        scheme_raw,
+        cur_rev + 1 AS next_rev,
+        ts_ms,
+        'migration-v3-unify-minimal-biome-' || (cur_rev + 1) AS batch_id,
+        CASE
+            WHEN biome_str IN (
+                'slate-dark', 'graphite', 'paper-light', 'nord-clean', 'high-contrast',
+                'default', 'slate', 'slate-enterprise', 'clean-studio', 'boring', 'classic'
+            ) THEN 'minimal'
+            ELSE NULL
+        END AS target_biome,
+        CASE
+            WHEN biome_str IN ('slate-dark', 'graphite', 'paper-light', 'nord-clean', 'high-contrast')
+                 AND (scheme_str IS NULL OR scheme_str = '')
+            THEN biome_str
+            WHEN biome_str IN ('default', 'slate', 'slate-enterprise', 'clean-studio', 'boring', 'classic')
+                 AND (scheme_str IS NULL OR scheme_str = '')
+            THEN 'slate-dark'
+            ELSE NULL
+        END AS target_scheme
+    FROM parsed
+)
+SELECT
+    biome_raw,
+    scheme_raw,
+    next_rev,
+    ts_ms,
+    batch_id,
+    CASE WHEN target_biome IS NOT NULL THEN json_quote(target_biome) ELSE NULL END AS target_biome_json,
+    CASE WHEN target_scheme IS NOT NULL THEN json_quote(target_scheme) ELSE NULL END AS target_scheme_json,
+    CASE
+        WHEN target_biome IS NOT NULL AND (biome_raw IS NULL OR biome_raw != json_quote(target_biome))
+        THEN 1
+        ELSE 0
+    END AS write_biome,
+    CASE
+        WHEN target_scheme IS NOT NULL AND (scheme_raw IS NULL OR scheme_raw != json_quote(target_scheme))
+        THEN 1
+        ELSE 0
+    END AS write_scheme
+FROM plan;
+
+UPDATE config_meta
+SET current_rev = (SELECT next_rev FROM _owo_v3_mig)
+WHERE id = 1
+  AND EXISTS (
+      SELECT 1 FROM _owo_v3_mig
+      WHERE write_biome = 1 OR write_scheme = 1
+  );
+
+INSERT INTO config_kv (key, value_json, rev, updated_ts_ms, actor_id, origin_client_id)
+SELECT 'display.biome', target_biome_json, next_rev, ts_ms, 'owod-migration', NULL
+FROM _owo_v3_mig
+WHERE write_biome = 1
+ON CONFLICT(key) DO UPDATE SET
+    value_json = excluded.value_json,
+    rev = excluded.rev,
+    updated_ts_ms = excluded.updated_ts_ms,
+    actor_id = excluded.actor_id,
+    origin_client_id = excluded.origin_client_id;
+
+INSERT INTO config_history (rev, key, old_val, new_val, deleted, actor_id, origin_client_id, batch_id, tag, ts_ms)
+SELECT next_rev, 'display.biome', biome_raw, target_biome_json, 0, 'owod-migration', NULL, batch_id, 'migration-v3', ts_ms
+FROM _owo_v3_mig
+WHERE write_biome = 1;
+
+INSERT INTO config_kv (key, value_json, rev, updated_ts_ms, actor_id, origin_client_id)
+SELECT 'display.color_scheme', target_scheme_json, next_rev, ts_ms, 'owod-migration', NULL
+FROM _owo_v3_mig
+WHERE write_scheme = 1
+ON CONFLICT(key) DO UPDATE SET
+    value_json = excluded.value_json,
+    rev = excluded.rev,
+    updated_ts_ms = excluded.updated_ts_ms,
+    actor_id = excluded.actor_id,
+    origin_client_id = excluded.origin_client_id;
+
+INSERT INTO config_history (rev, key, old_val, new_val, deleted, actor_id, origin_client_id, batch_id, tag, ts_ms)
+SELECT next_rev, 'display.color_scheme', scheme_raw, target_scheme_json, 0, 'owod-migration', NULL, batch_id, 'migration-v3', ts_ms
+FROM _owo_v3_mig
+WHERE write_scheme = 1;
+
+DROP TABLE _owo_v3_mig;
 "#,
     },
 ];

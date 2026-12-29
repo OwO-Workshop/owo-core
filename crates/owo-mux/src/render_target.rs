@@ -1476,6 +1476,8 @@ pub struct RenderScene {
     pub clear_color: ColorRgba,
     pub skin: String,
     pub chrome_style: ChromeStyle,
+    pub slot_mode: owo_packs::SlotMode,
+    pub color_scheme: Option<String>,
     pub frame_time_ms: u64,
     pub anim_seed: u64,
     /// Optional configured monospace font family for terminal `CellGrid` runs (`None` => `"0xProto"`).
@@ -1498,6 +1500,10 @@ impl RenderScene {
         skin: impl Into<String>,
         chrome_style: ChromeStyle,
     ) -> Self {
+        let slot_mode = match chrome_style {
+            ChromeStyle::Minimal => owo_packs::SlotMode::Metrics,
+            ChromeStyle::Pixel => owo_packs::SlotMode::Habitat,
+        };
         Self {
             logical_width,
             logical_height,
@@ -1505,6 +1511,8 @@ impl RenderScene {
             clear_color,
             skin: skin.into(),
             chrome_style,
+            slot_mode,
+            color_scheme: None,
             frame_time_ms: 0,
             anim_seed: 0,
             terminal_font_family: None,
@@ -1513,6 +1521,20 @@ impl RenderScene {
             texts: Vec::new(),
             sprites: Vec::new(),
         }
+    }
+
+    /// Sets the active `268×92` left-rail slot mode (`metrics` or `habitat`).
+    #[must_use]
+    pub const fn with_slot_mode(mut self, slot_mode: owo_packs::SlotMode) -> Self {
+        self.slot_mode = slot_mode;
+        self
+    }
+
+    /// Sets the active Biome #1 color scheme slug (`slate-dark`, `custom`, etc.).
+    #[must_use]
+    pub fn with_color_scheme(mut self, color_scheme: Option<String>) -> Self {
+        self.color_scheme = color_scheme;
+        self
     }
 
     /// Sets the configured terminal monospace font family for `CellGrid` text runs.

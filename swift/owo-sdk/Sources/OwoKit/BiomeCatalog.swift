@@ -156,12 +156,41 @@ public struct BiomeRGBA8: Sendable, Equatable, Hashable, Codable {
     }
 }
 
-/// Visual chrome mode for a biome pack (`minimal` clean studio vs `pixel` habitat chrome).
+/// Visual chrome mode for a biome pack (`minimal` classic vs `pixel` habitat chrome).
 public enum BiomeChromeStyle: String, Sendable, Equatable, Hashable, Codable {
     case minimal
     case pixel
 
     public var usesPixelChrome: Bool { self == .pixel }
+}
+
+/// Visual content shown inside the `268×92` left-rail top strip slot (`#596`).
+public enum BiomeSlotMode: String, Sendable, Equatable, Hashable, Codable {
+    case metrics
+    case habitat
+}
+
+/// Selectable color scheme preset for Biome #1 (`minimal`), matching `owo_packs::ColorSchemePreset`.
+public struct BiomeColorSchemePreset: Sendable, Equatable, Hashable, Codable {
+    public let id: String
+    public let name: String
+    public let shortLabel: String
+    public let tag: String
+    public let palette: BiomePaletteTokens
+
+    public init(
+        id: String,
+        name: String,
+        shortLabel: String,
+        tag: String,
+        palette: BiomePaletteTokens
+    ) {
+        self.id = id
+        self.name = name
+        self.shortLabel = shortLabel
+        self.tag = tag
+        self.palette = palette
+    }
 }
 
 /// Complete resolved RGBA8 palette tokens for any shipped or custom user `BiomePack`.
@@ -239,7 +268,11 @@ public struct BiomeDescriptor: Sendable, Equatable, Hashable, Codable {
     public let shortLabel: String
     public let tag: String
     public let chromeStyle: BiomeChromeStyle
+    public let slotMode: BiomeSlotMode
     public let showHabitat: Bool
+    public let colorScheme: String?
+    public let defaultColorScheme: String?
+    public let colorSchemes: [BiomeColorSchemePreset]
     public let palette: BiomePaletteTokens
 
     public init(
@@ -248,7 +281,11 @@ public struct BiomeDescriptor: Sendable, Equatable, Hashable, Codable {
         shortLabel: String,
         tag: String,
         chromeStyle: BiomeChromeStyle,
+        slotMode: BiomeSlotMode? = nil,
         showHabitat: Bool,
+        colorScheme: String? = nil,
+        defaultColorScheme: String? = nil,
+        colorSchemes: [BiomeColorSchemePreset] = [],
         palette: BiomePaletteTokens
     ) {
         self.id = id
@@ -256,7 +293,11 @@ public struct BiomeDescriptor: Sendable, Equatable, Hashable, Codable {
         self.shortLabel = shortLabel
         self.tag = tag
         self.chromeStyle = chromeStyle
+        self.slotMode = slotMode ?? (showHabitat ? .habitat : .metrics)
         self.showHabitat = showHabitat
+        self.colorScheme = colorScheme
+        self.defaultColorScheme = defaultColorScheme
+        self.colorSchemes = colorSchemes
         self.palette = palette
     }
 
@@ -293,10 +334,12 @@ private final class BiomeCatalogCache: @unchecked Sendable {
 }
 
 /// Single Swift source of truth for canonical biomes (`BiomeCatalog.generated.swift`) plus
-/// fail-closed, mtime-cached discovery of custom user packs under `$OWO_HOME/packs/biomes/` and
-/// `$OWO_HOME/buddy/products/mux/` (depth 2, matching Rust `owo-mux` and `owo-buddyd`).
+/// fail-closed, mtime-cached discovery of custom user packs under `$OWO_HOME/packs/biomes/`,
+/// `$OWO_HOME/buddy/products/mux/`, and custom Biome #1 palettes under `$OWO_HOME/global/palettes/`.
 public struct BiomeCatalog: Sendable, Equatable {
-    public static let defaultBiomeID = "slate-dark"
+    public static let defaultBiomeID = "minimal"
+    public static let defaultColorSchemeID = "slate-dark"
+    public static let customColorSchemeID = "custom"
     public static let fallbackOk = BiomeRGBA8(r: 0x34, g: 0xD3, b: 0x99)
     public static let fallbackWarn = BiomeRGBA8(r: 0xF5, g: 0x9E, b: 0x0B)
     public static let fallbackErr = BiomeRGBA8(r: 0xF8, g: 0x71, b: 0x71)
@@ -305,28 +348,76 @@ public struct BiomeCatalog: Sendable, Equatable {
     private static let forbiddenURLSchemes = [
         "http://", "https://", "ftp://", "ws://", "wss://", "file://", "data:", "javascript:",
     ]
+    private static let allowedCustomPaletteTokenKeys: Set<String> = [
+        "bg", "surface", "panel", "panel2", "panel_2", "chrome", "term_bg",
+        "border", "border_hi", "text", "muted", "accent", "accent2", "accent_2",
+        "ok", "warn", "err", "idle", "swatch", "glow",
+    ]
     private static let diskCache = BiomeCatalogCache()
 
     public static let canonicalAll: [BiomeDescriptor] = canonicalMinimal + canonicalPixel
     public static let canonicalMinimalIDs: [String] = canonicalMinimal.map(\.id)
+    public static let canonicalColorSchemeIDs: [String] = canonicalColorSchemes.map(\.id)
     public static let canonicalPixelIDs: [String] = canonicalPixel.map(\.id)
     public static let canonicalIDs: [String] = canonicalAll.map(\.id)
     public static let canonicalMinimalIDSet: Set<String> = Set(canonicalMinimalIDs)
+    public static let canonicalColorSchemeIDSet: Set<String> = Set(canonicalColorSchemeIDs)
     public static let canonicalPixelIDSet: Set<String> = Set(canonicalPixelIDs)
     public static let canonicalIDSet: Set<String> = Set(canonicalIDs)
 
     private static let canonicalByID: [String: BiomeDescriptor] = Dictionary(
         uniqueKeysWithValues: canonicalAll.map { ($0.id, $0) }
     )
+    private static let canonicalSchemesByID: [String: BiomeColorSchemePreset] = Dictionary(
+        uniqueKeysWithValues: canonicalColorSchemes.map { ($0.id, $0) }
+    )
 
     /// Compiled-in canonical catalog (zero disk I/O).
-    public static let shared = BiomeCatalog(customDescriptors: [])
+    public static let shared = BiomeCatalog(customDescriptors: [], customColorSchemes: [])
 
-    /// Fast O(1) zero-disk-I/O lookup for canonical shipped biomes.
+    /// Returns a built-in Biome #1 color scheme preset by slug (zero disk I/O).
+    public static func canonicalColorScheme(for rawID: String?) -> BiomeColorSchemePreset? {
+        guard let rawID else { return nil }
+        let key = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return canonicalSchemesByID[key]
+    }
+
+    /// Maps `"minimal"`, `"classic"`, or legacy minimal biome slugs (`"slate-dark"`, `"paper-light"`, etc.)
+    /// to their canonical Biome #1 color scheme slug; returns `nil` for pixel or unknown IDs.
+    public static func resolveLegacyMinimalAlias(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let cleaned = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "_", with: "-")
+            .replacingOccurrences(of: " ", with: "-")
+        switch cleaned {
+        case "minimal", "classic", "default", "boring", "clean-studio", "slate", "slate-enterprise", "slate-dark":
+            return "slate-dark"
+        case "graphite", "mono", "neutral":
+            return "graphite"
+        case "paper-light", "light", "paper":
+            return "paper-light"
+        case "nord-clean", "nord", "arctic":
+            return "nord-clean"
+        case "high-contrast", "hc", "wcag", "aaa", "contrast":
+            return "high-contrast"
+        default:
+            return nil
+        }
+    }
+
+    /// Fast O(1) zero-disk-I/O lookup for canonical shipped biomes (including Biome #1 presets).
     public static func canonicalDescriptor(for rawID: String?) -> BiomeDescriptor? {
         guard let rawID else { return nil }
         let key = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return canonicalByID[key]
+        if let direct = canonicalByID[key] {
+            return direct
+        }
+        if let preset = canonicalSchemesByID[key] {
+            return applySchemePreset(preset, onto: canonicalMinimal[0])
+        }
+        return nil
     }
 
     public static func isValidBiomeSlug(_ raw: String) -> Bool {
@@ -339,17 +430,49 @@ public struct BiomeCatalog: Sendable, Equatable {
         }
     }
 
-    public let allDescriptors: [BiomeDescriptor]
-    private let byID: [String: BiomeDescriptor]
+    public static func isValidColorSchemeSlug(_ raw: String) -> Bool {
+        isValidBiomeSlug(raw)
+    }
 
-    public init(customDescriptors: [BiomeDescriptor] = []) {
+    private static func applySchemePreset(
+        _ preset: BiomeColorSchemePreset,
+        onto base: BiomeDescriptor
+    ) -> BiomeDescriptor {
+        BiomeDescriptor(
+            id: base.id,
+            name: preset.name,
+            shortLabel: base.shortLabel,
+            tag: preset.tag,
+            chromeStyle: base.chromeStyle,
+            slotMode: base.slotMode,
+            showHabitat: base.showHabitat,
+            colorScheme: preset.id,
+            defaultColorScheme: base.defaultColorScheme,
+            colorSchemes: base.colorSchemes,
+            palette: preset.palette
+        )
+    }
+
+    public let allDescriptors: [BiomeDescriptor]
+    public let allColorSchemes: [BiomeColorSchemePreset]
+    private let byID: [String: BiomeDescriptor]
+    private let schemesByID: [String: BiomeColorSchemePreset]
+
+    public init(
+        customDescriptors: [BiomeDescriptor] = [],
+        customColorSchemes: [BiomeColorSchemePreset] = []
+    ) {
         var mergedByID: [String: BiomeDescriptor] = Dictionary(
             uniqueKeysWithValues: Self.canonicalAll.map { ($0.id, $0) }
         )
         var customOrder: [String] = []
         for custom in customDescriptors {
             let key = custom.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !key.isEmpty, Self.isValidBiomeSlug(key), !Self.canonicalIDSet.contains(key) else {
+            guard !key.isEmpty,
+                  Self.isValidBiomeSlug(key),
+                  !Self.canonicalIDSet.contains(key),
+                  !Self.canonicalColorSchemeIDSet.contains(key)
+            else {
                 continue
             }
             let normalized = custom.id == key
@@ -360,7 +483,11 @@ public struct BiomeCatalog: Sendable, Equatable {
                     shortLabel: custom.shortLabel,
                     tag: custom.tag,
                     chromeStyle: custom.chromeStyle,
+                    slotMode: custom.slotMode,
                     showHabitat: custom.showHabitat,
+                    colorScheme: custom.colorScheme,
+                    defaultColorScheme: custom.defaultColorScheme,
+                    colorSchemes: custom.colorSchemes,
                     palette: custom.palette
                 )
             if mergedByID[key] == nil {
@@ -380,15 +507,50 @@ public struct BiomeCatalog: Sendable, Equatable {
         let ordered = Self.canonicalMinimal + extraMinimal + Self.canonicalPixel + extraPixel
         self.allDescriptors = ordered
         self.byID = mergedByID
+
+        var mergedSchemesByID: [String: BiomeColorSchemePreset] = Self.canonicalSchemesByID
+        var customSchemeOrder: [String] = []
+        for scheme in customColorSchemes {
+            let key = scheme.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty,
+                  Self.isValidColorSchemeSlug(key),
+                  !Self.canonicalColorSchemeIDSet.contains(key),
+                  key != Self.customColorSchemeID
+            else {
+                continue
+            }
+            if mergedSchemesByID[key] == nil {
+                customSchemeOrder.append(key)
+            }
+            mergedSchemesByID[key] = scheme
+        }
+        let orderedCustomSchemes = customSchemeOrder
+            .compactMap { mergedSchemesByID[$0] }
+            .sorted { $0.id < $1.id }
+        self.allColorSchemes = Self.canonicalColorSchemes + orderedCustomSchemes
+        self.schemesByID = mergedSchemesByID
     }
 
     public var minimalIDs: [String] { allDescriptors.filter(\.isMinimal).map(\.id) }
     public var allIDs: [String] { allDescriptors.map(\.id) }
+    public var colorSchemeIDs: [String] { allColorSchemes.map(\.id) }
+
+    public func colorScheme(for rawID: String?) -> BiomeColorSchemePreset? {
+        guard let rawID else { return nil }
+        let key = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return schemesByID[key]
+    }
 
     public func descriptor(for rawID: String?) -> BiomeDescriptor? {
         guard let rawID else { return nil }
         let key = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return byID[key]
+        if let found = byID[key] {
+            return found
+        }
+        if let preset = schemesByID[key] {
+            return Self.applySchemePreset(preset, onto: Self.canonicalMinimal[0])
+        }
+        return nil
     }
 
     public func contains(_ rawID: String?) -> Bool {
@@ -404,13 +566,82 @@ public struct BiomeCatalog: Sendable, Equatable {
     }
 
     public func resolve(_ rawID: String?, allowAliases: Bool = false) -> BiomeDescriptor {
-        if allowAliases {
-            return resolve(canonicalizeOrAlias(rawID), allowAliases: false)
+        resolve(biome: rawID, colorScheme: nil, customPalette: nil, allowAliases: allowAliases)
+    }
+
+    /// Resolves `(biome, colorScheme, customPalette)` matching Rust `owo_packs::resolve_biome_with_scheme`.
+    public func resolve(
+        biome rawBiome: String?,
+        colorScheme rawScheme: String?,
+        customPalette: [String: Any]? = nil,
+        allowAliases: Bool = false
+    ) -> BiomeDescriptor {
+        let trimmedBiome = rawBiome?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lowerBiome = trimmedBiome.lowercased()
+
+        // 1. Direct runtime/pixel biome or custom non-primary minimal pack match.
+        if !lowerBiome.isEmpty,
+           lowerBiome != Self.defaultBiomeID,
+           let direct = byID[lowerBiome]
+        {
+            return direct
         }
-        if let found = descriptor(for: rawID) {
-            return found
+
+        // 2. Alias lookup for pixel biomes when `allowAliases == true`.
+        if allowAliases, !lowerBiome.isEmpty {
+            let aliased = Self.resolveAlias(lowerBiome)
+            if let aliased, let found = byID[aliased], found.isPixel {
+                return found
+            }
         }
-        return byID[Self.defaultBiomeID] ?? Self.canonicalMinimal[0]
+
+        // 3. Biome #1 (`minimal`), legacy minimal aliases (`slate-dark`, `paper-light`, `classic`, ...),
+        //    or direct user color scheme slug.
+        let baseMinimal = byID[Self.defaultBiomeID] ?? Self.canonicalMinimal[0]
+        let explicitScheme = rawScheme?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let effectiveScheme: String
+        if let explicitScheme, !explicitScheme.isEmpty {
+            effectiveScheme = explicitScheme
+        } else if let schemeFromBiome = schemesByID[lowerBiome] {
+            effectiveScheme = schemeFromBiome.id
+        } else if let aliasScheme = Self.resolveLegacyMinimalAlias(lowerBiome) {
+            effectiveScheme = aliasScheme
+        } else {
+            effectiveScheme = Self.defaultColorSchemeID
+        }
+
+        if effectiveScheme == Self.customColorSchemeID,
+           let customPalette,
+           let validatedTokens = Self.validateCustomPalette(customPalette)
+        {
+            let customName = (customPalette["name"] as? String ?? customPalette["label"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalName = (customName?.isEmpty == false) ? customName! : "Custom"
+            return BiomeDescriptor(
+                id: baseMinimal.id,
+                name: finalName,
+                shortLabel: baseMinimal.shortLabel,
+                tag: "CUSTOM SCHEME",
+                chromeStyle: baseMinimal.chromeStyle,
+                slotMode: baseMinimal.slotMode,
+                showHabitat: baseMinimal.showHabitat,
+                colorScheme: Self.customColorSchemeID,
+                defaultColorScheme: baseMinimal.defaultColorScheme,
+                colorSchemes: baseMinimal.colorSchemes,
+                palette: validatedTokens
+            )
+        }
+
+        if let preset = schemesByID[effectiveScheme] {
+            return Self.applySchemePreset(preset, onto: baseMinimal)
+        }
+
+        if let fallbackPreset = schemesByID[Self.defaultColorSchemeID] {
+            return Self.applySchemePreset(fallbackPreset, onto: baseMinimal)
+        }
+        return baseMinimal
     }
 
     public func skinSlug(for rawID: String?) -> String {
@@ -428,7 +659,7 @@ public struct BiomeCatalog: Sendable, Equatable {
             .joined(separator: " ")
     }
 
-    /// Resolves canonical biome slugs or ergonomic user/CLI aliases; returns `nil` on unknown IDs.
+    /// Resolves canonical biome slugs, Biome #1 color scheme presets, or ergonomic user/CLI aliases.
     public static func resolveAlias(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let cleaned = raw
@@ -437,10 +668,11 @@ public struct BiomeCatalog: Sendable, Equatable {
             .replacingOccurrences(of: "_", with: "-")
             .replacingOccurrences(of: " ", with: "-")
         guard !cleaned.isEmpty else { return nil }
-        if canonicalIDSet.contains(cleaned) {
+        if canonicalIDSet.contains(cleaned) || canonicalColorSchemeIDSet.contains(cleaned) {
             return cleaned
         }
         switch cleaned {
+        case "classic": return "minimal"
         case "default", "boring", "clean-studio", "slate", "slate-enterprise": return "slate-dark"
         case "mono", "neutral": return "graphite"
         case "light", "paper": return "paper-light"
@@ -469,10 +701,190 @@ public struct BiomeCatalog: Sendable, Equatable {
             .replacingOccurrences(of: "_", with: "-")
             .replacingOccurrences(of: " ", with: "-")
         guard !cleaned.isEmpty else { return Self.defaultBiomeID }
-        if byID[cleaned] != nil {
+        if byID[cleaned] != nil || schemesByID[cleaned] != nil {
             return cleaned
         }
         return Self.resolveAlias(cleaned) ?? Self.defaultBiomeID
+    }
+
+    /// Fail-closed validator for `display.custom_palette` JSON objects matching Rust
+    /// `owo_packs::validate_custom_palette_value` (CSS color syntax, zero URLs, WCAG 2.1 AA >= 4.5:1).
+    public static func validateCustomPalette(_ root: [String: Any]) -> BiomePaletteTokens? {
+        guard !containsForbiddenURL(root) else { return nil }
+        let tokensObj = (root["tokens"] as? [String: Any]) ?? root
+
+        var basePalette = canonicalColorScheme(for: defaultColorSchemeID)?.palette
+            ?? canonicalMinimal[0].palette
+        if let rawBase = root["base"], !(rawBase is NSNull) {
+            guard let baseID = rawBase as? String,
+                  let preset = canonicalColorScheme(for: baseID)
+            else {
+                return nil
+            }
+            basePalette = preset.palette
+        }
+
+        var borderPx = basePalette.borderPx
+        if let rawBW = root["border_width"], !(rawBW is NSNull) {
+            guard let bw = exactJSONInt(rawBW), (1...4).contains(bw) else { return nil }
+            borderPx = Double(bw)
+        }
+
+        let hasAnyToken = allowedCustomPaletteTokenKeys.contains { tokensObj[$0] != nil }
+        guard hasAnyToken || root["base"] != nil else { return nil }
+
+        func readOpt(_ keys: [String]) -> (present: Bool, color: BiomeRGBA8?) {
+            for k in keys {
+                if let val = tokensObj[k], !(val is NSNull) {
+                    guard let raw = val as? String, let parsed = BiomeRGBA8.parse(raw) else {
+                        return (true, nil)
+                    }
+                    return (true, parsed)
+                }
+            }
+            return (false, nil)
+        }
+
+        let bgRes = readOpt(["bg"])
+        if bgRes.present && bgRes.color == nil { return nil }
+        if root["base"] == nil, let explicitBg = bgRes.color, explicitBg.isLight,
+           let lightBase = canonicalColorScheme(for: "paper-light")?.palette
+        {
+            basePalette = lightBase
+        }
+        let bg = bgRes.color ?? basePalette.bg
+
+        let surfaceRes = readOpt(["surface"])
+        if surfaceRes.present && surfaceRes.color == nil { return nil }
+        let panelRes = readOpt(["panel"])
+        if panelRes.present && panelRes.color == nil { return nil }
+        let surface = surfaceRes.color ?? panelRes.color ?? basePalette.surface
+        let panel = panelRes.color ?? surfaceRes.color ?? basePalette.panel
+
+        let chromeRes = readOpt(["chrome"])
+        if chromeRes.present && chromeRes.color == nil { return nil }
+        let panel2Res = readOpt(["panel2", "panel_2"])
+        if panel2Res.present && panel2Res.color == nil { return nil }
+        let chrome = chromeRes.color ?? panel2Res.color ?? basePalette.chrome
+        let panel2 = panel2Res.color ?? chromeRes.color ?? basePalette.panel2
+
+        let termBgRes = readOpt(["term_bg"])
+        if termBgRes.present && termBgRes.color == nil { return nil }
+        let termBg = termBgRes.color ?? (bgRes.present ? bg : basePalette.termBg)
+
+        let textRes = readOpt(["text"])
+        if textRes.present && textRes.color == nil { return nil }
+        let text = textRes.color ?? basePalette.text
+
+        let mutedRes = readOpt(["muted"])
+        if mutedRes.present && mutedRes.color == nil { return nil }
+        let muted = mutedRes.color ?? basePalette.muted
+
+        let borderRes = readOpt(["border"])
+        if borderRes.present && borderRes.color == nil { return nil }
+        let border = borderRes.color ?? basePalette.border
+
+        let accentRes = readOpt(["accent"])
+        if accentRes.present && accentRes.color == nil { return nil }
+        let accent = accentRes.color ?? basePalette.accent
+
+        let borderHiRes = readOpt(["border_hi"])
+        if borderHiRes.present && borderHiRes.color == nil { return nil }
+        let borderHi = borderHiRes.color ?? (accentRes.present ? accent : basePalette.borderHi)
+
+        let accent2Res = readOpt(["accent2", "accent_2"])
+        if accent2Res.present && accent2Res.color == nil { return nil }
+        let accent2 = accent2Res.color ?? (accentRes.present ? accent : basePalette.accent2)
+
+        let okRes = readOpt(["ok"])
+        if okRes.present && okRes.color == nil { return nil }
+        let ok = okRes.color ?? basePalette.ok
+
+        let warnRes = readOpt(["warn"])
+        if warnRes.present && warnRes.color == nil { return nil }
+        let warn = warnRes.color ?? basePalette.warn
+
+        let errRes = readOpt(["err"])
+        if errRes.present && errRes.color == nil { return nil }
+        let err = errRes.color ?? basePalette.err
+
+        let idleRes = readOpt(["idle"])
+        if idleRes.present && idleRes.color == nil { return nil }
+        let idle = idleRes.color ?? basePalette.idle
+
+        let swatchRes = readOpt(["swatch"])
+        if swatchRes.present && swatchRes.color == nil { return nil }
+        let swatch = swatchRes.color ?? accent
+
+        let glowRes = readOpt(["glow"])
+        if glowRes.present && glowRes.color == nil { return nil }
+        let glow = glowRes.color ?? (
+            accentRes.present
+                ? BiomeRGBA8(r: accent.r, g: accent.g, b: accent.b, a: 46)
+                : basePalette.glow
+        )
+
+        // Fail-closed WCAG 2.1 AA (>= 4.5:1) check across all core surfaces & accent ink.
+        guard text.wcagContrast(with: bg) >= minWcagContrast,
+              text.wcagContrast(with: surface) >= minWcagContrast,
+              text.wcagContrast(with: chrome) >= minWcagContrast,
+              text.wcagContrast(with: panel) >= minWcagContrast,
+              text.wcagContrast(with: termBg) >= minWcagContrast,
+              accent.contrastingInk.wcagContrast(with: accent) >= minWcagContrast
+        else {
+            return nil
+        }
+
+        return BiomePaletteTokens(
+            bg: bg,
+            surface: surface,
+            panel: panel,
+            panel2: panel2,
+            chrome: chrome,
+            termBg: termBg,
+            border: border,
+            borderHi: borderHi,
+            text: text,
+            muted: muted,
+            accent: accent,
+            accent2: accent2,
+            ok: ok,
+            warn: warn,
+            err: err,
+            idle: idle,
+            swatch: swatch,
+            glow: glow,
+            borderPx: borderPx,
+            isLight: bg.isLight
+        )
+    }
+
+    public static func parseNamedCustomPaletteData(_ data: Data) -> BiomeColorSchemePreset? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data, options: []),
+              let root = obj as? [String: Any],
+              let rawID = root["id"] as? String
+        else {
+            return nil
+        }
+        let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard isValidColorSchemeSlug(id), let palette = validateCustomPalette(root) else {
+            return nil
+        }
+        let name = (root["name"] as? String ?? root["label"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = (name?.isEmpty == false) ? name! : id
+        let shortLabel = (root["short_label"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalShort = (shortLabel?.isEmpty == false) ? shortLabel! : finalName
+        let tag = (root["tag"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalTag = (tag?.isEmpty == false) ? tag! : "CUSTOM SCHEME"
+        return BiomeColorSchemePreset(
+            id: id,
+            name: finalName,
+            shortLabel: finalShort,
+            tag: finalTag,
+            palette: palette
+        )
     }
 
     private static func resolveOWOHome(environment: [String: String]) -> URL {
@@ -497,8 +909,9 @@ public struct BiomeCatalog: Sendable, Equatable {
         let muxRoot = root.appendingPathComponent("buddy/products/mux", isDirectory: true)
         let muxBiomesRoot = muxRoot.appendingPathComponent("biomes", isDirectory: true)
         let packsBiomesRoot = root.appendingPathComponent("packs/biomes", isDirectory: true)
+        let globalPalettesRoot = root.appendingPathComponent("global/palettes", isDirectory: true)
 
-        let fingerprint = computeScanFingerprint(roots: [muxRoot, muxBiomesRoot, packsBiomesRoot])
+        let fingerprint = computeScanFingerprint(roots: [muxRoot, muxBiomesRoot, packsBiomesRoot, globalPalettesRoot])
         if let cached = diskCache.get(rootPath: root.path, fingerprint: fingerprint) {
             return cached
         }
@@ -530,7 +943,29 @@ public struct BiomeCatalog: Sendable, Equatable {
             }
         }
 
-        let catalog = BiomeCatalog(customDescriptors: custom)
+        var customSchemes: [BiomeColorSchemePreset] = []
+        if isSafeRealDirectory(globalPalettesRoot),
+           let files = try? fm.contentsOfDirectory(
+               at: globalPalettesRoot,
+               includingPropertiesForKeys: nil,
+               options: [.skipsHiddenFiles]
+           )
+        {
+            for fileURL in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                guard fileURL.pathExtension.lowercased() == "json" else { continue }
+                if let data = try? SafeFileStore.read0600NoFollow(
+                    at: fileURL,
+                    maxBytes: 256 * 1024,
+                    requirePrivateOwnerOnly: false
+                ),
+                   let preset = parseNamedCustomPaletteData(data)
+                {
+                    customSchemes.append(preset)
+                }
+            }
+        }
+
+        let catalog = BiomeCatalog(customDescriptors: custom, customColorSchemes: customSchemes)
         diskCache.set(rootPath: root.path, fingerprint: fingerprint, catalog: catalog)
         return catalog
     }
@@ -593,18 +1028,24 @@ public struct BiomeCatalog: Sendable, Equatable {
               let name = root["name"] as? String,
               !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               name.count <= 64,
-              let mode = root["mode"] as? String,
-              mode == "boring" || mode == "pixel",
               let palette = root["palette"] as? [String: Any]
         else {
             return nil
+        }
+        let mode: String?
+        if let rawMode = root["mode"], !(rawMode is NSNull) {
+            guard let m = rawMode as? String, m == "boring" || m == "pixel" else { return nil }
+            mode = m
+        } else {
+            if schema == "owo.biome-pack.v1" { return nil }
+            mode = nil
         }
         if let expectedDirectoryName, id != expectedDirectoryName {
             return nil
         }
 
         let chromeStyle: BiomeChromeStyle
-        if let rawChromeVal = root["chrome_style"] {
+        if let rawChromeVal = root["chrome_style"], !(rawChromeVal is NSNull) {
             guard let rawChrome = rawChromeVal as? String,
                   let parsed = BiomeChromeStyle(rawValue: rawChrome)
             else {
@@ -616,49 +1057,86 @@ public struct BiomeCatalog: Sendable, Equatable {
         }
 
         let showHabitat: Bool
-        if let rawHabVal = root["show_habitat"] {
+        if let rawHabVal = root["show_habitat"], !(rawHabVal is NSNull) {
             guard let b = exactJSONBool(rawHabVal) else { return nil }
             showHabitat = b
         } else {
             showHabitat = (chromeStyle == .pixel)
         }
 
-        func parseReq(_ key: String) -> BiomeRGBA8? {
-            guard let raw = palette[key] as? String else { return nil }
-            return BiomeRGBA8.parse(raw)
-        }
-        func parseOpt(_ key: String, fallback: BiomeRGBA8) -> BiomeRGBA8? {
-            guard let val = palette[key], !(val is NSNull) else { return fallback }
-            guard let raw = val as? String else { return nil }
-            return BiomeRGBA8.parse(raw)
-        }
-
-        guard let bg = parseReq("bg"),
-              let surface = parseReq("surface"),
-              let panel = parseOpt("panel", fallback: surface),
-              let chrome = parseReq("chrome"),
-              let panel2 = parseOpt("panel2", fallback: chrome),
-              let termBg = parseOpt("term_bg", fallback: bg),
-              let border = parseReq("border"),
-              let accent = parseReq("accent"),
-              let borderHi = parseOpt("border_hi", fallback: accent),
-              let text = parseReq("text"),
-              let muted = parseReq("muted"),
-              let accent2 = parseOpt("accent2", fallback: accent),
-              let ok = parseOpt("ok", fallback: fallbackOk),
-              let warn = parseOpt("warn", fallback: fallbackWarn),
-              let err = parseOpt("err", fallback: fallbackErr),
-              let idle = parseOpt("idle", fallback: muted),
-              let glow = parseReq("glow")
-        else {
-            return nil
+        let slotMode: BiomeSlotMode
+        if let rawSlotVal = root["slot_mode"], !(rawSlotVal is NSNull) {
+            guard let rawSlot = rawSlotVal as? String,
+                  let parsedSlot = BiomeSlotMode(rawValue: rawSlot)
+            else {
+                return nil
+            }
+            if (parsedSlot == .habitat) != showHabitat {
+                return nil
+            }
+            slotMode = parsedSlot
+        } else {
+            slotMode = showHabitat ? .habitat : .metrics
         }
 
-        guard text.wcagContrast(with: bg) >= minWcagContrast,
-              text.wcagContrast(with: surface) >= minWcagContrast,
-              text.wcagContrast(with: panel) >= minWcagContrast
-        else {
-            return nil
+        func parsePaletteObject(_ palDict: [String: Any], borderPx: Double) -> BiomePaletteTokens? {
+            func parseReq(_ key: String) -> BiomeRGBA8? {
+                guard let raw = palDict[key] as? String else { return nil }
+                return BiomeRGBA8.parse(raw)
+            }
+            func parseOpt(_ key: String, fallback: BiomeRGBA8) -> BiomeRGBA8? {
+                guard let val = palDict[key], !(val is NSNull) else { return fallback }
+                guard let raw = val as? String else { return nil }
+                return BiomeRGBA8.parse(raw)
+            }
+            guard let bg = parseReq("bg"),
+                  let surface = parseReq("surface"),
+                  let panel = parseOpt("panel", fallback: surface),
+                  let chrome = parseReq("chrome"),
+                  let panel2 = parseOpt("panel2", fallback: chrome),
+                  let termBg = parseOpt("term_bg", fallback: bg),
+                  let border = parseReq("border"),
+                  let accent = parseReq("accent"),
+                  let borderHi = parseOpt("border_hi", fallback: accent),
+                  let text = parseReq("text"),
+                  let muted = parseReq("muted"),
+                  let accent2 = parseOpt("accent2", fallback: accent),
+                  let ok = parseOpt("ok", fallback: fallbackOk),
+                  let warn = parseOpt("warn", fallback: fallbackWarn),
+                  let err = parseOpt("err", fallback: fallbackErr),
+                  let idle = parseOpt("idle", fallback: muted),
+                  let glow = parseReq("glow")
+            else {
+                return nil
+            }
+            guard text.wcagContrast(with: bg) >= minWcagContrast,
+                  text.wcagContrast(with: surface) >= minWcagContrast,
+                  text.wcagContrast(with: panel) >= minWcagContrast
+            else {
+                return nil
+            }
+            return BiomePaletteTokens(
+                bg: bg,
+                surface: surface,
+                panel: panel,
+                panel2: panel2,
+                chrome: chrome,
+                termBg: termBg,
+                border: border,
+                borderHi: borderHi,
+                text: text,
+                muted: muted,
+                accent: accent,
+                accent2: accent2,
+                ok: ok,
+                warn: warn,
+                err: err,
+                idle: idle,
+                swatch: accent,
+                glow: glow,
+                borderPx: borderPx,
+                isLight: bg.isLight
+            )
         }
 
         let isPixel = (chromeStyle == .pixel)
@@ -674,6 +1152,50 @@ public struct BiomeCatalog: Sendable, Equatable {
                 if isPixel && br != 0 { return nil }
                 if !isPixel && !(0...4).contains(br) { return nil }
             }
+        }
+
+        guard let resolvedPalette = parsePaletteObject(palette, borderPx: borderPx) else {
+            return nil
+        }
+
+        var parsedSchemes: [BiomeColorSchemePreset] = []
+        if let rawSchemesVal = root["color_schemes"], !(rawSchemesVal is NSNull) {
+            guard let rawSchemes = rawSchemesVal as? [[String: Any]] else { return nil }
+            for rawScheme in rawSchemes {
+                guard let sid = rawScheme["id"] as? String,
+                      isValidColorSchemeSlug(sid),
+                      let sname = rawScheme["name"] as? String,
+                      !sname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      let spDict = rawScheme["palette"] as? [String: Any]
+                else {
+                    return nil
+                }
+                var sbw = borderPx
+                if let rawSBW = rawScheme["border_width"], !(rawSBW is NSNull) {
+                    guard let bw = exactJSONInt(rawSBW), (1...4).contains(bw) else { return nil }
+                    sbw = Double(bw)
+                }
+                guard let sPal = parsePaletteObject(spDict, borderPx: sbw) else { return nil }
+                let sShort = (rawScheme["short_label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let sTag = (rawScheme["tag"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                parsedSchemes.append(
+                    BiomeColorSchemePreset(
+                        id: sid,
+                        name: sname,
+                        shortLabel: (sShort?.isEmpty == false) ? sShort! : sname,
+                        tag: (sTag?.isEmpty == false) ? sTag! : "COLOR SCHEME",
+                        palette: sPal
+                    )
+                )
+            }
+        }
+
+        let defaultScheme: String?
+        if let rawDef = root["default_color_scheme"], !(rawDef is NSNull) {
+            guard let ds = rawDef as? String, isValidColorSchemeSlug(ds) else { return nil }
+            defaultScheme = ds
+        } else {
+            defaultScheme = parsedSchemes.first?.id
         }
 
         let shortLabel: String
@@ -701,7 +1223,7 @@ public struct BiomeCatalog: Sendable, Equatable {
         } else if let fx = root["backdrop_fx"] as? [String: Any], let preset = fx["preset"] as? String {
             tag = preset.uppercased()
         } else {
-            tag = isPixel ? "CUSTOM BIOME" : "CUSTOM MINIMAL"
+            tag = isPixel ? "CUSTOM BIOME" : "CLASSIC · METRICS"
         }
 
         return BiomeDescriptor(
@@ -710,29 +1232,12 @@ public struct BiomeCatalog: Sendable, Equatable {
             shortLabel: shortLabel,
             tag: tag,
             chromeStyle: chromeStyle,
+            slotMode: slotMode,
             showHabitat: showHabitat,
-            palette: BiomePaletteTokens(
-                bg: bg,
-                surface: surface,
-                panel: panel,
-                panel2: panel2,
-                chrome: chrome,
-                termBg: termBg,
-                border: border,
-                borderHi: borderHi,
-                text: text,
-                muted: muted,
-                accent: accent,
-                accent2: accent2,
-                ok: ok,
-                warn: warn,
-                err: err,
-                idle: idle,
-                swatch: accent,
-                glow: glow,
-                borderPx: borderPx,
-                isLight: bg.isLight
-            )
+            colorScheme: defaultScheme,
+            defaultColorScheme: defaultScheme,
+            colorSchemes: parsedSchemes,
+            palette: resolvedPalette
         )
     }
 

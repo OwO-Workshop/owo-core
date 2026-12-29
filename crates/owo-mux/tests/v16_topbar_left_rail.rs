@@ -172,7 +172,7 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
     assert!(fun_scene.texts.iter().any(|t| t.text == "Auth"));
     assert!(fun_scene.texts.iter().any(|t| t.text == "5/6"));
     assert!(fun_scene.texts.iter().any(|t| t.text == "!"));
-    assert!(fun_scene.texts.iter().any(|t| t.text == "Temple (6/15)"));
+    assert!(fun_scene.texts.iter().any(|t| t.text == "Temple (2/11)"));
 
     let fun_frame = target.render_frame(&fun_scene)?;
     let _ = save_and_roundtrip_png("topbar_fun", &fun_frame)?;
@@ -240,7 +240,7 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
     assert!(boring_bar.outer_outline_color.is_none());
     assert!(boring_scene.texts.iter().any(|t| t.text == "×"));
     assert!(boring_scene.texts.iter().any(|t| t.text == "5/6"));
-    assert!(boring_scene.texts.iter().any(|t| t.text == "Slate Dark (1/15)"));
+    assert!(boring_scene.texts.iter().any(|t| t.text == "Minimal (1/11)"));
     assert!(boring_scene
         .quads
         .iter()
@@ -545,35 +545,34 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
     assert!(biome_scene.texts.iter().all(|t| t.z_layer == Z_POPOVER));
     assert!(biome_scene.sprites.iter().all(|s| s.z_layer == Z_POPOVER));
     assert!(biome_scene.texts.iter().any(|t| t.text == "BIOMES"));
-    assert!(biome_scene
-        .texts
-        .iter()
-        .any(|t| t.text == "5 MINIMAL · 10 PIXEL"));
+    assert!(biome_scene.texts.iter().any(|t| t.text == "11 BIOMES"));
     let biome_opts: Vec<&LayoutRect> = biome_hits
         .iter()
         .filter(|r| r.id.starts_with("palette_opt_"))
         .collect();
-    assert_eq!(biome_opts.len(), 15);
-    // 2 columns x 8 rows: card 0 and card 1 share y, card 2 is on next row.
-    assert!((biome_opts[0].y - biome_opts[1].y).abs() < f64::EPSILON);
-    assert!(biome_opts[2].y > biome_opts[0].y);
-    for (id, full) in [
-        ("slate-dark", "Slate Dark"),
-        ("graphite", "Graphite"),
-        ("paper-light", "Paper Light"),
-        ("nord-clean", "Nord Clean"),
-        ("high-contrast", "High Contrast"),
+    assert_eq!(biome_opts.len(), 11);
+    assert_eq!(biome_opts[0].id, "palette_opt_minimal");
+    // Biome #1 sits full-width above the 2-column pixel biome grid.
+    assert!((biome_opts[1].y - biome_opts[2].y).abs() < f64::EPSILON);
+    assert!(biome_opts[1].y > biome_opts[0].y);
+    for scheme_id in [
+        "slate-dark",
+        "graphite",
+        "paper-light",
+        "nord-clean",
+        "high-contrast",
     ] {
         assert!(
-            biome_opts.iter().any(|r| r.id == format!("palette_opt_{id}")),
-            "missing minimal biome card {id}"
-        );
-        assert!(
-            biome_scene.texts.iter().any(|t| t.text == full),
-            "missing minimal biome label {full}"
+            biome_hits
+                .iter()
+                .any(|r| r.id == format!("palette_scheme_{scheme_id}")),
+            "missing Biome #1 color scheme swatch {scheme_id}"
         );
     }
-    // Every biome card emits its real 12x12 PxIcon::Biome* sprite + full label + exact tag.
+    assert!(biome_hits
+        .iter()
+        .any(|r| r.id == "palette_scheme_customize"));
+    // Every pixel biome card emits its real 12x12 PxIcon::Biome* sprite + full label + exact tag.
     for (id, full, tag) in [
         ("ancient-temple", "Ancient Temple", "TORCH + MOSS"),
         ("space", "Space", "PCB + LEDS"),
@@ -602,15 +601,15 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
             biome_scene
                 .texts
                 .iter()
-                .any(|t| t.text == format!("PIXEL · {tag}")),
-            "missing uppercase biome tag PIXEL · {tag}"
+                .any(|t| t.text == format!("HABITAT · {tag}")),
+            "missing uppercase biome tag HABITAT · {tag}"
         );
     }
 
     let biome_frame = target.render_frame(&biome_scene)?;
     let _ = save_and_roundtrip_png("biome_popover", &biome_frame)?;
 
-    // Minimal-only TopBar popover (without pixel packs loaded): 2-column grid of 5 minimal biomes with swatches.
+    // Minimal-only TopBar popover (without pixel packs loaded): Biome #1 + 5 inline color scheme swatches + Custom… button.
     let mut minimal_top_bar = TopBarState::default_boring();
     minimal_top_bar.toggle_palette_popover();
     let boring_theme = reg.resolve("nord-clean");
@@ -633,29 +632,33 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
         &mut boring_pop_hits,
     );
     assert!(boring_pop_scene.texts.iter().any(|t| t.text == "BIOMES"));
+    assert!(boring_pop_scene.texts.iter().any(|t| t.text == "1 BIOME"));
     assert!(boring_pop_scene
         .texts
         .iter()
-        .any(|t| t.text == "5 MINIMAL · 0 PIXEL"));
-    assert!(boring_pop_scene
-        .texts
-        .iter()
-        .any(|t| t.text == "MINIMAL · NEUTRAL MONO"));
+        .any(|t| t.text == "Minimal · Nord Clean"));
     assert!(boring_pop_scene.sprites.is_empty());
     let boring_opts: Vec<&LayoutRect> = boring_pop_hits
         .iter()
         .filter(|r| r.id.starts_with("palette_opt_"))
         .collect();
-    assert_eq!(boring_opts.len(), 5);
-    assert!((boring_opts[0].y - boring_opts[1].y).abs() < f64::EPSILON);
-    assert!(boring_opts[2].y > boring_opts[0].y);
+    assert_eq!(boring_opts.len(), 1);
+    assert_eq!(boring_opts[0].id, "palette_opt_minimal");
+    let scheme_swatches: Vec<&LayoutRect> = boring_pop_hits
+        .iter()
+        .filter(|r| r.id.starts_with("palette_scheme_") && r.id != "palette_scheme_customize")
+        .collect();
+    assert_eq!(scheme_swatches.len(), 5);
+    assert!(boring_pop_hits
+        .iter()
+        .any(|r| r.id == "palette_scheme_customize"));
     assert_eq!(
         boring_pop_scene
             .quads
             .iter()
             .filter(|q| q.id.ends_with("_swatch"))
             .count(),
-        5
+        1
     );
 
     // Offset & tight viewport clamping for popovers (non-zero x/y, short 180px height).

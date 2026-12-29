@@ -4325,6 +4325,7 @@ pub type WorkspaceTicketsProbe = Box<
 
 struct PollerSignal {
     shutdown: bool,
+    paused: bool,
     refresh_gen: u64,
 }
 
@@ -4422,6 +4423,7 @@ impl LiveDataPoller {
         let signal = Arc::new((
             Mutex::new(PollerSignal {
                 shutdown: false,
+                paused: false,
                 refresh_gen: 0,
             }),
             Condvar::new(),
@@ -4561,6 +4563,29 @@ impl LiveDataPoller {
         }
     }
 
+    /// Pauses or resumes background OS/metrics polling when the Mux window is occluded,
+    /// hidden, or minimized (`#596` `0.0%` idle CPU gate). While paused the worker parks
+    /// unconditionally on a `Condvar` with zero timer wakeups; resuming triggers an immediate
+    /// refresh so live metrics snap current on window reveal.
+    pub fn set_paused(&self, paused: bool) {
+        let (lock, cvar) = &*self.signal;
+        if let Ok(mut guard) = lock.lock() {
+            if guard.paused != paused {
+                guard.paused = paused;
+                if !paused {
+                    guard.refresh_gen = guard.refresh_gen.wrapping_add(1);
+                }
+                cvar.notify_all();
+            }
+        }
+    }
+
+    /// Returns `true` when background polling is currently parked for window occlusion/hide.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.signal.0.lock().ok().is_some_and(|g| g.paused)
+    }
+
     /// Non-blocking drain of all pending [`LiveDataUpdate`] messages ready for the UI.
     #[must_use]
     pub fn drain_updates(&self) -> Vec<LiveDataUpdate> {
@@ -4653,9 +4678,18 @@ fn run_live_data_loop(
     let mut seen_refresh_gen: u64 = 0;
 
     loop {
-        let (shutdown, current_refresh_gen) = match signal.0.lock() {
-            Ok(g) => (g.shutdown, g.refresh_gen),
-            Err(_) => break,
+        let (shutdown, current_refresh_gen) = {
+            let (lock, cvar) = &*signal;
+            let Ok(mut guard) = lock.lock() else {
+                break;
+            };
+            while guard.paused && !guard.shutdown {
+                guard = match cvar.wait(guard) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+            (guard.shutdown, guard.refresh_gen)
         };
         if shutdown {
             break;
@@ -4870,7 +4904,7 @@ fn run_live_data_loop(
         let (lock, cvar) = &*signal;
         if let Ok(guard) = lock.lock() {
             let _ = cvar.wait_timeout_while(guard, POLLER_SLEEP_SLICE, |s| {
-                !s.shutdown && s.refresh_gen == seen_refresh_gen
+                !s.shutdown && !s.paused && s.refresh_gen == seen_refresh_gen
             });
         }
     }
@@ -6273,6 +6307,68 @@ mod daemon_health_tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_596_live_data_poller_pause_gate_emits_zero_polls_and_resumes_immediately(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sample_calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&sample_calls);
+        let poller = LiveDataPoller::spawn_with_metrics_probe(Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            (
+                Some(CpuSample {
+                    overall_pct: 25,
+                    per_core: vec![25, 25],
+                    p_core_count: 1,
+                    e_core_count: 1,
+                    p_core_pct: Some(30),
+                    e_core_pct: Some(20),
+                }),
+                None,
+                None,
+            )
+        }));
+
+        // Wait for initial sample to land.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sample_calls.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(sample_calls.load(Ordering::SeqCst) >= 1);
+        let _ = poller.drain_updates();
+
+        // Pause poller (`window occluded / minimized`): must park with zero wakeups / polls.
+        poller.set_paused(true);
+        assert!(poller.is_paused());
+        thread::sleep(Duration::from_millis(50));
+        let count_while_paused = sample_calls.load(Ordering::SeqCst);
+        // Triggering refresh while paused must NOT wake sampling until resumed.
+        poller.trigger_refresh();
+        thread::sleep(Duration::from_millis(350));
+        assert_eq!(
+            sample_calls.load(Ordering::SeqCst),
+            count_while_paused,
+            "paused LiveDataPoller must execute zero sample_metrics polls while window is occluded"
+        );
+        assert!(poller.drain_updates().is_empty());
+
+        // Resume poller (`window revealed`): must immediately wake and deliver a fresh sample.
+        poller.set_paused(false);
+        assert!(!poller.is_paused());
+        let resume_deadline = Instant::now() + Duration::from_secs(2);
+        while sample_calls.load(Ordering::SeqCst) == count_while_paused
+            && Instant::now() < resume_deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            sample_calls.load(Ordering::SeqCst) > count_while_paused,
+            "resuming LiveDataPoller must immediately sample fresh host metrics"
+        );
         Ok(())
     }
 }

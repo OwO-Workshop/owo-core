@@ -414,6 +414,9 @@ fn shared_dtos_capture_inject_draw_audio_validate_and_roundtrip() -> TestResult 
         sha256: "b".repeat(64),
         skin: "clean-studio".into(),
         display_mode: "boring".into(),
+        chrome_style: Some("minimal".into()),
+        slot_mode: Some("metrics".into()),
+        color_scheme: Some("slate-dark".into()),
         render_ms: 4,
         layout_rects: Some(vec![LayoutRect {
             id: "pill-1".into(),

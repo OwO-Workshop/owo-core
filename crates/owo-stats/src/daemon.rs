@@ -26,7 +26,7 @@ use owo_ctl::{
 };
 use serde_json::{json, Map, Value};
 
-use crate::card::{StatsCardFrame, FALLBACK_TIER};
+use crate::card::{StatsCardFrame, StatsCardPalette, FALLBACK_TIER};
 use crate::error::StatsError;
 use crate::gate::{
     build_ability_manifest, to_json_map, CardSink, DisplayGateState, StatsConfig, StatsEngine,
@@ -384,12 +384,20 @@ impl<M: MetricsSampler> StatsDaemon<M> {
         let mut applied_config_rev = host.hello().snapshot.config_rev;
         let mut initial_apply_err: Option<(Option<u64>, String)> = None;
         if sync_cadence_from_hub {
-            let mut get_cfg = Map::new();
-            get_cfg.insert("key".into(), Value::String("stats.cadence_ms".to_owned()));
-            if let Ok(cfg_res) = host.call("config.get", get_cfg) {
+            if let Ok(cfg_res) = host.call("config.get", Map::new()) {
                 let cfg_rev = cfg_res.get("config_rev").and_then(Value::as_u64);
-                if cfg_res.get("found").and_then(Value::as_bool) == Some(true) {
-                    if let Some(ms) = cfg_res.get("value").and_then(Value::as_u64) {
+                let cadence_val = if let Some(cfg_map) =
+                    cfg_res.get("config").and_then(Value::as_object)
+                {
+                    engine.set_card_palette(resolve_card_palette_from_config(cfg_map));
+                    cfg_map.get("stats.cadence_ms")
+                } else if cfg_res.get("found").and_then(Value::as_bool) == Some(true) {
+                    cfg_res.get("value")
+                } else {
+                    None
+                };
+                if let Some(cadence_val) = cadence_val {
+                    if let Some(ms) = cadence_val.as_u64() {
                         match engine.set_cadence_ms(ms, clock.now_ms()) {
                             Ok(_) => {
                                 if let Some(r) = cfg_rev {
@@ -400,9 +408,11 @@ impl<M: MetricsSampler> StatsDaemon<M> {
                                 initial_apply_err = Some((cfg_rev, err.to_string()));
                             }
                         }
-                    } else if let Some(val) = cfg_res.get("value") {
-                        initial_apply_err =
-                            Some((cfg_rev, format!("invalid stats.cadence_ms value: {val}")));
+                    } else {
+                        initial_apply_err = Some((
+                            cfg_rev,
+                            format!("invalid stats.cadence_ms value: {cadence_val}"),
+                        ));
                     }
                 } else if let Some(r) = cfg_rev {
                     applied_config_rev = applied_config_rev.max(r);
@@ -737,6 +747,25 @@ impl<M: MetricsSampler> StatsDaemon<M> {
 
     fn apply_config_changed(&mut self, payload: &Map<String, Value>) -> Result<(), StatsError> {
         let rev = payload.get("config_rev").and_then(Value::as_u64);
+        let touches_display = payload
+            .get("changed_keys")
+            .and_then(Value::as_array)
+            .is_some_and(|keys| {
+                keys.iter().any(|k| {
+                    matches!(
+                        k.as_str(),
+                        Some("display.biome" | "display.color_scheme" | "display.custom_palette")
+                    )
+                })
+            });
+        if touches_display && self.sync_cadence_from_hub {
+            if let Ok(cfg_all) = self.host.call("config.get", Map::new()) {
+                if let Some(cfg_map) = cfg_all.get("config").and_then(Value::as_object) {
+                    self.engine
+                        .set_card_palette(resolve_card_palette_from_config(cfg_map));
+                }
+            }
+        }
         let touches_cadence = payload
             .get("changed_keys")
             .and_then(Value::as_array)
@@ -800,6 +829,10 @@ impl<M: MetricsSampler> StatsDaemon<M> {
         if self.engine.apply_state_snapshot(&snap.state_entries) {
             self.sync_lease_tracking_with_gate();
             self.publish_state_notify()?;
+        }
+        if let Some(cfg_map) = snap.config.as_ref() {
+            self.engine
+                .set_card_palette(resolve_card_palette_from_config(cfg_map));
         }
         if self.sync_cadence_from_hub {
             if let Some(ms_val) = snap.config.as_ref().and_then(|c| c.get("stats.cadence_ms")) {
@@ -1153,4 +1186,16 @@ fn send_hw_draw_req(
         },
     );
     Ok(())
+}
+
+fn resolve_card_palette_from_config(cfg: &Map<String, Value>) -> StatsCardPalette {
+    let biome = cfg
+        .get("display.biome")
+        .and_then(Value::as_str)
+        .unwrap_or(owo_packs::DEFAULT_BIOME_ID);
+    let scheme = cfg.get("display.color_scheme").and_then(Value::as_str);
+    let custom = cfg
+        .get("display.custom_palette")
+        .filter(|v| v.is_object());
+    StatsCardPalette::resolve(biome, scheme, custom)
 }

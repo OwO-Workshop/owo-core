@@ -22,18 +22,18 @@ private enum CMIOConstants {
     static let subscriberCountProp = CMIOExtensionProperty(rawValue: "4cc_owoc_glob_0000")
     static let overlayStateProp = CMIOExtensionProperty(rawValue: "4cc_owos_glob_0000")
     static let defaultOverlayStateJSON =
-        "{\"biome\":\"slate-dark\",\"elapsed_sec\":0,\"enabled\":false,\"meeting\":false,\"palette\":\"slate-dark\",\"recording\":false,\"reduce_motion\":false,\"skin\":\"native-minimal\"}"
+        "{\"biome\":\"minimal\",\"elapsed_sec\":0,\"enabled\":false,\"meeting\":false,\"palette\":\"slate-dark\",\"recording\":false,\"reduce_motion\":false,\"skin\":\"native-minimal\"}"
 
     static let allowedKeys: Set<String> = ["enabled", "recording", "meeting", "skin", "biome", "palette", "elapsed_sec", "reduce_motion"]
     static let allowedSkins: Set<String> = ["native-minimal", "pixel-biome"]
     // BEGIN GENERATED BIOME CATALOG (scripts/gen_biome_catalog.py)
     static let allowedBiomes: Set<String> = [
-        "slate-dark", "graphite", "paper-light", "nord-clean", "high-contrast",
+        "minimal", "slate-dark", "graphite", "paper-light", "nord-clean", "high-contrast",
         "ancient-temple", "christmas", "cozy-studio", "cyber-arcade", "deep-ocean",
         "enchanted-forest", "fourth-of-july", "halloween", "sakura-shrine", "space",
     ]
     static let allowedPalettes: Set<String> = [
-        "slate-dark", "graphite", "paper-light", "nord-clean", "high-contrast",
+        "minimal", "slate-dark", "graphite", "paper-light", "nord-clean", "high-contrast", "custom",
     ]
     // END GENERATED BIOME CATALOG
 }

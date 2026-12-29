@@ -104,15 +104,40 @@ public struct SpeakThemeTokens: Sendable, Equatable {
 
     public static func resolve(
         biome rawID: String?,
+        colorScheme: String? = nil,
+        customPalette: [String: Any]? = nil,
         catalog: BiomeCatalog? = nil
     ) -> SpeakThemeTokens {
         if let catalog {
-            return SpeakThemeTokens(from: catalog.resolve(rawID))
+            return SpeakThemeTokens(
+                from: catalog.resolve(
+                    biome: rawID,
+                    colorScheme: colorScheme,
+                    customPalette: customPalette
+                )
+            )
         }
-        if let canonical = BiomeCatalog.canonicalDescriptor(for: rawID) {
-            return SpeakThemeTokens(from: canonical)
+        let schemeNorm = colorScheme?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isCanonicalScheme = schemeNorm == nil
+            || schemeNorm?.isEmpty == true
+            || schemeNorm == BiomeCatalog.customColorSchemeID
+            || BiomeCatalog.canonicalColorScheme(for: schemeNorm) != nil
+        if BiomeCatalog.canonicalDescriptor(for: rawID) != nil && isCanonicalScheme {
+            return SpeakThemeTokens(
+                from: BiomeCatalog.shared.resolve(
+                    biome: rawID,
+                    colorScheme: colorScheme,
+                    customPalette: customPalette
+                )
+            )
         }
-        return SpeakThemeTokens(from: BiomeCatalog.load().resolve(rawID))
+        return SpeakThemeTokens(
+            from: BiomeCatalog.load().resolve(
+                biome: rawID,
+                colorScheme: colorScheme,
+                customPalette: customPalette
+            )
+        )
     }
 
     public static func boring(_ palette: SpeakBoringPaletteID) -> SpeakThemeTokens {
@@ -2952,7 +2977,37 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
         let snap = lock.withLock { () -> (SpeakSkinID, SpeakBiomeID, SpeakBoringPaletteID, BiomeDescriptor?, Bool, SpeakSkinGuard) in
             configNativeMinimalOnly = config.nativeMinimalOnly
             let lowerBiome = config.displayBiome.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if let minimalPack = SpeakBoringPaletteID(rawValue: lowerBiome) {
+            let lowerScheme = config.displayColorScheme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lowerBiome == BiomeCatalog.defaultBiomeID {
+                if lowerScheme == BiomeCatalog.customColorSchemeID,
+                   let rawCustom = config.displayCustomPalette
+                {
+                    let customAny = Self.jsonObjectToAny(rawCustom)
+                    let resolvedCustom = catalog.resolve(
+                        biome: BiomeCatalog.defaultBiomeID,
+                        colorScheme: BiomeCatalog.customColorSchemeID,
+                        customPalette: customAny
+                    )
+                    if resolvedCustom.colorScheme == BiomeCatalog.customColorSchemeID {
+                        activeCustomDescriptor = resolvedCustom
+                    } else {
+                        activeCustomDescriptor = nil
+                    }
+                    activePalette = SpeakBoringPaletteID.resolve(config.displayPalette)
+                } else if let builtIn = SpeakBoringPaletteID(rawValue: lowerScheme) {
+                    activePalette = builtIn
+                    activeCustomDescriptor = nil
+                } else if let customScheme = catalog.colorScheme(for: lowerScheme) {
+                    activeCustomDescriptor = catalog.resolve(
+                        biome: BiomeCatalog.defaultBiomeID,
+                        colorScheme: customScheme.id
+                    )
+                    activePalette = SpeakBoringPaletteID.resolve(config.displayPalette)
+                } else {
+                    activePalette = SpeakBoringPaletteID.resolve(config.displayPalette)
+                    activeCustomDescriptor = nil
+                }
+            } else if let minimalPack = SpeakBoringPaletteID(rawValue: lowerBiome) {
                 activePalette = minimalPack
                 activeCustomDescriptor = nil
             } else if let pixelPack = SpeakBiomeID(rawValue: lowerBiome) {
@@ -2992,6 +3047,28 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
 
     private func effectiveGuardLocked() -> SpeakSkinGuard {
         SpeakSkinGuard(runtimeNativeMinimalOnly: skinGuard.runtimeNativeMinimalOnly || configNativeMinimalOnly, environment: [:])
+    }
+
+    private static func jsonObjectToAny(_ map: [String: JSONValue]) -> [String: Any] {
+        var out: [String: Any] = [:]
+        out.reserveCapacity(map.count)
+        for (k, v) in map {
+            out[k] = jsonValueToAny(v)
+        }
+        return out
+    }
+
+    private static func jsonValueToAny(_ value: JSONValue) -> Any {
+        switch value {
+        case .null: return NSNull()
+        case .bool(let b): return b
+        case .int(let i): return i
+        case .uint(let u): return u
+        case .double(let d): return d
+        case .string(let s): return s
+        case .array(let arr): return arr.map(jsonValueToAny)
+        case .object(let obj): return jsonObjectToAny(obj)
+        }
     }
 
     public static func makeSkin(

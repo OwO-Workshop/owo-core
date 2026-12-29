@@ -4,8 +4,8 @@
   "name": "Halloween",
   "short_label": "Spooky",
   "tag": "PUMPKINS + BATS",
-  "mode": "pixel",
   "chrome_style": "pixel",
+  "slot_mode": "habitat",
   "show_habitat": true,
   "biome_auto_hat": "witch",
   "palette": {

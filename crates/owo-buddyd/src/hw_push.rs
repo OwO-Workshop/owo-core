@@ -78,6 +78,24 @@ pub fn resolve_oled_biome_palette(biome_id: &str) -> OledBiomePalette {
     resolve_oled_biome_palette_with_pack(biome_id, None)
 }
 
+/// Resolves the 600x450 AMOLED palette from Biome #1 color scheme / custom palette or
+/// runtime-loaded [`owo_packs::BiomePack`], falling back to `owo-packs` canonical descriptors.
+#[must_use]
+pub fn resolve_oled_biome_palette_with_scheme(
+    biome_id: &str,
+    color_scheme: Option<&str>,
+    custom_palette: Option<&Value>,
+    loaded_pack: Option<&owo_packs::BiomePack>,
+) -> OledBiomePalette {
+    OledBiomePalette::from_descriptor(&owo_packs::resolve_biome_with_scheme(
+        biome_id,
+        color_scheme,
+        custom_palette,
+        loaded_pack,
+        &[],
+    ))
+}
+
 /// Resolves the 600x450 AMOLED palette from an optional runtime-loaded [`owo_packs::BiomePack`],
 /// falling back to `owo-packs` canonical built-in descriptors (`spec/packs/biomes/*/biome.json`).
 #[must_use]
@@ -85,7 +103,7 @@ pub fn resolve_oled_biome_palette_with_pack(
     biome_id: &str,
     loaded_pack: Option<&owo_packs::BiomePack>,
 ) -> OledBiomePalette {
-    OledBiomePalette::from_descriptor(&owo_packs::resolve_biome_palette(biome_id, loaded_pack))
+    resolve_oled_biome_palette_with_scheme(biome_id, None, None, loaded_pack)
 }
 
 /// Cached default `slate-dark` OLED palette for non-drawing deadline queries (zero per-tick alloc).

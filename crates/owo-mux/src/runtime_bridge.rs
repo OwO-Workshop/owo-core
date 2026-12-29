@@ -581,6 +581,8 @@ fn parse_helper_pending_approval(val: &Value) -> Option<HelperPendingApproval> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedDisplayState {
     pub biome: String,
+    pub color_scheme: String,
+    pub custom_palette: Option<Value>,
     pub audio: bool,
     pub reduce_motion: bool,
     pub mux_buddy_gear: bool,
@@ -1747,6 +1749,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub fn persisted_display_state(&self) -> PersistedDisplayState {
         PersistedDisplayState {
             biome: self.shell.active_biome_id().to_owned(),
+            color_scheme: self.shell.active_color_scheme().to_owned(),
+            custom_palette: self.shell.active_custom_palette().cloned(),
             audio: self.audio.display_audio_enabled(),
             reduce_motion: self.shell.reduce_motion(),
             mux_buddy_gear: self.shell.mux_buddy_gear(),
@@ -4551,6 +4555,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         true
     }
 
+    /// Updates window occlusion/hidden state on both the frame pacer and the background
+    /// [`LiveDataPoller`] so minimized/hidden Mux burns `0.0%` idle CPU (`#596`).
+    pub fn set_window_occluded(&mut self, occluded: bool) {
+        self.pacer.set_occluded(occluded);
+        if let Some(ref poller) = self.live_poller {
+            poller.set_paused(occluded);
+        }
+    }
+
     fn apply_system_metrics(
         &mut self,
         cpu: Option<crate::live_data::CpuSample>,
@@ -4562,7 +4575,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
         if let Some(cpu_sample) = cpu {
             tele.cpu_pct = cpu_sample.overall_pct;
-            self.shell.monitor_wire_mut().snapshot_mut().cpu_cores = cpu_sample.per_core;
+            let snap = self.shell.monitor_wire_mut().snapshot_mut();
+            snap.cpu_cores = cpu_sample.per_core;
+            snap.cpu_p_core_count = cpu_sample.p_core_count;
+            snap.cpu_e_core_count = cpu_sample.e_core_count;
+            snap.cpu_p_core_pct = cpu_sample.p_core_pct;
+            snap.cpu_e_core_pct = cpu_sample.e_core_pct;
             changed = true;
         }
         if let Some(ram) = memory {
@@ -6307,11 +6325,16 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     self.shell.pack_store_mut().clear_custom_skin_override();
                     self.last_synced_skin_key = None;
                     if self.shell.apply_biome_from_config(&norm_biome) {
+                        let canonical_biome = self.shell.active_biome_id().to_owned();
                         let _ = self.shell.settings_mut().set_value(
                             "display.biome",
-                            Value::String(norm_biome.clone()),
+                            Value::String(canonical_biome),
                             now,
                         );
+                        if !cfg.contains_key("display.color_scheme") {
+                            let inferred = self.shell.active_color_scheme().to_owned();
+                            self.shell.settings_mut().set_color_scheme_silently(&inferred);
+                        }
                         if self.shell.habitat_active() {
                             let _ = self.bridge.seed_fun_ambient_if_idle();
                         }
@@ -6320,6 +6343,31 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 Err(err) => {
                     eprintln!("Mux rejected invalid display.biome '{biome}': {err}");
                     invalid_biome_err = Some(err);
+                }
+            }
+        }
+
+        if let Some(scheme) = cfg.get("display.color_scheme").and_then(Value::as_str) {
+            let norm = scheme.trim().to_ascii_lowercase();
+            if self.shell.apply_color_scheme_from_config(&norm) {
+                self.shell.settings_mut().set_color_scheme_silently(&norm);
+            } else {
+                eprintln!("Mux ignored invalid display.color_scheme '{scheme}'");
+            }
+        }
+
+        if let Some(custom_val) = cfg.get("display.custom_palette") {
+            let opt_pal = if custom_val.is_null() {
+                None
+            } else {
+                Some(custom_val.clone())
+            };
+            match self.shell.apply_custom_palette_from_config(opt_pal.clone()) {
+                Ok(()) => {
+                    self.shell.settings_mut().set_custom_palette_silently(opt_pal);
+                }
+                Err(err) => {
+                    eprintln!("Mux rejected invalid display.custom_palette (keeping LKG): {err}");
                 }
             }
         }
@@ -8039,6 +8087,21 @@ fn diff_persisted_entries(
             out.push((
                 "display.biome".to_owned(),
                 Value::String(cur_display.biome.clone()),
+            ));
+        }
+        if cur_display.color_scheme != prev.color_scheme {
+            out.push((
+                "display.color_scheme".to_owned(),
+                Value::String(cur_display.color_scheme.clone()),
+            ));
+        }
+        if cur_display.custom_palette != prev.custom_palette {
+            out.push((
+                "display.custom_palette".to_owned(),
+                cur_display
+                    .custom_palette
+                    .clone()
+                    .unwrap_or(Value::Null),
             ));
         }
         if cur_display.audio != prev.audio {
@@ -15537,6 +15600,8 @@ mod tests {
         let mut sync = ConfigSyncState::new();
         let base_display = PersistedDisplayState {
             biome: "ancient-temple".into(),
+            color_scheme: crate::palette::DEFAULT_COLOR_SCHEME.into(),
+            custom_palette: None,
             audio: false,
             reduce_motion: false,
             mux_buddy_gear: true,
@@ -15612,6 +15677,8 @@ mod tests {
         let t0 = 1_000_u64;
         let pixel_display = PersistedDisplayState {
             biome: "ancient-temple".into(),
+            color_scheme: crate::palette::DEFAULT_COLOR_SCHEME.into(),
+            custom_palette: None,
             audio: false,
             reduce_motion: false,
             mux_buddy_gear: true,
@@ -16157,7 +16224,7 @@ mod tests {
         assert_eq!(rt.shell().active_biome_id(), "ancient-temple");
         assert!(!rt.bridge().is_shm_attached());
 
-        // Rendered paused scene keeps pixel chrome, renders workspace status strip with zero buddy/SHM quads, and shows "owo-buddy: paused".
+        // Rendered paused scene keeps pixel chrome, renders live SYSTEM METRICS status strip with zero buddy/SHM quads.
         let (paused_scene, paused_hits) = rt.shell_mut().build_scene(1440, 900, 1.0, 2_000)?;
         assert_eq!(paused_scene.chrome_style, ChromeStyle::Pixel);
         assert!(paused_scene
@@ -16174,6 +16241,10 @@ mod tests {
             .iter()
             .any(|s| s.id == "habitat_buddy_sprite" || s.id == "buddy_ambient_sprite"));
         assert!(paused_scene
+            .texts
+            .iter()
+            .any(|t| t.text.contains("SYSTEM METRICS")));
+        assert!(!paused_scene
             .texts
             .iter()
             .any(|t| t.text.contains("owo-buddy: paused")));
@@ -17138,6 +17209,8 @@ mod tests {
         let t0 = 1_000_u64;
         let base_display = PersistedDisplayState {
             biome: DEFAULT_BIOME.into(),
+            color_scheme: crate::palette::DEFAULT_COLOR_SCHEME.into(),
+            custom_palette: None,
             audio: false,
             reduce_motion: false,
             mux_buddy_gear: true,

@@ -170,10 +170,11 @@ fn boots_100_percent_boring_clean_studio_with_zero_fun_assets() {
     assert_eq!(shell.skin(), DEFAULT_BORING_SKIN);
     assert_eq!(shell.fun_assets_loaded(), 0);
 
-    // Palette registry always carries 5 built-in minimal biomes and 0 hardcoded pixel biomes;
-    // pixel biomes are loaded at runtime from `$OWO_HOME/packs/biomes/`.
+    // Palette registry always carries Biome #1 (`minimal`) with its 5 built-in color schemes
+    // and 0 hardcoded pixel biomes; pixel biomes are loaded at runtime from `$OWO_HOME/packs/biomes/`.
     let reg = PaletteRegistry::new();
-    assert_eq!(reg.all_biomes().len(), 5);
+    assert_eq!(reg.all_biomes().len(), 1);
+    assert_eq!(reg.color_schemes().len(), 5);
     assert!(reg
         .all_biomes()
         .iter()
@@ -929,13 +930,14 @@ fn pointer_interactions_auth_handoff_palettes_and_window_seam(
                 y: 0.0,
                 button: Some("left".into()),
                 count: 1,
-                target_id: Some("palette_opt_paper-light".into()),
+                target_id: Some("palette_scheme_paper-light".into()),
                 meta: false,
             },
         ]),
         &clock,
     )?;
-    assert_eq!(shell.palette_id(), "paper-light");
+    assert_eq!(shell.palette_id(), "minimal");
+    assert_eq!(shell.active_color_scheme(), "paper-light");
 
     // Custom Boring palette JSON loads fail-closed and invalid hex is rejected.
     let custom_id = shell.palette_registry_mut().register_custom_boring_json(

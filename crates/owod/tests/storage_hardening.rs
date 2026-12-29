@@ -2063,11 +2063,11 @@ fn seed_v1_owo_db(
 #[test]
 fn ticket_537_fresh_db_v2_genesis_and_core_schema_defaults()
 -> Result<(), Box<dyn std::error::Error>> {
-    let dir = TempTestDir::new("b1-fresh-v2")?;
+    let dir = TempTestDir::new("b1-fresh-v3")?;
     let db_path = dir.path().join("global").join("db").join("owo.db");
 
     let store = ConfigStore::open(&db_path)?;
-    assert_eq!(read_sqlite_header_user_version(&db_path)?, 2);
+    assert_eq!(read_sqlite_header_user_version(&db_path)?, 3);
     assert_eq!(store.current_rev()?, 0);
     assert!(store.get_all()?.is_empty());
     assert!(store.export_non_secret()?.is_empty());
@@ -2080,15 +2080,22 @@ fn ticket_537_fresh_db_v2_genesis_and_core_schema_defaults()
         schema
             .get("display.biome")
             .and_then(|f| f.default_value.as_ref()),
+        Some(&json!("minimal"))
+    );
+    assert_eq!(
+        schema
+            .get("display.color_scheme")
+            .and_then(|f| f.default_value.as_ref()),
         Some(&json!("slate-dark"))
     );
+    assert!(schema.contains_key("display.custom_palette"));
     assert_eq!(
         schema
             .get("buddy.enabled")
             .and_then(|f| f.default_value.as_ref()),
         Some(&json!(false))
     );
-    // Wave B3b (#540): retired legacy display.mode and display.palette are absent from core defaults.
+    // Wave B3b (#540) + #596: retired legacy display.mode and display.palette are absent from core defaults.
     assert!(
         !schema.contains_key("display.mode"),
         "display.mode must be retired from ConfigSchemaRegistry::with_core_defaults()"
@@ -2103,8 +2110,9 @@ fn ticket_537_fresh_db_v2_genesis_and_core_schema_defaults()
 #[test]
 fn ticket_537_v1_to_v2_migration_branches_and_pre_v2_rollback()
 -> Result<(), Box<dyn std::error::Error>> {
-    // 1. display.mode = "boring", display.palette = "graphite" -> display.biome = "graphite",
-    //    pre-v2 backup 0600, db-versions.json updated, single compensating revision, clean rollback.
+    // 1. display.mode = "boring", display.palette = "graphite" -> v2 folds into display.biome = "graphite",
+    //    then v3 folds into display.biome = "minimal" + display.color_scheme = "graphite",
+    //    pre-v3 backup 0600, db-versions.json updated, clean rollback to v1.
     {
         let dir = TempTestDir::new("b1-mig-boring-pal")?;
         let db_path = dir.path().join("global").join("db").join("owo.db");
@@ -2117,10 +2125,10 @@ fn ticket_537_v1_to_v2_migration_branches_and_pre_v2_rollback()
         )?;
 
         let store = ConfigStore::open(&db_path)?;
-        assert_eq!(read_sqlite_header_user_version(&db_path)?, 2);
-        assert_eq!(store.current_rev()?, 2);
+        assert_eq!(read_sqlite_header_user_version(&db_path)?, 3);
+        assert_eq!(store.current_rev()?, 3);
 
-        let bak = pre_migration_backup_path(&db_path, 2);
+        let bak = pre_migration_backup_path(&db_path, 3);
         assert!(bak.exists());
         assert_eq!(fs::metadata(&bak)?.permissions().mode() & 0o777, 0o600);
         assert_eq!(read_sqlite_header_user_version(&bak)?, 1);
@@ -2131,13 +2139,13 @@ fn ticket_537_v1_to_v2_migration_branches_and_pre_v2_rollback()
             .join("db")
             .join(DB_VERSIONS_FILENAME);
         let versions: Value = serde_json::from_str(&fs::read_to_string(&versions_path)?)?;
-        assert_eq!(versions["owo.db"]["user_version"], json!(2));
+        assert_eq!(versions["owo.db"]["user_version"], json!(3));
         assert_eq!(
             versions["owo.db"]["pre_migration_backup"],
-            json!("owo.db.pre-v2.bak")
+            json!("owo.db.pre-v3.bak")
         );
 
-        // Raw config_kv has ONLY display.biome = "graphite" (legacy display.mode/palette deleted).
+        // Raw config_kv has ONLY display.biome = "minimal" and display.color_scheme = "graphite".
         let raw_keys: Vec<String> = {
             let mut stmt = store
                 .connection()
@@ -2149,31 +2157,44 @@ fn ticket_537_v1_to_v2_migration_branches_and_pre_v2_rollback()
             }
             keys
         };
-        assert_eq!(raw_keys, vec!["display.biome".to_owned()]);
+        assert_eq!(
+            raw_keys,
+            vec!["display.biome".to_owned(), "display.color_scheme".to_owned()]
+        );
 
-        // Post-Wave B3b (#540): only display.biome is exposed; retired legacy aliases are not projected.
         assert_eq!(
             store.get("display.biome")?.map(|s| s.value),
+            Some(json!("minimal"))
+        );
+        assert_eq!(
+            store.get("display.color_scheme")?.map(|s| s.value),
             Some(json!("graphite"))
         );
         assert!(store.get("display.mode")?.is_none());
         assert!(store.get("display.palette")?.is_none());
 
-        let hist = store.history(&ConfigHistoryFilter {
+        let hist_v2 = store.history(&ConfigHistoryFilter {
             tag: Some("migration-v2".to_owned()),
             ..ConfigHistoryFilter::default()
         })?;
-        assert_eq!(hist.len(), 3);
-        assert!(hist.iter().all(|row| row.rev == 2));
+        assert_eq!(hist_v2.len(), 3);
+        assert!(hist_v2.iter().all(|row| row.rev == 2));
+
+        let hist_v3 = store.history(&ConfigHistoryFilter {
+            tag: Some("migration-v3".to_owned()),
+            ..ConfigHistoryFilter::default()
+        })?;
+        assert_eq!(hist_v3.len(), 2);
+        assert!(hist_v3.iter().all(|row| row.rev == 3));
         drop(store);
 
-        // Rollback via restore_pre_migration_backup(&db_path, 2) restores v1 cleanly.
-        let rb = restore_pre_migration_backup(&db_path, 2)?;
+        // Rollback via restore_pre_migration_backup(&db_path, 3) restores v1 cleanly.
+        let rb = restore_pre_migration_backup(&db_path, 3)?;
         assert_eq!(rb.restored_version, 1);
         assert_eq!(read_sqlite_header_user_version(&db_path)?, 1);
     }
 
-    // 2. display.mode = "boring" with default/slate/missing palette -> "slate-dark".
+    // 2. display.mode = "boring" with default/slate/missing palette -> minimal + slate-dark.
     for (label, rows) in [
         (
             "boring-default",
@@ -2197,6 +2218,11 @@ fn ticket_537_v1_to_v2_migration_branches_and_pre_v2_rollback()
         let store = ConfigStore::open(&db_path)?;
         assert_eq!(
             store.get("display.biome")?.map(|s| s.value),
+            Some(json!("minimal")),
+            "case {label}"
+        );
+        assert_eq!(
+            store.get("display.color_scheme")?.map(|s| s.value),
             Some(json!("slate-dark")),
             "case {label}"
         );
@@ -2254,8 +2280,8 @@ fn ticket_537_v1_to_v2_migration_branches_and_pre_v2_rollback()
         );
     }
 
-    // 4. display.mode absent, display.palette present, display.biome absent -> migrates palette.
-    for (label, pal, expected_biome) in [
+    // 4. display.mode absent, display.palette present, display.biome absent -> migrates to minimal + preset.
+    for (label, pal, expected_scheme) in [
         ("pal-only-paper", "paper-light", "paper-light"),
         ("pal-only-slate", "slate", "slate-dark"),
         ("pal-only-default", "default", "slate-dark"),
@@ -2266,7 +2292,12 @@ fn ticket_537_v1_to_v2_migration_branches_and_pre_v2_rollback()
         let store = ConfigStore::open(&db_path)?;
         assert_eq!(
             store.get("display.biome")?.map(|s| s.value),
-            Some(json!(expected_biome)),
+            Some(json!("minimal")),
+            "case {label}"
+        );
+        assert_eq!(
+            store.get("display.color_scheme")?.map(|s| s.value),
+            Some(json!(expected_scheme)),
             "case {label}"
         );
         assert!(
@@ -2279,13 +2310,13 @@ fn ticket_537_v1_to_v2_migration_branches_and_pre_v2_rollback()
         );
     }
 
-    // 5. Unrelated key in v1 DB -> v2 schema bumps user_version without creating a no-op rev.
+    // 5. Unrelated key in v1 DB -> v3 schema bumps user_version without creating a no-op rev.
     {
         let dir = TempTestDir::new("b1-mig-unrelated")?;
         let db_path = dir.path().join("owo.db");
         seed_v1_owo_db(&db_path, &[("logging.level", json!("debug"))])?;
         let store = ConfigStore::open(&db_path)?;
-        assert_eq!(read_sqlite_header_user_version(&db_path)?, 2);
+        assert_eq!(read_sqlite_header_user_version(&db_path)?, 3);
         assert_eq!(store.current_rev()?, 1);
         assert!(store.get("display.biome")?.is_none());
         assert!(store.get("display.mode")?.is_none());
@@ -2297,7 +2328,7 @@ fn ticket_537_v1_to_v2_migration_branches_and_pre_v2_rollback()
 #[test]
 fn ticket_540_display_biome_has_no_legacy_alias_projection()
 -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(DEFAULT_BIOME_ID, "slate-dark");
+    assert_eq!(DEFAULT_BIOME_ID, "minimal");
 
     let dir = TempTestDir::new("b3b-no-compat-alias")?;
     let db_path = dir.path().join("owo.db");
@@ -2351,6 +2382,197 @@ fn ticket_540_display_biome_has_no_legacy_alias_projection()
     store.rollback_to_rev(0, "human", None)?;
     assert!(store.get_all()?.is_empty());
     assert!(store.get("display.biome")?.is_none());
+
+    Ok(())
+}
+
+fn seed_v2_owo_db(
+    db_path: &Path,
+    kv_rows: &[(&str, Value)],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut conn = open_hardened_connection(db_path, DbOpenOptions::owo_primary())?;
+    apply_migrations(&mut conn, db_path, &owo_db_migrations()[..2])?;
+    conn.execute("UPDATE config_meta SET current_rev = 1 WHERE id = 1", [])?;
+    for (k, v) in kv_rows {
+        let val_json = serde_json::to_string(v)?;
+        conn.execute(
+            "INSERT INTO config_kv (key, value_json, rev, updated_ts_ms, actor_id, origin_client_id) \
+             VALUES (?1, ?2, 1, 1700000000000, 'seed', NULL)",
+            rusqlite::params![k, val_json],
+        )?;
+    }
+    let _ = owod::db_migrations::wal_checkpoint_truncate(&conn)?;
+    assert_eq!(read_sqlite_header_user_version(db_path)?, 2);
+    Ok(())
+}
+
+#[test]
+fn ticket_596_v2_to_v3_migration_and_pre_v3_rollback()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Pre-v3 DB containing display.biome = "nord-clean" migrates atomically to
+    //    display.biome = "minimal" + display.color_scheme = "nord-clean" with .pre-v3.bak + rollback.
+    {
+        let dir = TempTestDir::new("t596-v2-to-v3-nord")?;
+        let db_path = dir.path().join("global").join("db").join("owo.db");
+        seed_v2_owo_db(&db_path, &[("display.biome", json!("nord-clean"))])?;
+        let before_bytes = fs::read(&db_path)?;
+
+        let store = ConfigStore::open(&db_path)?;
+        assert_eq!(read_sqlite_header_user_version(&db_path)?, 3);
+        assert_eq!(store.current_rev()?, 2);
+        assert_eq!(
+            store.get("display.biome")?.map(|s| s.value),
+            Some(json!("minimal"))
+        );
+        assert_eq!(
+            store.get("display.color_scheme")?.map(|s| s.value),
+            Some(json!("nord-clean"))
+        );
+        let bak = pre_migration_backup_path(&db_path, 3);
+        assert!(bak.exists());
+        assert_eq!(read_sqlite_header_user_version(&bak)?, 2);
+
+        let hist = store.history(&ConfigHistoryFilter {
+            tag: Some("migration-v3".to_owned()),
+            ..ConfigHistoryFilter::default()
+        })?;
+        assert_eq!(hist.len(), 2);
+        assert!(hist.iter().all(|r| r.rev == 2));
+        drop(store);
+
+        let rb = restore_pre_migration_backup(&db_path, 3)?;
+        assert_eq!(rb.restored_version, 2);
+        assert_eq!(read_sqlite_header_user_version(&db_path)?, 2);
+        assert!(!before_bytes.is_empty());
+        let conn = open_hardened_connection(&db_path, DbOpenOptions::owo_primary())?;
+        let restored_biome: String = conn.query_row(
+            "SELECT value_json FROM config_kv WHERE key = 'display.biome'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(restored_biome, "\"nord-clean\"");
+    }
+
+    // 2. Pre-v3 DB on a pixel biome ("ancient-temple") bumps user_version to 3 with 0 rev churn.
+    {
+        let dir = TempTestDir::new("t596-v2-to-v3-pixel")?;
+        let db_path = dir.path().join("owo.db");
+        seed_v2_owo_db(&db_path, &[("display.biome", json!("ancient-temple"))])?;
+        let store = ConfigStore::open(&db_path)?;
+        assert_eq!(read_sqlite_header_user_version(&db_path)?, 3);
+        assert_eq!(store.current_rev()?, 1);
+        assert_eq!(
+            store.get("display.biome")?.map(|s| s.value),
+            Some(json!("ancient-temple"))
+        );
+        assert!(store.get("display.color_scheme")?.is_none());
+    }
+
+    Ok(())
+}
+
+#[test]
+fn ticket_596_config_store_validates_color_scheme_and_custom_palette_wcag_fail_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempTestDir::new("t596-custom-palette-wcag")?;
+    let db_path = dir.path().join("owo.db");
+    let mut store = ConfigStore::open(&db_path)?;
+
+    // Valid custom palette + scheme commits atomically.
+    let valid_pal = json!({
+        "bg": "#10141c",
+        "surface": "#161c28",
+        "chrome": "#1c2434",
+        "text": "#f8fafc",
+        "accent": "#10b981"
+    });
+    let r1 = store.set_batch(ConfigWriteRequest {
+        entries: vec![
+            entry("display.biome", json!("minimal")),
+            entry("display.color_scheme", json!("custom")),
+            entry("display.custom_palette", valid_pal.clone()),
+        ],
+        actor_id: "mux".to_owned(),
+        origin_client_id: Some("c1".to_owned()),
+        expected_rev: Some(0),
+        batch_id: None,
+        tag: None,
+        dry_run: false,
+    })?;
+    assert_eq!(r1.config_rev, 1);
+    assert_eq!(
+        store.get("display.custom_palette")?.map(|s| s.value),
+        Some(valid_pal.clone())
+    );
+
+    // Counterexample: low-contrast custom palette (#222222 on #1e1e1e) fails closed with 3-part
+    // message and ZERO config_rev mutation or LKG corruption.
+    let low_contrast = json!({
+        "bg": "#1e1e1e",
+        "surface": "#202020",
+        "chrome": "#242424",
+        "text": "#222222",
+        "accent": "#38bdf8"
+    });
+    let err = store
+        .set_batch(ConfigWriteRequest {
+            entries: vec![entry("display.custom_palette", low_contrast)],
+            actor_id: "cli".to_owned(),
+            origin_client_id: None,
+            expected_rev: Some(1),
+            batch_id: None,
+            tag: None,
+            dry_run: false,
+        })
+        .err()
+        .ok_or("expected low-contrast palette to fail closed")?;
+    assert_eq!(err.error_code(), ErrorCode::InvalidParams);
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Error:") && msg.contains("Cause:") && msg.contains("Fix:"),
+        "expected 3-part error, got: {msg}"
+    );
+    assert_eq!(store.current_rev()?, 1);
+    assert_eq!(
+        store.get("display.custom_palette")?.map(|s| s.value),
+        Some(valid_pal.clone())
+    );
+
+    // Counterexample: invalid hex token fails closed with 0 mutation.
+    let bad_hex = json!({ "bg": "#10141c", "text": "#zzzzzz" });
+    let err_hex = store
+        .set_batch(ConfigWriteRequest {
+            entries: vec![entry("display.custom_palette", bad_hex)],
+            actor_id: "mcp".to_owned(),
+            origin_client_id: None,
+            expected_rev: Some(1),
+            batch_id: None,
+            tag: None,
+            dry_run: false,
+        })
+        .err()
+        .ok_or("expected invalid hex to fail closed")?;
+    assert_eq!(err_hex.error_code(), ErrorCode::InvalidParams);
+    assert_eq!(store.current_rev()?, 1);
+
+    // Clearing custom_palette with null succeeds cleanly.
+    let r2 = store.set_batch(ConfigWriteRequest {
+        entries: vec![
+            entry("display.color_scheme", json!("slate-dark")),
+            entry("display.custom_palette", Value::Null),
+        ],
+        actor_id: "cli".to_owned(),
+        origin_client_id: None,
+        expected_rev: Some(1),
+        batch_id: None,
+        tag: None,
+        dry_run: false,
+    })?;
+    assert_eq!(r2.config_rev, 2);
+    assert_eq!(
+        store.get("display.custom_palette")?.map(|s| s.value),
+        Some(Value::Null)
+    );
 
     Ok(())
 }

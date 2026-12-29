@@ -480,7 +480,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertTrue(vm.updateSetting(key: "speak.compute_units", value: .string("cpuAndGPU")))
         XCTAssertFalse(vm.updateSetting(key: "speak.skin", value: .string("pixel-biome")))
         if SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
-            XCTAssertEqual(vm.availableDisplayBiomes, SpeakRuntimeConfig.canonicalMinimalBiomes)
+            XCTAssertEqual(vm.availableDisplayBiomes, SpeakRuntimeConfig.canonicalColorSchemes)
             XCTAssertFalse(vm.updateDisplayBiome("cyber-arcade"))
             XCTAssertTrue(vm.updateDisplayBiome("graphite"))
         } else {
@@ -504,12 +504,12 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         let expectedSkin: SpeakSkinID = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? .nativeMinimal : .pixelBiome
         XCTAssertEqual(stack.registry.currentSkin.id, expectedSkin)
 
-        // Runtime native_minimal_only restricts available themes to the 5 canonical minimal packs, forces minimal skin, and blocks pixel biomes.
+        // Runtime native_minimal_only restricts available themes to the 5 canonical Biome #1 color schemes, forces minimal skin, and blocks pixel biomes.
         XCTAssertTrue(vm.updateSetting(key: "speak.native_minimal_only", value: .bool(true)))
         vm.apply(config: stack.dispatcher.latestConfig, isNativeMinimalOnlyEnforced: stack.registry.isNativeMinimalOnlyEnforced)
         XCTAssertTrue(stack.registry.isNativeMinimalOnlyEnforced)
         XCTAssertEqual(stack.registry.currentSkin.id, .nativeMinimal)
-        XCTAssertEqual(vm.availableDisplayBiomes, SpeakRuntimeConfig.canonicalMinimalBiomes)
+        XCTAssertEqual(vm.availableDisplayBiomes, SpeakRuntimeConfig.canonicalColorSchemes)
         XCTAssertTrue(vm.updateDisplayBiome("nord-clean"))
         XCTAssertFalse(vm.updateDisplayBiome("cyber-arcade"))
         XCTAssertEqual(stack.dispatcher.latestConfig.displayBiome, "nord-clean")

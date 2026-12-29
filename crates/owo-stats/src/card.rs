@@ -1,8 +1,8 @@
-//! Boring-mode Tier 0 (`fallback`) `600x450` RGB565 stats card renderer (`CHARTER.md` §§1, 6).
+//! Tier 0 (`fallback`) `600x450` RGB565 System Metrics card renderer (`CHARTER.md` §§1, 5, 6).
 //!
 //! Produces a compact `Vec<DrawCmd>` displaying `CPU%`, `RAM%`, `CTX%`, `5H`, `7D`, and active
-//! sessions that encodes cleanly well inside `owo-hw-broker`'s strict `< 2 KB` COBS single-packet
-//! budget.
+//! sessions themed from the active Biome #1 color scheme (`owo-packs`) while staying well inside
+//! `owo-hw-broker`'s strict `< 2 KB` COBS single-packet budget.
 
 use owo_ctl::DrawCmd;
 use serde::{Deserialize, Serialize};
@@ -20,16 +20,61 @@ pub const FALLBACK_TIER_NAME: &str = "fallback";
 /// Encodes 8-bit RGB channels into little-endian RGB565 (`5-6-5`).
 pub use owo_ctl::rgb8_to_rgb565;
 
-// Clean Boring graphite/slate palette (high contrast, zero Fun ornaments).
-const COLOR_BG: u16 = rgb8_to_rgb565(15, 18, 24);
-const COLOR_SURFACE: u16 = rgb8_to_rgb565(24, 29, 39);
-const COLOR_BORDER: u16 = rgb8_to_rgb565(56, 68, 88);
-const COLOR_ACCENT: u16 = rgb8_to_rgb565(94, 234, 212);
-const COLOR_WARN: u16 = rgb8_to_rgb565(251, 191, 36);
-const COLOR_ALERT: u16 = rgb8_to_rgb565(248, 113, 113);
-const COLOR_TEXT_HI: u16 = rgb8_to_rgb565(241, 245, 249);
-const COLOR_TEXT_DIM: u16 = rgb8_to_rgb565(148, 163, 184);
-const COLOR_BAR_BG: u16 = rgb8_to_rgb565(36, 44, 58);
+/// Resolved RGB565 color palette for the `600x450` AMOLED System Metrics card,
+/// derived from `owo-packs` (`display.biome` + `display.color_scheme` + `display.custom_palette`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatsCardPalette {
+    pub bg: u16,
+    pub surface: u16,
+    pub border: u16,
+    pub accent: u16,
+    pub warn: u16,
+    pub alert: u16,
+    pub text_hi: u16,
+    pub text_dim: u16,
+    pub bar_bg: u16,
+}
+
+impl Default for StatsCardPalette {
+    fn default() -> Self {
+        Self::from_resolved_palette(&owo_packs::default_biome_descriptor().palette)
+    }
+}
+
+impl StatsCardPalette {
+    /// Projects any resolved [`owo_packs::ResolvedBiomePalette`] into RGB565 card colors.
+    #[must_use]
+    pub fn from_resolved_palette(p: &owo_packs::ResolvedBiomePalette) -> Self {
+        Self {
+            bg: rgb8_to_rgb565(p.bg.r, p.bg.g, p.bg.b),
+            surface: rgb8_to_rgb565(p.panel.r, p.panel.g, p.panel.b),
+            border: rgb8_to_rgb565(p.border.r, p.border.g, p.border.b),
+            accent: rgb8_to_rgb565(p.accent.r, p.accent.g, p.accent.b),
+            warn: rgb8_to_rgb565(p.warn.r, p.warn.g, p.warn.b),
+            alert: rgb8_to_rgb565(p.err.r, p.err.g, p.err.b),
+            text_hi: rgb8_to_rgb565(p.text.r, p.text.g, p.text.b),
+            text_dim: rgb8_to_rgb565(p.muted.r, p.muted.g, p.muted.b),
+            bar_bg: rgb8_to_rgb565(p.panel2.r, p.panel2.g, p.panel2.b),
+        }
+    }
+
+    /// Resolves RGB565 card colors from `(display.biome, display.color_scheme, display.custom_palette)`.
+    #[must_use]
+    pub fn resolve(
+        biome_id: &str,
+        color_scheme: Option<&str>,
+        custom_palette: Option<&serde_json::Value>,
+    ) -> Self {
+        let desc = owo_packs::resolve_biome_with_scheme(
+            biome_id,
+            color_scheme,
+            custom_palette,
+            None,
+            &[],
+        );
+        Self::from_resolved_palette(&desc.palette)
+    }
+}
 
 /// Complete rendered Tier 0 `fallback` stats card frame ready for `hw.show_card` / `hw.draw`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42,10 +87,20 @@ pub struct StatsCardFrame {
 }
 
 impl StatsCardFrame {
-    /// Builds a Boring Tier 0 `fallback` [`StatsCardFrame`] from `snapshot`.
+    /// Builds a Tier 0 `fallback` [`StatsCardFrame`] from `snapshot` using the default Biome #1 palette.
     #[must_use]
     pub fn from_snapshot(frame_seq: u64, snapshot: StatsSnapshot) -> Self {
-        let draw_commands = build_boring_card_draw_cmds(&snapshot);
+        Self::from_snapshot_with_palette(frame_seq, snapshot, StatsCardPalette::default())
+    }
+
+    /// Builds a Tier 0 `fallback` [`StatsCardFrame`] from `snapshot` using an explicit resolved palette.
+    #[must_use]
+    pub fn from_snapshot_with_palette(
+        frame_seq: u64,
+        snapshot: StatsSnapshot,
+        palette: StatsCardPalette,
+    ) -> Self {
+        let draw_commands = build_stats_card_draw_cmds(&snapshot, &palette);
         Self {
             tier: FALLBACK_TIER,
             tier_name: FALLBACK_TIER_NAME.to_owned(),
@@ -85,12 +140,12 @@ pub fn format_cpu_cluster_text(
     }
 }
 
-fn bar_color(pct: Option<f32>) -> u16 {
+fn bar_color(pct: Option<f32>, pal: &StatsCardPalette) -> u16 {
     match pct {
-        Some(v) if v >= 85.0 => COLOR_ALERT,
-        Some(v) if v >= 65.0 => COLOR_WARN,
-        Some(_) => COLOR_ACCENT,
-        None => COLOR_BORDER,
+        Some(v) if v >= 95.0 => pal.alert,
+        Some(v) if v >= 75.0 => pal.warn,
+        Some(_) => pal.accent,
+        None => pal.border,
     }
 }
 
@@ -112,30 +167,31 @@ fn push_metric_tile(
     label: &str,
     value_text: String,
     pct: Option<f32>,
+    pal: &StatsCardPalette,
 ) {
     let (x, y) = pos;
     let (width, height) = size;
-    let accent = bar_color(pct);
+    let accent = bar_color(pct, pal);
     cmds.push(DrawCmd::FillRect {
         x,
         y,
         width,
         height,
-        color_rgb565: COLOR_SURFACE,
+        color_rgb565: pal.surface,
     });
     cmds.push(DrawCmd::DrawRect {
         x,
         y,
         width,
         height,
-        color_rgb565: COLOR_BORDER,
+        color_rgb565: pal.border,
         stroke_px: 1,
     });
     cmds.push(DrawCmd::DrawText {
         x: x + 14,
         y: y + 14,
         text: label.to_owned(),
-        color_rgb565: COLOR_TEXT_DIM,
+        color_rgb565: pal.text_dim,
         scale: Some(1),
     });
     let value_scale = if value_text.len() > 6 { 1 } else { 2 };
@@ -144,7 +200,7 @@ fn push_metric_tile(
         x: x + 14,
         y: value_y,
         text: value_text,
-        color_rgb565: COLOR_TEXT_HI,
+        color_rgb565: pal.text_hi,
         scale: Some(value_scale),
     });
 
@@ -156,7 +212,7 @@ fn push_metric_tile(
         y: bar_y,
         width: bar_w,
         height: 10,
-        color_rgb565: COLOR_BAR_BG,
+        color_rgb565: pal.bar_bg,
     });
     let fill_w = bar_fill_width(pct, bar_w);
     if fill_w > 0 {
@@ -170,36 +226,42 @@ fn push_metric_tile(
     }
 }
 
-/// Renders `snapshot` into a crisp, zero-ornament Boring `600x450` RGB565 `Vec<DrawCmd>`
-/// displaying `CPU%`, `RAM%`, `CTX%`, `5H`, `7D`, and active sessions.
+/// Compatibility wrapper rendering `snapshot` with the default Biome #1 palette.
 #[must_use]
 pub fn build_boring_card_draw_cmds(snapshot: &StatsSnapshot) -> Vec<DrawCmd> {
+    build_stats_card_draw_cmds(snapshot, &StatsCardPalette::default())
+}
+
+/// Renders `snapshot` into a crisp `600x450` RGB565 `Vec<DrawCmd>` displaying `CPU%`, `RAM%`,
+/// `CTX%`, `5H`, `7D`, and active sessions using `pal`.
+#[must_use]
+pub fn build_stats_card_draw_cmds(snapshot: &StatsSnapshot, pal: &StatsCardPalette) -> Vec<DrawCmd> {
     let mut cmds = Vec::with_capacity(42);
 
     // 1. Background + Header strip
     cmds.push(DrawCmd::Clear {
-        color_rgb565: COLOR_BG,
+        color_rgb565: pal.bg,
     });
     cmds.push(DrawCmd::FillRect {
         x: 16,
         y: 16,
         width: CARD_WIDTH - 32,
         height: 52,
-        color_rgb565: COLOR_SURFACE,
+        color_rgb565: pal.surface,
     });
     cmds.push(DrawCmd::DrawRect {
         x: 16,
         y: 16,
         width: CARD_WIDTH - 32,
         height: 52,
-        color_rgb565: COLOR_ACCENT,
+        color_rgb565: pal.accent,
         stroke_px: 1,
     });
     cmds.push(DrawCmd::DrawText {
         x: 30,
         y: 34,
-        text: "OWO STATS | BORING TIER 0".to_owned(),
-        color_rgb565: COLOR_TEXT_HI,
+        text: "OWO STATS | SYSTEM METRICS".to_owned(),
+        color_rgb565: pal.text_hi,
         scale: Some(2),
     });
 
@@ -222,6 +284,7 @@ pub fn build_boring_card_draw_cmds(snapshot: &StatsSnapshot) -> Vec<DrawCmd> {
         "CPU%",
         cpu_value_text,
         Some(cpu_bar_pct),
+        pal,
     );
     push_metric_tile(
         &mut cmds,
@@ -230,6 +293,7 @@ pub fn build_boring_card_draw_cmds(snapshot: &StatsSnapshot) -> Vec<DrawCmd> {
         "RAM%",
         format_pct_opt(Some(snapshot.ram_pct)),
         Some(snapshot.ram_pct),
+        pal,
     );
     push_metric_tile(
         &mut cmds,
@@ -238,6 +302,7 @@ pub fn build_boring_card_draw_cmds(snapshot: &StatsSnapshot) -> Vec<DrawCmd> {
         "CTX%",
         format_pct_opt(snapshot.ctx_pct),
         snapshot.ctx_pct,
+        pal,
     );
 
     push_metric_tile(
@@ -247,6 +312,7 @@ pub fn build_boring_card_draw_cmds(snapshot: &StatsSnapshot) -> Vec<DrawCmd> {
         "5H",
         format_pct_opt(snapshot.window_5h_pct),
         snapshot.window_5h_pct,
+        pal,
     );
     push_metric_tile(
         &mut cmds,
@@ -255,6 +321,7 @@ pub fn build_boring_card_draw_cmds(snapshot: &StatsSnapshot) -> Vec<DrawCmd> {
         "7D",
         format_pct_opt(snapshot.window_7d_pct),
         snapshot.window_7d_pct,
+        pal,
     );
 
     // Tile 6: Active sessions count
@@ -265,21 +332,21 @@ pub fn build_boring_card_draw_cmds(snapshot: &StatsSnapshot) -> Vec<DrawCmd> {
         y: sess_y,
         width: tile_w,
         height: tile_h,
-        color_rgb565: COLOR_SURFACE,
+        color_rgb565: pal.surface,
     });
     cmds.push(DrawCmd::DrawRect {
         x: sess_x,
         y: sess_y,
         width: tile_w,
         height: tile_h,
-        color_rgb565: COLOR_BORDER,
+        color_rgb565: pal.border,
         stroke_px: 1,
     });
     cmds.push(DrawCmd::DrawText {
         x: sess_x + 14,
         y: sess_y + 14,
         text: "SESSIONS".to_owned(),
-        color_rgb565: COLOR_TEXT_DIM,
+        color_rgb565: pal.text_dim,
         scale: Some(1),
     });
     cmds.push(DrawCmd::DrawText {
@@ -287,9 +354,9 @@ pub fn build_boring_card_draw_cmds(snapshot: &StatsSnapshot) -> Vec<DrawCmd> {
         y: sess_y + 40,
         text: format!("{} LIVE", snapshot.active_sessions),
         color_rgb565: if snapshot.active_sessions > 0 {
-            COLOR_ACCENT
+            pal.accent
         } else {
-            COLOR_TEXT_HI
+            pal.text_hi
         },
         scale: Some(2),
     });
@@ -297,7 +364,7 @@ pub fn build_boring_card_draw_cmds(snapshot: &StatsSnapshot) -> Vec<DrawCmd> {
         x: sess_x + 14,
         y: sess_y + 92,
         text: format!("{} TOTAL", snapshot.total_sessions),
-        color_rgb565: COLOR_TEXT_DIM,
+        color_rgb565: pal.text_dim,
         scale: Some(1),
     });
 
@@ -307,21 +374,21 @@ pub fn build_boring_card_draw_cmds(snapshot: &StatsSnapshot) -> Vec<DrawCmd> {
         y: 372,
         width: CARD_WIDTH - 32,
         height: 62,
-        color_rgb565: COLOR_SURFACE,
+        color_rgb565: pal.surface,
     });
     cmds.push(DrawCmd::DrawRect {
         x: 16,
         y: 372,
         width: CARD_WIDTH - 32,
         height: 62,
-        color_rgb565: COLOR_BORDER,
+        color_rgb565: pal.border,
         stroke_px: 1,
     });
     cmds.push(DrawCmd::DrawText {
         x: 30,
         y: 396,
         text: snapshot.session_summary.clone(),
-        color_rgb565: COLOR_TEXT_HI,
+        color_rgb565: pal.text_hi,
         scale: Some(1),
     });
 

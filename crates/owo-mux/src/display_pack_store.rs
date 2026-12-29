@@ -121,6 +121,24 @@ impl DisplayPackStore {
         self.palettes.resolve(biome_id)
     }
 
+    /// Resolves `(biome_id, color_scheme, custom_palette)` against this instance's [`PaletteRegistry`].
+    #[must_use]
+    pub fn resolve_with_scheme(
+        &self,
+        biome_id: &str,
+        color_scheme: Option<&str>,
+        custom_palette: Option<&serde_json::Value>,
+    ) -> ResolvedTheme {
+        self.palettes
+            .resolve_with_scheme(biome_id, color_scheme, custom_palette)
+    }
+
+    /// Returns all Biome #1 color scheme presets registered in this instance.
+    #[must_use]
+    pub fn color_schemes(&self) -> &[owo_packs::ColorSchemePreset] {
+        self.palettes.color_schemes()
+    }
+
     /// Scans `owo_home` for custom palettes, biomes, buddies, and sprite packs into this instance.
     pub fn load_runtime_packs_from(&mut self, owo_home: &Path) -> RuntimePackLoadReport {
         let report = load_runtime_packs(

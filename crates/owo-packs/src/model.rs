@@ -127,11 +127,18 @@ pub struct BiomePack {
     pub short_label: Option<String>,
     #[serde(default)]
     pub tag: Option<String>,
-    pub mode: BiomeMode,
+    #[serde(default)]
+    pub mode: Option<BiomeMode>,
     #[serde(default)]
     pub chrome_style: Option<ChromeStyle>,
     #[serde(default)]
+    pub slot_mode: Option<SlotMode>,
+    #[serde(default)]
     pub show_habitat: Option<bool>,
+    #[serde(default)]
+    pub default_color_scheme: Option<String>,
+    #[serde(default)]
+    pub color_schemes: Option<Vec<ColorSchemeSpec>>,
     pub palette: Palette,
     #[serde(default)]
     pub frame_style: Option<FrameStyle>,
@@ -160,26 +167,40 @@ pub struct BiomePack {
 }
 
 impl BiomePack {
-    /// Returns the effective chrome style (`chrome_style` if specified, otherwise derived from `mode`).
+    /// Returns the effective chrome style (`chrome_style` if specified, otherwise derived from
+    /// legacy `mode`, defaulting to `ChromeStyle::Minimal`).
     #[must_use]
     pub const fn effective_chrome_style(&self) -> ChromeStyle {
         match self.chrome_style {
             Some(style) => style,
             None => match self.mode {
-                BiomeMode::Boring => ChromeStyle::Minimal,
-                BiomeMode::Pixel => ChromeStyle::Pixel,
+                Some(BiomeMode::Pixel) => ChromeStyle::Pixel,
+                Some(BiomeMode::Boring) | None => ChromeStyle::Minimal,
             },
         }
     }
 
-    /// Returns whether the habitat diorama should be shown (`show_habitat` if specified,
-    /// otherwise `true` for `ChromeStyle::Pixel` and `false` for `ChromeStyle::Minimal`).
+    /// Returns the effective `268×92` left-rail slot mode (`slot_mode` if specified, otherwise
+    /// derived from `show_habitat` / `effective_chrome_style()`).
+    #[must_use]
+    pub const fn effective_slot_mode(&self) -> SlotMode {
+        match self.slot_mode {
+            Some(mode) => mode,
+            None => match self.show_habitat {
+                Some(true) => SlotMode::Habitat,
+                Some(false) => SlotMode::Metrics,
+                None => match self.effective_chrome_style() {
+                    ChromeStyle::Pixel => SlotMode::Habitat,
+                    ChromeStyle::Minimal => SlotMode::Metrics,
+                },
+            },
+        }
+    }
+
+    /// Returns whether the habitat diorama should be shown (`true` iff `effective_slot_mode() == SlotMode::Habitat`).
     #[must_use]
     pub const fn effective_show_habitat(&self) -> bool {
-        match self.show_habitat {
-            Some(show) => show,
-            None => matches!(self.effective_chrome_style(), ChromeStyle::Pixel),
-        }
+        matches!(self.effective_slot_mode(), SlotMode::Habitat)
     }
 
     /// Collects all relative PNG asset paths referenced by `owo.biome-pack.v2` visual trees
@@ -307,6 +328,40 @@ pub enum BiomeMode {
 pub enum ChromeStyle {
     Minimal,
     Pixel,
+}
+
+/// Behavior of the fixed `268×92` left-rail top strip (`STATUS_STRIP_HEIGHT = 92.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotMode {
+    Metrics,
+    Habitat,
+}
+
+impl SlotMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Metrics => "metrics",
+            Self::Habitat => "habitat",
+        }
+    }
+}
+
+/// Built-in color scheme preset declared inside Biome #1 (`spec/packs/biomes/minimal/biome.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColorSchemeSpec {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub short_label: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub border_width: Option<u32>,
+    pub palette: Palette,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

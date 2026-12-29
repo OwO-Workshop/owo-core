@@ -12,10 +12,13 @@ final class CameraOverlayStateTests: XCTestCase {
     }
 
     func testCameraOverlayStateEncodeDecodeRoundTripAndMaxBytes() throws {
-        XCTAssertEqual(CameraOverlayState().biome, "slate-dark")
-        XCTAssertEqual(CameraOverlayState.supportedBiomes.count, 15)
+        XCTAssertEqual(CameraOverlayState().biome, "minimal")
+        XCTAssertEqual(CameraOverlayState().palette, "slate-dark")
+        XCTAssertEqual(CameraOverlayState.supportedBiomes.count, 16)
+        XCTAssertTrue(CameraOverlayState.supportedBiomes.contains("minimal"))
         XCTAssertTrue(CameraOverlayState.supportedBiomes.contains("high-contrast"))
         XCTAssertTrue(CameraOverlayState.supportedPalettes.contains("high-contrast"))
+        XCTAssertTrue(CameraOverlayState.supportedPalettes.contains("custom"))
 
         let requestedSkin = CameraOverlayState.isCompileTimeNativeMinimalOnly ? "native-minimal" : "pixel-biome"
         let state = CameraOverlayState(
@@ -60,7 +63,7 @@ final class CameraOverlayStateTests: XCTestCase {
             )
         }
 
-        // Verify OwoSpeakCameraExtension main.swift stays synchronized with all 15 canonical biomes & default "slate-dark".
+        // Verify OwoSpeakCameraExtension main.swift stays synchronized with Biome #1 ("minimal"), presets, and 10 pixel biomes.
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -69,7 +72,8 @@ final class CameraOverlayStateTests: XCTestCase {
             contentsOf: repoRoot.appendingPathComponent("Sources/OwoSpeakCameraExtension/main.swift"),
             encoding: .utf8
         )
-        XCTAssertTrue(extSource.contains("\\\"biome\\\":\\\"slate-dark\\\""))
+        XCTAssertTrue(extSource.contains("\\\"biome\\\":\\\"minimal\\\""))
+        XCTAssertTrue(extSource.contains("\\\"palette\\\":\\\"slate-dark\\\""))
         for slug in SpeakRuntimeConfig.supportedBiomes {
             XCTAssertTrue(extSource.contains("\"\(slug)\""), "CMIOExtension missing canonical biome '\(slug)'")
         }

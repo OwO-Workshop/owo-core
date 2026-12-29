@@ -12,7 +12,7 @@ use owo_ctl::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::card::StatsCardFrame;
+use crate::card::{StatsCardFrame, StatsCardPalette};
 use crate::error::StatsError;
 use crate::metrics::{
     clamp_pct, current_memory_footprint, truncate_ascii, MetricsSampler, ProcessMemoryFootprint,
@@ -227,6 +227,7 @@ pub struct StatsEngine {
     samples_taken: u64,
     cards_pushed: u64,
     last_snapshot: Option<StatsSnapshot>,
+    card_palette: StatsCardPalette,
 }
 
 impl StatsEngine {
@@ -248,7 +249,18 @@ impl StatsEngine {
             samples_taken: 0,
             cards_pushed: 0,
             last_snapshot: None,
+            card_palette: StatsCardPalette::default(),
         }
+    }
+
+    /// Updates the RGB565 theme palette used when rendering the Tier 0 fallback stats card.
+    pub fn set_card_palette(&mut self, palette: StatsCardPalette) {
+        self.card_palette = palette;
+    }
+
+    #[must_use]
+    pub const fn card_palette(&self) -> StatsCardPalette {
+        self.card_palette
     }
 
     #[must_use]
@@ -534,7 +546,11 @@ impl StatsEngine {
 
         let snapshot = StatsSnapshot::compose(now_mono_ms, host, self.usage, &self.sessions);
         let next_seq = self.cards_pushed.saturating_add(1);
-        let frame = StatsCardFrame::from_snapshot(next_seq, snapshot.clone());
+        let frame = StatsCardFrame::from_snapshot_with_palette(
+            next_seq,
+            snapshot.clone(),
+            self.card_palette,
+        );
         sink.show_card(&frame, &self.gate)?;
 
         self.cards_pushed = next_seq;

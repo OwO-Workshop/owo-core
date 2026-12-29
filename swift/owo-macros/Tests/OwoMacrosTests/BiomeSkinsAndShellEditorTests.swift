@@ -117,14 +117,55 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         XCTAssertEqual(MacrosBiomePalette.resolve(biome: nil), .slateDark)
         XCTAssertEqual(MacrosBiomePalette.resolve(biome: ""), .slateDark)
         XCTAssertEqual(MacrosBiomePalette.resolve(biome: "mars-colony-99"), .slateDark)
-        XCTAssertEqual(MacroLKGConfig.default.displayBiome, "slate-dark")
+        XCTAssertEqual(MacroLKGConfig.default.displayBiome, "minimal")
+        XCTAssertEqual(MacroLKGConfig.default.displayColorScheme, "slate-dark")
+
+        // #596: Biome #1 (`minimal`) + custom WCAG AA color scheme hydrates & resolves cleanly;
+        // low-contrast custom palette fails closed to `slate-dark`.
+        let customCfg = MacroLKGConfig.parse(fromConfigResult: [
+            "config_rev": .int(42),
+            "config": .object([
+                "display.biome": .string("minimal"),
+                "display.color_scheme": .string("custom"),
+                "display.custom_palette": .object([
+                    "bg": .string("#0b1020"),
+                    "surface": .string("#12182b"),
+                    "chrome": .string("#182038"),
+                    "term_bg": .string("#080c18"),
+                    "border": .string("#2a3556"),
+                    "text": .string("#f1f5f9"),
+                    "muted": .string("#94a3b8"),
+                    "accent": .string("#38bdf8"),
+                    "accent2": .string("#a78bfa"),
+                ]),
+            ]),
+        ])
+        let customPal = MacrosBiomePalette.resolve(from: customCfg)
+        XCTAssertEqual(customPal.id, "custom")
+        XCTAssertFalse(customPal.usesPixelChrome)
+        XCTAssertEqual(customPal.bg, MacrosRGBA8(r: 0x0B, g: 0x10, b: 0x20))
+        XCTAssertEqual(customPal.accent, MacrosRGBA8(r: 0x38, g: 0xBD, b: 0xF8))
+
+        let badCustomCfg = MacroLKGConfig.parse(fromConfigResult: [
+            "config_rev": .int(43),
+            "config": .object([
+                "display.biome": .string("minimal"),
+                "display.color_scheme": .string("custom"),
+                "display.custom_palette": .object([
+                    "bg": .string("#111111"),
+                    "text": .string("#222222"),
+                ]),
+            ]),
+        ])
+        XCTAssertEqual(MacrosBiomePalette.resolve(from: badCustomCfg), .slateDark)
     }
 
     @MainActor
     func testLegacyCacheAndLiveControlAppearanceReachNativeControls() throws {
         let legacyEmpty = try JSONDecoder().decode(MacroLKGConfig.self, from: Data(#"{"config_rev":302}"#.utf8))
         XCTAssertEqual(legacyEmpty.configRev, 302)
-        XCTAssertEqual(legacyEmpty.displayBiome, "slate-dark")
+        XCTAssertEqual(legacyEmpty.displayBiome, "minimal")
+        XCTAssertEqual(legacyEmpty.displayColorScheme, "slate-dark")
 
         let legacyPaletteOnly = try JSONDecoder().decode(
             MacroLKGConfig.self,
@@ -260,7 +301,8 @@ final class BiomeSkinsAndShellEditorTests: XCTestCase {
         XCTAssertEqual(legacyParsed.displayBiome, "paper-light")
 
         let emptyParsed = MacroLKGConfig.parse(fromConfigResult: ["config": .object([:])])
-        XCTAssertEqual(emptyParsed.displayBiome, "slate-dark")
+        XCTAssertEqual(emptyParsed.displayBiome, "minimal")
+        XCTAssertEqual(emptyParsed.displayColorScheme, "slate-dark")
 
         // Verify HelloSnapshot themePreset hint helper routes both minimal and pixel packs onto display.biome.
         XCTAssertEqual(MacroDaemonRunner.applyHelloThemeHint("cozy-studio", to: .default).displayBiome, "cozy-studio")

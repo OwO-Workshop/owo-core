@@ -153,7 +153,8 @@ fn base_boring_build_has_zero_embedded_pngs_and_empty_catalog() -> TestResult {
     let shell = BoringShell::new();
     assert_eq!(shell.chrome_style(), ChromeStyle::Minimal);
     assert_eq!(shell.fun_assets_loaded(), 0);
-    assert_eq!(shell.palette_registry().all_biomes().len(), 5);
+    assert_eq!(shell.palette_registry().all_biomes().len(), 1);
+    assert_eq!(shell.palette_registry().color_schemes().len(), 5);
 
     assert!(
         shell.buddy_catalog().is_empty(),
@@ -211,7 +212,7 @@ fn all_10_shipped_biome_packs_load_from_disk_and_missing_falls_back_to_boring() 
         report.notices
     );
     assert_eq!(report.fun_biomes_loaded, 10);
-    assert_eq!(shell.palette_registry().all_biomes().len(), 15);
+    assert_eq!(shell.palette_registry().all_biomes().len(), 11);
 
     let mut target = SceneRasterTarget::new()?;
     let mut hashes = HashSet::new();
@@ -412,7 +413,8 @@ fn custom_boring_palette_loads_from_global_palettes_with_zero_fun_assets() -> Te
     assert_eq!(report.boring_palettes_loaded, 1);
     assert!(report.notices.is_empty());
     assert!(shell.select_biome("midnight-slate"));
-    assert_eq!(shell.palette_id(), "midnight-slate");
+    assert_eq!(shell.palette_id(), "minimal");
+    assert_eq!(shell.active_color_scheme(), "midnight-slate");
     assert_eq!(shell.fun_assets_loaded(), 0);
     let theme = shell.resolved_theme();
     assert_eq!(theme.chrome_style, ChromeStyle::Minimal);
@@ -554,7 +556,7 @@ fn malformed_symlinks_traversal_and_invalid_pngs_fail_closed_preserving_lkg() ->
     assert_eq!(report.boring_palettes_loaded, 1);
     assert_eq!(report.fun_biomes_loaded, 1);
     assert_eq!(report.buddies_loaded, 1);
-    assert!(reg.get("good-boring").is_some());
+    assert!(reg.get_color_scheme("good-boring").is_some());
     assert!(reg.get("lkg-biome").is_some());
     assert!(catalog.has_buddy("lkg_buddy"));
 

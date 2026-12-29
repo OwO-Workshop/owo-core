@@ -1198,6 +1198,26 @@ pub enum SessionDropOutcome {
     },
 }
 
+/// Live host & session metrics rendered inside the `268×92` Biome #1 (`Minimal`)
+/// `STATUS_STRIP_HEIGHT` slot (`#596`, Figma Variant `#16` `6:393` & `5:177`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemMetricsStripSnapshot<'a> {
+    pub cpu_pct: u8,
+    pub cpu_p_core_pct: Option<u8>,
+    pub cpu_e_core_pct: Option<u8>,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+    pub ram_pct: u8,
+    pub ssd_used_gb: f32,
+    pub ssd_total_gb: f32,
+    pub ssd_pct: u8,
+    pub live_sessions: usize,
+    pub ctx_pct: Option<u8>,
+    pub pace_5h_pct: Option<u8>,
+    pub scheme_label: Option<&'a str>,
+    pub is_live_sampled: bool,
+}
+
 /// Render configuration passed into [`LeftRailState::append_v16_left_rail_scene`].
 #[derive(Debug, Clone, Copy)]
 pub struct LeftRailRenderOptions<'a> {
@@ -1218,6 +1238,7 @@ pub struct LeftRailRenderOptions<'a> {
     pub buddy_catalog: Option<&'a BuddyCatalog>,
     pub buddy_gear_enabled: bool,
     pub agent_registry: Option<&'a AgentRegistry>,
+    pub system_metrics: Option<SystemMetricsStripSnapshot<'a>>,
 }
 
 impl<'a> LeftRailRenderOptions<'a> {
@@ -1242,7 +1263,14 @@ impl<'a> LeftRailRenderOptions<'a> {
             buddy_catalog: None,
             buddy_gear_enabled: true,
             agent_registry: None,
+            system_metrics: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_system_metrics(mut self, metrics: SystemMetricsStripSnapshot<'a>) -> Self {
+        self.system_metrics = Some(metrics);
+        self
     }
 
     #[must_use]
@@ -4107,6 +4135,9 @@ impl LeftRailState {
         hit_rects: &mut Vec<LayoutRect>,
     ) {
         let t = &theme.tokens;
+        let hovered = opts.hovered_id == Some("habitat_stage");
+        let border_col = if hovered { t.accent } else { t.border };
+        let radius = if theme.is_pixel() { 0.0 } else { 4.0 };
         scene.push_quad(
             SceneQuad::new(
                 "habitat_stage",
@@ -4117,25 +4148,31 @@ impl LeftRailState {
                 stage_rect.height,
                 t.panel_2,
             )
-            .with_border(t.border_hi, 2.0)
+            .with_border(border_col, 1.0)
+            .with_radius(radius)
             .with_z_layer(Z_PANEL),
         );
 
         let lx = stage_rect.x + 10.0;
         let iw = (stage_rect.width - 20.0).max(32.0);
-        let pill_w = ((theme.label.len() as f64) * 5.6 + 14.0)
-            .clamp(56.0, 92.0)
+        let badge_text = opts
+            .system_metrics
+            .and_then(|m| m.scheme_label)
+            .unwrap_or(&theme.label);
+        let badge_upper = badge_text.to_ascii_uppercase();
+        let pill_w = ((badge_upper.chars().count() as f64) * 5.2 + 12.0)
+            .clamp(54.0, 102.0)
             .min((iw * 0.45).max(20.0));
 
         push_text(
             scene,
             "status_strip_title",
             lx,
-            stage_rect.y + 7.0,
+            stage_rect.y + 6.0,
             (iw - pill_w - 4.0).max(12.0),
-            14.0,
-            "WORKSPACE STATUS",
-            9.5,
+            13.0,
+            "SYSTEM METRICS",
+            9.0,
             true,
             t.accent,
             TextAlign::Left,
@@ -4145,74 +4182,157 @@ impl LeftRailState {
                 "status_strip_palette_pill",
                 "decoration",
                 lx + iw - pill_w,
-                stage_rect.y + 6.0,
+                stage_rect.y + 5.0,
                 pill_w,
-                15.0,
-                ColorRgba::rgba(0, 0, 0, 96),
+                14.0,
+                t.term_bg,
             )
             .with_border(t.border, 1.0)
+            .with_radius(if theme.is_pixel() { 0.0 } else { 2.0 })
             .with_z_layer(Z_PANEL),
         );
         push_text(
             scene,
             "status_strip_palette_label",
             lx + iw - pill_w + 2.0,
-            stage_rect.y + 7.0,
+            stage_rect.y + 6.0,
             (pill_w - 4.0).max(8.0),
-            13.0,
-            &theme.label,
-            8.5,
+            12.0,
+            badge_upper,
+            8.0,
             true,
             t.text,
             TextAlign::Center,
         );
 
-        let host_value = self
-            .active_session()
-            .map(|s| s.host.as_str())
-            .filter(|h| !h.is_empty())
-            .unwrap_or("local");
+        let live_sessions_fallback = self
+            .sessions
+            .iter()
+            .filter(|s| !s.is_disconnected())
+            .count();
+        let metrics = opts.system_metrics.unwrap_or(SystemMetricsStripSnapshot {
+            live_sessions: live_sessions_fallback,
+            ..SystemMetricsStripSnapshot::default()
+        });
 
-        // Borderless 2x2 flex-split KV cells matching `02-boring-slate-dark.png`.
-        let col_w = ((iw - 10.0) * 0.5).max(32.0);
-        let rows = [
-            ("Host", host_value, t.text, 0usize, 0usize),
-            ("Mode", "clean-studio", t.text, 1, 0),
-            ("owod", "0.0% idle", t.ok, 0, 1),
-            ("buddyd", "0 MB", t.text, 1, 1),
+        let bar_color_for = |pct: u8| -> ColorRgba {
+            if pct >= 95 {
+                t.err
+            } else if pct >= 75 {
+                t.warn
+            } else {
+                t.ok
+            }
+        };
+
+        let cpu_val = if !metrics.is_live_sampled {
+            "—".to_owned()
+        } else if let (Some(p), Some(e)) = (metrics.cpu_p_core_pct, metrics.cpu_e_core_pct) {
+            format!("{}% P{p} E{e}", metrics.cpu_pct)
+        } else {
+            format!("{}%", metrics.cpu_pct)
+        };
+        let ram_val = if metrics.ram_total_gb > 0.0 {
+            format!(
+                "{:.0}/{:.0}G {}%",
+                metrics.ram_used_gb.max(0.0),
+                metrics.ram_total_gb,
+                metrics.ram_pct
+            )
+        } else if metrics.is_live_sampled {
+            format!("{}%", metrics.ram_pct)
+        } else {
+            "—".to_owned()
+        };
+        let ssd_val = if metrics.ssd_total_gb > 0.0 {
+            format!(
+                "{:.0}/{:.0}G {}%",
+                metrics.ssd_used_gb.max(0.0),
+                metrics.ssd_total_gb,
+                metrics.ssd_pct
+            )
+        } else if metrics.is_live_sampled {
+            format!("{}%", metrics.ssd_pct)
+        } else {
+            "—".to_owned()
+        };
+
+        let label_w = 28.0;
+        let val_w = 88.0_f64.min((iw * 0.42).max(40.0));
+        let bar_x = lx + label_w + 4.0;
+        let bar_w = (iw - label_w - val_w - 10.0).max(24.0);
+        let metric_rows = [
+            ("CPU", metrics.cpu_pct, cpu_val),
+            ("RAM", metrics.ram_pct, ram_val),
+            ("SSD", metrics.ssd_pct, ssd_val),
         ];
-        for (idx, (key, val, val_color, col, row)) in rows.into_iter().enumerate() {
-            let kx = lx + (col as f64) * (col_w + 10.0);
-            let ky = stage_rect.y + 27.0 + (row as f64) * 18.0;
+
+        for (idx, (lbl, pct, val_text)) in metric_rows.into_iter().enumerate() {
+            let ry = stage_rect.y + 24.0 + (idx as f64) * 15.0;
             push_text(
                 scene,
-                format!("status_strip_kv_key_{idx}"),
-                kx,
-                ky,
-                (col_w * 0.45).max(16.0),
-                13.0,
-                key,
+                format!("status_strip_metric_lbl_{idx}"),
+                lx,
+                ry,
+                label_w,
+                12.0,
+                lbl,
                 8.5,
-                false,
+                true,
                 t.muted,
                 TextAlign::Left,
             );
+            // 3px threshold bar matching Figma Variant #16 `5:177` Semantic Telemetry Tokens.
+            let bar_y = ry + 4.5;
+            scene.push_quad(
+                SceneQuad::new(
+                    format!("status_strip_metric_track_{idx}"),
+                    "decoration",
+                    bar_x,
+                    bar_y,
+                    bar_w,
+                    3.0,
+                    t.term_bg,
+                )
+                .with_z_layer(Z_PANEL),
+            );
+            if metrics.is_live_sampled {
+                let fill_w = (bar_w * (f64::from(pct.min(100)) / 100.0)).round();
+                if fill_w > 0.0 {
+                    scene.push_quad(
+                        SceneQuad::new(
+                            format!("status_strip_metric_fill_{idx}"),
+                            "decoration",
+                            bar_x,
+                            bar_y,
+                            fill_w.min(bar_w),
+                            3.0,
+                            bar_color_for(pct),
+                        )
+                        .with_z_layer(Z_PANEL),
+                    );
+                }
+            }
             push_text(
                 scene,
-                format!("status_strip_kv_val_{idx}"),
-                kx + col_w * 0.35,
-                ky,
-                (col_w * 0.65).max(16.0),
-                13.0,
-                val,
+                format!("status_strip_metric_val_{idx}"),
+                lx + iw - val_w,
+                ry,
+                val_w,
+                12.0,
+                val_text,
                 8.5,
                 true,
-                val_color,
+                if metrics.is_live_sampled {
+                    t.text
+                } else {
+                    t.muted
+                },
                 TextAlign::Right,
             );
         }
 
-        let foot_y = stage_rect.bottom() - 21.0;
+        let foot_y = stage_rect.bottom() - 19.0;
         scene.push_quad(
             SceneQuad::new(
                 "status_strip_foot_div",
@@ -4225,20 +4345,22 @@ impl LeftRailState {
             )
             .with_z_layer(Z_PANEL),
         );
-        let buddy_text = if !opts.buddy_enabled {
-            "owo-buddy: paused"
-        } else {
-            "owo-buddy: parked"
-        };
+        let mut foot_parts = vec![format!("{} live", metrics.live_sessions)];
+        if let Some(ctx) = metrics.ctx_pct {
+            foot_parts.push(format!("CTX {ctx}%"));
+        }
+        if let Some(p5) = metrics.pace_5h_pct {
+            foot_parts.push(format!("5H {p5}%"));
+        }
         push_text(
             scene,
             "status_strip_foot_left",
             lx,
-            foot_y + 4.0,
-            iw * 0.65,
-            13.0,
-            buddy_text,
-            8.5,
+            foot_y + 3.0,
+            (iw - 28.0).max(24.0),
+            12.0,
+            foot_parts.join(" · "),
+            8.0,
             false,
             t.muted,
             TextAlign::Left,
@@ -4246,14 +4368,14 @@ impl LeftRailState {
         push_text(
             scene,
             "status_strip_foot_right",
-            lx + iw * 0.5,
-            foot_y + 4.0,
-            iw * 0.5,
-            13.0,
-            format!("rev #{}", opts.pack_rev),
-            8.5,
-            false,
-            t.muted,
+            lx + iw - 26.0,
+            foot_y + 3.0,
+            26.0,
+            12.0,
+            "⌘M",
+            8.0,
+            true,
+            if hovered { t.accent } else { t.muted },
             TextAlign::Right,
         );
         push_hit(

@@ -9,11 +9,11 @@ use crate::fs_safe::{
 };
 use crate::model::{
     AudioPack, AudioRef, BackdropCreatureSpec, BackdropLayersSpec, BackdropParticlesSpec,
-    BiomeMode, BiomeOrnaments, BiomePack, BuddyPersonality, ChromeStyle, DeleteFx, DeleteFxSpec,
-    FrameTextureSpec, GearPack, HabitatDioramaSpec, HabitatExtraSpec, HallwaySconcesSpec,
-    OrnamentPlacement, OrnamentSpec, PackManifest, PropPack, PropRef, SkinPack,
-    SpriteDescriptor, ToneStep, VisualSlot, SCHEMA_AUDIO, SCHEMA_BIOME, SCHEMA_BIOME_V2,
-    SCHEMA_BUDDY, SCHEMA_GEAR, SCHEMA_PROP, SCHEMA_SKIN, SCHEMA_SPRITE,
+    BiomeMode, BiomeOrnaments, BiomePack, BuddyPersonality, ChromeStyle, ColorSchemeSpec,
+    DeleteFx, DeleteFxSpec, FrameTextureSpec, GearPack, HabitatDioramaSpec, HabitatExtraSpec,
+    HallwaySconcesSpec, OrnamentPlacement, OrnamentSpec, PackManifest, Palette, PropPack, PropRef,
+    SkinPack, SlotMode, SpriteDescriptor, ToneStep, VisualSlot, SCHEMA_AUDIO, SCHEMA_BIOME,
+    SCHEMA_BIOME_V2, SCHEMA_BUDDY, SCHEMA_GEAR, SCHEMA_PROP, SCHEMA_SKIN, SCHEMA_SPRITE,
 };
 use crate::png::{validate_png_bytes_named, validate_sprite_png_named};
 use crate::svg::{validate_svg_named, MAX_SVG_BYTES};
@@ -791,6 +791,122 @@ fn validate_sprite_manifest(
     Ok(())
 }
 
+fn validate_palette_fields(prefix: &str, p: &Palette, strict: bool) -> Result<(), PackError> {
+    check_no_extra(prefix, &p.extra, strict)?;
+    for (field, val) in [
+        ("bg", p.bg.as_str()),
+        ("surface", p.surface.as_str()),
+        ("chrome", p.chrome.as_str()),
+        ("border", p.border.as_str()),
+        ("accent", p.accent.as_str()),
+        ("glow", p.glow.as_str()),
+        ("text", p.text.as_str()),
+        ("muted", p.muted.as_str()),
+    ] {
+        parse_color(&format!("{prefix}.{field}"), val)?;
+    }
+    for (field, opt) in [
+        ("border_hi", &p.border_hi),
+        ("term_bg", &p.term_bg),
+        ("accent2", &p.accent2),
+        ("panel", &p.panel),
+        ("panel2", &p.panel2),
+        ("ok", &p.ok),
+        ("warn", &p.warn),
+        ("err", &p.err),
+        ("idle", &p.idle),
+        ("drag", &p.drag),
+        ("scrollbar_thumb", &p.scrollbar_thumb),
+    ] {
+        if let Some(val) = opt {
+            parse_color(&format!("{prefix}.{field}"), val)?;
+        }
+    }
+    if let Some(shadow) = &p.shadow {
+        validate_shadow(&format!("{prefix}.shadow"), shadow)?;
+    }
+    if let Some(track) = &p.scrollbar_track {
+        if track != "transparent" {
+            parse_color(&format!("{prefix}.scrollbar_track"), track)?;
+        }
+    }
+    check_palette_wcag_aa(&p.text, &p.bg, &p.surface, &p.chrome, p.panel.as_deref())?;
+    Ok(())
+}
+
+fn validate_color_schemes(
+    schemes: &[ColorSchemeSpec],
+    default_scheme: Option<&str>,
+    strict: bool,
+) -> Result<(), PackError> {
+    if schemes.is_empty() || schemes.len() > 32 {
+        return Err(PackError::SchemaViolation {
+            field: "biome.color_schemes".to_owned(),
+            reason: format!("color_schemes count {} must be 1..=32", schemes.len()),
+        });
+    }
+    let mut seen = BTreeSet::new();
+    for (idx, scheme) in schemes.iter().enumerate() {
+        let prefix = format!("biome.color_schemes[{idx}]");
+        check_no_extra(&prefix, &scheme.extra, strict)?;
+        if !is_ascii_slug(&scheme.id, 2, 32, true, b"_-") {
+            return Err(PackError::SchemaViolation {
+                field: format!("{prefix}.id"),
+                reason: "must match ^[a-z0-9][a-z0-9_-]{1,31}$".to_owned(),
+            });
+        }
+        if !seen.insert(scheme.id.as_str()) {
+            return Err(PackError::SchemaViolation {
+                field: format!("{prefix}.id"),
+                reason: format!("duplicate color scheme id '{}'", scheme.id),
+            });
+        }
+        let name_len = scheme.name.chars().count();
+        if name_len == 0 || name_len > 48 {
+            return Err(PackError::SchemaViolation {
+                field: format!("{prefix}.name"),
+                reason: "length must be 1..=48".to_owned(),
+            });
+        }
+        if let Some(short_label) = &scheme.short_label {
+            let len = short_label.chars().count();
+            if len == 0 || len > 24 {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{prefix}.short_label"),
+                    reason: "length must be 1..=24".to_owned(),
+                });
+            }
+        }
+        if let Some(tag) = &scheme.tag {
+            let len = tag.chars().count();
+            if len == 0 || len > 32 {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{prefix}.tag"),
+                    reason: "length must be 1..=32".to_owned(),
+                });
+            }
+        }
+        if let Some(bw) = scheme.border_width {
+            if !(1..=4).contains(&bw) {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{prefix}.border_width"),
+                    reason: "must be 1..=4".to_owned(),
+                });
+            }
+        }
+        validate_palette_fields(&format!("{prefix}.palette"), &scheme.palette, strict)?;
+    }
+    if let Some(def) = default_scheme {
+        if !seen.contains(def) {
+            return Err(PackError::SchemaViolation {
+                field: "biome.default_color_scheme".to_owned(),
+                reason: format!("default_color_scheme '{def}' missing from color_schemes"),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn validate_biome_manifest(biome: &BiomePack, strict: bool) -> Result<(), PackError> {
     check_no_extra("biome", &biome.extra, strict)?;
     if !is_ascii_slug(&biome.id, 2, 32, true, b"_-") {
@@ -824,14 +940,26 @@ fn validate_biome_manifest(biome: &BiomePack, strict: bool) -> Result<(), PackEr
             });
         }
     }
+    if biome.schema == SCHEMA_BIOME && biome.mode.is_none() {
+        return Err(PackError::SchemaViolation {
+            field: "biome.mode".to_owned(),
+            reason: "owo.biome-pack.v1 requires 'mode'".to_owned(),
+        });
+    }
+    if biome.schema == SCHEMA_BIOME_V2 && biome.chrome_style.is_none() && biome.mode.is_none() {
+        return Err(PackError::SchemaViolation {
+            field: "biome.chrome_style".to_owned(),
+            reason: "owo.biome-pack.v2 requires 'chrome_style' (or legacy 'mode')".to_owned(),
+        });
+    }
     match (biome.mode, biome.chrome_style) {
-        (BiomeMode::Boring, Some(ChromeStyle::Pixel)) => {
+        (Some(BiomeMode::Boring), Some(ChromeStyle::Pixel)) => {
             return Err(PackError::SchemaViolation {
                 field: "biome.chrome_style".to_owned(),
                 reason: "mode 'boring' requires chrome_style 'minimal'".to_owned(),
             });
         }
-        (BiomeMode::Pixel, Some(ChromeStyle::Minimal)) => {
+        (Some(BiomeMode::Pixel), Some(ChromeStyle::Minimal)) => {
             return Err(PackError::SchemaViolation {
                 field: "biome.chrome_style".to_owned(),
                 reason: "mode 'pixel' requires chrome_style 'pixel'".to_owned(),
@@ -839,47 +967,35 @@ fn validate_biome_manifest(biome: &BiomePack, strict: bool) -> Result<(), PackEr
         }
         _ => {}
     }
+    match (biome.slot_mode, biome.show_habitat) {
+        (Some(SlotMode::Metrics), Some(true)) => {
+            return Err(PackError::SchemaViolation {
+                field: "biome.slot_mode".to_owned(),
+                reason: "slot_mode 'metrics' contradicts show_habitat=true".to_owned(),
+            });
+        }
+        (Some(SlotMode::Habitat), Some(false)) => {
+            return Err(PackError::SchemaViolation {
+                field: "biome.slot_mode".to_owned(),
+                reason: "slot_mode 'habitat' contradicts show_habitat=false".to_owned(),
+            });
+        }
+        _ => {}
+    }
 
-    let p = &biome.palette;
-    check_no_extra("biome.palette", &p.extra, strict)?;
-    for (field, val) in [
-        ("palette.bg", p.bg.as_str()),
-        ("palette.surface", p.surface.as_str()),
-        ("palette.chrome", p.chrome.as_str()),
-        ("palette.border", p.border.as_str()),
-        ("palette.accent", p.accent.as_str()),
-        ("palette.glow", p.glow.as_str()),
-        ("palette.text", p.text.as_str()),
-        ("palette.muted", p.muted.as_str()),
-    ] {
-        parse_color(field, val)?;
-    }
-    for (field, opt) in [
-        ("palette.border_hi", &p.border_hi),
-        ("palette.term_bg", &p.term_bg),
-        ("palette.accent2", &p.accent2),
-        ("palette.panel", &p.panel),
-        ("palette.panel2", &p.panel2),
-        ("palette.ok", &p.ok),
-        ("palette.warn", &p.warn),
-        ("palette.err", &p.err),
-        ("palette.idle", &p.idle),
-        ("palette.drag", &p.drag),
-        ("palette.scrollbar_thumb", &p.scrollbar_thumb),
-    ] {
-        if let Some(val) = opt {
-            parse_color(field, val)?;
+    validate_palette_fields("biome.palette", &biome.palette, strict)?;
+
+    if let Some(default_scheme) = &biome.default_color_scheme {
+        if !is_ascii_slug(default_scheme, 2, 32, true, b"_-") {
+            return Err(PackError::SchemaViolation {
+                field: "biome.default_color_scheme".to_owned(),
+                reason: "must match ^[a-z0-9][a-z0-9_-]{1,31}$".to_owned(),
+            });
         }
     }
-    if let Some(shadow) = &p.shadow {
-        validate_shadow("palette.shadow", shadow)?;
+    if let Some(schemes) = &biome.color_schemes {
+        validate_color_schemes(schemes, biome.default_color_scheme.as_deref(), strict)?;
     }
-    if let Some(track) = &p.scrollbar_track {
-        if track != "transparent" {
-            parse_color("palette.scrollbar_track", track)?;
-        }
-    }
-    check_palette_wcag_aa(&p.text, &p.bg, &p.surface, &p.chrome, p.panel.as_deref())?;
 
     if let Some(fs_cfg) = &biome.frame_style {
         check_no_extra("biome.frame_style", &fs_cfg.extra, strict)?;
@@ -2450,7 +2566,7 @@ fn decode_json_value<T: DeserializeOwned>(path: &str, val: Value) -> Result<T, P
     })
 }
 
-fn scan_json_for_remote_urls(location: &str, val: &Value) -> Result<(), PackError> {
+pub(crate) fn scan_json_for_remote_urls(location: &str, val: &Value) -> Result<(), PackError> {
     match val {
         Value::String(s) => check_string_no_remote_url(location, s)?,
         Value::Array(items) => {

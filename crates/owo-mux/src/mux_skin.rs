@@ -257,12 +257,12 @@ impl MuxSkinSpec {
             None => DEFAULT_BIOME.to_owned(),
         };
 
-        let mut tokens = base_registry
-            .get(&palette_id)
-            .ok_or_else(|| {
-                SkinError::InvalidToken(format!("unknown palette_id '{palette_id}'"))
-            })?
-            .tokens;
+        if !base_registry.recognizes_biome_or_scheme(&palette_id) {
+            return Err(SkinError::InvalidToken(format!(
+                "unknown palette_id '{palette_id}'"
+            )));
+        }
+        let mut tokens = base_registry.resolve(&palette_id).tokens;
 
         if let Some(overrides) = raw.tokens.as_ref() {
             apply_token_overrides(&mut tokens, overrides)?;

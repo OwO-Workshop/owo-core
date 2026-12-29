@@ -1651,8 +1651,11 @@ pub(crate) struct MuxOutbox {
 /// Variant `#16` Metal Shell state machine and pure scene builder.
 pub struct BoringShell {
     pack_store: DisplayPackStore,
+    last_pack_owo_home: Option<PathBuf>,
     buddy_enabled: bool,
     active_biome_id: String,
+    active_color_scheme: String,
+    active_custom_palette: Option<Value>,
     buddy_sheet: Option<AtlasSpriteSheet>,
     top_bar: TopBarState,
     left_rail: LeftRailState,
@@ -1885,8 +1888,11 @@ impl BoringShell {
 
         Self {
             pack_store: DisplayPackStore::new(),
+            last_pack_owo_home: None,
             buddy_enabled: true,
             active_biome_id: DEFAULT_BIOME.to_owned(),
+            active_color_scheme: crate::palette::DEFAULT_COLOR_SCHEME.to_owned(),
+            active_custom_palette: None,
             buddy_sheet: None,
             top_bar: TopBarState::empty_live(),
             left_rail,
@@ -2038,8 +2044,11 @@ impl BoringShell {
         }
         Self {
             pack_store: DisplayPackStore::new(),
+            last_pack_owo_home: None,
             buddy_enabled: true,
             active_biome_id: DEFAULT_BIOME.to_owned(),
+            active_color_scheme: crate::palette::DEFAULT_COLOR_SCHEME.to_owned(),
+            active_custom_palette: None,
             buddy_sheet: None,
             top_bar: TopBarState::default_boring(),
             left_rail,
@@ -2436,7 +2445,11 @@ impl BoringShell {
 
     #[must_use]
     pub fn resolved_theme(&self) -> ResolvedTheme {
-        self.pack_store.resolve(&self.active_biome_id)
+        self.pack_store.resolve_with_scheme(
+            &self.active_biome_id,
+            Some(&self.active_color_scheme),
+            self.active_custom_palette.as_ref(),
+        )
     }
 
     #[must_use]
@@ -2450,6 +2463,16 @@ impl BoringShell {
     }
 
     #[must_use]
+    pub fn active_color_scheme(&self) -> &str {
+        &self.active_color_scheme
+    }
+
+    #[must_use]
+    pub fn active_custom_palette(&self) -> Option<&Value> {
+        self.active_custom_palette.as_ref()
+    }
+
+    #[must_use]
     pub fn palette_id(&self) -> &str {
         &self.active_biome_id
     }
@@ -2460,7 +2483,9 @@ impl BoringShell {
         0
     }
 
-    /// Selects any unified biome (minimal or pixel) by ID from the registry.
+    /// Selects any unified biome (Biome #1 Minimal or pixel biomes #2–#11) by ID from the registry.
+    /// Legacy minimal preset slugs (`slate-dark`, `paper-light`, `classic`, etc.) and custom user
+    /// scheme IDs normalize seamlessly to Biome #1 (`minimal`) + the matching color scheme.
     pub fn select_biome(&mut self, id: &str) -> bool {
         self.select_biome_inner(id, true)
     }
@@ -2471,22 +2496,136 @@ impl BoringShell {
         self.select_biome_inner(id, false)
     }
 
+    /// Selects a Biome #1 (`minimal`) color scheme preset (`slate-dark`, `graphite`, `paper-light`,
+    /// `nord-clean`, `high-contrast`, user preset, or `custom`).
+    pub fn select_color_scheme(&mut self, scheme_id: &str) -> bool {
+        let norm = scheme_id.trim().to_ascii_lowercase();
+        if !owo_packs::is_valid_color_scheme_slug(&norm) {
+            return false;
+        }
+        let known = norm == owo_packs::CUSTOM_COLOR_SCHEME_ID
+            || self.pack_store.palettes().get_color_scheme(&norm).is_some();
+        if !known {
+            return false;
+        }
+        self.active_biome_id = DEFAULT_BIOME.to_owned();
+        self.active_color_scheme = norm;
+        self.buddy_sheet = None;
+        self.clear_buddy_picker_overlay();
+        self.left_rail.set_habitat_biome(DEFAULT_BIOME);
+        self.sync_terminal_theme_colors();
+        true
+    }
+
+    /// Selects a Biome #1 color scheme AND records `display.biome` + `display.color_scheme` in Settings.
+    pub fn select_color_scheme_recorded(&mut self, scheme_id: &str, ts_ms: u64) -> bool {
+        if self.select_color_scheme(scheme_id) {
+            let _ = self
+                .settings
+                .set_value("display.biome", json!(DEFAULT_BIOME), ts_ms);
+            let _ = self.settings.set_value(
+                "display.color_scheme",
+                json!(self.active_color_scheme.clone()),
+                ts_ms,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Applies a persisted/remote `display.color_scheme` value without mutating `display.biome`.
+    pub fn apply_color_scheme_from_config(&mut self, scheme_id: &str) -> bool {
+        let norm = scheme_id.trim().to_ascii_lowercase();
+        if !owo_packs::is_valid_color_scheme_slug(&norm) {
+            return false;
+        }
+        if self.active_color_scheme != norm {
+            self.active_color_scheme = norm;
+            self.sync_terminal_theme_colors();
+        }
+        true
+    }
+
+    /// Validates and applies `display.custom_palette` (`None` clears it; `Some` validates fail-closed
+    /// for CSS colors + WCAG 2.1 AA >= 4.5:1 via `owo-packs`).
+    pub fn apply_custom_palette_from_config(
+        &mut self,
+        palette: Option<Value>,
+    ) -> Result<(), String> {
+        match palette {
+            None | Some(Value::Null) => {
+                if self.active_custom_palette.is_some() {
+                    self.active_custom_palette = None;
+                    self.sync_terminal_theme_colors();
+                }
+                Ok(())
+            }
+            Some(val) => {
+                owo_packs::validate_custom_palette_value(&val)
+                    .map_err(|err| err.to_three_part_message())?;
+                self.active_custom_palette = Some(val);
+                self.sync_terminal_theme_colors();
+                Ok(())
+            }
+        }
+    }
+
     fn select_biome_inner(&mut self, id: &str, emit_buddy_event: bool) -> bool {
-        let Some(desc) = self.pack_store.palettes().get(id) else {
+        let trimmed = id.trim();
+        let (canonical_id, inferred_scheme) = if let Some(alias_scheme) =
+            owo_packs::resolve_legacy_minimal_alias(trimmed)
+        {
+            if trimmed.eq_ignore_ascii_case(DEFAULT_BIOME)
+                || trimmed.eq_ignore_ascii_case("classic")
+                || trimmed.eq_ignore_ascii_case("default")
+                || trimmed.eq_ignore_ascii_case("boring")
+                || trimmed.eq_ignore_ascii_case("clean-studio")
+            {
+                (DEFAULT_BIOME, None)
+            } else {
+                (DEFAULT_BIOME, Some(alias_scheme.to_owned()))
+            }
+        } else if self.pack_store.palettes().get(trimmed).is_none()
+            && self
+                .pack_store
+                .palettes()
+                .get_color_scheme(trimmed)
+                .is_some()
+        {
+            (DEFAULT_BIOME, Some(trimmed.to_ascii_lowercase()))
+        } else {
+            (trimmed, None)
+        };
+
+        let Some(desc) = self.pack_store.palettes().get(canonical_id) else {
             return false;
         };
         let show_habitat = desc.show_habitat;
-        let changed = self.active_biome_id != id;
-        self.active_biome_id = id.to_owned();
+        let changed = self.active_biome_id != canonical_id
+            || inferred_scheme
+                .as_deref()
+                .is_some_and(|s| self.active_color_scheme != s);
+        self.active_biome_id = canonical_id.to_owned();
+        if let Some(scheme) = inferred_scheme {
+            self.active_color_scheme = scheme.clone();
+            self.settings.set_color_scheme_silently(&scheme);
+        }
         if !show_habitat {
             self.buddy_sheet = None;
             self.clear_buddy_picker_overlay();
         }
-        self.left_rail.set_habitat_biome(id);
+        self.left_rail.set_habitat_biome(canonical_id);
         self.sync_terminal_theme_colors();
         if changed && emit_buddy_event {
             let now_ms = self.last_shell_now_ms;
-            self.queue_mux_buddy_event("mux.biome_changed", id, None, Some(id), now_ms);
+            self.queue_mux_buddy_event(
+                "mux.biome_changed",
+                canonical_id,
+                None,
+                Some(canonical_id),
+                now_ms,
+            );
         }
         true
     }
@@ -2501,7 +2640,7 @@ impl BoringShell {
         }
     }
 
-    /// Cycles cyclically through all unified biomes (minimal + pixel) by `delta`.
+    /// Cycles cyclically through all unified biomes (Biome #1 Minimal + pixel biomes) by `delta`.
     pub fn step_palette(&mut self, delta: isize) -> String {
         let next = self
             .pack_store
@@ -2523,12 +2662,33 @@ impl BoringShell {
         let _ = self.settings.set_value("display.biome", json!(id), ts_ms);
     }
 
-    /// Synchronizes shell biome, buddy actor, reduce-motion, auth providers, and Speak
-    /// encryption flags from [`SettingsViewState`] after any Settings click, Undo, or Rollback.
+    /// Synchronizes shell biome, color scheme, custom palette, buddy actor, reduce-motion, auth
+    /// providers, and Speak encryption flags from [`SettingsViewState`] after any Settings click,
+    /// Undo, or Rollback.
     pub fn sync_shell_from_settings(&mut self) {
         let enabled = self.settings.buddy_enabled();
         if enabled != self.buddy_enabled {
             self.set_buddy_enabled(enabled);
+        }
+
+        let scheme = self.settings.display_color_scheme().to_owned();
+        let _ = self.apply_color_scheme_from_config(&scheme);
+        let custom_pal = self.settings.display_custom_palette().cloned();
+        let _ = self.apply_custom_palette_from_config(custom_pal);
+
+        if let Some((slug, payload)) = self.settings.take_pending_save_custom_palette() {
+            match self.persist_custom_color_scheme_file(&slug, &payload) {
+                Ok(saved_id) => {
+                    let _ = self.select_color_scheme(&saved_id);
+                    self.settings.set_color_scheme_silently(&saved_id);
+                    self.settings
+                        .set_custom_palette_save_notice(Some(format!("Saved preset '{saved_id}'")));
+                }
+                Err(err) => {
+                    self.settings
+                        .set_custom_palette_save_notice(Some(format!("Save failed: {err}")));
+                }
+            }
         }
 
         if let Some(biome) = self
@@ -6332,6 +6492,7 @@ impl BoringShell {
     /// runtime packs (`$OWO_HOME/packs/`, `$OWO_HOME/buddy/global/buddies/`,
     /// `$OWO_HOME/buddy/products/mux/`).
     pub fn load_runtime_packs_from(&mut self, owo_home: &Path) -> RuntimePackLoadReport {
+        self.last_pack_owo_home = Some(owo_home.to_path_buf());
         let report = self.pack_store.load_runtime_packs_from(owo_home);
         let biome_ids: Vec<String> = self
             .pack_store
@@ -6341,8 +6502,60 @@ impl BoringShell {
             .map(|d| d.id.clone())
             .collect();
         self.settings.sync_available_biomes(&biome_ids);
+        self.settings
+            .sync_available_color_schemes(self.pack_store.color_schemes());
         self.top_bar.sync_biomes(self.pack_store.palettes());
         report
+    }
+
+    fn persist_custom_color_scheme_file(
+        &mut self,
+        slug: &str,
+        payload: &Value,
+    ) -> Result<String, String> {
+        let raw_json =
+            serde_json::to_string_pretty(payload).map_err(|e| format!("encode JSON: {e}"))?;
+        let preset = owo_packs::parse_named_custom_palette_json(&raw_json)
+            .map_err(|e| e.to_three_part_message())?;
+        let owo_home = resolve_owo_home(self.last_pack_owo_home.as_deref())
+            .map_err(|e| format!("resolve OWO_HOME: {e}"))?;
+        let palettes_dir = owo_home.join("global").join("palettes");
+        std::fs::create_dir_all(&palettes_dir).map_err(|e| format!("create palettes dir: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&palettes_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let target = palettes_dir.join(format!("{}.json", preset.id));
+        let tmp = palettes_dir.join(format!(".{}.{}.tmp", preset.id, std::process::id()));
+        {
+            use std::io::Write;
+            #[cfg(unix)]
+            let mut file = {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&tmp)
+                    .map_err(|e| format!("create temp palette: {e}"))?
+            };
+            #[cfg(not(unix))]
+            let mut file = std::fs::File::create(&tmp)
+                .map_err(|e| format!("create temp palette: {e}"))?;
+            file.write_all(raw_json.as_bytes())
+                .map_err(|e| format!("write palette: {e}"))?;
+            file.sync_all().map_err(|e| format!("fsync palette: {e}"))?;
+        }
+        std::fs::rename(&tmp, &target).map_err(|e| format!("rename palette: {e}"))?;
+        let saved_id = preset.id.clone();
+        self.pack_store.palettes_mut().register_color_scheme(preset);
+        self.settings
+            .sync_available_color_schemes(self.pack_store.color_schemes());
+        self.top_bar.sync_biomes(self.pack_store.palettes());
+        let _ = slug;
+        Ok(saved_id)
     }
 
     /// Selects a helper buddy by canonical or runtime-loaded pack ID.
@@ -8737,7 +8950,7 @@ impl BoringShell {
             HelperIntent::Help => {
                 self.push_helper_line(
                     HelperLogKind::Ok,
-                    "[OK] /biome [name] · /<biome> · /palette [name] · /mode <fun|boring> · /buddy [name|picker]",
+                    "[OK] /biome [name] · /<biome> · /scheme [name] · /buddy [name|picker]",
                 );
                 self.push_helper_line(
                     HelperLogKind::Ok,
@@ -9113,7 +9326,11 @@ impl BoringShell {
 
     fn execute_helper_status(&mut self) {
         let chrome = chrome_style_as_str(self.chrome_style());
-        let active_theme = self.palette_id().to_owned();
+        let active_theme = if self.active_biome_id == DEFAULT_BIOME {
+            format!("{} ({})", self.active_biome_id, self.active_color_scheme)
+        } else {
+            self.active_biome_id.clone()
+        };
         let enabled_auth = self
             .top_bar
             .auth_providers
@@ -9550,6 +9767,7 @@ impl BoringShell {
             .collect::<Vec<_>>()
             .join("-");
         let biomes = self.pack_store.palettes().all_biomes();
+        let schemes = self.pack_store.palettes().color_schemes();
         if biomes.is_empty() {
             return None;
         }
@@ -9560,12 +9778,28 @@ impl BoringShell {
         }) {
             return Some(exact.id.clone());
         }
+        if let Some(exact_scheme) = schemes.iter().find(|s| {
+            s.id.eq_ignore_ascii_case(&norm_slug)
+                || s.short_label.eq_ignore_ascii_case(&norm_space)
+                || s.name.eq_ignore_ascii_case(&norm_space)
+        }) {
+            return Some(exact_scheme.id.clone());
+        }
+        if let Some(legacy_scheme) = owo_packs::resolve_legacy_minimal_alias(&norm_slug) {
+            return Some(legacy_scheme.to_owned());
+        }
         for alias in palette_alias_candidates(&norm_slug) {
             if let Some(found) = biomes
                 .iter()
                 .find(|b| b.id == *alias || b.id.contains(alias))
             {
                 return Some(found.id.clone());
+            }
+            if let Some(found_scheme) = schemes
+                .iter()
+                .find(|s| s.id == *alias || s.id.contains(alias))
+            {
+                return Some(found_scheme.id.clone());
             }
         }
         let query_words: Vec<&str> = norm_space
@@ -9869,6 +10103,39 @@ impl BoringShell {
             .as_ref()
             .map(|h| (h.session_id.as_str(), now_ms.saturating_sub(h.started_ms)));
         let display_rev = self.settings.config_rev().max(self.pack_store.pack_rev());
+        let mon_snap = self.monitor_wire.snapshot();
+        let term_tele = self.terminal().telemetry();
+        let ram_used_gb =
+            (mon_snap.ram_active_gb + mon_snap.ram_wired_gb + mon_snap.ram_cached_gb).max(0.0);
+        let is_live_sampled = !self.live_workspace
+            || !mon_snap.cpu_cores.is_empty()
+            || mon_snap.ram_total_gb > 0.0
+            || mon_snap.sys_ssd_total_gb > 0.0
+            || term_tele.cpu_pct > 0
+            || term_tele.ram_pct > 0
+            || term_tele.ssd_pct > 0;
+        let live_sessions = self
+            .left_rail
+            .sessions()
+            .iter()
+            .filter(|s| !s.is_disconnected())
+            .count();
+        let metrics_strip = crate::left_rail::SystemMetricsStripSnapshot {
+            cpu_pct: term_tele.cpu_pct,
+            cpu_p_core_pct: mon_snap.cpu_p_core_pct,
+            cpu_e_core_pct: mon_snap.cpu_e_core_pct,
+            ram_used_gb,
+            ram_total_gb: mon_snap.ram_total_gb,
+            ram_pct: term_tele.ram_pct,
+            ssd_used_gb: mon_snap.sys_ssd_used_gb,
+            ssd_total_gb: mon_snap.sys_ssd_total_gb,
+            ssd_pct: term_tele.ssd_pct,
+            live_sessions,
+            ctx_pct: mon_snap.ctx_pct,
+            pace_5h_pct: mon_snap.pace_5h_pct,
+            scheme_label: Some(theme.label.as_str()),
+            is_live_sampled,
+        };
         let lr_opts = LeftRailRenderOptions::new(self.buddy_enabled)
             .with_clock(now_ms, self.reduce_motion())
             .with_pack_rev(display_rev)
@@ -9885,7 +10152,8 @@ impl BoringShell {
             .with_hold_delete(hold_delete_arg)
             .with_buddy_catalog(self.pack_store.buddies())
             .with_buddy_gear(self.mux_buddy_gear())
-            .with_agent_registry(&self.agent_registry);
+            .with_agent_registry(&self.agent_registry)
+            .with_system_metrics(metrics_strip);
 
         self.left_rail.append_v16_left_rail_scene(
             Rect::new(lx, ly, lw, lh),
@@ -14382,6 +14650,8 @@ impl BoringShell {
             clear_color: theme.tokens.bg,
             skin: theme.skin.clone(),
             chrome_style: theme.chrome_style,
+            slot_mode: theme.slot_mode,
+            color_scheme: theme.color_scheme.clone(),
             frame_time_ms: now_ms,
             anim_seed: self.anim_boot_seed,
             terminal_font_family: Some(self.terminal_font_family_cache.clone()),
@@ -14667,6 +14937,8 @@ impl BoringShell {
         h.u64(u64::from(self.show_habitat()));
         h.u64(u64::from(self.buddy_enabled));
         h.bytes(self.active_biome_id.as_bytes());
+        h.bytes(self.active_color_scheme.as_bytes());
+        h.u64(u64::from(self.active_custom_palette.is_some()));
         h.u64(u64::from(self.live_workspace));
         match &self.active_overlay {
             ActiveOverlay::None => h.u64(0),
@@ -19698,7 +19970,9 @@ impl BoringShell {
                     self.left_rail.habitat_click_ground(local_x);
                     return format!("click:habitat_stage->walk:{local_x:.1}");
                 }
-                "click:habitat_stage".to_owned()
+                self.monitor_wire.set_constellation_clock_ms(now_ms);
+                let _ = self.monitor_wire.on_cmd_m(false);
+                "click:habitat_stage->open_monitor".to_owned()
             }
             "helper_hallway_stage" => {
                 let modal_w = (f64::from(logical_width) * 0.92).min(600.0);
@@ -20624,6 +20898,16 @@ impl BoringShell {
                 return format!("click:wire_row:{seq}");
             }
         }
+        if other == "palette_scheme_customize" {
+            self.top_bar.palette_popover_open = false;
+            self.settings.open_custom_color_builder();
+            return "click:palette_scheme_customize".to_owned();
+        }
+        if let Some(scheme_id) = other.strip_prefix("palette_scheme_") {
+            let _ = self.select_color_scheme_recorded(scheme_id, now_ms);
+            self.top_bar.palette_popover_open = false;
+            return format!("click:palette_scheme:{scheme_id}");
+        }
         if let Some(opt_id) = other.strip_prefix("palette_opt_") {
             let _ = self.select_biome_recorded(opt_id, now_ms);
             self.top_bar.palette_popover_open = false;
@@ -20914,6 +21198,7 @@ fn is_popover_target(target_id: &str) -> bool {
     ) || target_id.starts_with("auth_tab_")
         || target_id.starts_with("auth_profile_")
         || target_id.starts_with("palette_opt_")
+        || target_id.starts_with("palette_scheme_")
         || target_id.starts_with("ctx_menu_")
 }
 
@@ -21314,7 +21599,7 @@ fn parse_helper_intent(raw: &str) -> HelperIntent {
             }
             "organize" | "organize-sessions" => HelperIntent::OrganizeSessions,
             "clear-sessions" | "close-all" => HelperIntent::ClearAllSessions,
-            "biome" | "palette" | "theme" => HelperIntent::Biome(opt_arg()),
+            "biome" | "palette" | "theme" | "scheme" => HelperIntent::Biome(opt_arg()),
             "buddy" => HelperIntent::Buddy(opt_arg()),
             "celebrate" => HelperIntent::Animate("celebrate"),
             "coffee_sip" | "coffee" | "sip" => HelperIntent::Animate("coffee_sip"),
@@ -21404,14 +21689,50 @@ fn parse_helper_intent(raw: &str) -> HelperIntent {
         return HelperIntent::Unknown(cmd.to_owned());
     }
 
-    if word_refs.contains(&"biome") {
+    let has_switch_verb = word_refs.iter().any(|w| {
+        matches!(
+            *w,
+            "switch"
+                | "change"
+                | "set"
+                | "use"
+                | "apply"
+                | "select"
+                | "pick"
+                | "turn"
+                | "go"
+                | "make"
+                | "enable"
+                | "activate"
+                | "try"
+                | "show"
+                | "list"
+                | "next"
+                | "prev"
+                | "previous"
+        )
+    });
+
+    if word_refs.contains(&"biome")
+        && (has_switch_verb || matches!(word_refs.first().copied(), Some("biome")))
+    {
         let target = extract_nl_target(&word_refs, "biome");
         return HelperIntent::Biome(target);
     }
 
-    if word_refs.contains(&"palette") || word_refs.contains(&"theme") {
+    if (word_refs.contains(&"palette")
+        || word_refs.contains(&"theme")
+        || word_refs.contains(&"scheme"))
+        && (has_switch_verb
+            || matches!(
+                word_refs.first().copied(),
+                Some("palette" | "theme" | "scheme")
+            ))
+    {
         let noun = if word_refs.contains(&"palette") {
             "palette"
+        } else if word_refs.contains(&"scheme") {
+            "scheme"
         } else {
             "theme"
         };

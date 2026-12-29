@@ -144,7 +144,21 @@ pub fn check_palette_wcag_aa(
         Some(raw) => Some(parse_color("palette.panel", raw)?),
         None => None,
     };
+    check_rgba_wcag_aa(text_c, bg_c, surface_c, chrome_c, panel_c, None, None)
+}
 
+/// Checks WCAG 2.1 AA (`>= 4.5:1`) contrast on already-parsed [`Rgba`] tokens for `text` vs
+/// `bg`/`surface`/`chrome`/`panel`/`term_bg` plus readable foreground ink (`#000000` or `#ffffff`)
+/// on `accent` composited over `bg`.
+pub fn check_rgba_wcag_aa(
+    text_c: Rgba,
+    bg_c: Rgba,
+    surface_c: Rgba,
+    chrome_c: Rgba,
+    panel_c: Option<Rgba>,
+    term_bg_c: Option<Rgba>,
+    accent_c: Option<Rgba>,
+) -> Result<(), PackError> {
     let underlays: &[Rgba] = if bg_c.a < 1.0 {
         &[BLACK, WHITE]
     } else {
@@ -181,8 +195,54 @@ pub fn check_palette_wcag_aa(
                 });
             }
         }
+        if let Some(tc) = term_bg_c {
+            let eff_term = composite_over(tc, eff_bg);
+            let ratio = contrast_ratio_rgba(text_c, eff_term);
+            if ratio < MIN_WCAG_AA_CONTRAST {
+                return Err(PackError::LowContrast {
+                    pair: "text/term_bg".to_owned(),
+                    ratio,
+                    min_ratio: MIN_WCAG_AA_CONTRAST,
+                });
+            }
+        }
+        if let Some(ac) = accent_c {
+            let eff_accent = composite_over(ac, eff_bg);
+            let best_ink = contrast_ratio_rgba(BLACK, eff_accent)
+                .max(contrast_ratio_rgba(WHITE, eff_accent));
+            if best_ink < MIN_WCAG_AA_CONTRAST {
+                return Err(PackError::LowContrast {
+                    pair: "ink/accent".to_owned(),
+                    ratio: best_ink,
+                    min_ratio: MIN_WCAG_AA_CONTRAST,
+                });
+            }
+        }
     }
     Ok(())
+}
+
+/// Computes worst-case WCAG 2.1 contrast ratio directly on packed 8-bit sRGBA colors.
+#[must_use]
+pub fn wcag_contrast_rgba8(fg: [u8; 4], bg: [u8; 4]) -> f64 {
+    let fg_c = Rgba {
+        r: fg[0],
+        g: fg[1],
+        b: fg[2],
+        a: f64::from(fg[3]) / 255.0,
+    };
+    let bg_c = Rgba {
+        r: bg[0],
+        g: bg[1],
+        b: bg[2],
+        a: f64::from(bg[3]) / 255.0,
+    };
+    if bg_c.a < 1.0 {
+        let on_black = contrast_ratio_rgba(fg_c, composite_over(bg_c, BLACK));
+        let on_white = contrast_ratio_rgba(fg_c, composite_over(bg_c, WHITE));
+        return on_black.min(on_white);
+    }
+    contrast_ratio_rgba(fg_c, bg_c)
 }
 
 fn contrast_ratio_rgba(fg: Rgba, bg: Rgba) -> f64 {

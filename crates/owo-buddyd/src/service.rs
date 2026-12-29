@@ -102,6 +102,8 @@ pub struct BuddyServiceConfig {
     pub buddy_enabled: bool,
     pub display_audio: bool,
     pub display_biome: String,
+    pub display_color_scheme: String,
+    pub display_custom_palette: Option<Value>,
     pub initial_brain: BrainKind,
     pub active_buddy_id: Option<String>,
     pub owner_pid: i32,
@@ -117,7 +119,9 @@ impl BuddyServiceConfig {
             display_mode: String::new(),
             buddy_enabled: false,
             display_audio: false,
-            display_biome: "slate-dark".to_owned(),
+            display_biome: owo_packs::DEFAULT_BIOME_ID.to_owned(),
+            display_color_scheme: owo_packs::DEFAULT_COLOR_SCHEME_ID.to_owned(),
+            display_custom_palette: None,
             initial_brain: BrainKind::Code,
             active_buddy_id: None,
             owner_pid: pid,
@@ -173,6 +177,8 @@ pub struct AmbientBuddyState {
     pub pack_rev: u64,
     pub index_blake3: String,
     pub display_biome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_color_scheme: Option<String>,
     pub buddy_enabled: bool,
     #[serde(default)]
     pub habitat_active: bool,
@@ -239,6 +245,8 @@ pub struct BuddyStatusResult {
     pub version: String,
     pub buddy_enabled: bool,
     pub display_biome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_color_scheme: Option<String>,
     #[serde(default)]
     pub habitat_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -439,6 +447,8 @@ pub struct BuddyService {
     audio: AudioController,
     hw: HwDisplayPusher,
     display_biome: String,
+    display_color_scheme: String,
+    display_custom_palette: Option<Value>,
     buddy_enabled: bool,
     active_buddy_id: String,
     active_buddy_label: String,
@@ -508,6 +518,8 @@ impl BuddyService {
             audio,
             hw: HwDisplayPusher::default(),
             display_biome: config.display_biome,
+            display_color_scheme: config.display_color_scheme,
+            display_custom_palette: config.display_custom_palette,
             buddy_enabled: config.buddy_enabled,
             active_buddy_id: persisted_active,
             active_buddy_label: "OwO Bot".to_owned(),
@@ -592,7 +604,8 @@ impl BuddyService {
         self.buddy_enabled && self.active_biome_shows_habitat()
     }
 
-    /// Resolves the active biome descriptor once from `PackIndexSnapshot.biomes` / `owo-packs`.
+    /// Resolves the active biome descriptor once from `PackIndexSnapshot.biomes` / `owo-packs`,
+    /// honoring `display.biome`, `display.color_scheme`, and validated `display.custom_palette`.
     #[must_use]
     pub fn active_biome_descriptor(&self) -> owo_packs::BiomeDescriptor {
         let normalized = self.display_biome.trim().to_ascii_lowercase();
@@ -601,7 +614,13 @@ impl BuddyService {
             .biomes
             .get(&self.display_biome)
             .or_else(|| snap.biomes.get(&normalized));
-        owo_packs::resolve_biome_palette(&self.display_biome, loaded)
+        owo_packs::resolve_biome_with_scheme(
+            &self.display_biome,
+            Some(&self.display_color_scheme),
+            self.display_custom_palette.as_ref(),
+            loaded,
+            &[],
+        )
     }
 
     #[must_use]
@@ -1141,6 +1160,7 @@ impl BuddyService {
             pack_rev: snap.pack_rev,
             index_blake3: snap.index_blake3.clone(),
             display_biome: self.display_biome.chars().take(64).collect(),
+            display_color_scheme: Some(self.display_color_scheme.chars().take(32).collect()),
             buddy_enabled: self.buddy_enabled,
             habitat_active: self.habitat_active(),
             active_biome_palette,
@@ -1270,6 +1290,7 @@ impl BuddyService {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             buddy_enabled: self.buddy_enabled,
             display_biome: self.display_biome.clone(),
+            display_color_scheme: Some(self.display_color_scheme.clone()),
             habitat_active: self.habitat_active(),
             active_biome_palette,
             active_buddy_id: self.active_buddy_id.clone(),
@@ -2189,10 +2210,51 @@ impl BuddyService {
                     "display.biome length must be 1..=64".into(),
                 ));
             }
-            if self.display_biome != biome {
-                self.display_biome = biome.to_owned();
+            let (effective_biome, legacy_scheme) = match owo_packs::resolve_legacy_minimal_alias(biome)
+            {
+                Some(scheme) => (owo_packs::DEFAULT_BIOME_ID, Some(scheme)),
+                None => (biome, None),
+            };
+            if self.display_biome != effective_biome {
+                self.display_biome = effective_biome.to_owned();
                 biome_changed = true;
                 effects.state_dirty = true;
+            }
+            if !cfg.contains_key("display.color_scheme") {
+                if let Some(inferred) = legacy_scheme {
+                    if self.display_color_scheme != inferred {
+                        self.display_color_scheme = inferred.to_owned();
+                        biome_changed = true;
+                        effects.state_dirty = true;
+                    }
+                }
+            }
+        }
+        if let Some(scheme) = cfg.get("display.color_scheme").and_then(Value::as_str) {
+            let norm = scheme.trim().to_ascii_lowercase();
+            if owo_packs::is_valid_color_scheme_slug(&norm) && self.display_color_scheme != norm {
+                self.display_color_scheme = norm;
+                biome_changed = true;
+                effects.state_dirty = true;
+            }
+        }
+        if let Some(custom_val) = cfg.get("display.custom_palette") {
+            if custom_val.is_null() {
+                if self.display_custom_palette.is_some() {
+                    self.display_custom_palette = None;
+                    biome_changed = true;
+                    effects.state_dirty = true;
+                }
+            } else if owo_packs::validate_custom_palette_value(custom_val).is_ok() {
+                if self.display_custom_palette.as_ref() != Some(custom_val) {
+                    self.display_custom_palette = Some(custom_val.clone());
+                    biome_changed = true;
+                    effects.state_dirty = true;
+                }
+            } else {
+                eprintln!(
+                    "owo-buddyd: ignoring invalid display.custom_palette (failed WCAG AA / color check); keeping LKG"
+                );
             }
         }
         if let Some(enabled) = cfg.get("buddy.enabled").and_then(Value::as_bool) {

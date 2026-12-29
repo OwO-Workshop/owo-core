@@ -195,3 +195,52 @@ impl fmt::Display for PackError {
 }
 
 impl std::error::Error for PackError {}
+
+impl PackError {
+    /// Formats a Charter §1 3-part plain-English error (`Error` / `Cause` / `Fix`) for user-facing
+    /// config validation, Color Scheme Builder UI, CLI, and MCP errors.
+    #[must_use]
+    pub fn to_three_part_message(&self) -> String {
+        match self {
+            Self::LowContrast {
+                pair,
+                ratio,
+                min_ratio,
+            } => format!(
+                "Error: Custom color scheme rejected for low contrast ({pair}). \
+                 Cause: Measured WCAG 2.1 contrast ratio is {ratio:.2}:1, below the required {min_ratio:.1}:1 AA minimum. \
+                 Fix: Increase brightness separation between foreground and background colors and retry; your previous theme was kept intact."
+            ),
+            Self::InvalidColor { field, value } => format!(
+                "Error: Invalid color value for '{field}'. \
+                 Cause: '{value}' is not a valid #RRGGBB, #RRGGBBAA, rgb(), or rgba() CSS color. \
+                 Fix: Supply a valid hex or rgb()/rgba() color (for example '#5b8def') and retry."
+            ),
+            Self::RemoteUrlForbidden { location, value } => format!(
+                "Error: Remote URL rejected in '{location}'. \
+                 Cause: OwO palettes and packs are strictly offline (Zone B1) and forbid external URLs like '{value}'. \
+                 Fix: Replace the URL with a plain local CSS color token and retry."
+            ),
+            Self::UnknownField { path, field } => format!(
+                "Error: Unknown palette token '{field}' at {path}. \
+                 Cause: Custom color schemes only accept recognized semantic palette tokens. \
+                 Fix: Remove '{field}' or rename it to a supported token (bg, surface, panel, chrome, panel2, term_bg, border, border_hi, text, muted, accent, accent2, ok, warn, err, idle, glow)."
+            ),
+            Self::SchemaViolation { field, reason } => format!(
+                "Error: Invalid palette configuration at '{field}'. \
+                 Cause: {reason}. \
+                 Fix: Correct '{field}' to match the Biome #1 color scheme contract and retry."
+            ),
+            Self::InvalidJson { path, message } => format!(
+                "Error: Invalid JSON in '{path}'. \
+                 Cause: {message}. \
+                 Fix: Provide a well-formed JSON object with semantic color tokens and retry."
+            ),
+            other => format!(
+                "Error: Pack or palette validation failed. \
+                 Cause: {other}. \
+                 Fix: Fix the reported field and retry; Last-Known-Good settings remain active."
+            ),
+        }
+    }
+}

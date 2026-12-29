@@ -46,9 +46,12 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
     public static let holdThresholdKey = "macros.hold_threshold_ms"
     public static let seizeWootingUwUKey = "macros.seize_wooting_uwu"
     public static let displayBiomeKey = "display.biome"
+    public static let displayColorSchemeKey = "display.color_scheme"
+    public static let displayCustomPaletteKey = "display.custom_palette"
     public static let appearanceBiomeKey = "appearance.biome"
 
-    public static let defaultDisplayBiome = "slate-dark"
+    public static let defaultDisplayBiome = BiomeCatalog.defaultBiomeID
+    public static let defaultDisplayColorScheme = BiomeCatalog.defaultColorSchemeID
 
     private static let legacyDisplayPaletteKey = "display.palette"
     private static let legacyAppearancePaletteKey = "appearance.palette"
@@ -58,6 +61,8 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
     public let holdThresholdMs: UInt64
     public let seizeWootingUwU: Bool
     public let displayBiome: String
+    public let displayColorScheme: String
+    public let displayCustomPalette: [String: JSONValue]?
     public let configRev: UInt64
     public let standaloneDirtyKeys: [String]
 
@@ -67,6 +72,8 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
         case holdThresholdMs = "hold_threshold_ms"
         case seizeWootingUwU = "seize_wooting_uwu"
         case displayBiome = "display_biome"
+        case displayColorScheme = "display_color_scheme"
+        case displayCustomPalette = "display_custom_palette"
         case configRev = "config_rev"
         case standaloneDirtyKeys = "standalone_dirty_keys"
     }
@@ -83,6 +90,8 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
         holdThresholdMs: UInt64 = DEFAULT_HOLD_THRESHOLD_MS,
         seizeWootingUwU: Bool = false,
         displayBiome: String = MacroLKGConfig.defaultDisplayBiome,
+        displayColorScheme: String? = nil,
+        displayCustomPalette: [String: JSONValue]? = nil,
         configRev: UInt64 = 0,
         standaloneDirtyKeys: [String] = []
     ) {
@@ -90,7 +99,18 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
         self.doubleTapWindowMs = Self.clamp(doubleTapWindowMs, min: 100, max: 600)
         self.holdThresholdMs = Self.clamp(holdThresholdMs, min: 200, max: 2_000)
         self.seizeWootingUwU = seizeWootingUwU
-        self.displayBiome = Self.normalizeToken(displayBiome, fallback: Self.defaultDisplayBiome)
+        let normBiome = Self.normalizeToken(displayBiome, fallback: Self.defaultDisplayBiome)
+        self.displayBiome = normBiome
+        let inferredScheme: String
+        if let explicit = displayColorScheme, !explicit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            inferredScheme = Self.normalizeToken(explicit, fallback: Self.defaultDisplayColorScheme)
+        } else if let aliasScheme = BiomeCatalog.resolveLegacyMinimalAlias(normBiome) {
+            inferredScheme = aliasScheme
+        } else {
+            inferredScheme = Self.defaultDisplayColorScheme
+        }
+        self.displayColorScheme = inferredScheme
+        self.displayCustomPalette = displayCustomPalette
         self.configRev = configRev
         self.standaloneDirtyKeys = Array(Set(standaloneDirtyKeys)).sorted()
     }
@@ -102,6 +122,8 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
         let hold = try c.decodeIfPresent(UInt64.self, forKey: .holdThresholdMs) ?? DEFAULT_HOLD_THRESHOLD_MS
         let seize = try c.decodeIfPresent(Bool.self, forKey: .seizeWootingUwU) ?? false
         let decodedBiome = Self.nonEmptyTrimmed(try c.decodeIfPresent(String.self, forKey: .displayBiome))
+        let decodedScheme = Self.nonEmptyTrimmed(try c.decodeIfPresent(String.self, forKey: .displayColorScheme))
+        let decodedCustom = try c.decodeIfPresent([String: JSONValue].self, forKey: .displayCustomPalette)
         let biome: String
         if let decodedBiome {
             biome = decodedBiome
@@ -118,6 +140,8 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
             holdThresholdMs: hold,
             seizeWootingUwU: seize,
             displayBiome: biome,
+            displayColorScheme: decodedScheme ?? Self.defaultDisplayColorScheme,
+            displayCustomPalette: decodedCustom,
             configRev: rev,
             standaloneDirtyKeys: dirty
         )
@@ -233,13 +257,16 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
             holdThresholdMs: hold,
             seizeWootingUwU: seize,
             displayBiome: displayBiome,
+            displayColorScheme: displayColorScheme,
+            displayCustomPalette: displayCustomPalette,
             configRev: configRev,
             standaloneDirtyKeys: Array(dirty)
         )
     }
 
-    /// Parses `macros.*` and authoritative `display.biome` (with legacy `display.palette` fallback only
-    /// when `display.biome` is absent) from an `owod` `config.get` result dictionary.
+    /// Parses `macros.*` and authoritative `display.biome`, `display.color_scheme`, and
+    /// `display.custom_palette` (with legacy `display.palette` fallback only when `display.biome`
+    /// is absent) from an `owod` `config.get` result dictionary.
     public static func parse(fromConfigResult raw: [String: JSONValue]) -> MacroLKGConfig {
         let map = raw["config"]?.objectValue ?? raw
         let rev = raw["config_rev"]?.uintValue ?? 0
@@ -247,13 +274,25 @@ public struct MacroLKGConfig: Codable, Sendable, Equatable {
         let doubleTap = lookup(key: doubleTapWindowKey, in: map)?.uintValue ?? DEFAULT_DOUBLE_TAP_WINDOW_MS
         let hold = lookup(key: holdThresholdKey, in: map)?.uintValue ?? DEFAULT_HOLD_THRESHOLD_MS
         let seize = lookup(key: seizeWootingUwUKey, in: map)?.boolValue ?? false
-        let biome = parseDisplayBiome(in: map) ?? defaultDisplayBiome
+        let rawBiome = parseDisplayBiome(in: map) ?? defaultDisplayBiome
+        let explicitScheme = lookupNonEmptyString(key: displayColorSchemeKey, in: map)
+        let customPalette = lookup(key: displayCustomPaletteKey, in: map)?.objectValue
+        let effectiveScheme: String
+        if let explicitScheme {
+            effectiveScheme = explicitScheme
+        } else if let aliasScheme = BiomeCatalog.resolveLegacyMinimalAlias(rawBiome) {
+            effectiveScheme = aliasScheme
+        } else {
+            effectiveScheme = defaultDisplayColorScheme
+        }
         return MacroLKGConfig(
             chordWindowMs: chord,
             doubleTapWindowMs: doubleTap,
             holdThresholdMs: hold,
             seizeWootingUwU: seize,
-            displayBiome: biome,
+            displayBiome: rawBiome,
+            displayColorScheme: effectiveScheme,
+            displayCustomPalette: customPalette,
             configRev: rev,
             standaloneDirtyKeys: []
         )

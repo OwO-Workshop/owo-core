@@ -22,8 +22,11 @@ use owo_sqlite::DbLock;
 /// Maximum entries permitted in a single `config.set` / `import_batch` transaction.
 pub const MAX_BATCH_ENTRIES: usize = 4_096;
 
-/// Canonical default unified biome slug (Boring-by-default minimal clean theme).
-pub const DEFAULT_BIOME_ID: &str = "slate-dark";
+/// Canonical default unified Biome #1 slug (`CHARTER.md` §5, `#596`).
+pub const DEFAULT_BIOME_ID: &str = owo_packs::DEFAULT_BIOME_ID;
+
+/// Canonical default Biome #1 color scheme preset (`CHARTER.md` §5, `#596`).
+pub const DEFAULT_COLOR_SCHEME_ID: &str = owo_packs::DEFAULT_COLOR_SCHEME_ID;
 
 /// Normalized sensitive key segments that classify an unregistered config key as secret-typed
 /// (`CHARTER.md` §10.6, `ADR-0002`). Hyphens are normalized to underscores before matching.
@@ -210,7 +213,24 @@ impl ConfigSchemaRegistry {
                 key: "display.biome".to_owned(),
                 value_type: ConfigValueType::String,
                 default_value: Some(Value::String(DEFAULT_BIOME_ID.to_owned())),
-                description: "Active unified biome slug (minimal clean theme or pixel biome)"
+                description:
+                    "Active unified biome slug ('minimal' Biome #1 or any pixel/custom biome)"
+                        .to_owned(),
+                requires_approval: false,
+            },
+            ConfigSchemaField {
+                key: "display.color_scheme".to_owned(),
+                value_type: ConfigValueType::String,
+                default_value: Some(Value::String(DEFAULT_COLOR_SCHEME_ID.to_owned())),
+                description: "Active Biome #1 color scheme preset ('slate-dark', 'graphite', 'paper-light', 'nord-clean', 'high-contrast', saved palette slug, or 'custom')"
+                    .to_owned(),
+                requires_approval: false,
+            },
+            ConfigSchemaField {
+                key: "display.custom_palette".to_owned(),
+                value_type: ConfigValueType::AnyJson,
+                default_value: None,
+                description: "Optional Biome #1 custom color scheme token overrides (JSON object validated fail-closed for CSS color syntax and WCAG AA >= 4.5:1 contrast, or null to clear)"
                     .to_owned(),
                 requires_approval: false,
             },
@@ -387,6 +407,20 @@ impl ConfigSchemaRegistry {
 
         if let Some(field) = self.fields.get(key) {
             validate_value_type(key, value, &field.value_type)?;
+        }
+        if key == "display.color_scheme" {
+            let raw = value.as_str().unwrap_or("");
+            if !owo_packs::is_valid_color_scheme_slug(raw) {
+                return Err(ConfigStoreError::InvalidParams(format!(
+                    "Error: Invalid display.color_scheme '{raw}'. \
+                     Cause: Color scheme IDs must match ^[a-z0-9][a-z0-9_-]{{1,31}}$. \
+                     Fix: Use a built-in preset (slate-dark, graphite, paper-light, nord-clean, high-contrast), a saved palette slug, or 'custom'."
+                )));
+            }
+        }
+        if key == "display.custom_palette" && !value.is_null() {
+            owo_packs::validate_custom_palette_value(value)
+                .map_err(|err| ConfigStoreError::InvalidParams(err.to_three_part_message()))?;
         }
         if key == "context_agent.agent" {
             let raw = value.as_str().unwrap_or("");

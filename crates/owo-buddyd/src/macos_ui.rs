@@ -1225,13 +1225,13 @@ fn render_settings_tab(
         )?,
     )?;
 
-    // Quick minimal clean focus preset routing through `config.set display.biome=slate-dark` +
-    // `buddy.enabled=false` while keeping the Helper brain and Studio UI online.
+    // Quick minimal focus preset routing through `config.set display.biome=minimal` +
+    // `buddy.enabled=false` while preserving the active Biome #1 color scheme and Helper brain.
     add_subview(
         state.content_host,
         make_button(
             NSRect::new(18.0, 240.0, content_w - 36.0, 30.0),
-            "Minimal Clean Focus (slate-dark, Hide Buddy)",
+            "Minimal Biome #1 Focus (Hide Buddy)",
             TAG_MINIMAL_FOCUS,
             state.handler,
             false,

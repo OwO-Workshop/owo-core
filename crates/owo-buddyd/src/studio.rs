@@ -405,7 +405,7 @@ pub struct GearPackItem {
 }
 
 /// Default biome slug used before live `owod` config is fetched.
-pub const DEFAULT_STUDIO_BIOME: &str = "slate-dark";
+pub const DEFAULT_STUDIO_BIOME: &str = owo_packs::DEFAULT_BIOME_ID;
 
 /// Compact fleet health badge. Prefers `auth:fleet.health` when authd published it;
 /// otherwise falls back to `owod` `service.health` + `state.get`.
@@ -504,15 +504,29 @@ impl BuddyStudioPalette {
     }
 
     /// Resolves the live Buddy Studio palette from a [`BuddyStudioSnapshot`], preferring the
-    /// daemon-published [`PublishedBiomePalette`] when present so custom user packs never degrade.
+    /// daemon-published [`PublishedBiomePalette`] when present so Biome #1 color schemes,
+    /// custom palettes, and custom user biome packs never degrade.
     #[must_use]
     pub fn for_snapshot(snapshot: &BuddyStudioSnapshot) -> Self {
         if let Some(ref published) = snapshot.active_biome_palette {
-            if published.id.eq_ignore_ascii_case(snapshot.display_biome.trim()) {
+            let matches_biome = published.id.eq_ignore_ascii_case(snapshot.display_biome.trim())
+                || (owo_packs::is_builtin_minimal_biome(&published.id)
+                    && owo_packs::is_builtin_minimal_biome(&snapshot.display_biome));
+            if matches_biome {
                 return Self::from_published(published);
             }
         }
-        Self::for_biome(&snapshot.display_biome)
+        Self::from_descriptor(&owo_packs::resolve_biome_with_scheme(
+            &snapshot.display_biome,
+            snapshot
+                .saved_config
+                .display_color_scheme
+                .as_deref()
+                .or(snapshot.display_color_scheme.as_deref()),
+            snapshot.saved_config.display_custom_palette.as_ref(),
+            None,
+            &[],
+        ))
     }
 
     /// Resolves a built-in canonical Studio palette directly from `owo-packs` by biome ID.
@@ -886,6 +900,12 @@ pub struct SavedStudioConfig {
     /// Saved `display.biome` value in `owod` `config_kv`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_biome: Option<String>,
+    /// Saved `display.color_scheme` value in `owod` `config_kv`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_color_scheme: Option<String>,
+    /// Saved `display.custom_palette` value in `owod` `config_kv`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_custom_palette: Option<Value>,
     /// Saved `buddy.enabled` value in `owod` `config_kv`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buddy_enabled: Option<bool>,
@@ -906,6 +926,8 @@ pub struct SavedStudioConfig {
 pub struct BuddyStudioSnapshot {
     pub connected: bool,
     pub display_biome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_color_scheme: Option<String>,
     pub buddy_enabled: bool,
     #[serde(default)]
     pub habitat_active: bool,
@@ -941,6 +963,7 @@ impl Default for BuddyStudioSnapshot {
         Self {
             connected: false,
             display_biome: DEFAULT_STUDIO_BIOME.to_owned(),
+            display_color_scheme: Some(owo_packs::DEFAULT_COLOR_SCHEME_ID.to_owned()),
             buddy_enabled: false,
             habitat_active: false,
             active_biome_palette: None,
@@ -1015,7 +1038,7 @@ pub enum StudioCommand {
     PackReload,
     /// Writes one or more `owod` config keys in a single atomic `config.set` transaction.
     SetConfigBatch(Vec<(String, Value)>),
-    /// Atomically sets `display.biome = "slate-dark"` and `buddy.enabled = false`.
+    /// Atomically sets `display.biome = "minimal"` and `buddy.enabled = false`.
     SetMinimalFocusMode,
 }
 
@@ -1099,9 +1122,9 @@ impl StudioCommand {
             }
             Self::SetMinimalFocusMode => {
                 if pending {
-                    "Switching to minimal clean focus…".to_owned()
+                    "Switching to minimal focus…".to_owned()
                 } else {
-                    "Minimal clean focus (slate-dark, Buddy hidden; Helper online)".to_owned()
+                    "Minimal Biome #1 focus (Buddy hidden; Helper online)".to_owned()
                 }
             }
         };
@@ -1194,6 +1217,9 @@ fn project_studio_snapshot(
 
     if let Some(biome) = status.get("display_biome").and_then(Value::as_str) {
         snap.display_biome = biome.to_owned();
+    }
+    if let Some(scheme) = status.get("display_color_scheme").and_then(Value::as_str) {
+        snap.display_color_scheme = Some(scheme.to_owned());
     }
     if let Some(enabled) = status.get("buddy_enabled").and_then(Value::as_bool) {
         snap.buddy_enabled = enabled;
@@ -1378,6 +1404,14 @@ fn project_studio_snapshot(
                 .get("display.biome")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
+            snap.saved_config.display_color_scheme = cfg_map
+                .get("display.color_scheme")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            snap.saved_config.display_custom_palette = cfg_map
+                .get("display.custom_palette")
+                .filter(|v| v.is_object())
+                .cloned();
             snap.saved_config.buddy_enabled =
                 cfg_map.get("buddy.enabled").and_then(Value::as_bool);
             snap.saved_config.display_audio =
@@ -3193,7 +3227,7 @@ mod tests {
         assert_eq!(
             params["entries"],
             json!([
-                { "key": "display.biome", "value": "slate-dark" },
+                { "key": "display.biome", "value": "minimal" },
                 { "key": "buddy.enabled", "value": false }
             ])
         );

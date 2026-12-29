@@ -2,17 +2,99 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://owo-workshop.github.io/owo-spec/schemas/v2/biome-pack.schema.json",
   "title": "OwO Biome Pack (owo.biome-pack.v1 / v2)",
-  "description": "Declarative Fun skin and Boring palette manifest contract (owo.biome-pack.v1 and v2) with zero layout mutation, zero external URLs, and optional frame textures, ornaments, rooms/habitat dioramas, backdrop_fx, delete_fx, and audio.",
+  "description": "Unified OwO Biome Pack manifest contract (owo.biome-pack.v1 and v2) supporting Biome #1 Minimal (with selectable color_schemes and live metrics slot) and pixel habitat biomes with zero layout mutation, zero external URLs, and optional frame textures, ornaments, rooms/habitat dioramas, backdrop_fx, delete_fx, and audio.",
   "type": "object",
   "additionalProperties": false,
   "required": [
     "schema",
     "id",
     "name",
-    "mode",
     "palette"
   ],
   "allOf": [
+    {
+      "if": {
+        "properties": {
+          "schema": {
+            "const": "owo.biome-pack.v1"
+          }
+        },
+        "required": [
+          "schema"
+        ]
+      },
+      "then": {
+        "required": [
+          "mode"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema": {
+            "const": "owo.biome-pack.v2"
+          }
+        },
+        "required": [
+          "schema"
+        ]
+      },
+      "then": {
+        "anyOf": [
+          {
+            "required": [
+              "chrome_style"
+            ]
+          },
+          {
+            "required": [
+              "mode"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "slot_mode": {
+            "const": "metrics"
+          }
+        },
+        "required": [
+          "slot_mode",
+          "show_habitat"
+        ]
+      },
+      "then": {
+        "properties": {
+          "show_habitat": {
+            "const": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "slot_mode": {
+            "const": "habitat"
+          }
+        },
+        "required": [
+          "slot_mode",
+          "show_habitat"
+        ]
+      },
+      "then": {
+        "properties": {
+          "show_habitat": {
+            "const": true
+          }
+        }
+      }
+    },
     {
       "if": {
         "properties": {
@@ -149,94 +231,30 @@
         "pixel"
       ]
     },
+    "slot_mode": {
+      "type": "string",
+      "enum": [
+        "metrics",
+        "habitat"
+      ]
+    },
     "show_habitat": {
       "type": "boolean"
     },
-    "palette": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "bg",
-        "surface",
-        "chrome",
-        "border",
-        "accent",
-        "glow",
-        "text",
-        "muted"
-      ],
-      "properties": {
-        "bg": {
-          "$ref": "#/$defs/colorValue"
-        },
-        "surface": {
-          "$ref": "#/$defs/colorValue"
-        },
-        "chrome": {
-          "$ref": "#/$defs/colorValue"
-        },
-        "border": {
-          "$ref": "#/$defs/colorValue"
-        },
-        "border_hi": {
-          "$ref": "#/$defs/colorValue"
-        },
-        "term_bg": {
-          "$ref": "#/$defs/colorValue"
-        },
-        "accent": {
-          "$ref": "#/$defs/colorValue"
-        },
-        "glow": {
-          "$ref": "#/$defs/colorValue"
-        },
-        "text": {
-          "$ref": "#/$defs/colorValue"
-        },
-        "muted": {
-          "$ref": "#/$defs/colorValue"
-        },
-        "accent2": {
-          "$ref": "#/$defs/colorValue"
-        },
-        "panel": {
-          "$ref": "#/$defs/colorValue"
-        },
-        "panel2": {
-          "$ref": "#/$defs/colorValue"
-        },
-        "ok": {
-          "$ref": "#/$defs/colorValue"
-        },
-        "warn": {
-          "$ref": "#/$defs/colorValue"
-        },
-        "err": {
-          "$ref": "#/$defs/colorValue"
-        },
-        "idle": {
-          "$ref": "#/$defs/colorValue"
-        },
-        "drag": {
-          "$ref": "#/$defs/colorValue"
-        },
-        "shadow": {
-          "$ref": "#/$defs/shadowValue"
-        },
-        "scrollbar_track": {
-          "oneOf": [
-            {
-              "const": "transparent"
-            },
-            {
-              "$ref": "#/$defs/colorValue"
-            }
-          ]
-        },
-        "scrollbar_thumb": {
-          "$ref": "#/$defs/colorValue"
-        }
+    "default_color_scheme": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,31}$"
+    },
+    "color_schemes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/colorSchemePreset"
       }
+    },
+    "palette": {
+      "$ref": "#/$defs/paletteObject"
     },
     "frame_style": {
       "type": "object",
@@ -452,6 +470,86 @@
     }
   },
   "$defs": {
+    "paletteObject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bg",
+        "surface",
+        "chrome",
+        "border",
+        "accent",
+        "glow",
+        "text",
+        "muted"
+      ],
+      "properties": {
+        "bg": { "$ref": "#/$defs/colorValue" },
+        "surface": { "$ref": "#/$defs/colorValue" },
+        "chrome": { "$ref": "#/$defs/colorValue" },
+        "border": { "$ref": "#/$defs/colorValue" },
+        "border_hi": { "$ref": "#/$defs/colorValue" },
+        "term_bg": { "$ref": "#/$defs/colorValue" },
+        "accent": { "$ref": "#/$defs/colorValue" },
+        "glow": { "$ref": "#/$defs/colorValue" },
+        "text": { "$ref": "#/$defs/colorValue" },
+        "muted": { "$ref": "#/$defs/colorValue" },
+        "accent2": { "$ref": "#/$defs/colorValue" },
+        "panel": { "$ref": "#/$defs/colorValue" },
+        "panel2": { "$ref": "#/$defs/colorValue" },
+        "ok": { "$ref": "#/$defs/colorValue" },
+        "warn": { "$ref": "#/$defs/colorValue" },
+        "err": { "$ref": "#/$defs/colorValue" },
+        "idle": { "$ref": "#/$defs/colorValue" },
+        "drag": { "$ref": "#/$defs/colorValue" },
+        "shadow": { "$ref": "#/$defs/shadowValue" },
+        "scrollbar_track": {
+          "oneOf": [
+            { "const": "transparent" },
+            { "$ref": "#/$defs/colorValue" }
+          ]
+        },
+        "scrollbar_thumb": { "$ref": "#/$defs/colorValue" }
+      }
+    },
+    "colorSchemePreset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "palette"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{1,31}$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48
+        },
+        "short_label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24
+        },
+        "tag": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "border_width": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "palette": {
+          "$ref": "#/$defs/paletteObject"
+        }
+      }
+    },
     "colorValue": {
       "type": "string",
       "pattern": "^(#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?|rgba?\\(\\s*(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\\s*,\\s*(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\\s*,\\s*(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})(\\s*,\\s*(1(\\.0+)?|0(\\.[0-9]+)?|\\.[0-9]+))?\\s*\\))$"

@@ -4,8 +4,8 @@
   "name": "Christmas",
   "short_label": "Xmas",
   "tag": "SNOW + PINE",
-  "mode": "pixel",
   "chrome_style": "pixel",
+  "slot_mode": "habitat",
   "show_habitat": true,
   "biome_auto_hat": "santa",
   "palette": {

@@ -2006,7 +2006,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                     params: ["changed_keys": .array([.string("display.biome")])]
                 ), to: inConn)
 
-                // Control-plane RPC speak.skin_set("native-minimal") must write global display.biome="slate-dark".
+                // Control-plane RPC speak.skin_set("native-minimal") must write global display.biome="minimal" (Biome #1).
                 try Self.writeEnvelope(.req(
                     id: 20,
                     method: "service.call",
@@ -2018,7 +2018,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 ), to: inConn)
                 let skinReply = try awaitReply(reqID: 20)
                 guard skinReply["skin"]?.stringValue == "native-minimal",
-                      skinReply["display_biome"]?.stringValue == "slate-dark"
+                      skinReply["display_biome"]?.stringValue == "minimal"
                 else {
                     throw OwoCtlError.invalidFrame("unexpected speak.skin_set reply: \(skinReply)")
                 }
@@ -2055,7 +2055,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
 
         wait(for: [serverDone], timeout: 5.0)
         XCTAssertNil(serverErr.get())
-        XCTAssertEqual(outboundGlobalWrites.items, ["display.biome=slate-dark"])
+        XCTAssertEqual(outboundGlobalWrites.items, ["display.biome=minimal"])
         XCTAssertEqual(stack.skinRegistry.currentSkin.id, .nativeMinimal)
     }
 

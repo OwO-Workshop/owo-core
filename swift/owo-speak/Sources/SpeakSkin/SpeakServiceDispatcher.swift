@@ -834,9 +834,14 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
 
             let active = skinRegistry.currentSkin
             let appearance = skinRegistry.overlayAppearanceSnapshot()
+            let currentConfig = latestConfig
+            let effectiveBiome = (appearance.isNativeMinimalOnlyEnforced && !SpeakRuntimeConfig.isMinimalBiome(currentConfig.displayBiome))
+                ? appearance.displayBiome
+                : currentConfig.displayBiome
             return [
                 "skin": .string(active.id.rawValue),
-                "display_biome": .string(appearance.displayBiome),
+                "display_biome": .string(effectiveBiome),
+                "display_color_scheme": .string(currentConfig.displayColorScheme),
                 "display_mode": .string(active.displayMode),
                 "native_minimal_only": .bool(appearance.isNativeMinimalOnlyEnforced),
             ]

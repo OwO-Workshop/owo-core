@@ -769,15 +769,15 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             XCTAssertTrue(speakWrites.items.isEmpty)
         }
 
-        // `speak.skin_set` with `"native-minimal"` writes global `display.biome = "slate-dark"`.
+        // `speak.skin_set` with `"native-minimal"` writes global `display.biome = "minimal"` (Biome #1).
         let setMinimalReply = try dispatcher.dispatchRequest(
             method: "speak.skin_set",
             params: ["skin": .string("native-minimal")]
         )
         XCTAssertEqual(setMinimalReply["skin"]?.stringValue, "native-minimal")
-        XCTAssertEqual(setMinimalReply["display_biome"]?.stringValue, "slate-dark")
-        XCTAssertEqual(globalWrites.items.last, SpeakConfigEntry(key: "display.biome", value: .string("slate-dark")))
-        XCTAssertEqual(dispatcher.latestConfig.displayBiome, "slate-dark")
+        XCTAssertEqual(setMinimalReply["display_biome"]?.stringValue, "minimal")
+        XCTAssertEqual(globalWrites.items.last, SpeakConfigEntry(key: "display.biome", value: .string("minimal")))
+        XCTAssertEqual(dispatcher.latestConfig.displayBiome, "minimal")
         if !SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
             XCTAssertTrue(speakWrites.items.isEmpty)
         }
