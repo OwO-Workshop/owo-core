@@ -104,6 +104,7 @@ impl DaemonError {
         matches!(self, Self::SecurityHalted(_))
     }
 
+    /// Maps any [`DaemonError`] into a [`CtlError`] for unified reconnect classification.
     fn into_ctl_error(self) -> CtlError {
         match self {
             Self::Ctl(err) | Self::SecurityHalted(err) => err,
@@ -368,6 +369,7 @@ fn truncate_error_message(msg: &str) -> &str {
     if end == 0 { "error" } else { &msg[..end] }
 }
 
+/// Builds a validated `state.publish` notification envelope for `service_id = "print"`.
 fn build_state_publish_envelope(
     key: String,
     payload: Map<String, Value>,
@@ -397,6 +399,7 @@ fn build_state_publish_envelope(
 /// `(state, print_error, telemetry_stale)`.
 type CoarsePrinterState = (String, Option<String>, Option<bool>);
 
+/// Extracts the coarse printer state tuple from a `print.status` payload map.
 fn extract_coarse_state(payload: &Map<String, Value>) -> CoarsePrinterState {
     let state = payload
         .get("state")
@@ -411,6 +414,8 @@ fn extract_coarse_state(payload: &Map<String, Value>) -> CoarsePrinterState {
     (state, print_error, telemetry_stale)
 }
 
+/// Builds a validated `events.emit` notification envelope on topic `print.status` when a
+/// printer's coarse state, fault code, or freshness flag changes.
 fn build_status_transition_event_envelope(
     device_id: &str,
     previous_state: &str,
@@ -581,6 +586,8 @@ async fn handle_inbound_stream_open(
     Ok(())
 }
 
+/// Dispatches one inbound `service.call` request against [`PrintService`] and frames either
+/// `ResOk` or a canonical `SCREAMING_SNAKE_CASE` `ResErr` (rejecting non-object `arguments`).
 async fn dispatch_service_call(
     service: &PrintService,
     id: u64,
@@ -638,6 +645,8 @@ async fn sleep_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>
     }
 }
 
+/// Computes the Tokio deadline when a fresh telemetry snapshot crosses [`MAX_TELEMETRY_AGE`],
+/// returning `None` when offline or already stale so idle sessions arm zero timers.
 fn freshness_deadline_for(telemetry: Option<&PrinterTelemetry>) -> Option<tokio::time::Instant> {
     let age = telemetry?.age()?;
     if age > MAX_TELEMETRY_AGE {
@@ -649,6 +658,8 @@ fn freshness_deadline_for(telemetry: Option<&PrinterTelemetry>) -> Option<tokio:
     Some(tokio::time::Instant::now() + remaining)
 }
 
+/// Converts peer-closed transport write errors into `Ok(true)` so callers treat write-side
+/// disconnects identically to read EOF while preserving `SyncCursor`.
 fn write_result_or_disconnected(res: Result<(), CtlError>) -> Result<bool, DaemonError> {
     match res {
         Ok(()) => Ok(false),
@@ -657,6 +668,7 @@ fn write_result_or_disconnected(res: Result<(), CtlError>) -> Result<bool, Daemo
     }
 }
 
+/// Reaps completed in-flight `service.call` tasks without blocking and logs any task panic.
 fn reap_finished_tasks(tasks: &mut JoinSet<()>) {
     while let Some(res) = tasks.try_join_next() {
         if let Err(err) = res
@@ -711,11 +723,17 @@ pub struct PrintControlSession {
     perm_reports: PermReportHandle,
 }
 
+/// Outcome of connecting and completing `hello` + `service.register` on a control session.
 enum HandshakeOutcome {
+    /// Handshake completed and the session is ready to enter its main control loop.
     Ready(Box<PrintControlSession>),
+    /// The hub signaled disconnect, `hub.draining`, or `lifecycle.quit` during registration.
     EarlyExit(SessionExit),
 }
 
+/// Sends `service.register` (`id = 3`) directly over the post-`hello` stream, buffering any
+/// interleaved inbound `Req`/`Notify` frames so none are dropped and returning `EarlyExit`
+/// immediately if `hub.draining` or `lifecycle.quit` arrives mid-registration.
 async fn register_over_stream(
     stream: &mut UnixStream,
     reader: &mut AsyncFrameReader,
@@ -1537,6 +1555,8 @@ impl PermReportSessionState {
     }
 }
 
+/// Writes a `service.call` reply, translating per-request [`CtlError::FrameTooLarge`] into a
+/// `ResErr(FRAME_TOO_LARGE)` on the same request ID without tearing down the control session.
 async fn write_service_reply_or_disconnected(
     stream: &mut UnixStream,
     reply: &Envelope,
