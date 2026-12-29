@@ -74,6 +74,55 @@ impl MuxEffects {
     }
 }
 
+/// Shared host-effect execution seam implemented by live AppKit (`main.rs`) and headless/test
+/// (`runtime_bridge.rs` / `control_parity`) adapters so every host effect executes once through
+/// one canonical drain.
+pub trait HostEffectExecutor {
+    fn execute_host_effect(&mut self, effect: HostEffect);
+}
+
+/// Deterministic recording [`HostEffectExecutor`] sink for headless `mux.inject` and Tier 5 tests.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct RecordingHostEffectExecutor {
+    pub executed: Vec<HostEffect>,
+}
+
+impl RecordingHostEffectExecutor {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            executed: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn external_activations(&self) -> Vec<u32> {
+        self.executed
+            .iter()
+            .filter_map(|effect| match effect {
+                HostEffect::ActivateExternalApp { pid } => Some(*pid),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl HostEffectExecutor for RecordingHostEffectExecutor {
+    fn execute_host_effect(&mut self, effect: HostEffect) {
+        self.executed.push(effect);
+    }
+}
+
+/// Production headless [`HostEffectExecutor`] used by `owo-mux --headless` so `mux.inject`
+/// drains typed [`HostEffect`] queues through the same [`MuxController`] seam without stealing
+/// OS focus or touching AppKit.
+#[derive(Debug, Default)]
+pub struct HeadlessHostEffectExecutor;
+
+impl HostEffectExecutor for HeadlessHostEffectExecutor {
+    fn execute_host_effect(&mut self, _effect: HostEffect) {}
+}
+
 /// Clock-driven coordinator owning UI, session, and host-effect collection.
 pub struct MuxController<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     runtime: MuxRuntime<T, C, B>,
@@ -133,6 +182,46 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxController<T, C, B>
         batch: &InjectBatchParams,
     ) -> Result<ShellInjectOutcome, RenderError> {
         runtime.inject(batch)
+    }
+
+    /// Single-entry host-effect drain shared by AppKit and headless adapters.
+    pub fn drain_host_effects_with<E: HostEffectExecutor + ?Sized>(
+        runtime: &mut MuxRuntime<T, C, B>,
+        executor: &mut E,
+    ) -> usize {
+        let host_effects = Self::collect_host_effects_from(runtime).host;
+        let count = host_effects.len();
+        for effect in host_effects {
+            executor.execute_host_effect(effect);
+        }
+        count
+    }
+
+    /// AppKit input seam that applies input and drains host effects through `executor` in one call.
+    /// Drains any partial host effects queued before a mid-batch error so none are stranded.
+    pub fn apply_window_input_with_executor<E: HostEffectExecutor + ?Sized>(
+        runtime: &mut MuxRuntime<T, C, B>,
+        batch: &InjectBatchParams,
+        width: u32,
+        height: u32,
+        auto_repeat: bool,
+        executor: &mut E,
+    ) -> Result<ShellInjectOutcome, RenderError> {
+        let result = Self::apply_window_input(runtime, batch, width, height, auto_repeat);
+        let _ = Self::drain_host_effects_with(runtime, executor);
+        result
+    }
+
+    /// Headless `mux.inject` seam that applies input and drains host effects through `executor` in one call.
+    /// Drains any partial host effects queued before a mid-batch error so none are stranded.
+    pub fn apply_inject_with_executor<E: HostEffectExecutor + ?Sized>(
+        runtime: &mut MuxRuntime<T, C, B>,
+        batch: &InjectBatchParams,
+        executor: &mut E,
+    ) -> Result<ShellInjectOutcome, RenderError> {
+        let result = Self::apply_inject(runtime, batch);
+        let _ = Self::drain_host_effects_with(runtime, executor);
+        result
     }
 
     /// Pointer-move / hover inject against the live window viewport.
@@ -360,6 +449,100 @@ mod tests {
             src.contains("MuxController::apply_window_input"),
             "AppKit input must enter through MuxController"
         );
+        assert!(
+            !src.contains("rt.collect_host_effects()"),
+            "main.rs must drain host effects exclusively via MuxController::drain_host_effects_with"
+        );
+        assert!(
+            src.contains("MuxController::drain_host_effects_with"),
+            "main.rs must use the shared HostEffectExecutor drain"
+        );
+        let activate_calls = src.matches("activate_external_app_pid(").count();
+        assert_eq!(
+            activate_calls, 2,
+            "main.rs must contain exactly 1 definition + 1 single call site for activate_external_app_pid, found {activate_calls}"
+        );
+    }
+
+    #[test]
+    fn docked_external_app_click_emits_and_executes_exactly_one_activation_across_appkit_and_headless()
+    -> TestResult {
+        use crate::external_view::{EXTERNAL_VIEWPORT_HIT_ID, ExternalAppViewState};
+
+        fn make_docked_controller() -> Result<
+            MuxController<SceneRasterTarget, ManualClock, MockAudioBackend>,
+            Box<dyn std::error::Error>,
+        > {
+            let mut controller = demo_controller()?;
+            let running_payload = serde_json::json!({
+                "session_id": "osrs:main",
+                "title": "Old School RuneScape",
+                "service_id": "osrs",
+                "pid": 42_424,
+                "running": true,
+                "bridge_connected": true,
+                "state": "running",
+                "subtitle": "World 330 - GE",
+                "docked": true,
+                "updated_at_unix_ms": 1_700_000_000_000u64,
+            });
+            let view = ExternalAppViewState::from_state_payload(
+                "osrs",
+                running_payload.as_object().ok_or("expected object")?,
+            )
+            .ok_or("expected valid external view")?;
+            let rail_sub = view.rail_subtitle();
+            let rail_state = view.rail_state_tag().to_owned();
+            let shell = controller.runtime_mut().shell_mut();
+            shell.surfaces_mut().insert_external_view(view);
+            shell.left_rail_mut().upsert_surface_tile(
+                crate::surface_registry::external_tile_from_rail_args(
+                    "osrs:main",
+                    "osrs",
+                    "Old School RuneScape",
+                    &rail_sub,
+                    &rail_state,
+                ),
+            );
+            let _ = shell.left_rail_mut().select_session("osrs:main");
+            // Drain any setup effects so we isolate the docked-stage click intent.
+            let mut setup_sink = RecordingHostEffectExecutor::new();
+            let _ =
+                MuxController::drain_host_effects_with(controller.runtime_mut(), &mut setup_sink);
+            controller.runtime_mut().build_scene(1_440, 900, 2.0)?;
+            Ok(controller)
+        }
+
+        let batch = click(EXTERNAL_VIEWPORT_HIT_ID);
+
+        let mut appkit = make_docked_controller()?;
+        let mut appkit_sink = RecordingHostEffectExecutor::new();
+        let _ = MuxController::apply_window_input_with_executor(
+            appkit.runtime_mut(),
+            &batch,
+            1_440,
+            900,
+            false,
+            &mut appkit_sink,
+        )?;
+        assert_eq!(appkit_sink.external_activations(), vec![42_424]);
+        // Subsequent drain emits zero duplicate activations.
+        assert_eq!(
+            MuxController::drain_host_effects_with(appkit.runtime_mut(), &mut appkit_sink),
+            0
+        );
+        assert_eq!(appkit_sink.external_activations(), vec![42_424]);
+
+        let mut headless = make_docked_controller()?;
+        let mut headless_sink = RecordingHostEffectExecutor::new();
+        let _ = MuxController::apply_inject_with_executor(
+            headless.runtime_mut(),
+            &batch,
+            &mut headless_sink,
+        )?;
+        assert_eq!(headless_sink.external_activations(), vec![42_424]);
+        assert_eq!(appkit_sink.executed, headless_sink.executed);
+        Ok(())
     }
 
     #[test]

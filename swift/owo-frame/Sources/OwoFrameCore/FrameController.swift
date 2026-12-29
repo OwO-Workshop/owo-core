@@ -553,6 +553,7 @@ public final class FrameController: @unchecked Sendable {
                 rect: input.rect?.rect,
                 maxDimension: input.maxDim,
                 outputDirectory: captureDirectory,
+                requestedOutPath: input.outPath,
                 clock: clock,
                 timeoutMs: captureTimeoutMs
             )

@@ -1,5 +1,6 @@
 import Foundation
 import OwoCtlSwift
+import OwoKit
 
 // MARK: - Strict Codable Command Input Protocol
 
@@ -227,6 +228,7 @@ public struct ScreenshotInput: FrameCommandInput, Equatable {
     public let windowId: UInt32?
     public let rect: StrictScreenRectInput?
     public let maxDim: Int?
+    public let outPath: String?
 
     enum CodingKeys: String, CodingKey, CaseIterable {
         case target
@@ -234,6 +236,7 @@ public struct ScreenshotInput: FrameCommandInput, Equatable {
         case windowId = "window_id"
         case rect
         case maxDim = "max_dim"
+        case outPath = "out_path"
     }
 
     public static let allowedKeys = Set(CodingKeys.allCases.map(\.rawValue))
@@ -249,6 +252,11 @@ public struct ScreenshotInput: FrameCommandInput, Equatable {
             "window_id": .object(["type": .string("integer"), "minimum": .int(1)]),
             "rect": .object(StrictScreenRectInput.schema),
             "max_dim": .object(["type": .string("integer"), "minimum": .int(1)]),
+            "out_path": .object([
+                "type": .string("string"),
+                "minLength": .int(2),
+                "maxLength": .int(1024),
+            ]),
         ]),
     ]
 
@@ -265,6 +273,13 @@ public struct ScreenshotInput: FrameCommandInput, Equatable {
         }
         if let maxDim, maxDim < 1 {
             throw FrameError.invalidArguments("\(command) 'max_dim' must be >= 1")
+        }
+        if let outPath {
+            do {
+                _ = try CaptureStagingStore.validateOutPathSyntax(outPath)
+            } catch {
+                throw FrameError.invalidArguments("\(command) invalid 'out_path': \(error)")
+            }
         }
         switch effectiveTarget {
         case .screen:

@@ -1734,6 +1734,10 @@ public final class LazySpeakStudioWindowHost {
         controller != nil
     }
 
+    public var isVisible: Bool {
+        controller?.isVisible ?? false
+    }
+
     public var currentController: SpeakStudioWindowController? {
         controller
     }

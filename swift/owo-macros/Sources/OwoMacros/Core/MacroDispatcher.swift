@@ -131,6 +131,7 @@ public protocol MacroDispatcherHostPort: AnyObject, Sendable {
     ) throws -> MacroPermissionRequestResult?
     func permissionRequired(_ permission: MacroPermissionId)
     func relaunch() -> Bool
+    func quit() -> Bool
     func deadlineChanged()
     func bindingsChanged(_ bindings: [MacroBinding])
     func reportRepostFailure(_ error: Error, key: String)
@@ -152,6 +153,7 @@ public final class NullMacroDispatcherHostPort: MacroDispatcherHostPort, @unchec
     ) throws -> MacroPermissionRequestResult? { nil }
     public func permissionRequired(_ permission: MacroPermissionId) {}
     public func relaunch() -> Bool { false }
+    public func quit() -> Bool { false }
     public func deadlineChanged() {}
     public func bindingsChanged(_ bindings: [MacroBinding]) {}
     public func reportRepostFailure(_ error: Error, key: String) {}
@@ -167,6 +169,7 @@ public final class ClosureMacroDispatcherHostPort: MacroDispatcherHostPort, @unc
     public var requestPermissionHandler: MacroDispatcher.PermissionRequestHandler?
     public var permissionRequiredHandler: MacroDispatcher.PermissionRequiredHandler?
     public var relaunchHandler: MacroDispatcher.RelaunchHandler?
+    public var quitHandler: (@Sendable () -> Bool)?
     public var deadlineChangedHandler: (@Sendable () -> Void)?
     public var bindingsChangedHandler: MacroDispatcher.BindingsChangedHandler?
     public var repostFailureHandler: (@Sendable (Error, String) -> Void)?
@@ -190,6 +193,7 @@ public final class ClosureMacroDispatcherHostPort: MacroDispatcherHostPort, @unc
         permissionRequiredHandler?(permission)
     }
     public func relaunch() -> Bool { relaunchHandler?() ?? false }
+    public func quit() -> Bool { quitHandler?() ?? false }
     public func deadlineChanged() { deadlineChangedHandler?() }
     public func bindingsChanged(_ bindings: [MacroBinding]) { bindingsChangedHandler?(bindings) }
     public func reportRepostFailure(_ error: Error, key: String) {
@@ -1223,6 +1227,26 @@ public final class MacroDispatcher: @unchecked Sendable {
                     requiresApproval: false,
                     idempotent: true
                 ),
+                CommandSpec(
+                    name: "lifecycle.quit",
+                    description: "Gracefully stop OwO Macros.",
+                    inputSchema: [
+                        "type": .string("object"),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([:]),
+                    ],
+                    outputSchema: [
+                        "type": .string("object"),
+                        "required": .array([.string("quitting")]),
+                        "additionalProperties": .bool(false),
+                        "properties": .object([
+                            "quitting": .object(["type": .string("boolean")])
+                        ]),
+                    ],
+                    riskTier: .write,
+                    requiresApproval: false,
+                    idempotent: true
+                ),
             ],
             events: [
                 EventSpec(
@@ -1253,7 +1277,8 @@ public final class MacroDispatcher: @unchecked Sendable {
     public func handleServiceCall(
         action: String,
         arguments: [String: JSONValue],
-        callStack: [String] = []
+        callStack: [String] = [],
+        deferQuitSideEffect: Bool = false
     ) throws -> [String: JSONValue] {
         switch action {
         case "inject":
@@ -1416,6 +1441,19 @@ public final class MacroDispatcher: @unchecked Sendable {
                 "relaunching": .bool(relaunching),
                 "reason": .string(relaunching ? "relaunch_scheduled" : "relaunch_unavailable"),
             ]
+
+        case "quit", "lifecycle.quit":
+            guard arguments.isEmpty else {
+                throw OwoCtlError.invalidParams("lifecycle.quit accepts no arguments")
+            }
+            if !deferQuitSideEffect {
+                guard host.quit() else {
+                    throw OwoCtlError.remoteError(
+                        ErrorObject(code: .unavailable, message: "macros quit handler unavailable")
+                    )
+                }
+            }
+            return ["quitting": .bool(true)]
 
         default:
             throw OwoCtlError.remoteError(

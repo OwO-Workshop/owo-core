@@ -237,7 +237,7 @@ public enum SafeFileStore {
         }
     }
 
-    private static func writeAll(fd: Int32, data: Data, path: String) throws {
+    static func writeAll(fd: Int32, data: Data, path: String) throws {
         try data.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
             var offset = 0
@@ -256,7 +256,7 @@ public enum SafeFileStore {
         }
     }
 
-    private static func ioError(context: String, code: Int32, path: String) -> OwoCtlError {
+    static func ioError(context: String, code: Int32, path: String) -> OwoCtlError {
         .ioError(
             context: "\(context) \(path)",
             code: code,

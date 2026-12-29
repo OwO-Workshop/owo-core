@@ -338,6 +338,7 @@ public final class OwodProductLink: @unchecked Sendable {
     private var lastMuted: Bool?
     private var appliedConfigRev: UInt64 = 0
     private var lastIdempotencyResults: [String: [String: JSONValue]] = [:]
+    private var _onQuit: (@Sendable () -> Void)?
 
     public let resolvedSocketPath: String
     public let initialConfig: SpeakRuntimeConfig
@@ -353,6 +354,13 @@ public final class OwodProductLink: @unchecked Sendable {
     public var registration: RegisterResult? { lock.withLock { registerResult } }
     public var inboundSession: OwoDaemonHost? { lock.withLock { host } }
     public var isStandalone: Bool { inboundSession == nil }
+
+    /// Invoked cleanly AFTER `replyOk(["quitting": true])` flushes on connected `lifecycle.quit`,
+    /// on hub `notify("lifecycle.quit")`, or immediately on standalone `quit`.
+    public var onQuit: (@Sendable () -> Void)? {
+        get { lock.withLock { _onQuit } }
+        set { lock.withLock { _onQuit = newValue } }
+    }
 
     fileprivate init(
         publishQueue: SpeakPublishQueue,
@@ -384,6 +392,33 @@ public final class OwodProductLink: @unchecked Sendable {
             self?.emitTransitionEvents(params: params, sequence: sequence, gap: gap)
         }
         self.dispatcher.bindControlPlane(self)
+        self.dispatcher.onQuitRequested = { [weak self] in
+            self?.triggerQuit()
+        }
+    }
+
+    private func triggerQuit() {
+        shutdownGate.signalStop()
+        let handler = lock.withLock { _onQuit }
+        handler?()
+    }
+
+    private static func isQuitRequest(
+        method: String,
+        params: [String: JSONValue],
+        result: [String: JSONValue]
+    ) -> Bool {
+        guard result["quitting"]?.boolValue == true else { return false }
+        if method == "lifecycle.quit" || method == "speak.quit" {
+            return true
+        }
+        if method == "service.call",
+           let action = params["action"]?.stringValue,
+           action == "quit" || action == "lifecycle.quit"
+        {
+            return true
+        }
+        return false
     }
 
     public func signalStop() {
@@ -397,14 +432,16 @@ public final class OwodProductLink: @unchecked Sendable {
         publishQueue.wakePipe.signal()
     }
 
-    public func detachSessions() {
+    public func detachSessions(preserveUIClient: Bool = false) {
         controller.detachAllRmsShmStreams()
         dynamicBroker.setLiveBroker(nil)
         rpcTransport.bind(nil)
         let old = lock.withLock { () -> (OwoDaemonHost?, OwoDaemonHost?, OwoDaemonHost?) in
-            let prev = (host, uiHost, configHost)
+            let prev = (host, preserveUIClient ? nil : uiHost, configHost)
             host = nil
-            uiHost = nil
+            if !preserveUIClient {
+                uiHost = nil
+            }
             configHost = nil
             helloResult = nil
             registerResult = nil
@@ -496,7 +533,10 @@ public final class OwodProductLink: @unchecked Sendable {
             switch event {
             case .ping:
                 break
-            case .exit:
+            case .exit(let reason):
+                if reason == "lifecycle.quit" {
+                    triggerQuit()
+                }
                 return
             case .notify(let method, _, _, let params, _):
                 if method == "stream.open" {
@@ -525,8 +565,16 @@ public final class OwodProductLink: @unchecked Sendable {
                     }
                 } else {
                     do {
-                        let result = try dispatcher.dispatchRequest(method: method, params: params)
+                        let result = try dispatcher.dispatchRequest(
+                            method: method,
+                            params: params,
+                            deferQuitSideEffect: true
+                        )
                         try host.replyOk(id: id, result: result)
+                        if Self.isQuitRequest(method: method, params: params, result: result) {
+                            triggerQuit()
+                            return
+                        }
                     } catch let permErr as SpeakPermissionDeniedError {
                         try host.replyErr(id: id, error: permErr.errorObject)
                     } catch let ctlErr as OwoCtlError {
@@ -563,7 +611,9 @@ public final class OwodProductLink: @unchecked Sendable {
             } catch {
                 FileHandle.standardError.write(Data("Warning: owo-speak \(modeLabel) serve loop disconnected: \(error)\n".utf8))
             }
-            detachSessions()
+            // Keep outbound uiHost alive during clean shutdown so an in-flight UI quit RPC
+            // finishes reading its relayed `.resOk` before `close()` drains sessions.
+            detachSessions(preserveUIClient: shutdownGate.isStopping)
             pendingDelayMs = reconnect.onFailure()
         } else {
             print("owo-speak \(modeLabel) standalone mode (owod.sock unavailable; using LKG config encrypt=\(controller.vault.isEncryptionEnabled) skin=\(skinRegistry.currentSkin.id.rawValue))")
@@ -600,7 +650,7 @@ public final class OwodProductLink: @unchecked Sendable {
                 } catch {
                     FileHandle.standardError.write(Data("Warning: owo-speak \(modeLabel) serve loop disconnected: \(error)\n".utf8))
                 }
-                detachSessions()
+                detachSessions(preserveUIClient: shutdownGate.isStopping)
                 pendingDelayMs = reconnect.onFailure()
             } catch let err as OwoCtlError {
                 if reconnect.isSecurityHalted {

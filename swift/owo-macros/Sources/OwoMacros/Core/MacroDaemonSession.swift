@@ -7,6 +7,7 @@ public protocol MacroSessionHostAdapter: AnyObject, Sendable {
     func openPanel(tab: String?) -> Bool
     func closePanel() -> Bool
     func relaunch() -> Bool
+    func quit()
     func publishPause(_ paused: Bool)
     func publishCaptured(_ trigger: KeybindTrigger?)
     func publishBindings(_ bindings: [MacroBinding])
@@ -23,6 +24,7 @@ public final class HeadlessMacroSessionHostAdapter: MacroSessionHostAdapter, @un
     public func openPanel(tab: String?) -> Bool { false }
     public func closePanel() -> Bool { false }
     public func relaunch() -> Bool { false }
+    public func quit() {}
     public func publishPause(_ paused: Bool) {}
     public func publishCaptured(_ trigger: KeybindTrigger?) {}
     public func publishBindings(_ bindings: [MacroBinding]) {}
@@ -41,6 +43,7 @@ public final class RecordingMacroSessionHostAdapter: MacroSessionHostAdapter, @u
     public var relaunchResult = false
     public private(set) var openedTabs: [String?] = []
     public private(set) var closeCount = 0
+    public private(set) var quitCount = 0
     public private(set) var lastConfig: MacroLKGConfig?
     public private(set) var lastBindings: [MacroBinding] = []
     public private(set) var connected = false
@@ -67,6 +70,11 @@ public final class RecordingMacroSessionHostAdapter: MacroSessionHostAdapter, @u
     }
 
     public func relaunch() -> Bool { relaunchResult }
+    public func quit() {
+        lock.lock()
+        quitCount += 1
+        lock.unlock()
+    }
     public func publishPause(_ paused: Bool) {
         onPauseChanged?(paused)
     }
@@ -243,7 +251,7 @@ public final class MacroDaemonSession: @unchecked Sendable {
                 )
             }
         )
-        port.deadlineChangedHandler = { [weak self] in self?.requestWake() }
+        bindHostPortCallbacks()
     }
 
     /// Adopts an already-built dispatcher so the live runner can share one session owner.
@@ -263,7 +271,16 @@ public final class MacroDaemonSession: @unchecked Sendable {
         self.vault = vault
         self.actionExecutor = actionExecutor
         self.latestConfigStorage = initialConfig
+        bindHostPortCallbacks()
+    }
+
+    private func bindHostPortCallbacks() {
         hostPort.deadlineChangedHandler = { [weak self] in self?.requestWake() }
+        hostPort.quitHandler = { [weak self] in
+            guard let self else { return false }
+            self.hostAdapter.quit()
+            return true
+        }
     }
 
     public func attachDeadlineWake(_ handler: @escaping @Sendable () -> Void) {
@@ -286,12 +303,14 @@ public final class MacroDaemonSession: @unchecked Sendable {
     public func handleServiceCall(
         action: String,
         arguments: [String: JSONValue],
-        callStack: [String] = []
+        callStack: [String] = [],
+        deferQuitSideEffect: Bool = false
     ) throws -> [String: JSONValue] {
         var payload = try dispatcher.handleServiceCall(
             action: action,
             arguments: arguments,
-            callStack: callStack
+            callStack: callStack,
+            deferQuitSideEffect: deferQuitSideEffect
         )
         if action == "status" {
             payload["input_queue_drops"] = .int(Int64(clamping: inputQueueDropCount))

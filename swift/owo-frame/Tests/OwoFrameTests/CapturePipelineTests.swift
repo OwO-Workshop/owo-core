@@ -776,4 +776,77 @@ final class CapturePipelineTests: XCTestCase {
         ))
         return try client.callService(call)
     }
+
+    func testScreenshotExternalOutPathStagesValidatesAndPromotes0600AndRejectsUnsafePaths() throws {
+        let root = makeTempDir(prefix: "owo-frame-ext-out")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+
+        let capturesDir = root.appendingPathComponent("owo/global/captures", isDirectory: true)
+        let approvedDir = root.appendingPathComponent("approved", isDirectory: true)
+        try FileManager.default.createDirectory(at: approvedDir, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: approvedDir.path)
+
+        let clock = ManualFrameClock(initialMs: 1_000, initialUnixMs: 1_760_000_000_555)
+        let permBackend = MockPermissionBackend(accessibilityTrusted: true, screenRecordingTrusted: true)
+        let windowBackend = MockWindowBackend()
+        let captureBackend = MockCaptureBackend(windowBackend: windowBackend)
+        let controller = FrameController(
+            windowBackend: windowBackend,
+            captureBackend: captureBackend,
+            captureDirectory: capturesDir,
+            permissions: PermissionCoordinator(backend: permBackend, clock: clock, guiCapable: true),
+            clock: clock
+        )
+
+        // 1. Valid external --out succeeds, promotes 0600 PNG, and leaves zero staging files in capturesDir.
+        let externalURL = approvedDir.appendingPathComponent("frame-ext.png", isDirectory: false)
+        let reply = try controller.handleServiceCall(
+            action: "screenshot",
+            arguments: [
+                "target": .string("screen"),
+                "max_dim": .int(200),
+                "out_path": .string(externalURL.path),
+            ]
+        )
+        let result = try decodeFromJSONObject(ScreenshotResult.self, from: reply)
+        XCTAssertEqual(URL(fileURLWithPath: result.path).standardizedFileURL, externalURL.standardizedFileURL)
+        try assertRealPNGMatchesMetadata(result)
+        var st = Darwin.stat()
+        XCTAssertEqual(Darwin.lstat(externalURL.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600)
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: capturesDir.path).count,
+            0,
+            "external --out promotion must leave zero staging files in capturesDir"
+        )
+        XCTAssertEqual(captureBackend.captureCount, 1)
+
+        // 2. Unsafe --out paths fail closed BEFORE invoking ScreenCaptureKit or modifying pre-existing files.
+        let keepURL = approvedDir.appendingPathComponent("keep.png", isDirectory: false)
+        let keepData = try Data(contentsOf: externalURL)
+        try keepData.write(to: keepURL)
+        let symTarget = approvedDir.appendingPathComponent("sym.png", isDirectory: false)
+        try FileManager.default.createSymbolicLink(at: symTarget, withDestinationURL: keepURL)
+        let worldDir = root.appendingPathComponent("world", isDirectory: true)
+        try FileManager.default.createDirectory(at: worldDir, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: worldDir.path)
+
+        for bad in [
+            "\(approvedDir.path)/../escape.png",
+            symTarget.path,
+            worldDir.appendingPathComponent("shot.png").path,
+            approvedDir.appendingPathComponent("shot.jpg").path,
+            "relative.png",
+        ] {
+            XCTAssertThrowsError(try controller.handleServiceCall(
+                action: "screenshot",
+                arguments: ["target": .string("screen"), "out_path": .string(bad)]
+            ), "must reject unsafe out_path \(bad)")
+        }
+        XCTAssertEqual(captureBackend.captureCount, 1, "rejected out_path must fail before capture backend grab")
+        XCTAssertEqual(try Data(contentsOf: keepURL), keepData)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: worldDir.appendingPathComponent("shot.png").path))
+    }
 }

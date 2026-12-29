@@ -46,9 +46,13 @@ public enum FrameCapturePipeline {
         rect: ScreenRect?,
         maxDimension: Int?,
         outputDirectory: URL,
+        requestedOutPath: String? = nil,
         clock: any FrameClock,
         timeoutMs: Int = defaultTimeoutMs
     ) throws -> ScreenshotResult {
+        if let requestedOutPath {
+            _ = try FrameCaptureStorage.validateOutPath(requestedOutPath)
+        }
         let boundedTimeoutMs = max(1, timeoutMs)
         let box = CaptureOutcomeBox<RawCaptureStage>()
         let semaphore = DispatchSemaphore(value: 0)
@@ -123,10 +127,11 @@ public enum FrameCapturePipeline {
 
         let pngData = try encodePNG(finalImage)
         let filename = FrameCaptureStorage.makeFilename(target: target, unixMs: clock.nowUnixMs())
-        let writtenURL = try FrameCaptureStorage.writeAtomicSecureFile(
+        let writtenURL = try FrameCaptureStorage.stageValidateAndPromote(
             data: pngData,
             directory: outputDirectory,
-            filename: filename
+            filename: filename,
+            requestedOutPath: requestedOutPath
         )
 
         return ScreenshotResult(

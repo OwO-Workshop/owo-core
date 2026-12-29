@@ -270,7 +270,7 @@ mod macos_window {
         MTL_PIXEL_FORMAT_BGRA8_UNORM,
     };
     use owo_mux::monitor_wire::MuxFrameStats;
-    use owo_mux::mux_controller::{HostEffect, MuxController};
+    use owo_mux::mux_controller::{HostEffect, HostEffectExecutor, MuxController};
     use owo_mux::pty_pool::PtyWorkerPool;
     use owo_mux::render_target::{
         Rect, RenderError, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
@@ -1778,6 +1778,130 @@ mod macos_window {
         false
     }
 
+    /// Lock-free AppKit actions deferred until `ui.runtime` and `ACTIVE_MUX_UI` locks drop.
+    #[derive(Default)]
+    struct DeferredAppKitHostEffects {
+        external_activate_pid: Option<u32>,
+        reload_triggered: bool,
+    }
+
+    impl DeferredAppKitHostEffects {
+        fn run(self) {
+            if let Some(ext_pid) = self.external_activate_pid {
+                let _ = activate_external_app_pid(ext_pid);
+            }
+            if self.reload_triggered {
+                request_window_shutdown();
+            }
+        }
+    }
+
+    /// Single-entry AppKit [`HostEffectExecutor`] shared by `dispatch_window_input` and
+    /// `run_frame_tick` so every host effect executes once without duplicating drain loops.
+    struct AppKitHostEffectExecutor {
+        allow_hyperlink_open: bool,
+        pending_link: Option<(u16, u16, String, String)>,
+        pending_refresh: Option<RefreshRequest>,
+        external_activate_pid: Option<u32>,
+        needs_terminal_grid_resize: bool,
+    }
+
+    impl AppKitHostEffectExecutor {
+        fn new(allow_hyperlink_open: bool) -> Self {
+            Self {
+                allow_hyperlink_open,
+                pending_link: None,
+                pending_refresh: None,
+                external_activate_pid: None,
+                needs_terminal_grid_resize: false,
+            }
+        }
+
+        fn apply_runtime_effects(
+            self,
+            rt: &mut MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
+            binary_watch: &BinaryWatch,
+            reload_target: &mut Option<PathBuf>,
+            dirty: &mut bool,
+            logical_w: u32,
+            logical_h: u32,
+        ) -> DeferredAppKitHostEffects {
+            if self.needs_terminal_grid_resize {
+                let (cols, rows) = rt.terminal_grid_for_current_state(logical_w, logical_h);
+                if let Err(err) = rt.resize_active_terminal(cols, rows) {
+                    eprintln!("owo-mux terminal-grid resize warning: {err}");
+                }
+            }
+            if let Some((row, column, session, url)) = self.pending_link {
+                if let Some(request) = rt.link_request_for_open(row, column, session, url) {
+                    if let Err(err) = std::thread::Builder::new()
+                        .name("mux-link".into())
+                        .spawn(move || {
+                            if let Err(err) = request() {
+                                eprintln!("owo-mux link unavailable: {err}")
+                            }
+                        })
+                    {
+                        eprintln!("owo-mux link worker unavailable: {err}")
+                    }
+                }
+            }
+            let reload_triggered = match self.pending_refresh {
+                Some(req) => apply_refresh_request(
+                    binary_watch,
+                    reload_target,
+                    dirty,
+                    rt,
+                    logical_w,
+                    logical_h,
+                    req,
+                ),
+                None => false,
+            };
+            DeferredAppKitHostEffects {
+                external_activate_pid: self.external_activate_pid,
+                reload_triggered,
+            }
+        }
+    }
+
+    impl HostEffectExecutor for AppKitHostEffectExecutor {
+        fn execute_host_effect(&mut self, effect: HostEffect) {
+            match effect {
+                HostEffect::ClipboardCopy { text } => {
+                    let _ = write_clipboard_string(&text);
+                }
+                HostEffect::ActivateExternalApp { pid } => {
+                    self.external_activate_pid = Some(pid);
+                }
+                HostEffect::HyperlinkOpen {
+                    url,
+                    row,
+                    column,
+                    session,
+                } if self.allow_hyperlink_open => {
+                    self.pending_link = Some((row, column, session, url));
+                }
+                HostEffect::ReloadBinary => {
+                    self.pending_refresh = Some(RefreshRequest::ForceBinaryReload);
+                }
+                HostEffect::LiveRefresh => {
+                    if self.pending_refresh != Some(RefreshRequest::ForceBinaryReload) {
+                        self.pending_refresh = Some(RefreshRequest::LiveRefresh);
+                    }
+                }
+                HostEffect::TerminalGridResize { .. } => {
+                    self.needs_terminal_grid_resize = true;
+                }
+                HostEffect::HyperlinkOpen { .. }
+                | HostEffect::Shutdown
+                | HostEffect::AudioCue { .. }
+                | HostEffect::Caffeine { .. }
+                | HostEffect::PresentScene => {}
+            }
+        }
+    }
+
     fn dispatch_ui_events(events: Vec<InjectEvent>) {
         dispatch_window_input(events, false);
     }
@@ -2127,8 +2251,7 @@ mod macos_window {
         let Some(slot) = ACTIVE_MUX_UI.get() else {
             return;
         };
-        let mut reload_triggered = false;
-        let mut external_activate_pid: Option<u32> = None;
+        let mut deferred = DeferredAppKitHostEffects::default();
         if let Ok(mut guard) = slot.lock() {
             if let Some(ref mut ui) = *guard {
                 let (w, h) = ui.surface.logical_size();
@@ -2144,77 +2267,33 @@ mod macos_window {
                         .events
                         .iter()
                         .any(|e| matches!(e, InjectEvent::PointerUp { .. }));
-                    let result =
-                        MuxController::apply_window_input(&mut rt, &batch, w, h, auto_repeat);
+                    let mut executor = AppKitHostEffectExecutor::new(release);
+                    let result = MuxController::apply_window_input_with_executor(
+                        &mut rt,
+                        &batch,
+                        w,
+                        h,
+                        auto_repeat,
+                        &mut executor,
+                    );
                     if let Err(err) = &result {
                         eprintln!("owo-mux ui input dispatch warning: {err}");
                     }
-                    for effect in rt.collect_host_effects().host {
-                        match effect {
-                            HostEffect::ClipboardCopy { text } => {
-                                let _ = write_clipboard_string(&text);
-                            }
-                            HostEffect::ActivateExternalApp { pid } => {
-                                external_activate_pid = Some(pid);
-                            }
-                            HostEffect::HyperlinkOpen {
-                                url,
-                                row,
-                                column,
-                                session,
-                            } if release => {
-                                if let Some(request) =
-                                    rt.link_request_for_open(row, column, session, url)
-                                {
-                                    if let Err(err) = std::thread::Builder::new()
-                                        .name("mux-link".into())
-                                        .spawn(move || {
-                                            if let Err(err) = request() {
-                                                eprintln!("owo-mux link unavailable: {err}")
-                                            }
-                                        })
-                                    {
-                                        eprintln!("owo-mux link worker unavailable: {err}")
-                                    }
-                                }
-                            }
-                            HostEffect::ReloadBinary => {
-                                reload_triggered = apply_refresh_request(
-                                    &ui.binary_watch,
-                                    &mut ui.reload_target,
-                                    &mut ui.sched.dirty,
-                                    &mut rt,
-                                    w,
-                                    h,
-                                    RefreshRequest::ForceBinaryReload,
-                                );
-                            }
-                            HostEffect::LiveRefresh => {
-                                reload_triggered = apply_refresh_request(
-                                    &ui.binary_watch,
-                                    &mut ui.reload_target,
-                                    &mut ui.sched.dirty,
-                                    &mut rt,
-                                    w,
-                                    h,
-                                    RefreshRequest::LiveRefresh,
-                                );
-                            }
-                            HostEffect::HyperlinkOpen { .. }
-                            | HostEffect::TerminalGridResize { .. }
-                            | HostEffect::Shutdown
-                            | HostEffect::AudioCue { .. }
-                            | HostEffect::Caffeine { .. }
-                            | HostEffect::PresentScene => {}
-                        }
-                    }
+                    deferred = executor.apply_runtime_effects(
+                        &mut rt,
+                        &ui.binary_watch,
+                        &mut ui.reload_target,
+                        &mut ui.sched.dirty,
+                        w,
+                        h,
+                    );
                     if rt.right_panel_open() != before.right_panel_open {
                         let (cols, rows) = rt.terminal_grid_for_current_state(w, h);
                         if let Err(err) = rt.resize_active_terminal(cols, rows) {
                             eprintln!("owo-mux panel-toggle resize warning: {err}");
                         }
                     }
-                    if !reload_triggered {
+                    if !deferred.reload_triggered {
                         let after = LocalUiInputSnapshot::capture(&rt);
                         let wake_action = if !was_dirty && ui.sched.dirty {
                             InputWakeAction::MarkDirty
@@ -2246,12 +2325,7 @@ mod macos_window {
                 }
             }
         }
-        if let Some(ext_pid) = external_activate_pid {
-            let _ = activate_external_app_pid(ext_pid);
-        }
-        if reload_triggered {
-            request_window_shutdown();
-        }
+        deferred.run();
     }
 
     fn convert_event_point(view: NonNull<c_void>, event: NonNull<c_void>) -> Option<NSPoint> {
@@ -4827,8 +4901,7 @@ mod macos_window {
             request_window_shutdown();
             return;
         }
-        let mut reload_triggered = false;
-        let mut external_activate_pid: Option<u32> = None;
+        let mut deferred = DeferredAppKitHostEffects::default();
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
@@ -4859,65 +4932,17 @@ mod macos_window {
                     let (w, h) = ui.surface.logical_size();
                     let now_ns = ui.sched.now_ns();
                     let pending_present = if let Ok(mut rt) = ui.runtime.lock() {
-                        for effect in rt.collect_host_effects().host {
-                            match effect {
-                                HostEffect::ClipboardCopy { text } => {
-                                    let _ = write_clipboard_string(&text);
-                                }
-                                HostEffect::ActivateExternalApp { pid } => {
-                                    external_activate_pid = Some(pid);
-                                }
-                                HostEffect::HyperlinkOpen {
-                                    url,
-                                    row,
-                                    column,
-                                    session,
-                                } => {
-                                    if let Some(request) =
-                                        rt.link_request_for_open(row, column, session, url)
-                                    {
-                                        if let Err(err) = std::thread::Builder::new()
-                                            .name("mux-link".into())
-                                            .spawn(move || {
-                                                if let Err(err) = request() {
-                                                    eprintln!("owo-mux link unavailable: {err}")
-                                                }
-                                            })
-                                        {
-                                            eprintln!("owo-mux link worker unavailable: {err}")
-                                        }
-                                    }
-                                }
-                                HostEffect::ReloadBinary => {
-                                    reload_triggered = apply_refresh_request(
-                                        &ui.binary_watch,
-                                        &mut ui.reload_target,
-                                        &mut ui.sched.dirty,
-                                        &mut rt,
-                                        w,
-                                        h,
-                                        RefreshRequest::ForceBinaryReload,
-                                    );
-                                }
-                                HostEffect::LiveRefresh => {
-                                    reload_triggered = apply_refresh_request(
-                                        &ui.binary_watch,
-                                        &mut ui.reload_target,
-                                        &mut ui.sched.dirty,
-                                        &mut rt,
-                                        w,
-                                        h,
-                                        RefreshRequest::LiveRefresh,
-                                    );
-                                }
-                                HostEffect::TerminalGridResize { .. }
-                                | HostEffect::Shutdown
-                                | HostEffect::AudioCue { .. }
-                                | HostEffect::Caffeine { .. }
-                                | HostEffect::PresentScene => {}
-                            }
-                        }
-                        if reload_triggered {
+                        let mut executor = AppKitHostEffectExecutor::new(true);
+                        let _ = MuxController::drain_host_effects_with(&mut rt, &mut executor);
+                        deferred = executor.apply_runtime_effects(
+                            &mut rt,
+                            &ui.binary_watch,
+                            &mut ui.reload_target,
+                            &mut ui.sched.dirty,
+                            w,
+                            h,
+                        );
+                        if deferred.reload_triggered {
                             None
                         } else {
                             let now_ms = rt.now_ms();
@@ -5086,12 +5111,7 @@ mod macos_window {
                 }
             }
         }
-        if let Some(ext_pid) = external_activate_pid {
-            let _ = activate_external_app_pid(ext_pid);
-        }
-        if reload_triggered {
-            request_window_shutdown();
-        }
+        deferred.run();
     }
 
     fn ensure_target_class() -> Result<NonNull<c_void>, RenderError> {
@@ -6830,7 +6850,12 @@ fn main() -> ExitCode {
             }
         };
         let rt = match build_capture_runtime(&opts, UptimeClock::new(), target, false) {
-            Ok(r) => Arc::new(Mutex::new(r)),
+            Ok(mut r) => {
+                r.set_host_effect_executor(Some(Arc::new(Mutex::new(
+                    owo_mux::mux_controller::HeadlessHostEffectExecutor,
+                ))));
+                Arc::new(Mutex::new(r))
+            }
             Err(err) => {
                 eprintln!("owo-mux headless init error: {err}");
                 return ExitCode::FAILURE;

@@ -757,6 +757,7 @@ fn metal_capture_proof_frames_across_biomes_and_boring_mode() -> TestResult {
         (p, true)
     };
     let out_dir = &tmp_dir.0;
+    let isolated_owo_home = out_dir.join("owo-home");
 
     let capture_to = |rt: &mut MuxRuntime<MetalOffscreenTarget, ManualClock, MockAudioBackend>,
                       name: &str|
@@ -789,7 +790,7 @@ fn metal_capture_proof_frames_across_biomes_and_boring_mode() -> TestResult {
     let full_storyboard = std::env::var_os("OWO_PROOF_446_OUT_DIR").is_some();
     for (biome_id, slug) in biomes {
         let clock = ManualClock::new(50_000);
-        let mut rt = new_fun_runtime(clock, biome_id)?;
+        let mut rt = new_fun_runtime(clock, biome_id)?.with_owo_home(isolated_owo_home.clone());
         let _ = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
         let dur = biome_art::biome_poof_duration_ms(rt.shell().biome_art(biome_id));
         let t_vanish = dur * 28 / 100;

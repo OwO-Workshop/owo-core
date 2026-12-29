@@ -1,9 +1,9 @@
 import CoreGraphics
 import CoreText
-import CryptoKit
 import Darwin
 import Foundation
 import ImageIO
+import OwoKit
 import OwoSpeakCore
 
 /// Adapter B (Headless Offscreen Capture): renders any `SpeakSkin` + `SpeakState` directly to an
@@ -549,11 +549,10 @@ public enum SpeakOffscreenRenderer {
         let height = request.height ?? defaultHeight
         let scale = request.scale ?? 2.0
 
-        let outURL = try resolveSafeOutputURL(
-            requestedPath: request.outPath,
-            capturesRoot: capturesRoot,
-            defaultPrefix: isStudioPanel ? "speak-panel" : "speak"
-        )
+        // Validate explicit external `--out` path BEFORE rendering so unsafe paths fail closed with zero disk work.
+        if let requestedOutPath = request.outPath {
+            _ = try CaptureStagingStore.validateOutPath(requestedOutPath)
+        }
         let pngData: Data
         let layoutRects: [LayoutRect]?
         let renderMs: UInt64
@@ -585,66 +584,26 @@ public enum SpeakOffscreenRenderer {
             renderMs = rendered.renderMs
         }
 
-        // Parent directory inside `capturesRoot` is already verified 0700; never chmod external directories.
-        try SpeakVault.atomicWrite0600(data: pngData, to: outURL, ensureSecureParent: true)
-        let digest = SHA256.hash(data: pngData).map { String(format: "%02x", $0) }.joined()
+        // Unified 3-step capture staging -> PNG validation -> atomic 0600 promotion (`CHARTER.md` §9).
+        let effectiveRoot = capturesRoot ?? CaptureStagingStore.defaultCapturesRoot()
+        let persisted = try CaptureStagingStore.stageValidateAndPromote(
+            pngData: pngData,
+            capturesRoot: effectiveRoot,
+            prefix: isStudioPanel ? "speak-panel" : "speak",
+            requestedOutPath: request.outPath
+        )
 
         return CaptureResult(
-            pngPath: outURL.path,
+            pngPath: persisted.url.path,
             width: width,
             height: height,
             scale: scale,
-            sha256: digest,
+            sha256: persisted.validated.sha256,
             skin: skin.id.rawValue,
             displayMode: skin.displayMode,
             renderMs: renderMs,
             layoutRects: layoutRects
         )
-    }
-
-    /// Confines capture writes strictly inside `capturesRoot` (`~/.owo/global/captures/`),
-    /// enforcing `.png` extension and refusing `..` traversal or any symlink component.
-    public static func resolveSafeOutputURL(
-        requestedPath: String?,
-        capturesRoot: URL?,
-        defaultPrefix: String = "speak"
-    ) throws -> URL {
-        let defaultRoot = (capturesRoot ?? SpeakPathPolicy.resolveOWOHome()
-            .appendingPathComponent("global", isDirectory: true)
-            .appendingPathComponent("captures", isDirectory: true))
-            .standardizedFileURL
-        try SpeakPathPolicy.ensureSecureDirectory(defaultRoot.path)
-
-        let canonicalRoot = defaultRoot.resolvingSymlinksInPath().path
-        let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : (canonicalRoot + "/")
-
-        let candidate: URL
-        if let requestedPath {
-            try OwoCtlValidators.validateSafePath(requestedPath)
-            guard requestedPath.lowercased().hasSuffix(".png") else {
-                throw OwoCtlError.invalidPath(path: requestedPath, reason: "capture output must end with .png")
-            }
-            if requestedPath.hasPrefix("/") {
-                candidate = URL(fileURLWithPath: requestedPath, isDirectory: false).standardizedFileURL
-            } else {
-                candidate = defaultRoot.appendingPathComponent(requestedPath, isDirectory: false).standardizedFileURL
-            }
-        } else {
-            candidate = defaultRoot.appendingPathComponent("\(defaultPrefix)-\(UUID().uuidString.lowercased()).png", isDirectory: false)
-        }
-
-        try SpeakPathPolicy.refuseSymlinksOnAncestors(candidate.path)
-
-        // Ensure candidate stays strictly inside `capturesRoot` (prevents arbitrary file overwrite & chmod).
-        let candidateParentCanonical = candidate.deletingLastPathComponent().resolvingSymlinksInPath().path
-        let candidateCanonical = (candidateParentCanonical as NSString).appendingPathComponent(candidate.lastPathComponent)
-        guard candidateCanonical.hasPrefix(rootPrefix) else {
-            throw OwoCtlError.invalidPath(
-                path: candidate.path,
-                reason: "capture path must reside within captures root '\(canonicalRoot)'"
-            )
-        }
-        return candidate
     }
 
     private static func cgColor(_ c: RGBA8Color) -> CGColor {

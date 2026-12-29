@@ -1488,7 +1488,11 @@ public enum MacroDaemonRunner {
                 switch hostEvent {
                 case .ping:
                     continue
-                case .exit:
+                case .exit(let reason):
+                    if reason == "lifecycle.quit" {
+                        daemonSession.hostAdapter.quit()
+                        return 0
+                    }
                     if reconnectOnDisconnect || startedInStandalone {
                         demoteToStandalone(closing: client, error: nil)
                         continue
@@ -1597,6 +1601,27 @@ public enum MacroDaemonRunner {
                     }
                 }
 
+            case .control(.req(let id, "lifecycle.quit", let params)):
+                do {
+                    guard params.isEmpty else {
+                        try client.sendEnvelope(.resErr(
+                            id: id,
+                            error: ErrorObject(code: .invalidParams, message: "lifecycle.quit accepts no arguments")
+                        ))
+                        continue
+                    }
+                    try client.sendEnvelope(.resOk(id: id, result: ["quitting": .bool(true)]))
+                    daemonSession.hostAdapter.quit()
+                    return 0
+                } catch {
+                    logError("lifecycle_quit_reply_error", error, [:])
+                    if reconnectOnDisconnect || startedInStandalone {
+                        demoteToStandalone(closing: client, error: error as? OwoCtlError)
+                        continue
+                    }
+                    return 0
+                }
+
             case .control(.req(let id, "service.call", let params)):
                 let callResult: Result<(action: String, payload: [String: JSONValue]), Error>
                 do {
@@ -1604,7 +1629,8 @@ public enum MacroDaemonRunner {
                     let payload = try daemonSession.handleServiceCall(
                         action: call.action,
                         arguments: call.arguments,
-                        callStack: call.callStack
+                        callStack: call.callStack,
+                        deferQuitSideEffect: true
                     )
                     callResult = .success((call.action, payload))
                 } catch {
@@ -1622,6 +1648,10 @@ public enum MacroDaemonRunner {
                             try drainRuntimeOutbound(permissionRuntime, logError: logError)
                         }
                         try client.sendEnvelope(.resOk(id: id, result: ok.payload))
+                        if ok.action == "quit" || ok.action == "lifecycle.quit" {
+                            daemonSession.hostAdapter.quit()
+                            return 0
+                        }
                     case .failure(let err):
                         let errorObj: ErrorObject
                         if let ctlErr = err as? OwoCtlError {
@@ -1637,6 +1667,21 @@ public enum MacroDaemonRunner {
                     }
                 } catch {
                     logError("service_call_reply_error", error, [:])
+                    if reconnectOnDisconnect || startedInStandalone {
+                        demoteToStandalone(closing: client, error: error as? OwoCtlError)
+                        continue
+                    }
+                    return 0
+                }
+
+            case .control(.req(let id, let method, _)):
+                do {
+                    try client.sendEnvelope(.resErr(
+                        id: id,
+                        error: ErrorObject(code: .methodNotFound, message: "unknown macros request method '\(method)'")
+                    ))
+                } catch {
+                    logError("unknown_req_reply_error", error, ["method": .string(method)])
                     if reconnectOnDisconnect || startedInStandalone {
                         demoteToStandalone(closing: client, error: error as? OwoCtlError)
                         continue

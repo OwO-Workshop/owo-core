@@ -642,7 +642,8 @@ fn headless_mux_host_metal_target_renders_capture_and_matches_raster_parity() ->
     let tmp = TempCaptureDir::new("host")?;
     let out_png = tmp.0.join("v16-metal.png");
 
-    let mut metal_host = HeadlessMuxHost::new_metal(ManualClock::new(1_000))?;
+    let mut metal_host =
+        HeadlessMuxHost::new_metal(ManualClock::new(1_000))?.with_owo_home(tmp.0.clone());
     let expected_device = metal_host.target().device_name().to_owned();
     assert!(!expected_device.is_empty());
     assert_eq!(metal_host.target().backend_name(), expected_device);

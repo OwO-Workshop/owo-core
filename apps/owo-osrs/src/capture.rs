@@ -9,58 +9,44 @@
 //! captures-directory hygiene inspection for `--doctor`.
 
 use std::collections::HashMap;
-use std::ffi::CString;
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs;
 use std::future::Future;
-use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use owo_ctl::CaptureResult;
+pub use owo_ctl::{CapturesDirHealth, ValidatedPng};
 use serde_json::Map;
 use tokio::sync::oneshot;
 
 use crate::error::OsrsError;
-use crate::launcher::validate_path_syntax;
 use crate::state::now_unix_ms;
 
 /// Standard 8-byte PNG signature (`\x89PNG\r\n\x1a\n`).
-pub const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+pub const PNG_MAGIC: [u8; 8] = owo_ctl::CAPTURE_PNG_MAGIC;
 
 /// Maximum allowed screenshot PNG dimension (`1..=4096`).
 pub const MAX_PNG_DIM: u32 = 4_096;
 
 /// Maximum allowed screenshot PNG file size (`16 MiB`).
-pub const MAX_PNG_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PNG_BYTES: usize = owo_ctl::CAPTURE_MAX_PNG_BYTES;
 
 /// Default timeout awaiting `bridge_screenshot_ready` from the RuneLite plugin.
 pub const DEFAULT_CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
 
-static CAPTURE_SEQ: AtomicU64 = AtomicU64::new(1);
 static CAPTURE_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Validated PNG metadata extracted from a capture artifact.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ValidatedPng {
-    pub width: u32,
-    pub height: u32,
-    pub sha256: String,
-}
-
-/// Health classification returned by [`inspect_captures_dir`] for `owo-osrsd --doctor`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CapturesDirHealth {
-    /// Captures directory is `0700` (or does not exist yet with clean ancestors).
-    Ok { detail: String },
-    /// Captures directory exists with non-world-writable mode other than `0700`.
-    Warn { detail: String },
-    /// Captures directory or an ancestor (`owo_home`, `global`) violates security policy.
-    Fail { detail: String },
+fn map_capture_err(err: owo_ctl::CaptureError) -> OsrsError {
+    match err {
+        owo_ctl::CaptureError::InvalidPath(msg) | owo_ctl::CaptureError::InvalidPng(msg) => {
+            OsrsError::InvalidParams(msg)
+        }
+        owo_ctl::CaptureError::PermissionDenied(msg) => OsrsError::PermissionDenied(msg),
+        owo_ctl::CaptureError::NotFound(msg) => OsrsError::NotFound(msg),
+        owo_ctl::CaptureError::Io(io_err) => OsrsError::Internal(io_err.to_string()),
+    }
 }
 
 /// Bridge callback payload delivered when RuneLite finishes or fails a screenshot request.
@@ -106,30 +92,6 @@ impl Drop for PendingCaptureGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.map.lock() {
             let _ = guard.remove(&self.request_id);
-        }
-    }
-}
-
-/// RAII cleanup guard for a per-request staged file inside `${OWO_HOME}/global/captures/`.
-/// Never touches any caller-supplied external `--out` destination.
-struct StagedFileGuard {
-    path: Option<PathBuf>,
-}
-
-impl StagedFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for StagedFileGuard {
-    fn drop(&mut self) {
-        if let Some(ref p) = self.path {
-            remove_regular_file_best_effort(p);
         }
     }
 }
@@ -200,12 +162,18 @@ impl CaptureCoordinator {
         let started = Instant::now();
         let target_for_stage = requested_target.clone();
         let staged_path = tokio::task::spawn_blocking(move || {
-            allocate_staged_capture_path(&owo_home, target_for_stage.as_deref())
+            let prefix = if target_for_stage.is_some() {
+                "osrs-stage"
+            } else {
+                "osrs"
+            };
+            owo_ctl::allocate_staged_capture_path(&owo_home, prefix, target_for_stage.as_deref())
+                .map_err(map_capture_err)
         })
         .await
         .map_err(|err| OsrsError::Internal(format!("capture staging task failed: {err}")))??;
 
-        let mut staged_guard = StagedFileGuard::new(staged_path.clone());
+        let mut staged_guard = owo_ctl::StagedCaptureGuard::new(staged_path.clone());
 
         let seq = CAPTURE_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
         let request_id = format!("osrs-cap-{}-{seq}", now_unix_ms());
@@ -259,10 +227,12 @@ impl CaptureCoordinator {
         };
 
         let path_for_validate = staged_path.clone();
-        let (validated, png_bytes) =
-            tokio::task::spawn_blocking(move || read_and_validate_png_file(&path_for_validate))
-                .await
-                .map_err(|err| OsrsError::Internal(format!("PNG validation task failed: {err}")))??;
+        let (validated, png_bytes) = tokio::task::spawn_blocking(move || {
+            owo_ctl::read_and_validate_png_file_with_max_dim(&path_for_validate, MAX_PNG_DIM)
+                .map_err(map_capture_err)
+        })
+        .await
+        .map_err(|err| OsrsError::Internal(format!("PNG validation task failed: {err}")))??;
 
         if let Some(ref expected_sha) = reported_sha256
             && !expected_sha.eq_ignore_ascii_case(&validated.sha256)
@@ -281,7 +251,8 @@ impl CaptureCoordinator {
         if let Some(target) = requested_target {
             let staged_for_promote = staged_path.clone();
             tokio::task::spawn_blocking(move || {
-                promote_staged_png(&staged_for_promote, &target, &png_bytes)
+                owo_ctl::promote_staged_png(&staged_for_promote, &target, &png_bytes)
+                    .map_err(map_capture_err)
             })
             .await
             .map_err(|err| OsrsError::Internal(format!("capture promote task failed: {err}")))??;
@@ -348,469 +319,21 @@ impl CaptureCoordinator {
     }
 }
 
-fn open_dir_nofollow(dir: &Path, label: &str) -> Result<OwnedFd, OsrsError> {
-    let cpath = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
-        OsrsError::InvalidParams(format!("{label} '{}' contains NUL byte", dir.display()))
-    })?;
-    // SAFETY: `open` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` safely opens a
-    // non-symlink directory FD without following symlinks.
-    let raw_fd = unsafe {
-        libc::open(
-            cpath.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if raw_fd < 0 {
-        let err = io::Error::last_os_error();
-        return Err(OsrsError::PermissionDenied(format!(
-            "{label} '{}' failed O_NOFOLLOW open: {err}",
-            dir.display()
-        )));
-    }
-    // SAFETY: `raw_fd` is a fresh open directory descriptor owned exclusively here.
-    Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
-}
-
-fn fchmod_dir_0700(dir: &Path) -> Result<(), OsrsError> {
-    let fd = open_dir_nofollow(dir, "capture directory")?;
-    // SAFETY: `fchmod` operates on the verified open directory FD (zero path TOCTOU).
-    if unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
-        let err = io::Error::last_os_error();
-        return Err(OsrsError::Internal(format!(
-            "failed enforcing 0700 on '{}': {err}",
-            dir.display()
-        )));
-    }
-    Ok(())
-}
-
-/// Validates an existing capture directory segment (returning `Ok(None)` if absent).
-/// Shared single owner for both [`ensure_captures_dir`] and [`inspect_captures_dir`].
-fn validate_existing_capture_dir(dir: &Path) -> Result<Option<u32>, OsrsError> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(OsrsError::PermissionDenied(format!(
-                    "capture directory '{}' must be a regular non-symlink directory",
-                    dir.display()
-                )));
-            }
-            let mode = meta.permissions().mode() & 0o777;
-            if (mode & 0o002) != 0 {
-                return Err(OsrsError::PermissionDenied(format!(
-                    "capture directory '{}' is world-writable (mode {:04o})",
-                    dir.display(),
-                    mode
-                )));
-            }
-            Ok(Some(mode))
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(OsrsError::PermissionDenied(format!(
-            "cannot inspect capture directory '{}': {err}",
-            dir.display()
-        ))),
-    }
-}
-
 /// Inspects `${OWO_HOME}`, `${OWO_HOME}/global`, and `${OWO_HOME}/global/captures` using the
-/// exact same ancestor-symlink and non-world-writable security policy as [`ensure_captures_dir`].
+/// shared `owo-ctl` capture security policy (`CHARTER.md` §9).
 #[must_use]
 pub fn inspect_captures_dir(owo_home: &Path) -> CapturesDirHealth {
-    if let Err(err) = validate_path_syntax(owo_home, "owo_home") {
-        return CapturesDirHealth::Fail {
-            detail: err.to_string(),
-        };
-    }
-
-    let global_dir = owo_home.join("global");
-    let captures_dir = global_dir.join("captures");
-
-    for ancestor in [owo_home, &global_dir] {
-        if let Err(err) = validate_existing_capture_dir(ancestor) {
-            return CapturesDirHealth::Fail {
-                detail: err.to_string(),
-            };
-        }
-    }
-
-    match validate_existing_capture_dir(&captures_dir) {
-        Err(err) => CapturesDirHealth::Fail {
-            detail: err.to_string(),
-        },
-        Ok(None) => CapturesDirHealth::Ok {
-            detail: format!(
-                "{} (will be created 0700 on first capture)",
-                captures_dir.display()
-            ),
-        },
-        Ok(Some(0o700)) => CapturesDirHealth::Ok {
-            detail: format!("{} (mode 0700)", captures_dir.display()),
-        },
-        Ok(Some(mode)) => CapturesDirHealth::Warn {
-            detail: format!(
-                "{} has mode {:04o}; will enforce 0700 on capture",
-                captures_dir.display(),
-                mode
-            ),
-        },
-    }
+    owo_ctl::inspect_captures_dir(owo_home)
 }
 
 /// Ensures `${OWO_HOME}/global/captures` exists with `0700` permissions and zero symlinks.
 pub fn ensure_captures_dir(owo_home: &Path) -> Result<PathBuf, OsrsError> {
-    validate_path_syntax(owo_home, "owo_home")?;
-    let global_dir = owo_home.join("global");
-    let captures_dir = global_dir.join("captures");
-
-    for dir in [owo_home, &global_dir, &captures_dir] {
-        if validate_existing_capture_dir(dir)?.is_none() {
-            fs::create_dir_all(dir).map_err(|err| {
-                OsrsError::Internal(format!(
-                    "failed creating capture directory '{}': {err}",
-                    dir.display()
-                ))
-            })?;
-            let _ = validate_existing_capture_dir(dir)?;
-            fchmod_dir_0700(dir)?;
-        }
-    }
-
-    fchmod_dir_0700(&captures_dir)?;
-    Ok(captures_dir)
+    owo_ctl::ensure_captures_dir(owo_home).map_err(map_capture_err)
 }
 
 /// Validates a caller-supplied `out_path` without creating, modifying, or truncating any file.
 pub fn validate_requested_out_path(raw: &str) -> Result<PathBuf, OsrsError> {
-    owo_ctl::validate_artifact_path(raw)
-        .map_err(|err| OsrsError::InvalidParams(format!("invalid out_path: {err}")))?;
-    let target = PathBuf::from(raw);
-    validate_path_syntax(&target, "out_path")?;
-    let is_png = target
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
-    if !is_png {
-        return Err(OsrsError::InvalidParams(format!(
-            "out_path '{}' must end with .png",
-            target.display()
-        )));
-    }
-
-    let parent = target.parent().ok_or_else(|| {
-        OsrsError::InvalidParams(format!(
-            "out_path '{}' must have a parent directory",
-            target.display()
-        ))
-    })?;
-    let parent_lmeta = fs::symlink_metadata(parent).map_err(|err| {
-        OsrsError::InvalidParams(format!(
-            "out_path parent '{}' unavailable: {err}",
-            parent.display()
-        ))
-    })?;
-    if parent_lmeta.file_type().is_symlink() || !parent_lmeta.is_dir() {
-        return Err(OsrsError::PermissionDenied(format!(
-            "out_path parent '{}' must be a non-symlink directory",
-            parent.display()
-        )));
-    }
-    if (parent_lmeta.permissions().mode() & 0o002) != 0 {
-        return Err(OsrsError::PermissionDenied(format!(
-            "out_path parent '{}' is world-writable",
-            parent.display()
-        )));
-    }
-
-    if let Ok(existing) = fs::symlink_metadata(&target)
-        && (existing.file_type().is_symlink() || !existing.is_file())
-    {
-        return Err(OsrsError::PermissionDenied(format!(
-            "out_path '{}' refuses symlink or non-regular target",
-            target.display()
-        )));
-    }
-
-    Ok(target)
-}
-
-/// Allocates a unique `0600` staged PNG strictly inside `${OWO_HOME}/global/captures/`.
-fn allocate_staged_capture_path(
-    owo_home: &Path,
-    requested_target: Option<&Path>,
-) -> Result<PathBuf, OsrsError> {
-    let captures_dir = ensure_captures_dir(owo_home)?;
-    let ts_ms = now_unix_ms();
-    let pid = std::process::id();
-    let prefix = if requested_target.is_some() {
-        "osrs-stage"
-    } else {
-        "osrs"
-    };
-
-    for _ in 0..16 {
-        let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = captures_dir.join(format!("{prefix}-{ts_ms}-{pid}-{seq}.png"));
-        if requested_target.is_some_and(|dest| dest == candidate) {
-            continue;
-        }
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&candidate)
-        {
-            Ok(file) => {
-                file.set_permissions(Permissions::from_mode(0o600))
-                    .map_err(|err| {
-                        let _ = fs::remove_file(&candidate);
-                        OsrsError::Internal(format!(
-                            "failed enforcing 0600 on '{}': {err}",
-                            candidate.display()
-                        ))
-                    })?;
-                return Ok(candidate);
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(OsrsError::Internal(format!(
-                    "failed allocating staged capture file '{}': {err}",
-                    candidate.display()
-                )));
-            }
-        }
-    }
-    Err(OsrsError::Internal(
-        "exhausted retries allocating unique staged capture PNG path".to_owned(),
-    ))
-}
-
-fn verify_target_slot_nofollow(
-    target_parent_fd: i32,
-    target_name: &CString,
-    target_display: &Path,
-) -> Result<(), OsrsError> {
-    // SAFETY: `st` is zero-initialized and populated by `fstatat` with `AT_SYMLINK_NOFOLLOW`.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::fstatat(
-            target_parent_fd,
-            target_name.as_ptr(),
-            &mut st,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if rc == 0 {
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-            return Err(OsrsError::PermissionDenied(format!(
-                "out_path '{}' refuses symlink or non-regular target",
-                target_display.display()
-            )));
-        }
-        return Ok(());
-    }
-    let err = io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::ENOENT) {
-        return Ok(());
-    }
-    Err(OsrsError::PermissionDenied(format!(
-        "failed inspecting out_path '{}': {err}",
-        target_display.display()
-    )))
-}
-
-/// Cross-filesystem atomic `0600` temp+rename promotion inside a verified parent directory FD.
-fn promote_via_dirfd_temp_rename(
-    target_parent_fd: i32,
-    target_name: &CString,
-    target_display: &Path,
-    png_bytes: &[u8],
-) -> Result<(), OsrsError> {
-    let pid = std::process::id();
-    for _ in 0..16 {
-        let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_str = format!(".owo-osrs-promote-{pid}-{seq}.tmp");
-        let tmp_name = CString::new(tmp_str.as_bytes()).map_err(|_| {
-            OsrsError::Internal("generated promote temp filename contained NUL byte".to_owned())
-        })?;
-
-        // SAFETY: `openat` creates a new exclusive `0600` regular file inside `target_parent_fd`
-        // without following symlinks. Mode is passed as `libc::c_uint` for C varargs promotion.
-        let raw_fd = unsafe {
-            libc::openat(
-                target_parent_fd,
-                tmp_name.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if raw_fd < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EEXIST) {
-                continue;
-            }
-            return Err(OsrsError::PermissionDenied(format!(
-                "failed creating atomic promotion temp file for '{}': {err}",
-                target_display.display()
-            )));
-        }
-
-        // SAFETY: `raw_fd` is a fresh exclusively owned descriptor from `openat`.
-        let mut file = unsafe { File::from_raw_fd(raw_fd) };
-        let write_result = (|| -> Result<(), OsrsError> {
-            file.set_permissions(Permissions::from_mode(0o600))
-                .map_err(|err| {
-                    OsrsError::Internal(format!(
-                        "failed enforcing 0600 on promotion temp file for '{}': {err}",
-                        target_display.display()
-                    ))
-                })?;
-            file.write_all(png_bytes).map_err(|err| {
-                OsrsError::Internal(format!(
-                    "failed writing promoted PNG bytes for '{}': {err}",
-                    target_display.display()
-                ))
-            })?;
-            file.flush().map_err(|err| {
-                OsrsError::Internal(format!(
-                    "failed flushing promoted PNG bytes for '{}': {err}",
-                    target_display.display()
-                ))
-            })?;
-            Ok(())
-        })();
-        drop(file);
-
-        if let Err(err) = write_result {
-            // SAFETY: unlinks the temporary file we just created in `target_parent_fd`.
-            unsafe {
-                let _ = libc::unlinkat(target_parent_fd, tmp_name.as_ptr(), 0);
-            }
-            return Err(err);
-        }
-
-        if let Err(err) = verify_target_slot_nofollow(target_parent_fd, target_name, target_display)
-        {
-            // SAFETY: unlinks our temp file before aborting promotion.
-            unsafe {
-                let _ = libc::unlinkat(target_parent_fd, tmp_name.as_ptr(), 0);
-            }
-            return Err(err);
-        }
-
-        // SAFETY: `renameat` atomically promotes `tmp_name` to `target_name` inside the verified dirfd.
-        if unsafe {
-            libc::renameat(
-                target_parent_fd,
-                tmp_name.as_ptr(),
-                target_parent_fd,
-                target_name.as_ptr(),
-            )
-        } != 0
-        {
-            let err = io::Error::last_os_error();
-            // SAFETY: clean up our temp file if atomic rename failed.
-            unsafe {
-                let _ = libc::unlinkat(target_parent_fd, tmp_name.as_ptr(), 0);
-            }
-            return Err(OsrsError::PermissionDenied(format!(
-                "failed atomically promoting screenshot to '{}': {err}",
-                target_display.display()
-            )));
-        }
-        return Ok(());
-    }
-
-    Err(OsrsError::Internal(
-        "exhausted retries allocating atomic promotion temp file".to_owned(),
-    ))
-}
-
-/// Atomically promotes a validated `0600` staged PNG from `${OWO_HOME}/global/captures/` to an
-/// approved caller `target` path using verified `O_NOFOLLOW` directory FDs.
-fn promote_staged_png(staged_path: &Path, target: &Path, png_bytes: &[u8]) -> Result<(), OsrsError> {
-    let staged_parent = staged_path.parent().ok_or_else(|| {
-        OsrsError::Internal(format!(
-            "staged capture path '{}' missing parent directory",
-            staged_path.display()
-        ))
-    })?;
-    let staged_file_name = staged_path.file_name().ok_or_else(|| {
-        OsrsError::Internal(format!(
-            "staged capture path '{}' missing filename",
-            staged_path.display()
-        ))
-    })?;
-    let target_parent = target.parent().ok_or_else(|| {
-        OsrsError::InvalidParams(format!(
-            "out_path '{}' must have a parent directory",
-            target.display()
-        ))
-    })?;
-    let target_file_name = target.file_name().ok_or_else(|| {
-        OsrsError::InvalidParams(format!(
-            "out_path '{}' must have a filename",
-            target.display()
-        ))
-    })?;
-
-    let staged_name_c = CString::new(staged_file_name.as_bytes())
-        .map_err(|_| OsrsError::Internal("staged filename contains NUL byte".to_owned()))?;
-    let target_name_c = CString::new(target_file_name.as_bytes())
-        .map_err(|_| OsrsError::InvalidParams("out_path filename contains NUL byte".to_owned()))?;
-
-    let staged_parent_fd = open_dir_nofollow(staged_parent, "captures directory")?;
-    let target_parent_fd = open_dir_nofollow(target_parent, "out_path parent")?;
-
-    // Re-verify parent directory is not world-writable at promotion time (closes TOCTOU).
-    // SAFETY: `st` is zero-initialized and populated by `fstat` on the verified open dirfd.
-    let mut parent_st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(target_parent_fd.as_raw_fd(), &mut parent_st) } != 0 {
-        let err = io::Error::last_os_error();
-        return Err(OsrsError::PermissionDenied(format!(
-            "failed fstat on out_path parent '{}': {err}",
-            target_parent.display()
-        )));
-    }
-    if (parent_st.st_mode & libc::S_IWOTH) != 0 {
-        return Err(OsrsError::PermissionDenied(format!(
-            "out_path parent '{}' is world-writable",
-            target_parent.display()
-        )));
-    }
-
-    verify_target_slot_nofollow(target_parent_fd.as_raw_fd(), &target_name_c, target)?;
-
-    // SAFETY: both dirfds are verified non-symlink directories and filenames are NUL-terminated.
-    let rc = unsafe {
-        libc::renameat(
-            staged_parent_fd.as_raw_fd(),
-            staged_name_c.as_ptr(),
-            target_parent_fd.as_raw_fd(),
-            target_name_c.as_ptr(),
-        )
-    };
-    if rc == 0 {
-        return Ok(());
-    }
-
-    let err = io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::EXDEV) {
-        promote_via_dirfd_temp_rename(
-            target_parent_fd.as_raw_fd(),
-            &target_name_c,
-            target,
-            png_bytes,
-        )?;
-        remove_regular_file_best_effort(staged_path);
-        return Ok(());
-    }
-
-    Err(OsrsError::PermissionDenied(format!(
-        "failed promoting staged screenshot to '{}': {err}",
-        target.display()
-    )))
+    owo_ctl::validate_capture_out_path(raw).map_err(map_capture_err)
 }
 
 fn paths_match_allocated(reported: &Path, expected: &Path) -> bool {
@@ -823,226 +346,10 @@ fn paths_match_allocated(reported: &Path, expected: &Path) -> bool {
     }
 }
 
-fn remove_regular_file_best_effort(path: &Path) {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && !meta.file_type().is_symlink()
-        && meta.is_file()
-    {
-        let _ = fs::remove_file(path);
-    }
-}
-
-/// Validates PNG bytes strictly:
-/// - `<= 16 MiB`
-/// - PNG magic `\x89PNG\r\n\x1a\n`
-/// - First chunk is unique 13-byte `IHDR` with `width` and `height` in `1..=4096`
-/// - Every chunk CRC-32 matches `owo_ctl::crc32`
-/// - At least one `IDAT` chunk present, ending with zero-length `IEND` and zero trailing bytes
-/// - Computes lowercase hex SHA-256 digest
+/// Validates PNG bytes strictly (`<= 16 MiB`, magic, unique 13-byte `IHDR` `1..=4096`, chunk
+/// CRC-32, `IDAT`, zero-length `IEND`, zero trailing bytes, lowercase hex SHA-256).
 pub fn validate_png_bytes(bytes: &[u8]) -> Result<ValidatedPng, OsrsError> {
-    if bytes.len() > MAX_PNG_BYTES {
-        return Err(OsrsError::InvalidParams(format!(
-            "PNG size {} exceeds {} byte cap",
-            bytes.len(),
-            MAX_PNG_BYTES
-        )));
-    }
-    if bytes.len() < PNG_MAGIC.len() + 25 {
-        return Err(OsrsError::InvalidParams(
-            "PNG payload is truncated or too small".to_owned(),
-        ));
-    }
-    if bytes[..PNG_MAGIC.len()] != PNG_MAGIC {
-        return Err(OsrsError::InvalidParams(
-            "invalid PNG magic header".to_owned(),
-        ));
-    }
-
-    let mut offset = PNG_MAGIC.len();
-    let mut ihdr_dims: Option<(u32, u32)> = None;
-    let mut saw_idat = false;
-    let mut saw_iend = false;
-
-    while offset < bytes.len() {
-        let Some(header_end) = offset.checked_add(8) else {
-            return Err(OsrsError::InvalidParams(
-                "PNG chunk offset overflow".to_owned(),
-            ));
-        };
-        if header_end > bytes.len() {
-            return Err(OsrsError::InvalidParams(
-                "truncated PNG chunk header".to_owned(),
-            ));
-        }
-
-        let len_bytes: [u8; 4] = [
-            bytes[offset],
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-        ];
-        let chunk_len = usize::try_from(u32::from_be_bytes(len_bytes))
-            .map_err(|_| OsrsError::InvalidParams("PNG chunk length overflow".to_owned()))?;
-        let chunk_type = &bytes[offset + 4..offset + 8];
-
-        let Some(data_end) = header_end.checked_add(chunk_len) else {
-            return Err(OsrsError::InvalidParams(
-                "PNG chunk data overflow".to_owned(),
-            ));
-        };
-        let Some(crc_end) = data_end.checked_add(4) else {
-            return Err(OsrsError::InvalidParams(
-                "PNG chunk CRC overflow".to_owned(),
-            ));
-        };
-        if crc_end > bytes.len() {
-            return Err(OsrsError::InvalidParams(
-                "truncated PNG chunk data or CRC".to_owned(),
-            ));
-        }
-
-        let expected_crc = u32::from_be_bytes([
-            bytes[data_end],
-            bytes[data_end + 1],
-            bytes[data_end + 2],
-            bytes[data_end + 3],
-        ]);
-        let computed_crc = owo_ctl::crc32(&bytes[offset + 4..data_end]);
-        if computed_crc != expected_crc {
-            return Err(OsrsError::InvalidParams(
-                "PNG chunk CRC-32 mismatch".to_owned(),
-            ));
-        }
-
-        let data = &bytes[header_end..data_end];
-        if ihdr_dims.is_none() {
-            if chunk_type != b"IHDR" || chunk_len != 13 {
-                return Err(OsrsError::InvalidParams(
-                    "first PNG chunk must be a 13-byte IHDR".to_owned(),
-                ));
-            }
-            let width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-            let height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-            if !(1..=MAX_PNG_DIM).contains(&width) || !(1..=MAX_PNG_DIM).contains(&height) {
-                return Err(OsrsError::InvalidParams(format!(
-                    "PNG IHDR dimensions {width}x{height} outside 1..={MAX_PNG_DIM}"
-                )));
-            }
-            ihdr_dims = Some((width, height));
-        } else if chunk_type == b"IHDR" {
-            return Err(OsrsError::InvalidParams(
-                "duplicate PNG IHDR chunk".to_owned(),
-            ));
-        } else if chunk_type == b"IDAT" {
-            saw_idat = true;
-        } else if chunk_type == b"IEND" {
-            if chunk_len != 0 {
-                return Err(OsrsError::InvalidParams(
-                    "PNG IEND chunk must have zero length".to_owned(),
-                ));
-            }
-            saw_iend = true;
-            offset = crc_end;
-            break;
-        }
-
-        offset = crc_end;
-    }
-
-    let Some((width, height)) = ihdr_dims else {
-        return Err(OsrsError::InvalidParams(
-            "PNG missing IHDR chunk".to_owned(),
-        ));
-    };
-    if !saw_idat {
-        return Err(OsrsError::InvalidParams(
-            "PNG missing IDAT image data chunk".to_owned(),
-        ));
-    }
-    if !saw_iend {
-        return Err(OsrsError::InvalidParams(
-            "PNG missing IEND terminator chunk".to_owned(),
-        ));
-    }
-    if offset != bytes.len() {
-        return Err(OsrsError::InvalidParams(
-            "unexpected trailing bytes after PNG IEND chunk".to_owned(),
-        ));
-    }
-
-    Ok(ValidatedPng {
-        width,
-        height,
-        sha256: owo_ctl::sha256_hex(bytes),
-    })
-}
-
-fn read_and_validate_png_file(path: &Path) -> Result<(ValidatedPng, Vec<u8>), OsrsError> {
-    validate_path_syntax(path, "capture png_path")?;
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|err| {
-            if err.kind() == io::ErrorKind::NotFound {
-                OsrsError::NotFound(format!("capture PNG '{}' not found: {err}", path.display()))
-            } else {
-                OsrsError::PermissionDenied(format!(
-                    "failed opening capture PNG '{}': {err}",
-                    path.display()
-                ))
-            }
-        })?;
-
-    let meta = file.metadata().map_err(|err| {
-        OsrsError::Internal(format!(
-            "failed fstat on capture PNG '{}': {err}",
-            path.display()
-        ))
-    })?;
-    if !meta.is_file() {
-        return Err(OsrsError::PermissionDenied(format!(
-            "capture PNG '{}' is not a regular file",
-            path.display()
-        )));
-    }
-    if meta.len() > u64::try_from(MAX_PNG_BYTES).unwrap_or(u64::MAX) {
-        return Err(OsrsError::InvalidParams(format!(
-            "capture PNG '{}' size {} exceeds {} byte cap",
-            path.display(),
-            meta.len(),
-            MAX_PNG_BYTES
-        )));
-    }
-
-    // Re-enforce 0600 on the opened inode in case the bridge replaced the file via temp+rename.
-    if (meta.permissions().mode() & 0o777) != 0o600 {
-        file.set_permissions(Permissions::from_mode(0o600))
-            .map_err(|err| {
-                OsrsError::Internal(format!(
-                    "failed enforcing 0600 on capture PNG '{}': {err}",
-                    path.display()
-                ))
-            })?;
-    }
-
-    let mut bytes = Vec::new();
-    let cap = u64::try_from(MAX_PNG_BYTES + 1).unwrap_or(u64::MAX);
-    file.take(cap).read_to_end(&mut bytes).map_err(|err| {
-        OsrsError::Internal(format!(
-            "failed reading capture PNG '{}': {err}",
-            path.display()
-        ))
-    })?;
-
-    let validated = validate_png_bytes(&bytes)?;
-    Ok((validated, bytes))
-}
-
-/// Reads and validates a screenshot PNG file via `O_NOFOLLOW | O_NONBLOCK`, verifying via
-/// `fstat` that it is a regular file `<= 16 MiB` and enforcing `0600` on the opened FD.
-pub fn validate_png_file(path: &Path) -> Result<ValidatedPng, OsrsError> {
-    read_and_validate_png_file(path).map(|(validated, _)| validated)
+    owo_ctl::validate_png_bytes_with_max_dim(bytes, MAX_PNG_DIM).map_err(map_capture_err)
 }
 
 /// Builds and validates a wire-compliant `owo_ctl::CaptureResult` from a validated PNG file.
@@ -1201,7 +508,10 @@ pub fn validate_jailed_capture_path(
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use std::os::unix::fs::symlink;
+    use std::fs::Permissions;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    static TEST_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
     enum BridgeReplyPlan {
         WriteValid { width: u32, height: u32 },
@@ -1335,7 +645,7 @@ mod tests {
     }
 
     fn make_temp_root(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = TEST_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
             "owo-osrs-cap-{label}-{}-{seq}",
             std::process::id()
@@ -1650,29 +960,16 @@ mod tests {
         fs::set_permissions(&world_dir, Permissions::from_mode(0o777))?;
         assert!(validate_requested_out_path(&world_dir.join("shot.png").to_string_lossy()).is_err());
 
-        // Exercise EXDEV temp+rename promotion directly via dirfd.
-        let parent_fd = open_dir_nofollow(&approved, "approved")?;
-        let new_bytes = synthetic_png(40, 30);
-        let target_name = CString::new("existing.png")?;
-        promote_via_dirfd_temp_rename(parent_fd.as_raw_fd(), &target_name, &existing, &new_bytes)?;
-        assert_eq!(fs::read(&existing)?, new_bytes);
-        assert_eq!(
-            fs::symlink_metadata(&existing)?.permissions().mode() & 0o777,
-            0o600
-        );
+        // Intermediate ancestor symlink: <root>/link-anc/sub/shot.png must fail closed.
+        let real_anc_sub = root.join("real-anc/sub");
+        fs::create_dir_all(&real_anc_sub)?;
+        let link_anc = root.join("link-anc");
+        symlink(root.join("real-anc"), &link_anc)?;
+        assert!(validate_requested_out_path(&link_anc.join("sub/shot.png").to_string_lossy()).is_err());
 
-        // EXDEV temp+rename refuses symlink target without clobbering link destination.
-        let sym_name = CString::new("sym.png")?;
-        assert!(
-            promote_via_dirfd_temp_rename(
-                parent_fd.as_raw_fd(),
-                &sym_name,
-                &sym_target,
-                &original
-            )
-            .is_err()
-        );
-        assert_eq!(fs::read(&existing)?, new_bytes);
+        // Existing target remains intact after every rejected out_path.
+        assert_eq!(fs::read(&existing)?, original);
+        assert!(validate_requested_out_path(&sym_target.to_string_lossy()).is_err());
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

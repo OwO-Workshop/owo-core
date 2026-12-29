@@ -305,6 +305,15 @@ private final class MacrosWindowHost {
     private var studioBackend: MacrosStudioControlBackend?
     private var studioStore: MacrosStudioStore?
     private let studioWindowHost = MacrosStudioWindowHost()
+    private lazy var surfaceController: MacrosSurfaceController = MacrosSurfaceController(
+        isWindowVisible: { [weak self] in self?.studioWindowHost.isWindowVisible ?? false },
+        onPreAttachOpenWindow: { [weak self] tab in self?.openWindow(tab: tab) },
+        onPreAttachToggleWindow: { [weak self] in self?.toggleWindow() },
+        onPreAttachQuit: { [weak self] in self?.stopApp() },
+        onError: { action, error in
+            MacroDaemonRunner.logDaemonError("surface_action_failed", error, extra: ["action": .string(action)])
+        }
+    )
     private var stopped = false
 
     init(
@@ -320,16 +329,16 @@ private final class MacrosWindowHost {
         self.statusItemController = MacrosStatusItemController(installStatusItem: true)
 
         statusItemController.onToggleStudioWindow = { [weak self] in
-            self?.toggleWindow()
+            self?.surfaceController.handleToggleWindow()
         }
         statusItemController.onOpenStudioWindow = { [weak self] in
-            self?.openWindow(tab: nil)
+            self?.surfaceController.handleOpenWindow(tab: nil)
         }
         statusItemController.onTogglePause = { [weak self] in
             self?.togglePause()
         }
         statusItemController.onQuit = { [weak self] in
-            self?.stopApp()
+            self?.surfaceController.handleQuit()
         }
     }
 
@@ -352,6 +361,7 @@ private final class MacrosWindowHost {
         }
         self.studioBackend = backend
         self.studioStore = store
+        self.surfaceController.attach(backend: backend)
         studioWindowHost.attach(store: store)
 
         let snap = store.currentSnapshot
@@ -567,6 +577,10 @@ private final class WindowMacroSessionHostAdapter: MacroSessionHostAdapter, @unc
             }
             return scheduled
         }
+    }
+
+    func quit() {
+        Task { @MainActor in windowHost.stopApp() }
     }
 
     func publishPause(_ paused: Bool) {

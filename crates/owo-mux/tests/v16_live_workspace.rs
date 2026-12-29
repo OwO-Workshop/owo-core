@@ -8877,6 +8877,7 @@ fn ticket_393_biome_minecraft_hearts_all_10_biomes_click_fill_and_boring_isolati
 
     // 4. Boring mode renders zero hearts and produces bit-for-bit identical canonical_rects.
     let cap_tmp = make_temp_dir("ticket-393-hearts-cap")?;
+    rt = rt.with_owo_home(cap_tmp.clone());
     let fun_png = cap_tmp.join("fun.png");
     let boring_png = cap_tmp.join("boring.png");
     let fun_capture = rt.capture(&owo_ctl::CaptureRequest {
@@ -9219,11 +9220,14 @@ fn ticket_482_helper_brain_pi_persists_via_config_set_and_restores_on_restart() 
     let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp))?;
     let mut server = HubServer::bind(&sock, hub)?;
 
-    let rt = Arc::new(Mutex::new(MuxRuntime::new(
-        UptimeClock::new(),
-        MetalOffscreenTarget::new()?,
-        MockAudioBackend::new(),
-    )?));
+    let rt = Arc::new(Mutex::new(
+        MuxRuntime::new(
+            UptimeClock::new(),
+            MetalOffscreenTarget::new()?,
+            MockAudioBackend::new(),
+        )?
+        .with_owo_home(tmp.clone()),
+    ));
     let stop = Arc::new(AtomicBool::new(false));
     let rt_worker = Arc::clone(&rt);
     let stop_worker = Arc::clone(&stop);

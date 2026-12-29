@@ -596,6 +596,23 @@ public final class SpeakController: @unchecked Sendable {
                 riskTier: .write,
                 idempotent: true
             ),
+            CommandSpec(
+                name: "lifecycle.quit",
+                description: "Gracefully stop OwO Speak.",
+                inputSchema: [
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "properties": .object([:]),
+                ],
+                outputSchema: [
+                    "type": .string("object"),
+                    "required": .array([.string("quitting")]),
+                    "additionalProperties": .bool(false),
+                    "properties": .object(["quitting": .object(["type": .string("boolean")])]),
+                ],
+                riskTier: .write,
+                idempotent: true
+            ),
         ]
 
         let events: [EventSpec] = [
