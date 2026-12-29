@@ -501,7 +501,7 @@ where
             let seq = sub_res.get("seq").and_then(Value::as_u64);
             if resync_req {
                 // Re-fetch config after gap/epoch rollover so writes committed during disconnect
-                // or between initial config.get and events.subscribe are applied cleanly (`F-15`).
+                // or between initial config.get and events.subscribe are applied cleanly.
                 if let Ok(resynced) =
                     send_request_expect_ok(reader, stream, 9, "config.get", Map::new(), hooks).await
                 {
@@ -1032,7 +1032,7 @@ where
                                     }
                                 };
                                 // RAII drop guard releases the InFlight reservation if this task
-                                // is cancelled/aborted or panics before completion (`F-09`).
+                                // is cancelled/aborted or panics before completion.
                                 let mut abort_guard =
                                     owo_ctl::IdempotencyAbortGuard::new(Arc::clone(&idem), token);
                                 let outcome = svc.handle_call(&call.action, &call.arguments).await;

@@ -167,7 +167,7 @@ public struct OwoCallerIdentity: Codable, Sendable, Equatable, Hashable {
     }
 
     /// Returns a stable canonical string keying `(role, service_id)` across reconnects and
-    /// cross-process same-UID CLI retries (omitting ephemeral OS PID, `F-08`).
+    /// cross-process same-UID CLI retries (omitting ephemeral OS PID).
     public func canonicalKey() -> String {
         let roleText: String
         switch role {
@@ -539,7 +539,7 @@ public final class IdempotencyTable: @unchecked Sendable {
             let victim = order.remove(at: idx)
             entries.removeValue(forKey: victim)
         }
-        // Never evict active `.inFlight` reservations (`F-13`).
+        // Never evict active `.inFlight` reservations.
     }
 }
 
@@ -577,7 +577,7 @@ public struct ConfigApplyTracker: Sendable, Equatable {
     }
 
     /// Advances `appliedConfigRev` for an unrelated config change ONLY when no
-    /// `configApplyError` is active (`H5` / `Ponytail #8`), returning `true` if updated.
+    /// `configApplyError` is active, returning `true` if updated.
     @discardableResult
     public mutating func recordUnrelatedRevIfClean(rev: UInt64) -> Bool {
         guard configApplyError == nil else { return false }
@@ -675,7 +675,7 @@ public struct ConfigApplyTracker: Sendable, Equatable {
     }
 }
 
-// MARK: - Hardened Pillar 5 Local Approval Store (`BR-04`)
+// MARK: - Hardened Pillar 5 Local Approval Store
 
 /// Hardened (`0700` dir, `0600` file, `O_NOFOLLOW`, `dirfd`+`openat`+`renameat`) local owner
 /// Pillar 5 approval store matching `owo_ctl::approve_pending_record`.

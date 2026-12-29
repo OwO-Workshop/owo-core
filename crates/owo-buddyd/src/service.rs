@@ -2855,7 +2855,7 @@ fn connect_buddy_session_inner(
         .unwrap_or_else(|| hello.client.instance_id.clone());
 
     // 1. Subscribe to `config.changed`, `speak.*`, `mux.*`, and `pty.*` BEFORE initial
-    //    `config.get` so writes committed during handshake are never missed (`F-15`).
+    //    `config.get` so writes committed during handshake are never missed.
     let ev_sub_out = host.subscribe_events_with_cursor(vec![
         "config.changed".to_owned(),
         "speak.*".to_owned(),
@@ -3385,7 +3385,7 @@ fn serve_buddy_session_inner(
                                     if err_obj.code == ErrorCode::Conflict && attempt == 0 =>
                                 {
                                     // Only retry when Conflict supplies a concrete `current_rev`;
-                                    // never fall back to unguarded `expected_rev: None` (`Ponytail #9`).
+                                    // never fall back to unguarded `expected_rev: None`.
                                     let Some(cur_rev) = err_obj
                                         .data
                                         .as_ref()

@@ -216,7 +216,7 @@ public final class OwoDaemonHost: @unchecked Sendable {
     }
 
     /// Publishes `<service_id>.applied_config` for an unrelated config revision ONLY when no
-    /// `config_apply_error` is active (`H5` / `Ponytail #8`), preventing unrelated config bumps
+    /// `config_apply_error` is active, preventing unrelated config bumps
     /// from masking live config drift.
     @discardableResult
     public func publishUnrelatedConfigRevIfClean(
@@ -314,7 +314,7 @@ public final class OwoDaemonHost: @unchecked Sendable {
                 _cursor.markResyncRequired()
             } else {
                 // Deliver in-window replayed events as inbound notifications BEFORE advancing
-                // cursor past them (`F-05`).
+                // cursor past them.
                 if let replayed = raw["replayed_events"]?.arrayValue {
                     for item in replayed {
                         if let evObj = item.objectValue {
@@ -402,7 +402,7 @@ public final class OwoDaemonHost: @unchecked Sendable {
 
     /// Executes full transition-gap recovery: full-snapshot `state.watch` (`since_seq: nil`) for
     /// each filter in `watchFilters` plus `config.get`, clearing `cursor.resyncRequired` only after
-    /// both snapshots succeed and without poisoning `lastSeenSeq` across `hub_epoch` rollovers (`F-06`).
+    /// both snapshots succeed and without poisoning `lastSeenSeq` across `hub_epoch` rollovers.
     public func resyncStateAndConfig(
         watchFilters: [(serviceId: String?, key: String?)] = []
     ) throws -> ResyncSnapshot {

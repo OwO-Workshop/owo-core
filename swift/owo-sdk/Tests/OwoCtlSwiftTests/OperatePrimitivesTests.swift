@@ -171,11 +171,11 @@ final class OperatePrimitivesTests: XCTestCase {
     }
 
     func testRatchetOperateReviewFixesTtlNonAsciiCrossPidInFlightAndApprovalStore() throws {
-        // F-18: reject non-ASCII & BiDi U+202E in validateKey.
+        // reject non-ASCII & BiDi U+202E in validateKey.
         XCTAssertThrowsError(try OwoIdempotency.validateKey("ik_bad_\u{202E}1"))
         XCTAssertThrowsError(try OwoIdempotency.validateKey("ik_café"))
 
-        // Ponytail #11: runCall respects injected nowMonoMs on completion so TTL expires cleanly.
+        // runCall respects injected nowMonoMs on completion so TTL expires cleanly.
         let table = IdempotencyTable(capacity: 2, ttlMs: 1_000)
         var calls = 0
         let c1 = try ForwardedServiceCall.fromParamsMap([
@@ -192,7 +192,7 @@ final class OperatePrimitivesTests: XCTestCase {
         }
         XCTAssertEqual(calls, 1)
 
-        // F-08: distinct caller_pid with same role=client deduplicates within TTL.
+        // distinct caller_pid with same role=client deduplicates within TTL.
         let c1OtherPid = try ForwardedServiceCall.fromParamsMap([
             "service_id": .string("macros"),
             "action": .string("set_paused"),
@@ -216,7 +216,7 @@ final class OperatePrimitivesTests: XCTestCase {
         XCTAssertEqual(try afterTtl.get()["n"]?.intValue, 2)
         XCTAssertEqual(calls, 2)
 
-        // F-13: InFlight reservations are never evicted even when capacity is full.
+        // InFlight reservations are never evicted even when capacity is full.
         let cap1 = IdempotencyTable(capacity: 1, ttlMs: 60_000)
         let r1 = cap1.begin(caller: OwoCallerIdentity(role: .client), action: "a", idempotencyKey: "k1", arguments: [:], nowMonoMs: 10)
         guard case .execute(let res1) = r1 else { return XCTFail("expected execute r1") }
@@ -227,7 +227,7 @@ final class OperatePrimitivesTests: XCTestCase {
         cap1.abort(res1)
         cap1.abort(res2)
 
-        // H5 / M4: unrelated rev never clears active error, and ANSI CSI is stripped.
+        // unrelated rev never clears active error, and ANSI CSI is stripped.
         var tracker = ConfigApplyTracker()
         _ = tracker.recordApplied(rev: 5)
         _ = tracker.recordApplyError(attemptedRev: 6, errorMessage: "\u{1B}[31mbad\u{1B}[0m cfg")
@@ -236,7 +236,7 @@ final class OperatePrimitivesTests: XCTestCase {
         XCTAssertEqual(tracker.appliedConfigRev, 5)
         XCTAssertEqual(tracker.configApplyError, "bad cfg")
 
-        // BR-04: OwoApprovalStore transitions pending -> approved atomically under 0700/0600.
+        // OwoApprovalStore transitions pending -> approved atomically under 0700/0600.
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("owo-apr-test-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])

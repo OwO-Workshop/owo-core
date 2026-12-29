@@ -320,7 +320,7 @@ public final class BridgeStdioTransport {
             collectWatchSnapshot(resyncRes, initialSnapshots);
         } else {
             // Enqueue any in-window replayed events BEFORE advancing cursor so they are never
-            // silently dropped across reconnects (`F-05`).
+            // silently dropped across reconnects.
             if (subResult != null && subResult.has("replayed_events") && subResult.get("replayed_events").isJsonArray()) {
                 for (JsonElement elem : subResult.getAsJsonArray("replayed_events")) {
                     if (elem != null && elem.isJsonObject()) {

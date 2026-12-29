@@ -826,7 +826,7 @@ impl<M: MetricsSampler> StatsDaemon<M> {
                     return Ok(());
                 }
             } else if snap.config.is_some() {
-                // Reset to default cadence when `stats.cadence_ms` was removed/reverted (`F-15`).
+                // Reset to default cadence when `stats.cadence_ms` was removed/reverted.
                 let default_ms = StatsConfig::default().cadence_ms;
                 if self
                     .engine

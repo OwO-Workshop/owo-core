@@ -1440,7 +1440,7 @@ public enum MacroDaemonRunner {
                                errObj.code == .conflict,
                                attempt == 0
                             {
-                                // Refresh authoritative config_rev on CAS CONFLICT before retrying once (`F-03`).
+                                // Refresh authoritative config_rev on CAS CONFLICT before retrying once.
                                 if let synced = try? Self.syncConfigWithOwod(
                                     client: client,
                                     vault: vault,
@@ -1463,7 +1463,7 @@ public enum MacroDaemonRunner {
                         }
                     }
                     if !pushed, let error = lastError {
-                        // Never spin forever on persistent remote rejections (`F-03`); only requeue
+                        // Never spin forever on persistent remote rejections; only requeue
                         // transient transport failures.
                         if case OwoCtlError.remoteError = error {
                             logError("config_push_error", error, [:])

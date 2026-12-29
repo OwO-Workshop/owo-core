@@ -662,7 +662,7 @@ fn handle_host_event<K: KeychainBackend>(
                             let _ = publish_fleet_health_snapshot_on(host, service);
                         }
                         // Publish applied_config_rev only once all in-flight config.get refreshes
-                        // for this change batch have succeeded (`F-15`).
+                        // for this change batch have succeeded.
                         if pending_config_gets.is_empty() {
                             if let Some(rev) = config_rev {
                                 let _ = host.publish_config_applied(AUTH_SERVICE_ID, rev);

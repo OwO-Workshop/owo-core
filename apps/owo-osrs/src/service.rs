@@ -197,7 +197,7 @@ pub fn osrs_ability_manifest() -> AbilityManifest {
                 false,
             ),
             // Internal RuneLite bridge callbacks (`bridge.*` stays hidden from LLM MCP tools
-            // while passing `owod`'s fail-closed advertised-ability check, `BR-02`).
+            // while passing `owod`'s fail-closed advertised-ability check).
             command_spec(
                 "bridge.bridge_state",
                 "Internal RuneLite bridge state sync callback (liveness, docking, attention).",

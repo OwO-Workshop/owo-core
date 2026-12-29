@@ -1264,7 +1264,7 @@ fn a8_2_ssh_bridge_kills_hung_child_when_local_socket_closes() -> TestResult {
     Ok(())
 }
 
-/// BR-10 (`PROG-100`): bridged `service.call` frames MUST strip kernel-verified local caller
+/// bridged `service.call` frames MUST strip kernel-verified local caller
 /// metadata (`caller_pid`, `caller_role`, `caller_service_id`) so remote hubs never reject
 /// bridged calls under `#[serde(deny_unknown_fields)]` or trust unverified cross-host PIDs.
 #[test]

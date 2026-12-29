@@ -1016,7 +1016,7 @@ public final class OwodProductLink: @unchecked Sendable {
         if let expectedRev, expectedRev > 0 {
             params["expected_rev"] = .uint(expectedRev)
         }
-        // Surface CAS CONFLICT instead of blindly overwriting with stale entries (`Ponytail #9`).
+        // Surface CAS CONFLICT instead of blindly overwriting with stale entries.
         return try host.call(method: "config.set", params: params)
     }
 
@@ -1216,7 +1216,7 @@ extension OwodProductLink: SpeakControlPlanePort {
         }
         let raw = try host.call(method: "config.get", params: ["file": .string("config")])
         // Record fetched rev as pending only; advance `appliedConfigRev` strictly AFTER
-        // `refreshRuntimeConfig()` succeeds (`H3` / `F-16` / `Ponytail #10`).
+        // `refreshRuntimeConfig()` succeeds.
         lock.withLock { pendingFetchedConfigRev = raw["config_rev"]?.uintValue }
         return SpeakRuntimeConfig.parse(fromConfigResult: raw)
     }

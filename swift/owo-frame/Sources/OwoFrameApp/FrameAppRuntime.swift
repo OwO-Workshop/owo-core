@@ -287,7 +287,7 @@ public final class FrameAppRuntime: @unchecked Sendable {
         // Compute target value inside the serialized dispatch queue from authoritative controller state
         // so concurrent CLI/MCP mutations or rapid double-clicks never commit a stale UI snapshot.
         // Direct human clicks in OwO Frame's own Menu Bar self-approve the Pillar 5 challenge
-        // minted by `owod` so the toggle works while external CLI/MCP calls remain fail-closed (`BR-04`).
+        // minted by `owod` so the toggle works while external CLI/MCP calls remain fail-closed.
         enqueueDispatch(
             surface: surface,
             action: "set_agent_input",

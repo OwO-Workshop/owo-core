@@ -1013,7 +1013,7 @@ fn ac4_advertised_ability_gating_caller_stamping_and_single_use_approvals() -> T
     Ok(())
 }
 
-/// F-01 / F-04 (`PROG-100`): `config.import_batch` and `config.undo` on privileged keys enforce
+/// `config.import_batch` and `config.undo` on privileged keys enforce
 /// Pillar 5 approval, and neither `dry_run: true` nor stale `expected_rev` `Conflict` consumes a
 /// valid single-use approval token.
 #[test]
@@ -1111,7 +1111,7 @@ fn ratchet_config_import_batch_and_undo_require_approval_and_dry_run_or_conflict
     Ok(())
 }
 
-/// F-02 / F-14 / BR-08 (`PROG-100`): expired and cross-caller Pending tokens fail closed with
+/// expired and cross-caller Pending tokens fail closed with
 /// `Forbidden`, expired on-disk files are unlinked on prune, and an unwritable `approvals_dir`
 /// fails closed on `consume` with `effects == 0`.
 #[test]
@@ -1274,7 +1274,7 @@ fn ratchet_readonly_approvals_dir_fails_closed_and_pending_expiry_binding_return
     Ok(())
 }
 
-/// BR-01 / BR-07 (`PROG-100`): a legacy product session that omits `FEATURE_CALLER_IDENTITY`
+/// a legacy product session that omits `FEATURE_CALLER_IDENTITY`
 /// receives zero `caller_*` fields so strict `ServiceCallParams` (`deny_unknown_fields`) decodes
 /// cleanly, and non-`requires_approval` calls pass explicit `approval_token` through untouched.
 #[test]
@@ -1395,7 +1395,7 @@ fn ratchet_legacy_peer_without_caller_identity_and_non_approval_token_passthroug
     Ok(())
 }
 
-/// F-05 / F-07 (`PROG-100`): `events.subscribe` replays in-window missed `config.changed` events
+/// `events.subscribe` replays in-window missed `config.changed` events
 /// through `DaemonHost::next_event()`, and preserving `IdempotencyTable` across owner reconnect
 /// guarantees `effects == 1` on retry.
 #[test]

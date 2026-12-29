@@ -2113,7 +2113,7 @@ fn call_config_set_with_cas_retry(
 }
 
 /// Executes one [`StudioCommand`] mutation RPC on the persistent connection, using optimistic
-/// `expected_rev` on `config.set` transactions with bounded CAS retry (`BR-06`).
+/// `expected_rev` on `config.set` transactions with bounded CAS retry.
 fn execute_studio_command_on_host(
     host: &mut DaemonHost<UnixStream>,
     cmd: &StudioCommand,

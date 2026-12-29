@@ -8338,7 +8338,7 @@ impl ConfigSyncState {
 
     /// Removes from `live` any locally-edited pending key whose remote value still equals our
     /// pre-edit baseline (no concurrent remote edit on that key), preserving unconflicted local
-    /// edits across unrelated `config.changed` refreshes (`BR-05`).
+    /// edits across unrelated `config.changed` refreshes.
     fn preserve_unconflicted_pending(&self, live: &mut Map<String, Value>) {
         if self.pending_entries.is_empty() {
             return;
@@ -8757,7 +8757,7 @@ impl ConfigWriterWorker {
                     config_sync.on_async_flush_result(Ok(()), now_ms, false);
                 }
                 ConfigWriteOutcome::SetBatch(Err((failed, err, conflict))) => {
-                    // On `expected_rev` CONFLICT (`BR-05`), `send_config_batch` has already
+                    // On `expected_rev` CONFLICT, `send_config_batch` has already
                     // advanced `known_config_rev` to `current_rev`. Retry the queued batch
                     // immediately against `current_rev` instead of triggering a destructive
                     // `config.get(reset_omitted=true)` that would revert the user's edit.
@@ -17207,7 +17207,7 @@ mod tests {
             "remote-superseded key must not resurrect after async write failure"
         );
 
-        // BR-05: an unrelated remote key refresh must NOT drop or revert an unconflicted local edit.
+        // an unrelated remote key refresh must NOT drop or revert an unconflicted local edit.
         let mut s2 = ConfigSyncState::new();
         let mut init_settings = BTreeMap::new();
         init_settings.insert("mux.font_size".to_owned(), json!(14));

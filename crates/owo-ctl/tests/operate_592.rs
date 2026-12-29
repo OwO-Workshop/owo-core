@@ -409,13 +409,13 @@ fn approval_record_disk_roundtrip_symlink_refusal_and_binding_checks() -> TestRe
 #[test]
 fn ratchet_idempotency_key_rejects_non_ascii_bidi_and_preserves_inflight_and_cross_pid()
 -> TestResult {
-    // F-18: reject non-ASCII / Unicode BiDi U+202E in idempotency_key.
+    // reject non-ASCII / Unicode BiDi U+202E in idempotency_key.
     assert!(validate_idempotency_key("good-key_1").is_ok());
     assert!(validate_idempotency_key("bad\u{202E}key").is_err());
     assert!(validate_idempotency_key("caf\u{00E9}").is_err());
     assert!(validate_idempotency_key("ctrl\nkey").is_err());
 
-    // F-08: distinct CLI PIDs share the same client namespace so CLI retries deduplicate & conflict.
+    // distinct CLI PIDs share the same client namespace so CLI retries deduplicate & conflict.
     let mut table = IdempotencyTable::new(1, 10_000);
     let cli_pid1 = CallerIdentity {
         pid: Some(1001),
@@ -434,10 +434,10 @@ fn ratchet_idempotency_key_rejects_non_ascii_bidi_and_preserves_inflight_and_cro
         IdempotencyDecision::Execute(t) => t,
         other => return Err(format!("expected Execute, got {other:?}").into()),
     };
-    // F-13: saturated InFlight table MUST NOT evict the active reservation.
+    // saturated InFlight table MUST NOT evict the active reservation.
     let saturated = table.begin(&cli_pid1, "other", "k2", &args1, 11);
     assert!(matches!(saturated, IdempotencyDecision::InFlight(_)));
-    // F-13: Timeout/Unavailable aborts the reservation so caller can retry cleanly.
+    // Timeout/Unavailable aborts the reservation so caller can retry cleanly.
     table.complete_err(tok, ErrorObject::new(ErrorCode::Timeout, "timed out"), 12);
     assert!(table.is_empty());
 
@@ -455,7 +455,7 @@ fn ratchet_idempotency_key_rejects_non_ascii_bidi_and_preserves_inflight_and_cro
         IdempotencyDecision::Conflict(_)
     ));
 
-    // F-09 / Ponytail #16: IdempotencyAbortGuard releases reservation on drop.
+    // IdempotencyAbortGuard releases reservation on drop.
     let shared = Arc::new(Mutex::new(IdempotencyTable::new(4, 10_000)));
     {
         let mut g = shared.lock().map_err(|_| "lock poisoned")?;
