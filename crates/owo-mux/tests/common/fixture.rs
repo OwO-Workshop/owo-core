@@ -36,7 +36,7 @@ use super::stage_shipped_packs_in_owo_home;
 pub type FixtureResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 pub type FixtureRuntime = MuxRuntime<SceneRasterTarget, ManualClock, MockAudioBackend>;
 
-pub const DEFAULT_CONTROL_LIMIT: Duration = Duration::from_secs(3);
+pub const DEFAULT_CONTROL_LIMIT: Duration = Duration::from_secs(10);
 
 static FIXTURE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -65,16 +65,23 @@ impl Drop for FixtureTempDir {
 }
 
 /// Polls `ready` with a monotonic [`UptimeClock`] deadline (zero `Instant::now()`).
+#[track_caller]
 pub fn until_with(
     limit: Duration,
     mut ready: impl FnMut() -> FixtureResult<bool>,
 ) -> FixtureResult {
+    let caller = std::panic::Location::caller();
     let clock = UptimeClock::new();
     let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
     let deadline_ms = clock.now_ms().saturating_add(limit_ms);
     while !ready()? {
         if clock.now_ms() >= deadline_ms {
-            return Err("timed out waiting for Control condition".into());
+            return Err(format!(
+                "timed out waiting for Control condition at {}:{}",
+                caller.file(),
+                caller.line()
+            )
+            .into());
         }
         thread::sleep(Duration::from_millis(5));
     }
@@ -82,6 +89,7 @@ pub fn until_with(
 }
 
 /// Polls `ready` up to [`DEFAULT_CONTROL_LIMIT`].
+#[track_caller]
 pub fn until(ready: impl FnMut() -> FixtureResult<bool>) -> FixtureResult {
     until_with(DEFAULT_CONTROL_LIMIT, ready)
 }

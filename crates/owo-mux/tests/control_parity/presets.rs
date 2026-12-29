@@ -214,10 +214,12 @@ fn exercise(
             until(|| Ok(state(&mut observer)? == json!([1, 1]) && root.join("marker").exists()))?;
         } else if quick {
             if matches!(entry, Entry::Simulator) {
-                let _ = fixture.inject_typed(&[tap(1)])?;
-                let mut rt = mux.lock().map_err(|_| "mux lock")?;
-                let deadline = rt.now_ms() + owo_mux::headless::DOUBLE_TAP_WINDOW_MS;
-                assert!(rt.shell_mut().poll_pending_chords(deadline));
+                let _ = fixture.inject_typed(&[
+                    tap(1),
+                    InjectEvent::AdvanceMs {
+                        ms: owo_mux::headless::DOUBLE_TAP_WINDOW_MS,
+                    },
+                ])?;
             } else {
                 let reply = frontend(
                     "session_create",

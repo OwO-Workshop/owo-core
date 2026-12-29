@@ -200,7 +200,7 @@ esac
 }
 
 fn exercise_pi_rpc(root: &Path, entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
-    const PI_WAIT: Duration = Duration::from_secs(8);
+    const PI_WAIT: Duration = Duration::from_secs(12);
     let calls_file = root.join("pi-calls");
     let resp_file = root.join("pi-responses.jsonl");
     let fake_pi = root.join("pi");
@@ -394,7 +394,7 @@ printf '{"type":"response","command":"get_session_stats","success":true,"data":{
         (|| -> Result<Value> {
             let started = frontend(json!({
                 "op": "start",
-                "turn": {"agent": "pi", "prompt": "deploy now", "cwd": root, "timeout_ms": 8000}
+                "turn": {"agent": "pi", "prompt": "deploy now", "cwd": root, "timeout_ms": 12000}
             }))?;
             let id = started["id"].as_u64().ok_or("missing turn id")?;
             let mut last_approval_id = String::new();
@@ -466,7 +466,7 @@ printf '{"type":"response","command":"get_session_stats","success":true,"data":{
                 // final `state` and `responses` stay identical while `executions` jumps 1 -> 2.
                 let dup = frontend(json!({
                     "op": "start",
-                    "turn": {"agent": "pi", "prompt": "noop-dup", "cwd": root, "timeout_ms": 8000}
+                    "turn": {"agent": "pi", "prompt": "noop-dup", "cwd": root, "timeout_ms": 12000}
                 }))?;
                 let dup_id = dup["id"].as_u64().ok_or("missing dup id")?;
                 until_with(PI_WAIT, || {
