@@ -1,6 +1,8 @@
 //! Tier 5. Production entry points through isolated Control fixtures.
 #[path = "control_parity/biome1_596.rs"]
 mod biome1_596;
+#[path = "control_parity/display_pack_603.rs"]
+mod display_pack_603;
 #[path = "control_parity/clipboard.rs"]
 mod clipboard;
 #[path = "control_parity/external_capture_590.rs"]
@@ -758,4 +760,9 @@ fn mixed_surface_session_parity() -> Result {
 #[test]
 fn biome1_color_scheme_and_wcag_parity() -> Result {
     biome1_596::biome1_color_scheme_and_wcag_parity()
+}
+
+#[test]
+fn display_pack_store_biome_and_skin_parity() -> Result {
+    display_pack_603::display_pack_store_biome_and_skin_parity()
 }

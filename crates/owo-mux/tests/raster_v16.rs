@@ -280,21 +280,10 @@ fn raster_bordered_and_shadowed_quad_renders_exact_chrome() -> TestResult {
     });
     let _ = target.render_frame(&extreme_scene)?;
 
-    // MuxSkin recolors semantic "glow" quads.
+    // MuxSkin resolves canonical "glow" token directly from PaletteRegistry without post-pass.
     let reg = common::registry_with_shipped_biomes();
     let skin = MuxSkin::from_registry(&reg, "cyber-arcade");
-    let mut skin_scene = RenderScene::new(32, 32, 1.0, bg, "clean-studio", ChromeStyle::Minimal);
-    skin_scene.push_quad(SceneQuad::new(
-        "glow_strip",
-        "glow",
-        0.0,
-        0.0,
-        10.0,
-        10.0,
-        ColorRgba::rgb(0, 0, 0),
-    ));
-    skin.apply_to_scene(&mut skin_scene);
-    assert_eq!(skin_scene.quads[0].color, skin.tokens().glow);
+    assert_eq!(skin.tokens().glow, reg.resolve("cyber-arcade").tokens.glow);
 
     Ok(())
 }

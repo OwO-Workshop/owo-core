@@ -1181,13 +1181,12 @@ fn append_terminal_pane_chrome(
     });
 
     if main_rect.height > 0.0 {
-        let main_frame = SceneQuad::v16_frame_for_biome(
+        let main_frame = SceneQuad::v16_frame_for_theme(
             "terminal_main_frame",
             main_rect,
             t.term_bg,
             t.border,
-            &theme.palette_id,
-            is_pixel,
+            theme,
         )
         .with_z_layer(Z_PANEL);
         scene.push_quad(main_frame);
@@ -1524,15 +1523,9 @@ fn append_telemetry_strip(
         return;
     }
     let t = &theme.tokens;
-    let mut bar_quad = SceneQuad::v16_frame_for_biome(
-        "telemetry_bar",
-        rect,
-        t.panel,
-        t.border,
-        &theme.palette_id,
-        is_pixel,
-    )
-    .with_z_layer(Z_PANEL);
+    let mut bar_quad =
+        SceneQuad::v16_frame_for_theme("telemetry_bar", rect, t.panel, t.border, theme)
+            .with_z_layer(Z_PANEL);
     bar_quad.kind = "telemetry_bar".into();
     hit_rects.push(bar_quad.to_layout_rect());
     scene.push_quad(bar_quad);

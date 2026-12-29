@@ -666,8 +666,6 @@ impl InputInjector {
 pub struct HeadlessMuxHost<T: MuxRenderTarget, C: Clock> {
     target: T,
     clock: C,
-    skin: String,
-    chrome_style: ChromeStyle,
     owo_home: Option<PathBuf>,
     capture_seq: u64,
 }
@@ -689,14 +687,12 @@ impl<C: Clock> HeadlessMuxHost<SceneRasterTarget, C> {
 }
 
 impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
-    /// Creates a new minimal [`HeadlessMuxHost`] (`clean-studio`).
+    /// Creates a new [`HeadlessMuxHost`] reading skin/chrome directly from each captured [`RenderScene`].
     #[must_use]
     pub fn new(target: T, clock: C) -> Self {
         Self {
             target,
             clock,
-            skin: DEFAULT_BORING_SKIN.to_owned(),
-            chrome_style: ChromeStyle::Minimal,
             owo_home: None,
             capture_seq: 0,
         }
@@ -706,22 +702,6 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
     pub fn with_owo_home(mut self, root: PathBuf) -> Self {
         self.owo_home = Some(root);
         self
-    }
-
-    /// Configures display skin and effective [`ChromeStyle`].
-    pub fn set_display(&mut self, skin: impl Into<String>, chrome_style: ChromeStyle) {
-        self.chrome_style = chrome_style;
-        let requested_skin = skin.into();
-        self.skin = if requested_skin.is_empty() {
-            DEFAULT_BORING_SKIN.to_owned()
-        } else {
-            requested_skin
-        };
-    }
-
-    #[must_use]
-    pub const fn chrome_style(&self) -> ChromeStyle {
-        self.chrome_style
     }
 
     #[must_use]

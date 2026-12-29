@@ -691,15 +691,9 @@ impl TopBarState {
         // Outer `.v16-topbar.v16-frame` using `t.border` (#634d39 in Ancient Temple), `#120d0a`
         // outer outline, TL/BR inset bevels & shadows in pixel chrome; clean 1px border in minimal.
         let bar_rect = Rect::new(x, y, width, height);
-        let mut bar_quad = SceneQuad::v16_frame_for_biome(
-            "top_bar",
-            bar_rect,
-            t.panel,
-            t.border,
-            &theme.palette_id,
-            is_pixel,
-        )
-        .with_z_layer(Z_PANEL);
+        let mut bar_quad =
+            SceneQuad::v16_frame_for_theme("top_bar", bar_rect, t.panel, t.border, theme)
+                .with_z_layer(Z_PANEL);
         bar_quad.kind = "chrome".to_owned();
         scene.push_quad(bar_quad);
         let has_underlay = is_pixel && has_top_bar_underlay(theme.biome_art());
@@ -2517,15 +2511,8 @@ struct ViewportRect {
 
 fn popover_frame_quad(id: &str, rect: Rect, theme: &ResolvedTheme, is_pixel: bool) -> SceneQuad {
     let t = &theme.tokens;
-    let mut frame = SceneQuad::v16_frame_for_biome(
-        id,
-        rect,
-        t.panel,
-        t.border_hi,
-        &theme.palette_id,
-        is_pixel,
-    )
-    .with_z_layer(Z_POPOVER);
+    let mut frame = SceneQuad::v16_frame_for_theme(id, rect, t.panel, t.border_hi, theme)
+        .with_z_layer(Z_POPOVER);
     frame.kind = "popover".to_owned();
     if is_pixel {
         frame.with_shadow(6.0, 6.0, 184)

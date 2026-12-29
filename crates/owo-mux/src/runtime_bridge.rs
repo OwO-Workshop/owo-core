@@ -1,6 +1,7 @@
-//! Live and headless runtime wiring connecting [`SlotCanvas`], [`MuxSkin`], [`MuxAudioEngine`],
-//! [`FramePacer`], [`BoringShell`], [`HeadlessMuxHost`], live `owo-ptyd` PTYs, and `owod`
-//! `log.subscribe` over `owod.sock` (`OwO-Workshop/owo-core-v2#12`, `#65`, `CHARTER.md` §§5, 9, 10).
+//! Live and headless runtime wiring connecting [`crate::display_pack_store::DisplayPackStore`],
+//! [`MuxAudioEngine`], [`FramePacer`], [`BoringShell`], [`HeadlessMuxHost`], live `owo-ptyd` PTYs,
+//! and `owod` `log.subscribe` over `owod.sock` (`OwO-Workshop/owo-core-v2#12`, `#65`, `#603`,
+//! `CHARTER.md` §§5, 9, 10).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
@@ -30,24 +31,19 @@ use owo_ctl::{
     ConfigSetParams, CtlClient, CtlError, DaemonSession, Envelope, ErrorCode, EventSubscribeParams,
     ForwardedServiceCall, HelloParams, IdempotencyTable, InjectBatchParams, LayoutRect,
     PeerAuthPolicy, PeerRole, PollInterest, ProductDaemonRunner, ReconnectMachine, RegisterParams,
-    RiskTier, RunnerExit, SessionExit, ShmRegion, StateWatchParams, StreamFdKind, SurfaceSpec,
+    RiskTier, RunnerExit, SessionExit, StateWatchParams, StreamFdKind, SurfaceSpec,
     SyncCursor, SyncStep, TccDrState, TccGateBlockReason, TccGateDecision, TccProtectedFolder,
     TccScopeGate, UptimeClock, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
     MIN_PROTOCOL_VERSION,
     PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
-use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::atlas_cache::AtlasSpriteSheet;
 use crate::audio_queue::{AudioOutputBackend, MuxAudioEngine};
 use crate::caffeine::{Caffeine, Mode, Power, KEY as CAFFEINE};
 use crate::clock::LiveClockCatchUp;
 use crate::frame_pacing::FramePacer;
-use crate::headless::{
-    HeadlessMuxHost, LEFT_RAIL_WIDTH, SHELL_GAP_Y, SHELL_PAD_X, SHELL_PAD_Y, STATUS_STRIP_HEIGHT,
-    TOP_BAR_HEIGHT,
-};
+use crate::headless::HeadlessMuxHost;
 use crate::left_rail::{SessionLinkState, SessionStatus};
 use crate::live_data::{
     artifact_entry_from_ref, build_dr_blocked_unlock_guide, build_fallback_folder_unlock_guide,
@@ -90,8 +86,7 @@ use crate::palette::DEFAULT_BIOME;
 pub use crate::pty_pool::PollTerminalResult;
 use crate::pty_pool::PtyWorkerPool;
 use crate::render_target::{
-    MuxRenderTarget, MuxSlotBridge, RenderError, RenderScene, SlotDescriptor,
-    DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
+    MuxRenderTarget, RenderError, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
 };
 use crate::right_panel::{ArtifactEntry, RightPanelTccCard, TicketEntry};
 use crate::screensaver::{ScreensaverState, ScreensaverStopReason, ScreensaverTrigger};
@@ -101,17 +96,12 @@ use crate::session_ledger::{
 };
 use crate::session_presets::{parse_presets_json, CustomSessionPreset};
 use crate::shell::{
-    explicit_status_to_session_status, load_buddy_sprite_sheet, sanitize_mux_event_summary,
-    AuthShellAction, BoringShell, BuddyAskPayload, BuddyShellAction, ConfigUndoAction,
-    HelperAgentRequest, HelperAgentResponse, HelperApprovalAction, HelperBrainSelection,
-    HelperPendingApproval, LivePluginSlot, LiveRemoteHostSlot, MuxBuddyEvent, MuxOutbox, MuxSlotId,
-    PersistedMuxWorkspace, PtyShellAction, RefreshRequest, SessionVtTelemetry, ShellInjectOutcome,
-    SpeakShellAction, WindowSurfaceSeam, BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS,
+    explicit_status_to_session_status, sanitize_mux_event_summary, AuthShellAction, BoringShell,
+    BuddyAskPayload, BuddyShellAction, ConfigUndoAction, HelperAgentRequest, HelperAgentResponse,
+    HelperApprovalAction, HelperBrainSelection, HelperPendingApproval, LivePluginSlot,
+    LiveRemoteHostSlot, MuxBuddyEvent, MuxOutbox, PersistedMuxWorkspace, PtyShellAction,
+    RefreshRequest, SessionVtTelemetry, ShellInjectOutcome, SpeakShellAction, WindowSurfaceSeam,
     MUX_OUTPUT_REACTION_COOLDOWN_MS,
-};
-use crate::slot_canvas::{
-    AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SlotCanvasError,
-    SlotTransportMode, SpriteDrawCall,
 };
 use crate::terminal_workspace::{
     ProgramStatusKind, ProgramStatusState, ReplayFrameDecoder, TerminalError, TerminalSession,
@@ -535,10 +525,6 @@ fn output_reaction_hash(topic: &str, summary: &str) -> u64 {
 
 const DEFAULT_SHM_REQUEST_BYTES: u32 = 64 * 1024;
 const PRINT_CAMERA_SHM_REQUEST_BYTES: u32 = owo_ctl::PRINT_CAMERA_SHM_REQUEST_BYTES as u32;
-const HABITAT_X: f64 = SHELL_PAD_X + 10.0;
-const HABITAT_Y: f64 = SHELL_PAD_Y + TOP_BAR_HEIGHT + SHELL_GAP_Y + 10.0;
-const HABITAT_W: f64 = LEFT_RAIL_WIDTH - 20.0;
-const HABITAT_H: f64 = STATUS_STRIP_HEIGHT;
 
 /// Clean exit reason returned by [`run_owod_mux_loop`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -623,460 +609,6 @@ impl<C: Clock> Clock for ArcClock<C> {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct ShmMinigameObstacleView {
-    x: i16,
-    y: i16,
-    width: u16,
-    height: u16,
-}
-
-#[derive(Debug, Deserialize)]
-struct ShmMinigameFrameView {
-    #[serde(default)]
-    tick: u64,
-    #[serde(default)]
-    score: u64,
-    #[serde(default)]
-    player_x: i16,
-    #[serde(default)]
-    player_y: i16,
-    #[serde(default)]
-    jumping: bool,
-    #[serde(default)]
-    obstacles: Vec<ShmMinigameObstacleView>,
-}
-
-struct HabitatBridgeState {
-    canvas: SlotCanvas,
-    pack_rev: u64,
-    owo_home: Option<PathBuf>,
-    active_buddy_id: String,
-    active_biome: String,
-    active_pose: String,
-    raw_shm: Option<ShmRegion>,
-    raw_shm_scratch: Vec<u8>,
-    last_raw_shm_seq: u64,
-    corrupt_shm_frames: u64,
-    ambient_frame_seq: u64,
-    atlas_purged: bool,
-}
-
-impl HabitatBridgeState {
-    fn new(owo_home: Option<PathBuf>) -> Self {
-        let bounds = LayoutRect {
-            id: MuxSlotId::HabitatStrip.as_str().to_owned(),
-            x: HABITAT_X,
-            y: HABITAT_Y,
-            width: HABITAT_W,
-            height: HABITAT_H,
-            kind: Some("slot".into()),
-            extra: Map::new(),
-        };
-        let mut canvas = SlotCanvas::new(MuxSlotId::HabitatStrip.as_str(), bounds);
-        let active_buddy_id = "owo_bot".to_owned();
-        if owo_home.is_some() {
-            let _ = load_habitat_atlas(&mut canvas, owo_home.as_deref(), &active_buddy_id, 1);
-        }
-        Self {
-            canvas,
-            pack_rev: 1,
-            owo_home,
-            active_buddy_id,
-            active_biome: DEFAULT_BIOME.to_owned(),
-            active_pose: "cozy".to_owned(),
-            raw_shm: None,
-            raw_shm_scratch: Vec::new(),
-            last_raw_shm_seq: 0,
-            corrupt_shm_frames: 0,
-            ambient_frame_seq: 0,
-            atlas_purged: false,
-        }
-    }
-
-    fn reload_atlas(&mut self) -> Result<AtlasSpriteSheet, SlotCanvasError> {
-        self.atlas_purged = false;
-        load_habitat_atlas(
-            &mut self.canvas,
-            self.owo_home.as_deref(),
-            &self.active_buddy_id,
-            self.pack_rev,
-        )
-    }
-
-    fn seed_ambient_descriptor(&mut self, minigame_active: bool) -> Result<(), SlotCanvasError> {
-        self.ambient_frame_seq = self.ambient_frame_seq.saturating_add(1);
-        let marker_color = match (minigame_active, self.active_pose.as_str()) {
-            (true, _) => [255, 106, 92, 255],
-            (false, "excited" | "happy" | "jump") => [94, 234, 212, 255],
-            (false, "alert" | "startled") => [251, 191, 36, 255],
-            _ => [125, 211, 252, 255],
-        };
-        let buddy_x = ((HABITAT_W - 40.0) * 0.5).floor();
-        let buddy_y = HABITAT_H - 14.0 - 40.0;
-        let desc = AmbientSlotDescriptor {
-            pack_rev: self.pack_rev,
-            frame_seq: self.ambient_frame_seq,
-            sprites: vec![SpriteDrawCall {
-                id: "buddy_ambient_sprite".into(),
-                atlas_key: "buddy_habitat".into(),
-                frame_index: (self.ambient_frame_seq % u64::from(BUDDY_SHEET_COLS)) as u32,
-                x: buddy_x,
-                y: buddy_y,
-                width: 40.0,
-                height: 40.0,
-                fallback_color: marker_color,
-            }],
-            quads: vec![CanvasQuadSpec {
-                id: "habitat_biome_bar".into(),
-                kind: "habitat_ambient".into(),
-                x: 8.0,
-                y: HABITAT_H - 4.0,
-                width: (HABITAT_W - 16.0).max(16.0),
-                height: 2.0,
-                color: marker_color,
-            }],
-        };
-        self.canvas.apply_ambient(desc)
-    }
-
-    fn poll_attached_shm(&mut self) -> Result<(), SlotCanvasError> {
-        let Some(ref region) = self.raw_shm else {
-            return Ok(());
-        };
-        let current_seq = region.seq();
-        if current_seq == 0 || (current_seq & 1) != 0 || current_seq == self.last_raw_shm_seq {
-            return Ok(());
-        }
-        let Ok((seq, _flags)) = region.read_slot(&mut self.raw_shm_scratch, 64) else {
-            return Ok(());
-        };
-        if seq == 0 || seq == self.last_raw_shm_seq || self.raw_shm_scratch.is_empty() {
-            return Ok(());
-        }
-        if let Ok(frame) = ShmSlotFrame::decode_shm_bytes(&self.raw_shm_scratch) {
-            self.last_raw_shm_seq = seq;
-            return self.canvas.apply_ambient(AmbientSlotDescriptor {
-                pack_rev: frame.pack_rev,
-                frame_seq: frame.frame_seq.max(seq),
-                sprites: frame.sprites,
-                quads: frame.quads,
-            });
-        }
-        if let Ok(mg) = serde_json::from_slice::<ShmMinigameFrameView>(&self.raw_shm_scratch) {
-            self.last_raw_shm_seq = seq;
-            let ground_y = HABITAT_H - 14.0;
-            let norm_y = f64::from(mg.player_y.clamp(40, 328) - 40) / 288.0;
-            let sprite_y = (10.0 + norm_y * (ground_y - 34.0)).clamp(4.0, ground_y - 22.0);
-            let sprite_x = ((f64::from(mg.player_x.clamp(0, 560)) / 600.0) * (HABITAT_W - 40.0))
-                .clamp(8.0, HABITAT_W - 36.0);
-            let crab_color = if mg.jumping {
-                [255, 214, 10, 255]
-            } else {
-                [255, 106, 92, 255]
-            };
-
-            let mut quads = vec![
-                CanvasQuadSpec {
-                    id: "shm_mg_ground".into(),
-                    kind: "shm_quad".into(),
-                    x: 8.0,
-                    y: ground_y,
-                    width: HABITAT_W - 16.0,
-                    height: 6.0,
-                    color: [46, 60, 82, 255],
-                },
-                CanvasQuadSpec {
-                    id: "shm_mg_player".into(),
-                    kind: "shm_quad".into(),
-                    x: sprite_x,
-                    y: sprite_y,
-                    width: 24.0,
-                    height: 24.0,
-                    color: crab_color,
-                },
-            ];
-            for (idx, obs) in mg.obstacles.iter().take(4).enumerate() {
-                let ox = ((f64::from(obs.x.clamp(0, 599)) / 600.0) * (HABITAT_W - 24.0))
-                    .clamp(8.0, HABITAT_W - 18.0);
-                let ow = (f64::from(obs.width.clamp(8, 120)) * 0.45).clamp(6.0, 28.0);
-                let oh = f64::from(obs.height.clamp(8, 120)) * 0.25;
-                let oy = ((f64::from(obs.y.clamp(0, 360)) / 360.0) * ground_y)
-                    .clamp(8.0, (ground_y - oh).max(8.0));
-                quads.push(CanvasQuadSpec {
-                    id: format!("shm_mg_obs_{idx}"),
-                    kind: "shm_quad".into(),
-                    x: ox,
-                    y: oy,
-                    width: ow,
-                    height: oh.max(6.0),
-                    color: [94, 234, 212, 255],
-                });
-            }
-            if mg.jumping || mg.score > 0 || mg.tick > 0 {
-                let bar_w =
-                    (24.0 + f64::from((mg.score.min(100) * 2) as u16)).min(HABITAT_W - 24.0);
-                quads.push(CanvasQuadSpec {
-                    id: "shm_mg_jump_badge".into(),
-                    kind: "shm_quad".into(),
-                    x: 12.0,
-                    y: 4.0,
-                    width: bar_w,
-                    height: 6.0,
-                    color: [94, 234, 212, 255],
-                });
-            }
-            return self.canvas.apply_ambient(AmbientSlotDescriptor {
-                pack_rev: self.pack_rev,
-                frame_seq: seq.max(mg.tick).max(1),
-                sprites: Vec::new(),
-                quads,
-            });
-        }
-        // Corrupt or unrecognized shm payload: advance `last_raw_shm_seq`, preserve LKG, count fault.
-        self.last_raw_shm_seq = seq;
-        self.corrupt_shm_frames = self.corrupt_shm_frames.saturating_add(1);
-        Ok(())
-    }
-}
-
-/// Loads a real `512x256` RGBA8 PNG-32 buddy sheet (`8x4` `64x64` frames) into `canvas`'s
-/// [`crate::atlas_cache::AtlasCache`] under `"buddy_habitat"`.
-fn load_habitat_atlas(
-    canvas: &mut SlotCanvas,
-    owo_home: Option<&Path>,
-    buddy_id: &str,
-    pack_rev: u64,
-) -> Result<AtlasSpriteSheet, SlotCanvasError> {
-    let decoded = load_buddy_sprite_sheet(owo_home, buddy_id, pack_rev)
-        .map_err(|e| SlotCanvasError::InvalidJson(e.to_string()))?;
-    // Advance `AtlasCache::active_pack_rev` before inserting so rev 1+ sheets never hit `StalePackRev`.
-    let _ = canvas.sync_pack_rev(pack_rev, None);
-    let habitat_sheet = AtlasSpriteSheet::new_grid(
-        "buddy_habitat",
-        pack_rev,
-        decoded.width(),
-        decoded.height(),
-        BUDDY_SHEET_COLS,
-        BUDDY_SHEET_ROWS,
-        decoded.rgba().to_vec(),
-    )
-    .map_err(|e| SlotCanvasError::InvalidJson(e.to_string()))?;
-    canvas
-        .atlas_mut()
-        .insert(habitat_sheet)
-        .map_err(|e| SlotCanvasError::InvalidJson(e.to_string()))?;
-    Ok(decoded)
-}
-
-/// Thread-safe shared handle wiring [`SlotCanvas`] (`MuxSlotBridge`) into [`BoringShell`].
-#[derive(Clone)]
-pub struct WiredHabitatSlotBridge {
-    inner: Arc<Mutex<HabitatBridgeState>>,
-}
-
-impl WiredHabitatSlotBridge {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(HabitatBridgeState::new(None))),
-        }
-    }
-
-    pub fn set_owo_home(&self, root: PathBuf) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.owo_home = Some(root);
-            if guard.reload_atlas().is_err() {
-                guard.canvas.atlas_mut().clear();
-            }
-        }
-    }
-
-    pub fn attach_shm_fd(&self, fd: &OwnedFd) -> Result<(), SlotCanvasError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| SlotCanvasError::ShmDecode("slot bridge lock poisoned".into()))?;
-        let raw = ShmRegion::map_from_fd(fd, false)?;
-        guard.raw_shm = Some(raw);
-        guard.last_raw_shm_seq = 0;
-        Ok(())
-    }
-
-    pub fn detach_shm(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.canvas.detach_shm();
-            guard.raw_shm = None;
-            guard.last_raw_shm_seq = 0;
-        }
-    }
-
-    #[must_use]
-    pub fn is_shm_attached(&self) -> bool {
-        self.inner.lock().ok().is_some_and(|g| g.raw_shm.is_some())
-    }
-
-    #[must_use]
-    pub fn corrupt_shm_frames(&self) -> u64 {
-        self.inner.lock().map_or(0, |g| g.corrupt_shm_frames)
-    }
-
-    #[must_use]
-    pub fn pack_rev(&self) -> u64 {
-        self.inner.lock().map_or(1, |g| g.pack_rev)
-    }
-
-    #[must_use]
-    pub fn active_buddy_id(&self) -> String {
-        self.inner
-            .lock()
-            .map_or_else(|_| "owo_bot".to_owned(), |g| g.active_buddy_id.clone())
-    }
-
-    #[must_use]
-    pub fn transport_mode(&self) -> SlotTransportMode {
-        self.inner.lock().map_or(SlotTransportMode::Idle, |g| {
-            if g.raw_shm.is_some() {
-                SlotTransportMode::ShmStream { target_hz: 30 }
-            } else {
-                g.canvas.transport_mode()
-            }
-        })
-    }
-
-    pub fn apply_ambient_json(&self, raw: &[u8]) -> Result<(), SlotCanvasError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| SlotCanvasError::InvalidJson("slot bridge lock poisoned".into()))?;
-        guard.canvas.apply_ambient_json(raw)
-    }
-
-    pub fn update_from_ambient_payload(
-        &self,
-        payload: &Map<String, Value>,
-    ) -> Result<Option<u64>, SlotCanvasError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| SlotCanvasError::InvalidJson("slot bridge lock poisoned".into()))?;
-        let mut updated_rev = None;
-        let mut buddy_changed = false;
-        if let Some(bid) = payload
-            .get("active_buddy_id")
-            .or_else(|| payload.get("buddy_id"))
-            .or_else(|| payload.get("active_buddy"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            if guard.active_buddy_id != bid {
-                guard.active_buddy_id = bid.to_owned();
-                buddy_changed = true;
-            }
-        }
-        if let Some(rev) = payload.get("pack_rev").and_then(Value::as_u64) {
-            if rev > guard.pack_rev {
-                guard.pack_rev = rev;
-                let _ = guard.canvas.sync_pack_rev(rev, None);
-                buddy_changed = true;
-                updated_rev = Some(rev);
-            }
-        }
-        if buddy_changed {
-            let _ = guard.reload_atlas();
-        }
-        if let Some(biome) = payload.get("display_biome").and_then(Value::as_str) {
-            guard.active_biome = biome.to_owned();
-        }
-        if let Some(pose) = payload.get("pose").and_then(Value::as_str) {
-            guard.active_pose = pose.to_owned();
-        }
-        let minigame_active = payload
-            .get("minigame_active")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if guard.raw_shm.is_none() {
-            guard.seed_ambient_descriptor(minigame_active)?;
-        }
-        Ok(updated_rev)
-    }
-
-    pub fn seed_fun_ambient_if_idle(&self) -> Result<(), SlotCanvasError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| SlotCanvasError::InvalidJson("slot bridge lock poisoned".into()))?;
-        if guard.raw_shm.is_none() {
-            guard.seed_ambient_descriptor(false)?;
-        }
-        Ok(())
-    }
-
-    /// Evicts cached `SlotCanvas` atlas sheets under memory pressure; Fun mode reloads lazily on
-    /// the next [`MuxSlotBridge::sync_frame`] call so sprites recover cleanly without blank tiles.
-    #[must_use]
-    pub fn purge_atlas(&self) -> usize {
-        let Ok(mut guard) = self.inner.lock() else {
-            return 0;
-        };
-        let freed = guard.canvas.atlas_mut().used_bytes();
-        guard.canvas.atlas_mut().clear();
-        guard.atlas_purged = true;
-        freed
-    }
-
-    /// Current byte residency of the habitat `SlotCanvas` atlas cache.
-    #[must_use]
-    pub fn atlas_used_bytes(&self) -> usize {
-        self.inner
-            .lock()
-            .map_or(0, |mut g| g.canvas.atlas_mut().used_bytes())
-    }
-}
-
-impl Default for WiredHabitatSlotBridge {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl MuxSlotBridge for WiredHabitatSlotBridge {
-    fn slot_id(&self) -> &str {
-        MuxSlotId::HabitatStrip.as_str()
-    }
-
-    fn sync_frame(
-        &mut self,
-        now_ms: u64,
-        habitat_active: bool,
-    ) -> Result<Option<SlotDescriptor>, RenderError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| RenderError::CommandExecution("slot bridge lock poisoned".into()))?;
-        if !habitat_active {
-            return guard.canvas.sync_frame(now_ms, false);
-        }
-        if guard.atlas_purged {
-            let _ = guard.reload_atlas();
-        }
-        guard
-            .poll_attached_shm()
-            .map_err(|e| RenderError::CommandExecution(e.to_string()))?;
-        guard.canvas.sync_frame(now_ms, true)
-    }
-
-    fn on_pack_rev(&mut self, pack_rev: u64) {
-        if let Ok(mut guard) = self.inner.lock() {
-            if pack_rev > guard.pack_rev {
-                guard.pack_rev = pack_rev;
-            }
-            guard.canvas.on_pack_rev(pack_rev);
-            let _ = guard.reload_atlas();
-        }
-    }
-}
-
 /// The platform host supplies this adapter only for an interactive window.
 pub type LinkOpener = Arc<dyn Fn(&str) -> io::Result<()> + Send + Sync>;
 pub type LinkRequest = Box<dyn FnOnce() -> Result<Map<String, Value>, CtlError> + Send>;
@@ -1098,15 +630,6 @@ struct CachedSessionArtifacts {
     live_event_artifacts: Vec<(ArtifactRef, u64)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SyncedSkinKey {
-    chrome_style: ChromeStyle,
-    show_habitat: bool,
-    palette_id: String,
-    buddy_enabled: bool,
-    reduce_motion: bool,
-}
-
 /// Empty-state hint shown when an `ExternalApp` tab has no repo CWD and no prior PTY workspace.
 const EXTERNAL_APP_NO_REPO_TICKETS_MSG: &str = "Select a repo shell to view tickets.";
 
@@ -1124,10 +647,6 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     shell: BoringShell,
     effect_outbox: Arc<Mutex<MuxOutbox>>,
     host_effect_executor: Option<Arc<Mutex<dyn crate::mux_controller::HostEffectExecutor + Send>>>,
-    bridge: WiredHabitatSlotBridge,
-    last_synced_skin_key: Option<SyncedSkinKey>,
-    #[cfg(test)]
-    skin_sync_count: u64,
     audio: MuxAudioEngine<B>,
     pacer: FramePacer,
     host: HeadlessMuxHost<T, ArcClock<C>>,
@@ -1136,7 +655,6 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     last_loaded_pack_index_blake3: Option<String>,
     #[cfg(test)]
     runtime_pack_reload_count: u64,
-    loaded_buddy_sheet: Option<(String, u64, bool)>,
     live_pty_session_id: Option<String>,
     selection_revision: u64,
     last_selection_action: Option<&'static str>,
@@ -1496,8 +1014,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
     }
 
-    /// Constructs a minimal runtime with [`WiredHabitatSlotBridge`] (`SlotCanvas` +
-    /// `AtlasCache`) registered into [`BoringShell`] and [`MuxAudioEngine`] disposed.
+    /// Constructs a minimal runtime backed by [`BoringShell`]'s single [`crate::display_pack_store::DisplayPackStore`]
+    /// and a disposed [`MuxAudioEngine`].
     pub fn new(clock: C, target: T, audio_backend: B) -> Result<Self, RenderError> {
         Self::from_shell(clock, target, audio_backend, BoringShell::new())
     }
@@ -1537,11 +1055,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     ) -> Result<Self, RenderError> {
         let shared_clock = Arc::new(clock);
         let clock_init_ms = shared_clock.now_ms();
-        let bridge = WiredHabitatSlotBridge::new();
-        shell.register_slot_bridge(MuxSlotId::HabitatStrip, Box::new(bridge.clone()));
-
-        let mut host = HeadlessMuxHost::new(target, ArcClock(Arc::clone(&shared_clock)));
-        host.set_display(DEFAULT_BIOME, ChromeStyle::Minimal);
+        let host = HeadlessMuxHost::new(target, ArcClock(Arc::clone(&shared_clock)));
 
         let mut audio = MuxAudioEngine::new(audio_backend);
         audio.register_default_buddy_cues();
@@ -1555,10 +1069,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             shell,
             effect_outbox,
             host_effect_executor: None,
-            bridge,
-            last_synced_skin_key: None,
-            #[cfg(test)]
-            skin_sync_count: 0,
             audio,
             pacer: FramePacer::new_promotion(),
             host,
@@ -1567,7 +1077,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             last_loaded_pack_index_blake3: None,
             #[cfg(test)]
             runtime_pack_reload_count: 0,
-            loaded_buddy_sheet: None,
             live_pty_session_id: None,
             selection_revision: 0,
             last_selection_action: None,
@@ -1664,14 +1173,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     #[must_use]
     pub fn with_owo_home(mut self, root: PathBuf) -> Self {
-        self.bridge.set_owo_home(root.clone());
         self.host = self.host.with_owo_home(root.clone());
         self.shell
             .set_agent_registry(AgentRegistry::load_from_owo_home(&root));
         self.owo_home = Some(root);
         self.last_loaded_pack_rev = None;
         self.last_loaded_pack_index_blake3 = None;
-        self.loaded_buddy_sheet = None;
         self.reload_runtime_packs();
         self
     }
@@ -1696,8 +1203,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let report = self.shell.load_runtime_packs_from(&home);
         let _ = self.audio.load_audio_packs_from(&home);
         self.last_loaded_pack_rev = Some(self.shell.pack_rev());
-        self.last_synced_skin_key = None;
-        self.sync_skin_from_shell();
+        self.sync_runtime_side_effects();
         Some(report)
     }
 
@@ -1874,13 +1380,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     #[must_use]
-    pub const fn bridge(&self) -> &WiredHabitatSlotBridge {
-        &self.bridge
-    }
-
-    #[must_use]
-    pub fn is_shm_attached(&self) -> bool {
-        self.bridge.is_shm_attached()
+    pub const fn is_shm_attached(&self) -> bool {
+        self.shell.pack_store().is_shm_attached()
     }
 
     #[must_use]
@@ -2221,8 +1722,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.shell.record_cursor_activity(now_ms);
     }
 
-    pub fn purge_decoded_buddy_frames(&self) -> usize {
-        self.shell.buddy_catalog().purge_decoded_frames()
+    /// Evicts cached decoded buddy frames and `SlotCanvas` habitat atlas bytes under memory pressure.
+    #[must_use]
+    pub fn purge_display_atlases(&mut self) -> usize {
+        self.shell.pack_store_mut().purge_atlas()
     }
 
     pub fn apply_capture_state(
@@ -3392,7 +2895,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     pub fn attach_shm_fd(&mut self, fd: &OwnedFd) -> Result<(), RenderError> {
-        self.bridge
+        self.shell
+            .pack_store_mut()
             .attach_shm_fd(fd)
             .map_err(|e| RenderError::CommandExecution(e.to_string()))?;
         if self.shell.is_live_workspace() {
@@ -3402,8 +2906,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     pub fn detach_shm(&mut self) {
-        self.bridge.detach_shm();
-        self.last_synced_skin_key = None;
+        self.shell.pack_store_mut().detach_shm();
         if self.shell.is_live_workspace() {
             self.shell.monitor_wire_mut().set_live_shm_attached(false);
         }
@@ -3535,109 +3038,25 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             return;
         }
         self.shell.notify_pack_rev(pack_rev);
-        if let Some(ref home) = self.owo_home {
-            self.bridge.set_owo_home(home.clone());
-        }
         let _ = self.reload_runtime_packs();
         if self.owo_home.is_some() {
             self.last_loaded_pack_rev = Some(pack_rev);
         }
-        self.refresh_buddy_sheet_if_habitat();
     }
 
     pub fn set_buddy_enabled(&mut self, enabled: bool) {
         self.shell.set_buddy_enabled(enabled);
-        if !enabled {
-            self.bridge.detach_shm();
-            if self.shell.is_live_workspace() {
-                self.shell.monitor_wire_mut().set_live_shm_attached(false);
-            }
-            self.loaded_buddy_sheet = None;
-        } else if self.shell.show_habitat() {
-            let _ = self.bridge.seed_fun_ambient_if_idle();
-            self.refresh_buddy_sheet_if_habitat();
+        if !enabled && self.shell.is_live_workspace() {
+            self.shell.monitor_wire_mut().set_live_shm_attached(false);
         }
     }
 
-    fn refresh_buddy_sheet_if_habitat(&mut self) {
-        if self.shell.habitat_active() {
-            let buddy_id = self.bridge.active_buddy_id();
-            let rev = self.bridge.pack_rev();
-            if let Some((ref cached_id, cached_rev, loaded_ok)) = self.loaded_buddy_sheet {
-                if cached_id == &buddy_id
-                    && cached_rev == rev
-                    && (!loaded_ok || self.shell.buddy_sheet().is_some())
-                {
-                    return;
-                }
-            }
-            let loaded = if self.owo_home.is_some() {
-                load_buddy_sprite_sheet(self.owo_home.as_deref(), &buddy_id, rev).ok()
-            } else {
-                self.shell.buddy_catalog().sheet_for_id(&buddy_id)
-            };
-            match loaded {
-                Some(sheet) => {
-                    self.shell.set_buddy_sheet(Some(sheet));
-                    self.loaded_buddy_sheet = Some((buddy_id, rev, true));
-                }
-                None => {
-                    self.shell.set_buddy_sheet(None);
-                    self.loaded_buddy_sheet = Some((buddy_id, rev, false));
-                }
-            }
-        } else if self.loaded_buddy_sheet.is_some() || self.shell.buddy_sheet().is_some() {
-            self.loaded_buddy_sheet = None;
-            self.shell.set_buddy_sheet(None);
-        }
-    }
-
-    fn sync_skin_from_shell(&mut self) {
+    fn sync_runtime_side_effects(&mut self) {
         let settings_audio = self.shell.settings().display_audio();
         if self.audio.display_audio_enabled() != settings_audio {
             self.audio.set_display_audio_enabled(settings_audio);
         }
-        let theme = self.shell.resolved_theme();
-        let chrome_style = theme.chrome_style;
-        let show_habitat = theme.show_habitat;
-        let palette_id = self.shell.active_biome_id();
-        let buddy_enabled = self.shell.buddy_enabled();
-        let reduce_motion = self.shell.reduce_motion();
-        if let Some(ref last) = self.last_synced_skin_key {
-            if last.chrome_style == chrome_style
-                && last.show_habitat == show_habitat
-                && last.palette_id == palette_id
-                && last.buddy_enabled == buddy_enabled
-                && last.reduce_motion == reduce_motion
-            {
-                return;
-            }
-        }
-        let pid = palette_id.to_owned();
-        let next_key = SyncedSkinKey {
-            chrome_style,
-            show_habitat,
-            palette_id: pid.clone(),
-            buddy_enabled,
-            reduce_motion,
-        };
-        #[cfg(test)]
-        {
-            self.skin_sync_count = self.skin_sync_count.saturating_add(1);
-        }
-        self.pacer.set_reduce_motion(reduce_motion);
-        if self.shell.pack_store().custom_skin_override() {
-            self.last_synced_skin_key = Some(next_key);
-            return;
-        }
-        self.shell.pack_store_mut().sync_skin_for_biome(&pid);
-        if show_habitat && buddy_enabled {
-            let _ = self.bridge.seed_fun_ambient_if_idle();
-        }
-        self.refresh_buddy_sheet_if_habitat();
-        self.host
-            .set_display(self.shell.pack_store().skin().active_id(), chrome_style);
-        self.last_synced_skin_key = Some(next_key);
+        self.pacer.set_reduce_motion(self.shell.reduce_motion());
     }
 
     /// Starts the non-blocking background [`LiveDataPoller`] thread for live host metrics and
@@ -6537,8 +5956,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if let Some(biome) = cfg.get("display.biome").and_then(Value::as_str) {
             match crate::headless::HeadlessCaptureState::validate_biome(biome) {
                 Ok(norm_biome) => {
-                    self.shell.pack_store_mut().clear_custom_skin_override();
-                    self.last_synced_skin_key = None;
                     if self.shell.apply_biome_from_config(&norm_biome) {
                         let canonical_biome = self.shell.active_biome_id().to_owned();
                         let _ = self.shell.settings_mut().set_value(
@@ -6549,9 +5966,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         if !cfg.contains_key("display.color_scheme") {
                             let inferred = self.shell.active_color_scheme().to_owned();
                             self.shell.settings_mut().set_color_scheme_silently(&inferred);
-                        }
-                        if self.shell.habitat_active() {
-                            let _ = self.bridge.seed_fun_ambient_if_idle();
                         }
                     }
                 }
@@ -6653,9 +6067,28 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             }
         }
 
-        if let Some(skin_raw) = cfg.get("mux.skin").and_then(Value::as_str) {
-            let _ = self.shell.pack_store_mut().apply_custom_skin_json(skin_raw);
-            self.last_synced_skin_key = None;
+        match cfg.get("mux.skin") {
+            Some(Value::Null) => {
+                let _ = self.shell.apply_custom_skin_json(None);
+            }
+            Some(Value::String(skin_raw)) => {
+                if skin_raw.trim().is_empty() {
+                    let _ = self.shell.apply_custom_skin_json(None);
+                } else if let Some(outcome) = self.shell.apply_custom_skin_json(Some(skin_raw)) {
+                    if let Some(notice) = outcome.fallback_notice {
+                        eprintln!("Mux failed closed on invalid mux.skin: {notice}");
+                    }
+                }
+            }
+            Some(other) => {
+                let raw = other.to_string();
+                if let Some(outcome) = self.shell.apply_custom_skin_json(Some(&raw)) {
+                    if let Some(notice) = outcome.fallback_notice {
+                        eprintln!("Mux failed closed on non-string mux.skin: {notice}");
+                    }
+                }
+            }
+            None => {}
         }
 
         if let Some(hosts_arr) = cfg
@@ -6700,16 +6133,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.screensaver.apply_config(ss_cfg, now);
 
         self.sync_helper_agent_badge();
-        self.sync_skin_from_shell();
-        let effective_chrome_style = if self.shell.pack_store().custom_skin_override() {
-            self.shell.pack_store().skin().chrome_style()
-        } else {
-            self.shell.chrome_style()
-        };
-        self.host.set_display(
-            self.shell.pack_store().skin().active_id(),
-            effective_chrome_style,
-        );
+        self.sync_runtime_side_effects();
+        let effective_chrome_style = self.shell.pack_store().resolve_display().theme.chrome_style;
         self.refresh_caffeine();
         self.notify_host_wake();
         if let Some(err) = invalid_biome_err {
@@ -6738,10 +6163,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     if let Some(enabled) = obj.get("buddy_enabled").and_then(Value::as_bool) {
                         self.set_buddy_enabled(enabled);
                     }
-                    if let Ok(Some(new_rev)) = self.bridge.update_from_ambient_payload(obj) {
+                    if let Some(new_rev) =
+                        self.shell.pack_store_mut().apply_ambient_payload(obj)
+                    {
                         self.notify_pack_rev(new_rev);
                     }
-                    self.refresh_buddy_sheet_if_habitat();
                     if let Some(active) = obj.get("minigame_active").and_then(Value::as_bool) {
                         self.minigame_active = active;
                     }
@@ -6862,8 +6288,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
         if key.starts_with("slot.ambient.") && !removed {
             if let Some(obj) = payload {
-                if let Ok(bytes) = serde_json::to_vec(obj) {
-                    let _ = self.bridge.apply_ambient_json(&bytes);
+                match serde_json::to_vec(obj) {
+                    Ok(bytes) => {
+                        if let Err(err) = self.shell.pack_store_mut().apply_ambient_json(&bytes) {
+                            eprintln!("Mux rejected invalid {key} slot descriptor: {err}");
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Mux failed to serialize {key} slot descriptor: {err}");
+                    }
                 }
             }
         }
@@ -7199,18 +6632,13 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let _ = self.sync_active_session_scope();
         let _ = self.sync_live_session_statuses(0);
         self.session_status_dirty = false;
-        self.sync_skin_from_shell();
+        self.sync_runtime_side_effects();
         let now_ms = self.clock.now_ms();
-        let (mut scene, canonical_rects) =
-            self.shell
-                .build_scene(logical_width, logical_height, scale, now_ms)?;
         self.shell
-            .pack_store()
-            .apply_custom_skin_to_scene(&mut scene);
-        Ok((scene, canonical_rects))
+            .build_scene(logical_width, logical_height, scale, now_ms)
     }
 
-    /// Serves `mux.capture` cleanly via the configured [`MuxRenderTarget`] + [`WiredHabitatSlotBridge`].
+    /// Serves `mux.capture` cleanly via the configured [`MuxRenderTarget`] + [`crate::display_pack_store::DisplayPackStore`].
     pub fn capture(&mut self, req: &CaptureRequest) -> Result<CaptureResult, RenderError> {
         let _metric = owo_ctl::metrics::span("mux", "mux.capture");
         req.validate()?;
@@ -7243,7 +6671,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let outcome = self.shell.inject_batch(batch, clock.as_ref())?;
         let _ = self.sync_active_session_scope();
         let _ = self.sync_live_session_statuses(0);
-        self.sync_skin_from_shell();
+        self.sync_runtime_side_effects();
         if let Some(path) = self.shell.right_panel_mut().take_pending_artifact_open() {
             self.handle_artifact_open_request(path);
         }
@@ -7445,7 +6873,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let _ = self.tick_screensaver();
         let _ = self.sync_active_session_scope();
         let _ = self.sync_live_session_statuses(0);
-        self.sync_skin_from_shell();
+        self.sync_runtime_side_effects();
         if let Some(path) = self.shell.right_panel_mut().take_pending_artifact_open() {
             self.handle_artifact_open_request(path);
         }
@@ -7456,7 +6884,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         Ok(outcome)
     }
 
-    /// Presents one frame to a live [`WindowSurfaceSeam`] host sharing the identical [`MuxSlotBridge`].
+    /// Presents one frame to a live [`WindowSurfaceSeam`] host sharing the identical [`crate::display_pack_store::DisplayPackStore`].
     pub fn render_window_frame(
         &mut self,
         window: &mut impl WindowSurfaceSeam,
@@ -7469,12 +6897,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     /// Cycles the active left-rail session by `delta` (`+1` next, `-1` previous) and refreshes
-    /// right-panel scope, live session statuses, and skin state.
+    /// right-panel scope, live session statuses, and runtime side effects.
     pub fn cycle_session(&mut self, delta: isize) -> Option<String> {
         let active_id = self.shell.cycle_session(delta)?;
         let _ = self.sync_active_session_scope();
         let _ = self.sync_live_session_statuses(0);
-        self.sync_skin_from_shell();
+        self.sync_runtime_side_effects();
         Some(active_id)
     }
 
@@ -7504,21 +6932,19 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             "service_id".into(),
             Value::String(MUX_SERVICE_ID.to_owned()),
         );
-        out.insert(
-            "biome".into(),
-            Value::String(self.active_biome_id().to_owned()),
-        );
+        let display = self.shell.pack_store().resolve_display();
+        out.insert("biome".into(), Value::String(display.theme.palette_id));
         out.insert(
             "chrome_style".into(),
-            Value::String(chrome_style_as_str(self.chrome_style()).to_owned()),
+            Value::String(chrome_style_as_str(display.theme.chrome_style).to_owned()),
         );
-        out.insert("show_habitat".into(), Value::Bool(self.show_habitat()));
         out.insert(
-            "skin".into(),
-            Value::String(self.shell.pack_store().skin().active_id().to_owned()),
+            "show_habitat".into(),
+            Value::Bool(display.theme.show_habitat),
         );
+        out.insert("skin".into(), Value::String(display.theme.skin));
         out.insert("buddy_enabled".into(), Value::Bool(self.buddy_enabled()));
-        out.insert("pack_rev".into(), Value::from(self.bridge.pack_rev()));
+        out.insert("pack_rev".into(), Value::from(display.pack_rev));
         out.insert("shm_attached".into(), Value::Bool(self.is_shm_attached()));
         out.insert("last_shm_error".into(), json!(self.last_shm_error));
         out.insert(
@@ -7550,7 +6976,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
         out.insert(
             "corrupt_shm_frames".into(),
-            Value::from(self.bridge.corrupt_shm_frames()),
+            Value::from(self.shell.pack_store().corrupt_shm_frames()),
         );
         out.insert("minigame_active".into(), Value::Bool(self.minigame_active));
         let pacing = self.pacer.metrics();
@@ -7604,7 +7030,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             out.insert("pty_session_id".into(), Value::String(sid.to_owned()));
         }
         out.insert("layout_invariant".into(), Value::Bool(true));
-        if let Some(notice) = self.shell.pack_store().skin_fallback_notice() {
+        if let Some(notice) = display.skin_fallback_notice {
             out.insert("skin_fallback_notice".into(), Value::String(notice.to_owned()));
         }
         out
@@ -7920,7 +7346,7 @@ pub fn build_mux_ability_manifest() -> AbilityManifest {
             surface: MUX_SERVICE_ID.to_owned(),
             path: None,
             title: "OwO Mux".to_owned(),
-            description: "120Hz Apple Silicon Variant #16 cockpit with MuxSlotBridge.".to_owned(),
+            description: "120Hz Apple Silicon Variant #16 cockpit with DisplayPackStore.".to_owned(),
             route_params: Vec::new(),
             supports_capture: true,
             supports_inject: true,
@@ -12929,6 +12355,9 @@ impl ConnectedSessionState {
                             if !live.contains_key("display.custom_palette") {
                                 live.insert("display.custom_palette".into(), Value::Null);
                             }
+                            if !live.contains_key("mux.skin") {
+                                live.insert("mux.skin".into(), Value::Null);
+                            }
                         }
                         match guard.apply_config_map_with_rev(&live, rev) {
                             Ok(_) => {
@@ -13582,7 +13011,7 @@ impl ConnectedSessionState {
                         .shell_mut()
                         .apply_buddy_ask_response(request_id, decoded, now_ms);
                     if ok {
-                        guard.sync_skin_from_shell();
+                        guard.sync_runtime_side_effects();
                     }
                 }
             }
@@ -15672,6 +15101,8 @@ mod tests {
     use crate::clock::ManualClock;
     use crate::raster::DEFAULT_TERMINAL_FONT_FAMILY;
     use crate::render_target::MetalOffscreenTarget;
+    use crate::shell::load_buddy_sprite_sheet;
+    use owo_ctl::ShmRegion;
     use serde_json::json;
 
     #[test]
@@ -15701,10 +15132,33 @@ mod tests {
     }
 
     #[test]
-    fn wired_slot_bridge_returns_none_in_minimal_and_respects_pack_rev_and_layout_invariance(
+    fn display_pack_store_slot_returns_none_in_minimal_and_respects_pack_rev_and_layout_invariance(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let target = MetalOffscreenTarget::new()?;
         let mut rt = MuxRuntime::new(ManualClock::new(1_000), target, MockAudioBackend::new())?;
+
+        // Publish a bounded `slot.ambient.habitat` descriptor at pack_rev = 1 before switching modes:
+        // minimal mode MUST ignore it; pixel mode MUST render it; pack_rev = 3 MUST invalidate it.
+        let ambient_payload = json!({
+            "pack_rev": 1,
+            "frame_seq": 1,
+            "sprites": [],
+            "quads": [{
+                "id": "habitat_biome_bar",
+                "kind": "habitat_ambient",
+                "x": 8.0,
+                "y": 80.0,
+                "width": 120.0,
+                "height": 2.0,
+                "color": [125, 211, 252, 255]
+            }]
+        });
+        rt.apply_state_delta(
+            Some("buddy"),
+            "slot.ambient.habitat",
+            false,
+            ambient_payload.as_object(),
+        );
 
         assert_eq!(rt.chrome_style(), ChromeStyle::Minimal);
         assert!(rt.is_audio_disposed());
@@ -16291,19 +15745,17 @@ mod tests {
     #[test]
     fn ticket_148_ambient_payload_accepts_active_buddy_id_and_fallbacks(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let bridge = WiredHabitatSlotBridge::new();
+        let mut store = crate::display_pack_store::DisplayPackStore::new();
         let payload = json!({ "active_buddy_id": "pincer", "pack_rev": 2 });
-        let updated =
-            bridge.update_from_ambient_payload(payload.as_object().ok_or("payload obj")?)?;
+        let updated = store.apply_ambient_payload(payload.as_object().ok_or("payload obj")?);
         assert_eq!(updated, Some(2));
-        assert_eq!(bridge.active_buddy_id(), "pincer");
-        assert_eq!(bridge.pack_rev(), 2);
+        assert_eq!(store.active_buddy_id(), "pincer");
+        assert_eq!(store.pack_rev(), 2);
 
         let fallback = json!({ "buddy_id": "moth", "pack_rev": 3 });
-        let updated2 =
-            bridge.update_from_ambient_payload(fallback.as_object().ok_or("fallback obj")?)?;
+        let updated2 = store.apply_ambient_payload(fallback.as_object().ok_or("fallback obj")?);
         assert_eq!(updated2, Some(3));
-        assert_eq!(bridge.active_buddy_id(), "moth");
+        assert_eq!(store.active_buddy_id(), "moth");
         Ok(())
     }
 
@@ -16395,7 +15847,7 @@ mod tests {
             ]
         });
         rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient.as_object());
-        assert_eq!(rt.bridge().active_buddy_id(), "pincer");
+        assert_eq!(rt.shell().pack_store().active_buddy_id(), "pincer");
         assert!(rt.shell().left_rail().habitat().left_prop.active);
         assert_eq!(rt.shell().left_rail().habitat().left_prop.state, "flaring");
         Ok(())
@@ -16547,7 +15999,7 @@ mod tests {
         }
         let (_shm_writer, shm_fd) = owo_ctl::ShmRegion::create_unlinked(&shm_dir, 4_096)?;
         rt.attach_shm_fd(&shm_fd)?;
-        assert!(rt.bridge().is_shm_attached());
+        assert!(rt.is_shm_attached());
 
         let pause_cfg = json!({ "buddy.enabled": false });
         let _ = rt.apply_config_map(pause_cfg.as_object().ok_or("pause_cfg obj")?)?;
@@ -16555,7 +16007,7 @@ mod tests {
         assert!(!rt.habitat_active());
         assert_eq!(rt.chrome_style(), ChromeStyle::Pixel);
         assert_eq!(rt.shell().active_biome_id(), "ancient-temple");
-        assert!(!rt.bridge().is_shm_attached());
+        assert!(!rt.is_shm_attached());
 
         // Rendered paused scene keeps pixel chrome, renders live SYSTEM METRICS status strip with zero buddy/SHM quads.
         let (paused_scene, paused_hits) = rt.shell_mut().build_scene(1440, 900, 1.0, 2_000)?;
@@ -16572,7 +16024,7 @@ mod tests {
         assert!(!paused_scene
             .sprites
             .iter()
-            .any(|s| s.id == "habitat_buddy_sprite" || s.id == "buddy_ambient_sprite"));
+            .any(|s| s.id == "habitat_buddy_sprite"));
         assert!(paused_scene
             .texts
             .iter()
@@ -17408,7 +16860,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_skin_from_shell_dirty_guard_skips_redundant_rebuilds(
+    fn sync_runtime_side_effects_keeps_pacer_and_display_store_aligned(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut rt = MuxRuntime::new_demo(
             ManualClock::new(5_000),
@@ -17419,11 +16871,13 @@ mod tests {
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/packs/biomes/ancient-temple"),
             rt.shell_mut().palette_registry_mut(),
         )?;
-        let _ = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
-        let initial_syncs = rt.skin_sync_count;
-        assert_eq!(initial_syncs, 1, "initial build_scene must sync skin once");
+        let (scene0, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+        assert_eq!(scene0.chrome_style, ChromeStyle::Minimal);
+        assert_eq!(
+            rt.status().get("skin").and_then(Value::as_str),
+            Some(scene0.skin.as_str())
+        );
 
-        // Repeated frames, pointer moves, and keystrokes with unchanged skin inputs must NOT rebuild skin.
         let noop_batch = InjectBatchParams {
             surface: Some("mux".into()),
             events: vec![
@@ -17436,30 +16890,27 @@ mod tests {
             let _ = rt.inject(&noop_batch)?;
             let _ = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
         }
-        assert_eq!(
-            rt.skin_sync_count, initial_syncs,
-            "unchanged (chrome_style, biome_id, buddy_enabled, reduce_motion) must early-return"
-        );
+        assert!(!rt.pacer.reduce_motion());
 
-        // Changing any tracked skin input must rebuild immediately.
         let now = rt.now_ms();
         rt.shell_mut().set_reduce_motion(true, now);
         let _ = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
-        assert_eq!(rt.skin_sync_count, initial_syncs + 1);
         assert!(rt.pacer.reduce_motion());
+        assert!(rt.shell().pack_store().reduce_motion());
 
         let _ = rt.shell_mut().select_biome("ancient-temple");
-        let _ = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
-        assert_eq!(rt.skin_sync_count, initial_syncs + 2);
+        let (pixel_scene, _) =
+            rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
         assert_eq!(rt.chrome_style(), ChromeStyle::Pixel);
-
-        // Unchanged again after mode switch -> early-returns.
-        let _ = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
-        assert_eq!(rt.skin_sync_count, initial_syncs + 2);
+        assert_eq!(pixel_scene.chrome_style, ChromeStyle::Pixel);
+        assert_eq!(
+            rt.status().get("chrome_style").and_then(Value::as_str),
+            Some("pixel")
+        );
 
         rt.shell_mut().set_buddy_enabled(false);
         let _ = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
-        assert_eq!(rt.skin_sync_count, initial_syncs + 3);
+        assert!(!rt.habitat_active());
 
         Ok(())
     }

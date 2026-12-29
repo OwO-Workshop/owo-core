@@ -226,6 +226,7 @@ pub struct RoamRenderParams<'a> {
     pub reduce_motion: bool,
     pub now_ms: u64,
     pub biome_id: &'a str,
+    pub rim_glow: Option<ColorRgba>,
     pub biome_art: Option<&'a biome_art::BiomeArtHandle>,
     pub buddy_id: &'a str,
     pub hat: BuddyHat,
@@ -1028,6 +1029,7 @@ impl ScreensaverRoamState {
                 badge: self.badge,
                 biome_id: params.biome_id,
                 z_layer: Z_SCREENSAVER_OVERLAY,
+                rim_glow: params.rim_glow,
             },
         );
     }

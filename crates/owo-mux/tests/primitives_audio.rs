@@ -26,7 +26,8 @@ use owo_mux::mux_skin::{
     MuxSkin, MuxSkinSpec, SkinError, SkinOrnamentSpec, ORNAMENT_PASSTHROUGH_KIND, ORNAMENT_Z_INDEX,
 };
 use owo_mux::palette::DEFAULT_BIOME;
-use owo_mux::render_target::{ColorRgba, MuxSlotBridge, RenderScene, SceneQuad};
+use owo_mux::render_target::ColorRgba;
+use owo_mux::shell::BoringShell;
 use owo_mux::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SlotCanvasError,
     SlotTransportMode, SpriteDrawCall, MAX_AMBIENT_DESCRIPTOR_BYTES, MAX_SHM_STREAM_HZ,
@@ -122,69 +123,30 @@ fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_mi
     assert_eq!(outcome.effective_chrome_style, ChromeStyle::Pixel);
     assert_eq!(outcome.active_skin_id, "pixel-temple-custom");
 
-    let initial_quads = vec![
-        SceneQuad::new(
-            "top_bar",
-            "chrome",
-            0.0,
-            0.0,
-            1440.0,
-            40.0,
-            ColorRgba::rgb(0, 0, 0),
-        ),
-        SceneQuad::new(
-            "auth_pill",
-            "accent",
-            420.0,
-            7.0,
-            180.0,
-            26.0,
-            ColorRgba::rgb(0, 0, 0),
-        ),
-        SceneQuad::new(
-            "tile_0",
-            "panel",
-            0.0,
-            132.0,
-            288.0,
-            62.0,
-            ColorRgba::rgb(0, 0, 0),
-        ),
-    ];
-    let mut scene = RenderScene {
-        logical_width: 1440,
-        logical_height: 900,
-        scale: 2.0,
-        clear_color: ColorRgba::rgb(0, 0, 0),
-        skin: DEFAULT_BORING_SKIN.into(),
-        chrome_style: ChromeStyle::Minimal,
-        slot_mode: owo_packs::SlotMode::Metrics,
-        color_scheme: None,
-        frame_time_ms: 0,
-        anim_seed: 0,
-        terminal_font_family: None,
-        glows: Vec::new(),
-        quads: initial_quads.clone(),
-        texts: Vec::new(),
-        sprites: Vec::new(),
-    };
-    skin.apply_to_scene(&mut scene);
+    let mut shell = BoringShell::new();
+    common::load_shipped_packs_into_shell(&mut shell);
+    let (_, base_rects) = shell.build_scene(1440, 900, 1.0, 1_000)?;
 
+    let apply_res = shell.pack_store_mut().apply_custom_skin_json(pixel_json);
+    assert!(!apply_res.fell_back_to_minimal);
+    assert_eq!(apply_res.effective_chrome_style, ChromeStyle::Pixel);
+    assert_eq!(apply_res.active_skin_id, "pixel-temple-custom");
+
+    let (scene, skinned_rects) = shell.build_scene(1440, 900, 1.0, 1_000)?;
     assert_eq!(scene.chrome_style, ChromeStyle::Pixel);
     assert_eq!(scene.skin, "pixel-temple-custom");
     assert_eq!(scene.clear_color, skin.tokens().bg);
-    // Original interactive quad geometry is strictly unchanged (Layout Invariant).
-    for (before, after) in initial_quads.iter().zip(scene.quads.iter()) {
-        assert_eq!(before.id, after.id);
-        assert_eq!(before.x, after.x);
-        assert_eq!(before.y, after.y);
-        assert_eq!(before.width, after.width);
-        assert_eq!(before.height, after.height);
-    }
-    assert_eq!(scene.quads[1].color, skin.tokens().accent);
-    // Decorative ornament appended as non-interactive passthrough.
-    assert_eq!(scene.quads.len(), initial_quads.len() + 1);
-    assert_eq!(scene.quads[3].kind, ORNAMENT_PASSTHROUGH_KIND);
+    // Interactive layout geometry is strictly unchanged (Strict Layout Invariant).
+    assert_eq!(base_rects, skinned_rects);
+    // Decorative ornament emitted directly during scene build as non-interactive passthrough.
+    assert_eq!(
+        scene
+            .quads
+            .iter()
+            .filter(|q| q.kind == ORNAMENT_PASSTHROUGH_KIND)
+            .count(),
+        1
+    );
 
     // Applying a parse error falls back cleanly to Minimal default.
     let failed = skin.apply_spec(Err(SkinError::InvalidOrnament("corrupt".into())));
@@ -453,8 +415,8 @@ fn slot_canvas_handles_bounded_ambient_state_table_and_60hz_shm_stream() -> Test
     let seq = writer_region.write_slot(&encoded, 1)?;
     assert_eq!(seq, 2);
 
-    // MuxSlotBridge seam picks up the shm frame seamlessly when habitat is active.
-    let Some(shm_desc) = canvas.sync_frame(116, true)? else {
+    // Direct SlotCanvas render picks up the shm frame seamlessly when habitat is active.
+    let Some(shm_desc) = canvas.render(116, true)? else {
         return Err("expected shm slot descriptor".into());
     };
     assert_eq!(

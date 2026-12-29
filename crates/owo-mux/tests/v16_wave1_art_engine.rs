@@ -634,6 +634,7 @@ fn buddy_catalog_loads_all_16_species_with_distinct_frames_and_composite_overlay
             badge: BuddyBadge::SleepZz,
             biome_id: "ancient-temple",
             z_layer: Z_PANEL,
+            rim_glow: None,
         },
     );
     // Expect 2px shadow + buddy sprite + accessory sprite + hat sprite + zZ badge sprite,

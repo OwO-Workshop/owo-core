@@ -1140,7 +1140,7 @@ impl WindowSurfaceSeam for MockWindowSurface {
 }
 
 #[test]
-fn mux_slot_bridge_serves_both_windowed_and_headless_modes() -> TestResult {
+fn display_pack_store_serves_both_windowed_and_headless_modes() -> TestResult {
     let tmp = TempDir::new("window-and-cli")?;
     common::stage_shipped_packs_in_owo_home(tmp.path())?;
     let shot_path = tmp.path().join("mux-cli-shot.png");
@@ -1283,9 +1283,9 @@ fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestRe
     assert!(bad_biome.is_err(), "invalid display.biome must fail closed");
 
     let huge_ambient = format!("{{\"pack_rev\":1,\"frame_seq\":2,\"pad\":\"{}\"}}", "A".repeat(5_000));
-    let standalone_bridge = owo_mux::runtime_bridge::WiredHabitatSlotBridge::new();
+    let mut standalone_store = owo_mux::display_pack_store::DisplayPackStore::new();
     assert!(
-        standalone_bridge.apply_ambient_json(huge_ambient.as_bytes()).is_err(),
+        standalone_store.apply_ambient_json(huge_ambient.as_bytes()).is_err(),
         "oversized > 4 KiB ambient JSON must be rejected fail-closed"
     );
 

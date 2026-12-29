@@ -18,7 +18,7 @@ use crate::palette::{
     default_slate_tokens, parse_color_rgba, PaletteError, PaletteRegistry, PaletteTokens,
     ResolvedTheme, DEFAULT_BIOME,
 };
-use crate::render_target::{ColorRgba, RenderScene, SceneQuad};
+use crate::render_target::ColorRgba;
 pub use crate::render_target::ORNAMENT_PASSTHROUGH_KIND;
 use crate::ChromeStyle;
 
@@ -407,40 +407,6 @@ impl MuxSkin {
         }
     }
 
-    /// Applies active presentation tokens to `scene` without mutating any interactive
-    /// quad's `(x, y, width, height)` geometry (`v2-master.md` §3.4 Strict Layout Invariant).
-    pub fn apply_to_scene(&self, scene: &mut RenderScene) {
-        scene.clear_color = self.spec.tokens.bg;
-        scene.skin = self.spec.id.clone();
-        scene.chrome_style = self.spec.chrome_style;
-
-        scene
-            .quads
-            .retain(|q| q.kind != ORNAMENT_PASSTHROUGH_KIND);
-
-        for quad in &mut scene.quads {
-            if let Some(recolored) = color_for_semantic_kind(&self.spec.tokens, &quad.kind) {
-                quad.color = recolored;
-            }
-        }
-
-        if self.spec.chrome_style == ChromeStyle::Pixel {
-            for orn in &self.spec.ornaments {
-                if !orn.pointer_events && orn.z_index == ORNAMENT_Z_INDEX {
-                    scene.quads.push(SceneQuad::new(
-                        format!("ornament_{}", orn.id),
-                        ORNAMENT_PASSTHROUGH_KIND,
-                        orn.x,
-                        orn.y,
-                        orn.width,
-                        orn.height,
-                        orn.color,
-                    ));
-                }
-            }
-        }
-    }
-
     #[must_use]
     pub const fn spec(&self) -> &MuxSkinSpec {
         &self.spec
@@ -464,28 +430,6 @@ impl MuxSkin {
     #[must_use]
     pub fn ornaments(&self) -> &[SkinOrnamentSpec] {
         &self.spec.ornaments
-    }
-}
-
-const fn color_for_semantic_kind(tokens: &PaletteTokens, kind: &str) -> Option<ColorRgba> {
-    match kind.as_bytes() {
-        b"bg" => Some(tokens.bg),
-        b"surface" => Some(tokens.surface),
-        b"panel" => Some(tokens.panel),
-        b"panel_2" => Some(tokens.panel_2),
-        b"chrome" => Some(tokens.chrome),
-        b"term_bg" => Some(tokens.term_bg),
-        b"border" => Some(tokens.border),
-        b"border_hi" => Some(tokens.border_hi),
-        b"accent" => Some(tokens.accent),
-        b"accent_2" => Some(tokens.accent_2),
-        b"ok" => Some(tokens.ok),
-        b"warn" => Some(tokens.warn),
-        b"err" => Some(tokens.err),
-        b"idle" => Some(tokens.idle),
-        b"swatch" => Some(tokens.swatch),
-        b"glow" => Some(tokens.glow),
-        _ => None,
     }
 }
 

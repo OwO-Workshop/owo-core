@@ -1,11 +1,10 @@
-//! Render scene primitives, offscreen activation-policy guard, and slot-bridge seams for
+//! Render scene primitives and offscreen activation-policy guard for
 //! `owo-mux` (`CHARTER.md` §9).
 //!
 //! Provides:
 //! - [`MuxRenderTarget`]: render target seam implemented by [`crate::metal_renderer::MetalSceneRenderer`]
 //!   and [`crate::raster::SceneRasterTarget`].
-//! - [`MuxSlotBridge`] & [`BoringSlotBridge`]: display-only bridge seam for `SlotCanvas`
-//!   integration without embedding Fun domain logic in base `owo-mux`.
+//! - [`SlotDescriptor`]: data-only render output produced by [`crate::slot_canvas::SlotCanvas`].
 //! - [`ensure_prohibited_activation_policy`]: macOS `NSApplicationActivationPolicyProhibited`
 //!   guard for headless capture runs.
 
@@ -47,113 +46,6 @@ pub const ORNAMENT_PASSTHROUGH_KIND: &str = "ornament_z25_passthrough";
 
 /// Canonical Variant `#16` square pixel scrollbar width in logical points (`6px`).
 pub const PIXEL_SCROLLBAR_WIDTH: f64 = 6.0;
-
-/// Per-biome `.v16-frame` chrome tokens matching `prototype-16.html:433-507`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct BiomeFrameChrome {
-    border_width: f64,
-    outer_outline: ColorRgba,
-    bevel_top_left: ColorRgba,
-    bevel_bottom_right: ColorRgba,
-    soft_shadow_blur: f64,
-    soft_shadow_color: ColorRgba,
-}
-
-const fn biome_frame_chrome(biome_id: &str) -> BiomeFrameChrome {
-    let b = biome_id.as_bytes();
-    if matches!(b, b"cyber-arcade") {
-        BiomeFrameChrome {
-            border_width: 3.0,
-            outer_outline: ColorRgba::rgb(0x0b, 0x06, 0x14),
-            bevel_top_left: ColorRgba::rgba(34, 211, 238, 64),
-            bevel_bottom_right: ColorRgba::rgba(232, 121, 249, 46),
-            soft_shadow_blur: 14.0,
-            soft_shadow_color: ColorRgba::rgba(232, 121, 249, 54),
-        }
-    } else if matches!(b, b"space") {
-        BiomeFrameChrome {
-            border_width: 2.0,
-            outer_outline: ColorRgba::rgb(0x06, 0x0a, 0x12),
-            bevel_top_left: ColorRgba::rgba(56, 189, 248, 71),
-            bevel_bottom_right: ColorRgba::rgba(14, 165, 233, 41),
-            soft_shadow_blur: 14.0,
-            soft_shadow_color: ColorRgba::rgba(14, 165, 233, 46),
-        }
-    } else if matches!(b, b"christmas") {
-        BiomeFrameChrome {
-            border_width: 2.0,
-            outer_outline: ColorRgba::rgb(0x12, 0x0e, 0x0c),
-            bevel_top_left: ColorRgba::rgba(255, 255, 255, 18),
-            bevel_bottom_right: ColorRgba::rgba(0, 0, 0, 115),
-            soft_shadow_blur: 16.0,
-            soft_shadow_color: ColorRgba::rgba(248, 113, 113, 38),
-        }
-    } else if matches!(b, b"cozy-studio") {
-        BiomeFrameChrome {
-            border_width: 2.0,
-            outer_outline: ColorRgba::rgb(0x14, 0x12, 0x10),
-            bevel_top_left: ColorRgba::rgba(245, 158, 11, 28),
-            bevel_bottom_right: ColorRgba::rgba(0, 0, 0, 108),
-            soft_shadow_blur: 16.0,
-            soft_shadow_color: ColorRgba::rgba(245, 158, 11, 36),
-        }
-    } else if matches!(b, b"deep-ocean") {
-        BiomeFrameChrome {
-            border_width: 2.0,
-            outer_outline: ColorRgba::rgb(0x04, 0x10, 0x16),
-            bevel_top_left: ColorRgba::rgba(45, 212, 191, 41),
-            bevel_bottom_right: ColorRgba::rgba(13, 148, 136, 36),
-            soft_shadow_blur: 14.0,
-            soft_shadow_color: ColorRgba::rgba(45, 212, 191, 42),
-        }
-    } else if matches!(b, b"sakura-shrine") {
-        BiomeFrameChrome {
-            border_width: 2.0,
-            outer_outline: ColorRgba::rgb(0x1a, 0x0b, 0x11),
-            bevel_top_left: ColorRgba::rgba(251, 113, 133, 56),
-            bevel_bottom_right: ColorRgba::rgba(0, 0, 0, 105),
-            soft_shadow_blur: 16.0,
-            soft_shadow_color: ColorRgba::rgba(244, 114, 182, 42),
-        }
-    } else if matches!(b, b"enchanted-forest") {
-        BiomeFrameChrome {
-            border_width: 2.0,
-            outer_outline: ColorRgba::rgb(0x09, 0x10, 0x0b),
-            bevel_top_left: ColorRgba::rgba(163, 230, 53, 31),
-            bevel_bottom_right: ColorRgba::rgba(0, 0, 0, 115),
-            soft_shadow_blur: 16.0,
-            soft_shadow_color: ColorRgba::rgba(163, 230, 53, 36),
-        }
-    } else if matches!(b, b"fourth-of-july") {
-        BiomeFrameChrome {
-            border_width: 2.0,
-            outer_outline: ColorRgba::rgb(0x08, 0x0d, 0x1c),
-            bevel_top_left: ColorRgba::rgba(251, 191, 36, 46),
-            bevel_bottom_right: ColorRgba::rgba(244, 63, 94, 36),
-            soft_shadow_blur: 12.0,
-            soft_shadow_color: ColorRgba::rgba(96, 165, 250, 42),
-        }
-    } else if matches!(b, b"halloween") {
-        BiomeFrameChrome {
-            border_width: 2.0,
-            outer_outline: ColorRgba::rgb(0x0d, 0x08, 0x14),
-            bevel_top_left: ColorRgba::rgba(251, 146, 60, 51),
-            bevel_bottom_right: ColorRgba::rgba(163, 230, 53, 31),
-            soft_shadow_blur: 12.0,
-            soft_shadow_color: ColorRgba::rgba(168, 85, 247, 48),
-        }
-    } else {
-        // Canonical Ancient Temple stone frame (`prototype-16.html:433-440`).
-        BiomeFrameChrome {
-            border_width: 2.0,
-            outer_outline: ColorRgba::rgb(0x12, 0x0d, 0x0a),
-            bevel_top_left: ColorRgba::rgba(255, 224, 178, 26),
-            bevel_bottom_right: ColorRgba::rgba(0, 0, 0, 115),
-            soft_shadow_blur: 16.0,
-            soft_shadow_color: ColorRgba::rgba(0, 0, 0, 122),
-        }
-    }
-}
 
 /// Geometry and style parameters for [`push_pixel_scrollbar`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -402,21 +294,18 @@ impl SceneQuad {
         }
     }
 
-    /// Builds a Variant `#16` `.v16-frame` panel quad with per-biome double-border chrome,
-    /// bevels, and rim glow in pixel chrome (`prototype-16.html:433-507`), or clean `1px` border
-    /// + subtle shadow in minimal chrome.
+    /// Builds a Variant `#16` `.v16-frame` panel quad from explicit [`crate::display_pack_store::BiomeFrameChrome`].
     #[must_use]
-    pub fn v16_frame_for_biome(
+    pub fn v16_frame_for_chrome(
         id: impl Into<String>,
         rect: Rect,
         fill: ColorRgba,
         border: ColorRgba,
-        biome_id: &str,
+        chrome: crate::display_pack_store::BiomeFrameChrome,
         is_pixel: bool,
     ) -> Self {
         let base = Self::new(id, "panel", rect.x, rect.y, rect.width, rect.height, fill);
         if is_pixel {
-            let chrome = biome_frame_chrome(biome_id);
             base.with_border(border, chrome.border_width)
                 .with_outer_outline(chrome.outer_outline, 2.0)
                 .with_bevel(Some(chrome.bevel_top_left), Some(chrome.bevel_bottom_right))
@@ -429,6 +318,42 @@ impl SceneQuad {
         }
     }
 
+    /// Builds a Variant `#16` `.v16-frame` panel quad directly from a resolved theme's consolidated
+    /// presentation rules (preserving custom biome pack palette-derived frame chrome).
+    #[must_use]
+    pub fn v16_frame_for_theme(
+        id: impl Into<String>,
+        rect: Rect,
+        fill: ColorRgba,
+        border: ColorRgba,
+        theme: &crate::palette::ResolvedTheme,
+    ) -> Self {
+        Self::v16_frame_for_chrome(
+            id,
+            rect,
+            fill,
+            border,
+            theme.presentation().frame_chrome,
+            theme.is_pixel(),
+        )
+    }
+
+    /// Builds a Variant `#16` `.v16-frame` panel quad with per-biome double-border chrome,
+    /// bevels, and rim glow in pixel chrome (`prototype-16.html:433-507`), or clean `1px` border
+    /// + subtle shadow in minimal chrome.
+    #[must_use]
+    pub fn v16_frame_for_biome(
+        id: impl Into<String>,
+        rect: Rect,
+        fill: ColorRgba,
+        border: ColorRgba,
+        biome_id: &str,
+        is_pixel: bool,
+    ) -> Self {
+        let chrome = crate::display_pack_store::biome_presentation(biome_id).frame_chrome;
+        Self::v16_frame_for_chrome(id, rect, fill, border, chrome, is_pixel)
+    }
+
     /// Builds a Variant `#16` `.v16-frame` panel quad using the default Ancient Temple pixel chrome.
     #[must_use]
     pub fn v16_frame(
@@ -439,6 +364,31 @@ impl SceneQuad {
         is_pixel: bool,
     ) -> Self {
         Self::v16_frame_for_biome(id, rect, fill, border, "ancient-temple", is_pixel)
+    }
+
+    /// Builds a centered Variant `#16` modal `.v16-frame` quad directly from a resolved theme's
+    /// consolidated presentation rules.
+    #[must_use]
+    pub fn v16_modal_frame_for_theme(
+        id: impl Into<String>,
+        rect: Rect,
+        fill: ColorRgba,
+        border: ColorRgba,
+        theme: &crate::palette::ResolvedTheme,
+    ) -> Self {
+        let is_pixel = theme.is_pixel();
+        let frame = Self::v16_frame_for_theme(id, rect, fill, border, theme).with_z_layer(Z_MODAL);
+        if is_pixel {
+            frame
+                .with_border(border, 3.0)
+                .with_outer_outline(theme.presentation().frame_chrome.outer_outline, 2.0)
+                .with_shadow(8.0, 8.0, 199)
+        } else {
+            frame
+                .with_border(border, 2.0)
+                .with_soft_shadow(32.0, ColorRgba::rgba(0, 0, 0, 92))
+                .with_shadow(0.0, 4.0, 72)
+        }
     }
 
     /// Builds a centered Variant `#16` modal `.v16-frame` quad with `8px` hard pixel offset shadow
@@ -1734,7 +1684,7 @@ pub trait MuxRenderTarget {
     fn backend_name(&self) -> &str;
 }
 
-/// Data-only render output produced by a [`MuxSlotBridge`] for one UI slot.
+/// Data-only render output produced by [`crate::slot_canvas::SlotCanvas`] for one UI slot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlotDescriptor {
     pub slot_id: String,
@@ -1744,40 +1694,6 @@ pub struct SlotDescriptor {
     pub frame_seq: u64,
     pub quads: Vec<SceneQuad>,
     pub sprites: Vec<SceneSprite>,
-}
-
-/// Display-only bridge seam connecting `owo-mux` slots to Wave 5/6 `SlotCanvas` / `AtlasCache`.
-///
-/// Base `OwO Mux` ships strictly minimal (`0` embedded pixel assets) using [`BoringSlotBridge`].
-pub trait MuxSlotBridge: Send {
-    fn slot_id(&self) -> &str;
-
-    /// Returns `Ok(None)` when no habitat slot layer is active (`!habitat_active`).
-    fn sync_frame(
-        &mut self,
-        now_ms: u64,
-        habitat_active: bool,
-    ) -> Result<Option<SlotDescriptor>, RenderError>;
-
-    fn on_pack_rev(&mut self, _pack_rev: u64) {}
-}
-
-/// Default 100% minimal no-op [`MuxSlotBridge`] shipping zero pixel assets.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct BoringSlotBridge;
-
-impl MuxSlotBridge for BoringSlotBridge {
-    fn slot_id(&self) -> &str {
-        "status_strip"
-    }
-
-    fn sync_frame(
-        &mut self,
-        _now_ms: u64,
-        _habitat_active: bool,
-    ) -> Result<Option<SlotDescriptor>, RenderError> {
-        Ok(None)
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -2983,15 +2899,6 @@ mod tests {
         assert!(validate_dimensions(1440, 900, 9.0).is_err());
         // 16384 * 16384 * 4 = 1 GiB > 256 MiB framebuffer cap.
         assert!(validate_dimensions(16_384, 16_384, 1.0).is_err());
-    }
-
-    #[test]
-    fn boring_slot_bridge_returns_none_in_all_modes() -> Result<(), RenderError> {
-        let mut bridge = BoringSlotBridge;
-        assert_eq!(bridge.slot_id(), "status_strip");
-        assert!(bridge.sync_frame(0, false)?.is_none());
-        assert!(bridge.sync_frame(1_000, true)?.is_none());
-        Ok(())
     }
 
     #[test]

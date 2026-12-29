@@ -1,4 +1,4 @@
-//! Sprite atlas LRU, hybrid `SlotCanvas`, `MuxSkin`, and ProMotion pacing micro-benchmark
+//! Sprite atlas LRU, hybrid `SlotCanvas`, `DisplayPackStore`, and ProMotion pacing micro-benchmark
 //! (`OwO-Workshop/owo-core-v2#11`).
 //!
 //! Supports `cargo bench -p owo-mux --bench buddy_sprites_bench -- --test` (fast CI smoke mode)
@@ -10,17 +10,12 @@ use std::time::Instant;
 
 use owo_ctl::LayoutRect;
 use owo_mux::atlas_cache::{AtlasCache, AtlasSpriteSheet};
+use owo_mux::display_pack_store::DisplayPackStore;
 use owo_mux::frame_pacing::{ActivityDemand, FramePacer, PROMOTION_MAX_HZ};
-use owo_mux::headless::{
-    DEFAULT_BORING_SKIN, LEFT_RAIL_WIDTH, STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT,
-};
-use owo_mux::mux_skin::MuxSkin;
-use owo_mux::palette::{PaletteRegistry, DEFAULT_BIOME};
-use owo_mux::render_target::{ColorRgba, RenderScene, SceneQuad};
+use owo_mux::headless::{LEFT_RAIL_WIDTH, STATUS_STRIP_HEIGHT, TOP_BAR_HEIGHT};
 use owo_mux::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SpriteDrawCall,
 };
-use owo_mux::ChromeStyle;
 
 fn build_test_sheet(
     key: &str,
@@ -141,49 +136,12 @@ fn run_bench(iterations: usize) -> Result<(), String> {
         return Err("unexpected zero rendered_quads during SlotCanvas bench".into());
     }
 
-    // 3. MuxSkin token application throughput
-    let reg = PaletteRegistry::new();
-    let skin = MuxSkin::from_registry(&reg, DEFAULT_BIOME);
-    let mut scene = RenderScene {
-        logical_width: 1440,
-        logical_height: 900,
-        scale: 2.0,
-        clear_color: ColorRgba::rgb(0, 0, 0),
-        skin: DEFAULT_BORING_SKIN.into(),
-        chrome_style: ChromeStyle::Minimal,
-        slot_mode: owo_packs::SlotMode::Metrics,
-        color_scheme: Some(owo_packs::DEFAULT_COLOR_SCHEME_ID.into()),
-        frame_time_ms: 0,
-        anim_seed: 0,
-        terminal_font_family: None,
-        glows: Vec::new(),
-        quads: vec![
-            SceneQuad::new(
-                "top_bar",
-                "chrome",
-                0.0,
-                0.0,
-                1440.0,
-                40.0,
-                ColorRgba::rgb(0, 0, 0),
-            ),
-            SceneQuad::new(
-                "tile_0",
-                "panel",
-                0.0,
-                132.0,
-                288.0,
-                62.0,
-                ColorRgba::rgb(0, 0, 0),
-            ),
-        ],
-        texts: Vec::new(),
-        sprites: Vec::new(),
-    };
+    // 3. DisplayPackStore resolved display + presentation lookup throughput
+    let store = DisplayPackStore::new();
     let t_skin = Instant::now();
     for _ in 0..iterations {
-        skin.apply_to_scene(&mut scene);
-        let _ = black_box(scene.clear_color);
+        let resolved = store.resolve_display();
+        let _ = black_box((resolved.theme.tokens.bg, resolved.presentation.rim_glow));
     }
     let skin_elapsed = t_skin.elapsed();
 

@@ -17,7 +17,8 @@ use crate::biome_art::{
 use crate::headless::{SESSION_TILE_HEIGHT, STATUS_STRIP_HEIGHT};
 use crate::palette::ResolvedTheme;
 use crate::px_icon::{
-    push_px_icon, status_pip_sprite, BuddyAccessory, BuddyHat, PxIcon, StatusPipKind,
+    push_px_icon, status_pip_sprite_for_presentation, BuddyAccessory, BuddyHat, PxIcon,
+    StatusPipKind,
 };
 use crate::render_target::{
     push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneGlow, SceneQuad,
@@ -395,12 +396,7 @@ pub fn resolve_habitat_hat_with_art(
             if let Some(slug) = crate::biome_art::biome_auto_hat_slug(art) {
                 return BuddyHat::from_id(slug);
             }
-            match biome_id {
-                "christmas" => BuddyHat::Santa,
-                "deep-ocean" => BuddyHat::Scuba,
-                "halloween" => BuddyHat::Witch,
-                _ => BuddyHat::None,
-            }
+            crate::display_pack_store::biome_presentation(biome_id).auto_hat
         }
         BuddyHat::Auto => BuddyHat::None,
         other => other,
@@ -589,132 +585,11 @@ impl HabitatState {
         }
     }
 
-    /// Static `(left, right)` alcove prop metadata across all 10 Variant `#16` biomes
-    /// (`prototype-16.html:6315-6790`).
+    /// Static `(left, right)` alcove prop metadata resolved from the single
+    /// [`crate::display_pack_store::biome_presentation`] owner.
     #[must_use]
     pub fn biome_props(biome_id: &str) -> (HabitatPropMeta, HabitatPropMeta) {
-        match biome_id {
-            "space" => (
-                HabitatPropMeta {
-                    prop_id: "telemetry-console",
-                    label: "Telemetry Console",
-                    quip: "checking console LEDs",
-                },
-                HabitatPropMeta {
-                    prop_id: "power-core",
-                    label: "Power Core",
-                    quip: "tuning power core",
-                },
-            ),
-            "christmas" => (
-                HabitatPropMeta {
-                    prop_id: "twinkling-pine-tree",
-                    label: "Twinkling Pine Tree",
-                    quip: "admiring pine lights",
-                },
-                HabitatPropMeta {
-                    prop_id: "cozy-hearth",
-                    label: "Cozy Hearth",
-                    quip: "toasting by hearth",
-                },
-            ),
-            "cozy-studio" => (
-                HabitatPropMeta {
-                    prop_id: "brass-desk-lamp",
-                    label: "Brass Desk Lamp",
-                    quip: "adjusting desk lamp",
-                },
-                HabitatPropMeta {
-                    prop_id: "coffee-mug-succulent",
-                    label: "Coffee Mug & Succulent",
-                    quip: "sipping pixel brew",
-                },
-            ),
-            "deep-ocean" => (
-                HabitatPropMeta {
-                    prop_id: "swaying-kelp",
-                    label: "Swaying Kelp",
-                    quip: "drifting by kelp",
-                },
-                HabitatPropMeta {
-                    prop_id: "glowing-coral-anemone",
-                    label: "Glowing Coral Anemone",
-                    quip: "poking glowing coral",
-                },
-            ),
-            "sakura-shrine" => (
-                HabitatPropMeta {
-                    prop_id: "paper-lantern",
-                    label: "Paper Lantern",
-                    quip: "watching lantern glow",
-                },
-                HabitatPropMeta {
-                    prop_id: "blooming-bonsai",
-                    label: "Blooming Bonsai",
-                    quip: "sniffing bonsai petals",
-                },
-            ),
-            "cyber-arcade" => (
-                HabitatPropMeta {
-                    prop_id: "mini-arcade-cabinet",
-                    label: "Mini Arcade Cabinet",
-                    quip: "beating high score",
-                },
-                HabitatPropMeta {
-                    prop_id: "coin-dispenser",
-                    label: "Coin Dispenser",
-                    quip: "jiggling coin slot",
-                },
-            ),
-            "enchanted-forest" => (
-                HabitatPropMeta {
-                    prop_id: "glowing-mushrooms",
-                    label: "Glowing Mushrooms",
-                    quip: "poking glowing shroom",
-                },
-                HabitatPropMeta {
-                    prop_id: "fairy-tree-hollow",
-                    label: "Fairy Tree Hollow",
-                    quip: "peeking fairy hollow",
-                },
-            ),
-            "fourth-of-july" => (
-                HabitatPropMeta {
-                    prop_id: "firework-mortar",
-                    label: "Firework Mortar",
-                    quip: "lighting pixel fireworks!",
-                },
-                HabitatPropMeta {
-                    prop_id: "festive-flag-post",
-                    label: "Festive Flag Post",
-                    quip: "waving star-spangled flag!",
-                },
-            ),
-            "halloween" => (
-                HabitatPropMeta {
-                    prop_id: "flickering-jack-o-lantern",
-                    label: "Flickering Jack-o-Lantern",
-                    quip: "boo! cozy pumpkin glow",
-                },
-                HabitatPropMeta {
-                    prop_id: "haunted-tombstone",
-                    label: "Haunted Tombstone",
-                    quip: "spooky bats overhead!",
-                },
-            ),
-            _ => (
-                HabitatPropMeta {
-                    prop_id: "temple-brazier",
-                    label: "Temple Brazier",
-                    quip: "warming by the torch",
-                },
-                HabitatPropMeta {
-                    prop_id: "mossy-rune-totem",
-                    label: "Mossy Rune Totem",
-                    quip: "reading rune totem",
-                },
-            ),
-        }
+        crate::display_pack_store::biome_presentation(biome_id).props
     }
 
     /// Returns static prop metadata for `biome_id` and `side`.
@@ -727,21 +602,11 @@ impl HabitatState {
         }
     }
 
-    /// Biome-aware ambient thought quip for all 10 Variant `#16` biomes.
+    /// Biome-aware ambient thought quip resolved from the single
+    /// [`crate::display_pack_store::biome_presentation`] owner.
     #[must_use]
     pub fn biome_thought(biome_id: &str) -> &'static str {
-        match biome_id {
-            "space" => "ooh, space!",
-            "christmas" => "cozy by the tree!",
-            "cozy-studio" => "warm desk lamp...",
-            "deep-ocean" => "sonar pings look clear!",
-            "sakura-shrine" => "petals drifting by...",
-            "cyber-arcade" => "ready player one!",
-            "enchanted-forest" => "glowing shrooms!",
-            "fourth-of-july" => "fireworks tonight!",
-            "halloween" => "spooky builds ahead!",
-            _ => "ooh, temple!",
-        }
+        crate::display_pack_store::biome_presentation(biome_id).thought
     }
 }
 
@@ -3792,15 +3657,8 @@ impl LeftRailState {
         let t = &theme.tokens;
 
         scene.push_quad(
-            SceneQuad::v16_frame_for_biome(
-                "left_rail",
-                bounds,
-                t.panel,
-                t.border,
-                &theme.palette_id,
-                is_pixel,
-            )
-            .with_z_layer(Z_PANEL),
+            SceneQuad::v16_frame_for_theme("left_rail", bounds, t.panel, t.border, theme)
+                .with_z_layer(Z_PANEL),
         );
         if is_pixel {
             append_biome_frame_texture(scene, theme.biome_art(), bounds, Z_PANEL);
@@ -3938,7 +3796,7 @@ impl LeftRailState {
 
         let catalog: &BuddyCatalog = match opts.buddy_catalog {
             Some(c) => c,
-            None => BuddyCatalog::global(),
+            None => empty_buddy_catalog(),
         };
         catalog.push_buddy_composite(
             scene,
@@ -3953,6 +3811,7 @@ impl LeftRailState {
                 badge,
                 biome_id: &theme.palette_id,
                 z_layer: Z_PANEL,
+                rim_glow: Some(theme.presentation().rim_glow),
             },
         );
 
@@ -4979,7 +4838,7 @@ impl LeftRailState {
             let col = buddy_anim.step(opts.now_ms, buddy_seed, 8, opts.reduce_motion) as u32;
             let catalog: &BuddyCatalog = match opts.buddy_catalog {
                 Some(c) => c,
-                None => BuddyCatalog::global(),
+                None => empty_buddy_catalog(),
             };
             catalog.push_buddy_composite(
                 scene,
@@ -4994,6 +4853,7 @@ impl LeftRailState {
                     badge,
                     biome_id: &theme.palette_id,
                     z_layer: Z_PANEL,
+                    rim_glow: Some(theme.presentation().rim_glow),
                 },
             );
         } else {
@@ -5016,10 +4876,10 @@ impl LeftRailState {
         }
 
         // Biome-native 8x8 pixel status pip sprite (`9x9` logical)
-        let pip_biome = if is_pixel {
-            theme.palette_id.as_str()
+        let pip_pres = if is_pixel {
+            theme.presentation()
         } else {
-            "boring"
+            crate::display_pack_store::biome_presentation("boring")
         };
         let is_warn_pip = sess.status == SessionStatus::NeedsAttention
             || (sess.is_disconnected() && sess.status != SessionStatus::Error);
@@ -5074,9 +4934,9 @@ impl LeftRailState {
                 pip_z,
             ));
         }
-        scene.push_sprite(status_pip_sprite(
+        scene.push_sprite(status_pip_sprite_for_presentation(
             &format!("session_pip_{}", sess.id),
-            pip_biome,
+            pip_pres,
             pip_kind,
             pip_rect,
             pip_color,
@@ -5748,6 +5608,11 @@ fn prop_state_is_active(state: &str, animation: &str) -> bool {
         s.as_str(),
         "idle" | "smoldering" | "unlit" | "off" | "resting" | "dormant" | "closed" | "calm"
     )
+}
+
+fn empty_buddy_catalog() -> &'static BuddyCatalog {
+    static EMPTY: OnceLock<BuddyCatalog> = OnceLock::new();
+    EMPTY.get_or_init(BuddyCatalog::new_empty)
 }
 
 fn resolve_prop_side_for_biome(biome_id: &str, prop_id: &str) -> HabitatPropSide {

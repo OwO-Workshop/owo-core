@@ -18,7 +18,8 @@ use crate::biome_art;
 use crate::palette::ResolvedTheme;
 use crate::print_view::PrintAmsSlot;
 use crate::px_icon::{
-    push_px_icon, px_icon_rgba, status_pip_sprite, BuddyAccessory, BuddyHat, PxIcon, StatusPipKind,
+    push_px_icon, px_icon_rgba, status_pip_sprite_for_presentation, BuddyAccessory, BuddyHat,
+    PxIcon, StatusPipKind,
 };
 use crate::render_target::{
     push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneGlow, SceneQuad,
@@ -1227,13 +1228,14 @@ impl RightPanelState {
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
+        static EMPTY: std::sync::OnceLock<BuddyCatalog> = std::sync::OnceLock::new();
         self.append_right_panel_scene_with_catalog(
             x,
             y,
             width,
             height,
             theme,
-            BuddyCatalog::global(),
+            EMPTY.get_or_init(BuddyCatalog::new_empty),
             scene,
             hit_rects,
         );
@@ -1270,13 +1272,12 @@ impl RightPanelState {
         }
         let is_pixel = theme.is_pixel();
         let panel_border = if self.is_focused { t.accent } else { t.border };
-        let panel_quad = SceneQuad::v16_frame_for_biome(
+        let panel_quad = SceneQuad::v16_frame_for_theme(
             "right_panel",
             Rect::new(x, y, width, height),
             t.panel,
             panel_border,
-            &theme.palette_id,
-            is_pixel,
+            theme,
         )
         .with_z_layer(Z_PANEL);
         hit_rects.push(panel_quad.to_layout_rect());
@@ -1473,13 +1474,12 @@ impl RightPanelState {
         scene.push_quad(scrim_quad);
 
         let modal_border = if is_pixel { t.accent } else { t.border };
-        let modal_quad = SceneQuad::v16_modal_frame(
+        let modal_quad = SceneQuad::v16_modal_frame_for_theme(
             "ticket_detail_modal",
             modal_rect,
             t.panel,
             modal_border,
-            &theme.palette_id,
-            is_pixel,
+            theme,
         );
         hit_rects.push(modal_quad.to_layout_rect());
         scene.push_quad(modal_quad);
@@ -2278,9 +2278,9 @@ impl RightPanelState {
                         pip_z,
                     ));
                 }
-                sink.scene.push_sprite(status_pip_sprite(
+                sink.scene.push_sprite(status_pip_sprite_for_presentation(
                     &format!("{rect_id}_pip"),
-                    &theme.palette_id,
+                    theme.presentation(),
                     pip_kind,
                     pip_rect,
                     effective_pip_color,
@@ -3003,6 +3003,7 @@ impl RightPanelState {
                     biome_id: &theme.palette_id,
                     flip_x: false,
                     z_layer: Z_PANEL,
+                    rim_glow: Some(theme.presentation().rim_glow),
                 },
             );
             rx + 36.0
