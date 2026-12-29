@@ -1420,8 +1420,7 @@ fn daemon_handles_state_deltas_external_lease_recovery_hub_draining_and_clean_eo
                 }))
                 .map_err(|e| e.to_string())?,
                 "events.subscribe" => serde_json::from_value(json!({
-                    "subscribed": true,
-                    "topics": ["config.changed"],
+                    "subscribed": ["config.changed"],
                     "hub_epoch": 1,
                     "seq": 1
                 }))
@@ -1617,8 +1616,7 @@ fn daemon_handles_state_deltas_external_lease_recovery_hub_draining_and_clean_eo
                 }))
                 .map_err(|e| e.to_string())?,
                 "events.subscribe" => serde_json::from_value(json!({
-                    "subscribed": true,
-                    "topics": ["config.changed"],
+                    "subscribed": ["config.changed"],
                     "hub_epoch": 1,
                     "seq": 1
                 }))
