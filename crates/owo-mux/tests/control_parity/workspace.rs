@@ -1,32 +1,40 @@
 //! Replay the live workspace bridge, status queries and explicit ⌘R against
 //! an isolated owner. Only the network-capable helper is replaced.
-use super::{invoke_frontend, until, Entry, Result, RpcClient, TempDirGuard, LIMIT};
-use owo_authd::{AuthConfig, AuthDaemon, AuthService, AuthStore, MemoryKeychainBackend};
-use owo_ctl::{InjectBatchParams, InjectEvent};
-use owo_mux::{
-    audio_queue::MockAudioBackend,
-    clock::UptimeClock,
-    render_target::MetalOffscreenTarget,
-    runtime_bridge::{run_owod_mux_loop, MuxRuntime},
+use super::{
+    assert_parity_traces_match, assert_real_fault_rejected, invoke_frontend, until, Entry,
+    FixtureTempDir, IsolatedHub, MuxControlFixture, Result, LIMIT,
 };
+use owo_authd::{AuthConfig, AuthDaemon, AuthService, AuthStore, MemoryKeychainBackend};
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::{
     fs,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     thread,
     time::Duration,
 };
 
-fn exercise(root: &Path, entry: Entry, refresh: bool) -> Result<Value> {
-    let socket = root.join("owod.sock");
-    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+fn count_lines(path: &Path) -> Result<usize> {
+    match fs::read_to_string(path) {
+        Ok(s) => Ok(s.lines().count()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn exercise(
+    root: &Path,
+    entry: Entry,
+    refresh: bool,
+    inject_duplicate_leaf: bool,
+) -> Result<Value> {
+    let hub = IsolatedHub::start_in_dir(root)?;
+    let socket = hub.socket().to_path_buf();
     let (store, _) = AuthStore::open(&root.join("auth.db"))?;
     let mut owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
     owner.set_startup_perm_audit(false);
@@ -48,21 +56,16 @@ echo '{"issues":[{"number":7,"title":"Offline demo","state":"OPEN"}],"profiles":
     let stop = Arc::new(AtomicBool::new(false));
     let signal = stop.clone();
     let auth = thread::spawn(move || daemon.run_until(&signal));
-    let mux = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            MetalOffscreenTarget::new()?,
-            MockAudioBackend::new(),
-            Some(root.to_owned()),
-        )?
-        .with_owo_home(root.to_owned()),
-    ));
-    let signal = stop.clone();
-    let runtime = mux.clone();
-    let path = socket.clone();
-    let bridge = thread::spawn(move || run_owod_mux_loop(&path, runtime, signal));
+
+    let fixture = MuxControlFixture::builder(format!("wp-{refresh}-{entry:?}"))
+        .attach_to_hub(&hub)
+        .use_live_host_probe()
+        .initial_cwd(root.to_path_buf())
+        .spawn()?;
+    let mux = Arc::clone(fixture.runtime());
+
     let result = (|| -> Result<Value> {
-        let mut observer = RpcClient::connect(&socket, LIMIT)?;
+        let mut observer = hub.connect_client()?;
         let mut read = || -> Result<Value> {
             Ok(Value::Object(observer.dispatch_dynamic(
                 "auth",
@@ -95,44 +98,65 @@ echo '{"issues":[{"number":7,"title":"Offline demo","state":"OPEN"}],"profiles":
         }
         assert!(!marker.try_exists()?);
         if !refresh {
+            if inject_duplicate_leaf {
+                // REAL fixture-level extraneous `auth.workspace_refresh` during read-only status:
+                // helper executes once so calls jumps 0 -> 1 and tickets become populated.
+                let _ = invoke_frontend(
+                    Entry::Cli,
+                    &socket,
+                    "auth",
+                    "workspace_refresh",
+                    json!({"cwd": root}),
+                )?;
+                until(|| Ok(count_lines(&marker)? == 1 && read()?["refreshing"] == false))?;
+            }
             let state = read()?;
-            return Ok(json!({"stale":state["stale"],"tickets":state["tickets"],"calls":0}));
+            return Ok(json!({
+                "stale": state["stale"],
+                "tickets": state["tickets"],
+                "calls": count_lines(&marker)?
+            }));
         }
         let mut updated = None;
         let mut traces = Vec::new();
-        for (expected_calls, scenario) in [(1, "online"), (2, "offline"), (3, "stalled")] {
+        let mut extra_calls = 0usize;
+        for (base_calls, scenario) in [(1, "online"), (2, "offline"), (3, "stalled")] {
+            let expected_calls = base_calls + extra_calls;
             let failed = scenario != "online";
             if failed {
                 fs::write(root.join(scenario), "")?;
             }
             if ui {
-                mux.lock()
-                    .map_err(|_| "Mux lock")?
-                    .inject(&InjectBatchParams {
-                        surface: Some("mux".into()),
-                        events: vec![InjectEvent::KeyTap {
-                            key: "r".into(),
-                            modifiers: vec!["cmd".into()],
-                            count: 1,
-                        }],
-                        extra: Map::new(),
-                    })?;
+                fixture.press_key("r", true, false)?;
             } else {
                 let accepted = call("workspace_refresh")?;
                 assert_eq!(accepted["refreshing"], true, "{accepted}");
             }
             until(|| {
-                let observed = match fs::read_to_string(&marker) {
-                    Ok(s) => s.lines().count(),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-                    Err(e) => return Err(e.into()),
-                };
+                let observed = count_lines(&marker)?;
                 let data = read()?;
                 Ok(observed >= expected_calls
                     && data["updated_unix_ms"].is_u64()
                     && data["failed"] == failed
                     && data["refreshing"] == false)
             })?;
+            if inject_duplicate_leaf && scenario == "online" {
+                // REAL fixture-level duplicate `auth.workspace_refresh` through `owod`:
+                // final ticket/profile/quota state stays identical while helper calls bump 1 -> 2.
+                let _ = invoke_frontend(
+                    Entry::Cli,
+                    &socket,
+                    "auth",
+                    "workspace_refresh",
+                    json!({"cwd": root}),
+                )?;
+                extra_calls = 1;
+                until(|| {
+                    Ok(count_lines(&marker)? == base_calls + extra_calls
+                        && read()?["refreshing"] == false)
+                })?;
+                updated = None;
+            }
             let state = read()?;
             assert_eq!(state["tickets"][0]["title"], "Offline demo");
             assert_eq!(state["profiles"][0]["profile"], "demo");
@@ -167,23 +191,28 @@ echo '{"issues":[{"number":7,"title":"Offline demo","state":"OPEN"}],"profiles":
                     assert_eq!(state[key], reply[key]);
                 }
             }
-            thread::sleep(Duration::from_millis(if scenario == "stalled" {
-                1800
-            } else {
-                300
+            if scenario == "stalled" {
+                // Wait past the stalled helper's 2s sleep to prove kill-on-timeout prevented `late`.
+                thread::sleep(Duration::from_millis(1800));
+            }
+            let calls = count_lines(&marker)?;
+            assert_eq!(calls, base_calls + extra_calls);
+            traces.push(json!({
+                "title": state["tickets"][0]["title"],
+                "profile": state["profiles"][0]["profile"],
+                "quota": state["quotas"][0]["five_h_pct"],
+                "failed": failed,
+                "scenario": scenario,
+                "calls": calls
             }));
-            let calls = fs::read_to_string(&marker)?.lines().count();
-            assert_eq!(calls, expected_calls);
-            traces.push(json!({"title":state["tickets"][0]["title"],"profile":state["profiles"][0]["profile"],"quota":state["quotas"][0]["five_h_pct"],"failed":failed,"scenario":scenario,"calls":calls}));
         }
         Ok(Value::Array(traces))
     })();
+
+    let shutdown_res = fixture.shutdown();
     stop.store(true, Ordering::SeqCst);
-    bridge
-        .join()
-        .map_err(|_| "bridge panic")?
-        .map_err(|e| e.to_string())?;
     auth.join().map_err(|_| "daemon panic")??;
+    shutdown_res?;
     result
 }
 
@@ -193,41 +222,47 @@ fn replay(refresh: bool) -> Result {
     } else {
         "auth.workspace_status"
     };
-    let mut baseline = None;
+    let mut traces = Vec::new();
     for (entry, label) in [
         (Entry::Simulator, "Mux"),
         (Entry::Cli, "CLI"),
         (Entry::Mcp, "MCP"),
     ] {
-        let root =
-            std::env::temp_dir().join(format!("wp-{}-{refresh}-{label}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let result = exercise(&root, entry, refresh);
-        fs::remove_dir_all(&root)?;
-        let trace = result?;
+        let root = FixtureTempDir::new(&format!("wp-{refresh}-{label}"))?;
+        let trace = exercise(root.path(), entry, refresh, false)?;
         println!("{}", json!({"action":action,"entry":label,"trace":trace}));
-        if let Some(expected) = &baseline {
-            assert_eq!(expected, &trace)
-        } else {
-            baseline = Some(trace.clone());
-        }
-        let mut duplicate = trace;
-        if refresh {
-            duplicate[0]["calls"] = json!(2)
-        } else {
-            duplicate["calls"] = json!(1)
-        }
-        assert_ne!(Some(duplicate), baseline);
+        traces.push(trace);
     }
+    assert_parity_traces_match(&traces, action)?;
+
+    let fault_root = FixtureTempDir::new(&format!("wp-{refresh}-fault"))?;
+    let fault = exercise(fault_root.path(), Entry::Mcp, refresh, true)?;
+    if refresh {
+        assert_eq!(fault[0]["title"], traces[0][0]["title"]);
+        assert_eq!(fault[0]["profile"], traces[0][0]["profile"]);
+        assert_eq!(fault[0]["quota"], traces[0][0]["quota"]);
+        assert_ne!(
+            fault, traces[0],
+            "{action}: comparator must detect real duplicate workspace_refresh helper execution"
+        );
+    } else {
+        assert_real_fault_rejected(&traces[0], &fault, &[], action)?;
+    }
+
     println!(
         "{}",
-        json!({"action":action,"case":if refresh{"explicit refresh, failure and timeout retaining stale cache"}else{"cold read without helper"},"status":"verified"})
+        json!({"action":action,"case":if refresh{"explicit refresh, failure and timeout retaining stale cache"}else{"cold read without helper"},"duplicate_control":"detected","status":"verified"})
     );
     Ok(())
 }
-fn exercise_open_quota_and_telemetry(root: &Path, entry: Entry) -> Result<Value> {
-    let socket = root.join("owod.sock");
-    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+
+fn exercise_open_quota_and_telemetry(
+    root: &Path,
+    entry: Entry,
+    inject_duplicate_leaf: bool,
+) -> Result<Value> {
+    let hub = IsolatedHub::start_in_dir(root)?;
+    let socket = hub.socket().to_path_buf();
     let (store, _) = AuthStore::open(&root.join("auth.db"))?;
     let mut owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
     owner.set_startup_perm_audit(false);
@@ -254,7 +289,7 @@ echo '{"issues":[{"number":483,"title":"Open quota parity","state":"OPEN"}],"pro
     )?;
     until(|| Ok(ptyd.is_connected()))?;
 
-    let mut observer = RpcClient::connect(&socket, LIMIT)?;
+    let mut observer = hub.connect_client()?;
     observer.dispatch_dynamic(
         "ptyd",
         "session_create",
@@ -268,26 +303,18 @@ echo '{"issues":[{"number":483,"title":"Open quota parity","state":"OPEN"}],"pro
     )?;
 
     let mut daemon = AuthDaemon::connect(&socket, LIMIT, owner)?;
-    let mux = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            MetalOffscreenTarget::new()?,
-            MockAudioBackend::new(),
-            Some(root.to_owned()),
-        )?
-        .with_owo_home(root.to_owned()),
-    ));
     let stop = Arc::new(AtomicBool::new(false));
     let auth = {
         let signal = stop.clone();
         thread::spawn(move || daemon.run_until(&signal))
     };
-    let bridge = {
-        let signal = stop.clone();
-        let runtime = mux.clone();
-        let path = socket.clone();
-        thread::spawn(move || run_owod_mux_loop(&path, runtime, signal))
-    };
+
+    let fixture = MuxControlFixture::builder(format!("wp-open-{entry:?}"))
+        .attach_to_hub(&hub)
+        .use_live_host_probe()
+        .initial_cwd(root.to_path_buf())
+        .spawn()?;
+    let mux = Arc::clone(fixture.runtime());
 
     let result = (|| -> Result<Value> {
         until(|| {
@@ -336,21 +363,16 @@ echo '{"issues":[{"number":483,"title":"Open quota parity","state":"OPEN"}],"pro
 
         // 2. Trigger `auth.workspace_refresh` returning open `anthropic` quota (37% / 14%).
         if ui {
-            mux.lock()
-                .map_err(|_| "Mux lock")?
-                .inject(&InjectBatchParams {
-                    surface: Some("mux".into()),
-                    events: vec![InjectEvent::KeyTap {
-                        key: "r".into(),
-                        modifiers: vec!["cmd".into()],
-                        count: 1,
-                    }],
-                    extra: Map::new(),
-                })?;
+            fixture.press_key("r", true, false)?;
         } else {
-            let accepted =
-                invoke_frontend(entry, &socket, "auth", "workspace_refresh", json!({"cwd": root}))?
-                    .ok_or("missing workspace_refresh reply")?;
+            let accepted = invoke_frontend(
+                entry,
+                &socket,
+                "auth",
+                "workspace_refresh",
+                json!({"cwd": root}),
+            )?
+            .ok_or("missing workspace_refresh reply")?;
             assert_eq!(accepted["refreshing"], true, "{accepted}");
         }
 
@@ -368,6 +390,18 @@ echo '{"issues":[{"number":483,"title":"Open quota parity","state":"OPEN"}],"pro
                 && data["refreshing"] == false
                 && data["quotas"][0]["provider"] == "anthropic")
         })?;
+        if inject_duplicate_leaf {
+            // REAL fixture-level duplicate `auth.workspace_refresh` through `owod`:
+            // final quota + explicit telemetry match identically while helper calls bump 1 -> 2.
+            let _ = invoke_frontend(
+                Entry::Cli,
+                &socket,
+                "auth",
+                "workspace_refresh",
+                json!({"cwd": root}),
+            )?;
+            until(|| Ok(count_lines(&marker)? == 2 && read_ws()?["refreshing"] == false))?;
+        }
         let ws = read_ws()?;
         let observed_quota = if ui {
             until(|| {
@@ -389,9 +423,14 @@ echo '{"issues":[{"number":483,"title":"Open quota parity","state":"OPEN"}],"pro
                 "seven_d_pct": mux_quota.seven_d_pct,
             })
         } else {
-            let status_reply =
-                invoke_frontend(entry, &socket, "auth", "workspace_status", json!({"cwd": root}))?
-                    .ok_or("missing workspace_status reply")?;
+            let status_reply = invoke_frontend(
+                entry,
+                &socket,
+                "auth",
+                "workspace_status",
+                json!({"cwd": root}),
+            )?
+            .ok_or("missing workspace_status reply")?;
             for key in ["tickets", "profiles", "quotas", "failed", "updated_unix_ms"] {
                 assert_eq!(ws[key], status_reply[key], "workspace_status mismatch on {key}");
             }
@@ -401,10 +440,9 @@ echo '{"issues":[{"number":483,"title":"Open quota parity","state":"OPEN"}],"pro
                 "seven_d_pct": status_reply["quotas"][0]["seven_d_pct"],
             })
         };
-        thread::sleep(Duration::from_millis(200));
 
-        let calls = fs::read_to_string(&marker)?.lines().count();
-        assert_eq!(calls, 1);
+        let calls = count_lines(&marker)?;
+        assert_eq!(calls, if inject_duplicate_leaf { 2 } else { 1 });
         let guard = mux.lock().map_err(|_| "Mux lock")?;
         let explicit = guard
             .shell()
@@ -422,12 +460,12 @@ echo '{"issues":[{"number":483,"title":"Open quota parity","state":"OPEN"}],"pro
         }))
     })();
 
+    let shutdown_res = fixture.shutdown();
     stop.store(true, Ordering::SeqCst);
-    let bridge_res = bridge.join().map_err(|_| "bridge panic");
     let auth_res = auth.join().map_err(|_| "daemon panic");
     ptyd.stop();
     let trace = result?;
-    bridge_res?.map_err(|e| e.to_string())?;
+    shutdown_res?;
     auth_res??;
     Ok(trace)
 }
@@ -437,45 +475,49 @@ pub(super) fn status() -> Result {
 }
 pub(super) fn refresh() -> Result {
     replay(true)?;
-    let mut baseline = None;
+    let mut traces = Vec::new();
     for (entry, label) in [
         (Entry::Simulator, "Mux"),
         (Entry::Cli, "CLI"),
         (Entry::Mcp, "MCP"),
     ] {
-        let root = TempDirGuard::new(&format!("wp-open-{label}"))?;
-        let trace = exercise_open_quota_and_telemetry(root.path(), entry)?;
+        let root = FixtureTempDir::new(&format!("wp-open-{label}"))?;
+        let trace = exercise_open_quota_and_telemetry(root.path(), entry, false)?;
         println!(
             "{}",
             json!({"action":"auth.workspace_refresh","mode":"open-quota-telemetry","entry":label,"trace":trace})
         );
-        if let Some(expected) = &baseline {
-            assert_eq!(expected, &trace);
-        } else {
-            baseline = Some(trace.clone());
-        }
-        let mut duplicate = trace;
-        duplicate["calls"] = json!(2);
-        assert_ne!(Some(duplicate), baseline);
+        traces.push(trace);
     }
+    assert_parity_traces_match(&traces, "auth.workspace_refresh#open-quota")?;
+    let fault_root = FixtureTempDir::new("wp-open-fault")?;
+    let fault = exercise_open_quota_and_telemetry(fault_root.path(), Entry::Mcp, true)?;
+    assert_real_fault_rejected(
+        &traces[0],
+        &fault,
+        &[
+            "ws_quota_provider",
+            "observed_quota",
+            "explicit_agent",
+            "explicit_provider",
+            "explicit_ctx_pct",
+            "mux_ctx_pct",
+        ],
+        "auth.workspace_refresh#open-quota",
+    )?;
     println!(
         "{}",
-        json!({"action":"auth.workspace_refresh","case":"explicit ptyd.session_telemetry retention + open provider quota (anthropic) parity across Mux, CLI and MCP","status":"verified"})
+        json!({"action":"auth.workspace_refresh","case":"explicit ptyd.session_telemetry retention + open provider quota (anthropic) parity across Mux, CLI and MCP","duplicate_control":"detected","status":"verified"})
     );
     Ok(())
 }
 
 pub(super) fn git_workspace_auto_primes_once_and_wakes_host() -> Result {
-    use std::sync::atomic::AtomicUsize;
-
-    let root = std::env::temp_dir().join(format!("wp-autoprime-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::DirBuilder::new().mode(0o700).create(&root)?;
+    let hub = IsolatedHub::start("wp-autoprime")?;
+    let root = hub.root().to_path_buf();
     let repo = root.join("git-repo");
     fs::create_dir_all(repo.join(".git"))?;
 
-    let socket = root.join("owod.sock");
-    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&root))?)?;
     let (store, _) = AuthStore::open(&root.join("auth.db"))?;
     let mut owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
     owner.set_startup_perm_audit(false);
@@ -490,30 +532,17 @@ pub(super) fn git_workspace_auto_primes_once_and_wakes_host() -> Result {
     )?;
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
     owner.set_workspace_helper(helper, Duration::from_millis(1400));
-    let mut daemon = AuthDaemon::connect(&socket, LIMIT, owner)?;
+    let mut daemon = AuthDaemon::connect(hub.socket(), LIMIT, owner)?;
     let stop = Arc::new(AtomicBool::new(false));
     let signal = stop.clone();
     let auth = thread::spawn(move || daemon.run_until(&signal));
 
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let mut rt = MuxRuntime::new_live(
-        UptimeClock::new(),
-        MetalOffscreenTarget::new()?,
-        MockAudioBackend::new(),
-        Some(repo),
-    )?
-    .with_owo_home(root.clone());
-    let wakes_cb = wakes.clone();
-    rt.set_host_wake_callback(Arc::new(move || {
-        wakes_cb.fetch_add(1, Ordering::SeqCst);
-    }));
-    let mux = Arc::new(Mutex::new(rt));
-    let bridge = {
-        let signal = stop.clone();
-        let runtime = mux.clone();
-        let path = socket.clone();
-        thread::spawn(move || run_owod_mux_loop(&path, runtime, signal))
-    };
+    let fixture = MuxControlFixture::builder("wp-autoprime-mux")
+        .attach_to_hub(&hub)
+        .use_live_host_probe()
+        .initial_cwd(repo)
+        .spawn()?;
+    let mux = Arc::clone(fixture.runtime());
 
     let result = (|| -> Result {
         // Without pressing ⌘R, entering a git workspace auto-primes once and wakes the host loop.
@@ -527,11 +556,11 @@ pub(super) fn git_workspace_auto_primes_once_and_wakes_host() -> Result {
                 .is_some_and(|t| t.title == "Auto-primed ticket"))
         })?;
         assert!(
-            wakes.load(Ordering::SeqCst) > 0,
+            fixture.host_wake_count() > 0,
             "Workspace reply must wake the host loop"
         );
         thread::sleep(Duration::from_millis(350));
-        let calls = fs::read_to_string(&marker)?.lines().count();
+        let calls = count_lines(&marker)?;
         assert_eq!(
             calls, 1,
             "auto-prime must be throttled/deduped to a single probe"
@@ -539,12 +568,9 @@ pub(super) fn git_workspace_auto_primes_once_and_wakes_host() -> Result {
         Ok(())
     })();
 
+    let shutdown_res = fixture.shutdown();
     stop.store(true, Ordering::SeqCst);
-    bridge
-        .join()
-        .map_err(|_| "bridge panic")?
-        .map_err(|e| e.to_string())?;
     auth.join().map_err(|_| "daemon panic")??;
-    let _ = fs::remove_dir_all(&root);
+    shutdown_res?;
     result
 }

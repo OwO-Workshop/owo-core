@@ -2,60 +2,39 @@
 //! contextual PTY ensure/list/input/promote/reset through Mux, `owo` CLI, and `owo mcp`
 //! against an isolated hub and disposable sessions.
 
+mod common;
+
 use std::fs;
 use std::io::Cursor;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use common::{
+    invoke_cli_on_socket, until_with, FixtureTempDir, IsolatedHub, MuxControlFixture,
+};
 use owo_cli::mcp::McpServer;
-use owo_cli::rpc_client::{parse_service_call_arguments, RpcClient};
-use owo_ctl::{InjectBatchParams, InjectEvent, UptimeClock};
-use owo_mux::audio_queue::MockAudioBackend;
+use owo_cli::rpc_client::RpcClient;
 use owo_mux::print_view::PrintViewState;
-use owo_mux::raster::SceneRasterTarget;
-use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 type ThreadResult<T = Value> = std::result::Result<T, String>;
 
 const LIMIT: Duration = Duration::from_secs(8);
 
-fn until(label: &str, mut ready: impl FnMut() -> TestResult<bool>) -> TestResult {
-    let deadline = Instant::now() + LIMIT;
-    while !ready()? {
-        if Instant::now() >= deadline {
-            return Err(format!("timed out waiting for: {label}").into());
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    Ok(())
+fn until(label: &str, ready: impl FnMut() -> TestResult<bool>) -> TestResult {
+    until_with(LIMIT, ready).map_err(|_| format!("timed out waiting for: {label}").into())
 }
 
 fn call_cli(socket: &Path, service: &str, action: &str, input: Value) -> TestResult<Value> {
-    let input_str = input.to_string();
-    let owo_cli::Route::ServiceCall {
-        service: parsed_service,
-        action: parsed_action,
-        args,
-    } = owo_cli::parse_route(&[service, action, "--json", &input_str])
-    else {
-        return Err(format!("CLI failed to route {service} {action}").into());
-    };
-    let parsed_args = parse_service_call_arguments(&parsed_service, &parsed_action, &args)?;
-    let mut cli = RpcClient::connect(socket, LIMIT)?;
-    Ok(Value::Object(cli.dispatch_dynamic(
-        &parsed_service,
-        &parsed_action,
-        parsed_args,
-        None,
-    )?))
+    let val = invoke_cli_on_socket(socket, service, action, input)?;
+    if let Value::String(err) = val {
+        return Err(err.into());
+    }
+    Ok(val)
 }
 
 fn call_mcp(socket: &Path, tool_name: &str, args: Value) -> TestResult<Value> {
@@ -113,65 +92,33 @@ fn list_ids(list: &Value) -> Vec<String> {
         .collect()
 }
 
-fn config_set(socket: &Path, key: &str, value: Value) -> TestResult<Value> {
-    let mut cli = RpcClient::connect(socket, LIMIT)?;
-    Ok(Value::Object(cli.config_set(
-        vec![owo_ctl::ConfigSetEntry {
-            key: key.to_owned(),
-            value,
-            extra: Map::new(),
-        }],
-        None,
-        false,
-        None,
-    )?))
-}
-
-fn config_get(socket: &Path, key: &str) -> TestResult<Value> {
-    let mut cli = RpcClient::connect(socket, LIMIT)?;
+fn config_get(hub: &IsolatedHub, key: &str) -> TestResult<Value> {
+    let mut cli = hub.connect_client()?;
     Ok(Value::Object(cli.config_get(Some(key))?))
 }
 
 #[test]
 fn ticket_594_control_parity_contextual_pty_cli_mcp_and_mux() -> TestResult {
-    let root = std::env::temp_dir().join(format!(
-        "owo-594-t5-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let _ = fs::remove_dir_all(&root);
-    fs::DirBuilder::new().mode(0o700).create(&root)?;
-    let socket = root.join("owod.sock");
+    let root_guard = FixtureTempDir::new("owo-594-t5")?;
+    let root = root_guard.path().to_path_buf();
     let hub_dir = root.join("hub");
     let ptyd_dir = root.join("ptyd");
     fs::create_dir_all(&hub_dir)?;
     fs::create_dir_all(&ptyd_dir)?;
 
-    let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    let hub = IsolatedHub::start_in_dir(&hub_dir)?;
+    let socket = hub.socket().to_path_buf();
     let mut ptyd_cfg = PtydConfig::in_dir(&ptyd_dir);
     ptyd_cfg.artifact_home = root.clone();
     let mut ptyd = PtydDaemon::start(socket.clone(), PtydService::open(ptyd_cfg)?)?;
     until("ptyd connected", || Ok(ptyd.is_connected()))?;
 
-    let mux_rt = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            SceneRasterTarget::new()?,
-            MockAudioBackend::new(),
-            Some(root.clone()),
-        )?
-        .with_owo_home(root.clone()),
-    ));
-    let mux_stop = Arc::new(AtomicBool::new(false));
-    let mux_thread = {
-        let sock = socket.clone();
-        let rt = Arc::clone(&mux_rt);
-        let stop = Arc::clone(&mux_stop);
-        thread::spawn(move || run_owod_mux_loop(&sock, rt, stop))
-    };
+    let fixture = MuxControlFixture::builder("owo-594-mux")
+        .attach_to_hub(&hub)
+        .use_live_host_probe()
+        .initial_cwd(root.clone())
+        .spawn()?;
+    let mux_rt = Arc::clone(fixture.runtime());
 
     let outcome = (|| -> TestResult {
         until("mux connected to isolated owod", || {
@@ -182,17 +129,11 @@ fn ticket_594_control_parity_contextual_pty_cli_mcp_and_mux() -> TestResult {
         })?;
 
         // Configure agent/effort through CLI and MCP against the same owner.
-        let _ = config_set(&socket, "context_agent.agent", json!("claude"))?;
-        let mcp_effort = call_mcp(
-            &socket,
-            "owo_config_set",
-            json!({
-                "entries": [{ "key": "context_agent.effort", "value": "fast" }]
-            }),
-        )?;
-        let _ = mcp_effort;
-        let agent_cfg = config_get(&socket, "context_agent.agent")?;
-        let effort_cfg = call_mcp(&socket, "owo_config_get", json!({ "key": "context_agent.effort" }))?;
+        let _ = hub.config_set("context_agent.agent", json!("claude"))?;
+        let _ = hub.invoke_mcp_config_set("context_agent.effort", json!("fast"))?;
+        let agent_cfg = config_get(&hub, "context_agent.agent")?;
+        let effort_cfg =
+            call_mcp(&socket, "owo_config_get", json!({ "key": "context_agent.effort" }))?;
         assert_eq!(
             agent_cfg
                 .get("value")
@@ -374,19 +315,8 @@ fn ticket_594_control_parity_contextual_pty_cli_mcp_and_mux() -> TestResult {
                     "printing",
                 ),
             );
-            let _ = g.inject(&InjectBatchParams {
-                surface: Some("mux".into()),
-                events: vec![InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("left".into()),
-                    count: 1,
-                    meta: false,
-                    target_id: Some("session_tile_print:h2c".into()),
-                }],
-                extra: Default::default(),
-            })?;
         }
+        let _ = fixture.click_target("session_tile_print:h2c")?;
         until("mux keeps the same contextual child after print open", || {
             let listed = call_cli(
                 &socket,
@@ -404,21 +334,7 @@ fn ticket_594_control_parity_contextual_pty_cli_mcp_and_mux() -> TestResult {
         })?;
 
         // Mux RST closes the live contextual PTY; the next ensure must spawn a fresh child.
-        {
-            let mut g = mux_rt.lock().map_err(|_| "lock")?;
-            let _ = g.inject(&InjectBatchParams {
-                surface: Some("mux".into()),
-                events: vec![InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("left".into()),
-                    count: 1,
-                    meta: false,
-                    target_id: Some("ctx_agent_reset".into()),
-                }],
-                extra: Default::default(),
-            })?;
-        }
+        let _ = fixture.click_target("ctx_agent_reset")?;
         let mut reset_sid = String::new();
         let mut reset_pid = None;
         until("mux reset replaces the print contextual session", || {
@@ -458,21 +374,7 @@ fn ticket_594_control_parity_contextual_pty_cli_mcp_and_mux() -> TestResult {
         }
 
         // Mux POP promotes the replacement session; CLI/MCP default lists must then include it.
-        {
-            let mut g = mux_rt.lock().map_err(|_| "lock")?;
-            let _ = g.inject(&InjectBatchParams {
-                surface: Some("mux".into()),
-                events: vec![InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("left".into()),
-                    count: 1,
-                    meta: false,
-                    target_id: Some("ctx_agent_pop_out".into()),
-                }],
-                extra: Default::default(),
-            })?;
-        }
+        let _ = fixture.click_target("ctx_agent_pop_out")?;
         until("mux pop-out promotes the contextual session", || {
             let listed = call_mcp(&socket, "owo_ptyd_session_list", json!({}))?;
             Ok(list_ids(&listed).iter().any(|id| id == &reset_sid))
@@ -562,9 +464,8 @@ fn ticket_594_control_parity_contextual_pty_cli_mcp_and_mux() -> TestResult {
         Ok(())
     })();
 
-    mux_stop.store(true, Ordering::SeqCst);
-    let _ = mux_thread.join();
+    let shutdown_res = fixture.shutdown();
     ptyd.stop();
-    let _ = fs::remove_dir_all(&root);
+    shutdown_res?;
     outcome
 }

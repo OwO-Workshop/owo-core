@@ -6,21 +6,24 @@
 //! - Wrapped `⌘M` Health pending/unstable DR and latch banners with zero horizontal clipping
 //! - Strict fail-closed ad-hoc signature counterexample (0 probes, 0 helper spawns, offending bundles named)
 
+mod common;
+
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use common::{until_with, FixtureTempDir as ScratchDir, IsolatedHub, MuxControlFixture};
 use owo_authd::{
     evaluate_dr_stability, AuthConfig, AuthDaemon, AuthError, AuthService, AuthStore,
     BundleAuditEntry, BundleAuditor, BundleSigningInspection, MemoryKeychainBackend,
 };
 use owo_ctl::{
     InjectBatchParams, InjectEvent, TccDrState, TccGateBlockReason, TccGateDecision,
-    TccProtectedFolder, UptimeClock,
+    TccProtectedFolder,
 };
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::clock::ManualClock;
@@ -28,16 +31,14 @@ use owo_mux::headless::encode_rgba_png;
 use owo_mux::monitor_wire::{MonitorWireState, PermissionHealthRow};
 use owo_mux::palette::PaletteRegistry;
 use owo_mux::raster::SceneRasterTarget;
-use owo_mux::render_target::{MetalOffscreenTarget, MuxRenderTarget, RenderScene, TextAlign};
+use owo_mux::render_target::{MuxRenderTarget, RenderScene, TextAlign};
 use owo_mux::right_panel::{RightPanelState, RightPanelTab, RightPanelTccCard};
-use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
+use owo_mux::runtime_bridge::MuxRuntime;
 use owo_mux::MonitorOverlay;
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct EnvGuard {
@@ -63,37 +64,9 @@ impl Drop for EnvGuard {
     }
 }
 
-struct ScratchDir(PathBuf);
-
-impl ScratchDir {
-    fn new(tag: &str) -> TestResult<Self> {
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("owo-597-{tag}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        Ok(Self(dir))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 fn until_msg(timeout: Duration, msg: &str, mut pred: impl FnMut() -> bool) -> TestResult {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if pred() {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(15));
-    }
-    Err(format!("condition timed out: {msg}").into())
+    until_with(timeout, || Ok(pred()))
+        .map_err(|_| format!("condition timed out: {msg}").into())
 }
 
 fn until(timeout: Duration, pred: impl FnMut() -> bool) -> TestResult {
@@ -486,8 +459,8 @@ fn fresh_db_startup_auto_audits_dr_and_right_panel_cta_unlocks_documents_tickets
     let calls_file = tmp.path().join("helper-calls.log");
     let helper = create_counting_workspace_helper(tmp.path(), &calls_file)?;
 
-    let socket = tmp.path().join("owod.sock");
-    let mut server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?)?;
+    let hub = IsolatedHub::start_in_dir(tmp.path())?;
+    let socket = hub.socket().to_path_buf();
 
     let dr_stable = Arc::new(AtomicBool::new(true));
     let audit_calls = Arc::new(AtomicUsize::new(0));
@@ -518,25 +491,21 @@ fn fresh_db_startup_auto_audits_dr_and_right_panel_cta_unlocks_documents_tickets
 
     let probe_calls = Arc::new(AtomicUsize::new(0));
     let probe_ref = Arc::clone(&probe_calls);
-    let mut rt = MuxRuntime::new_live(
-        UptimeClock::new(),
-        MetalOffscreenTarget::new()?,
-        MockAudioBackend::new(),
-        Some(docs_repo.clone()),
-    )?
-    .with_owo_home(tmp.path().to_owned());
-    rt.set_tcc_home_override(Some(fake_home));
-    rt.set_mux_tcc_probe_override(Vec::new());
-    rt.set_tcc_folder_probe(Arc::new(move |_path| {
-        probe_ref.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }));
-
-    let shared = Arc::new(Mutex::new(rt));
-    let mux_stop = Arc::clone(&stop);
-    let mux_rt = Arc::clone(&shared);
-    let mux_sock = socket.clone();
-    let mux_h = thread::spawn(move || run_owod_mux_loop(&mux_sock, mux_rt, mux_stop));
+    let fixture = MuxControlFixture::builder("owo-597-startup-unlock")
+        .attach_to_hub(&hub)
+        .use_live_host_probe()
+        .initial_cwd(docs_repo.clone())
+        .with_runtime_setup(move |rt| {
+            rt.set_tcc_home_override(Some(fake_home));
+            rt.set_mux_tcc_probe_override(Vec::new());
+            rt.set_tcc_folder_probe(Arc::new(move |_path| {
+                probe_ref.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }));
+            Ok(())
+        })
+        .spawn()?;
+    let shared = Arc::clone(fixture.runtime());
 
     let res = (|| -> TestResult {
         // 1. Fresh DB auto-audit publishes stable DR -> Mux transitions from DrUnaudited to
@@ -560,24 +529,13 @@ fn fresh_db_startup_auto_audits_dr_and_right_panel_cta_unlocks_documents_tickets
         //    with EXACTLY ONE workspace_refresh helper invocation!
         {
             let mut g = shared.lock().map_err(|_| "lock")?;
-            let (_, rects) = g.shell_mut().build_scene(1440, 900, 1.0, 10_000)?;
+            let (_, rects) = g.build_scene(1440, 900, 1.0)?;
             assert!(
                 rects.iter().any(|r| r.id == "right_tickets_empty_cta"),
                 "expected clickable right_tickets_empty_cta in Right Panel"
             );
-            let _ = g.inject(&InjectBatchParams {
-                surface: Some("mux".into()),
-                events: vec![InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("left".into()),
-                    count: 1,
-                    target_id: Some("right_tickets_empty_cta".into()),
-                    meta: false,
-                }],
-                extra: Map::new(),
-            })?;
         }
+        let _ = fixture.click_target("right_tickets_empty_cta")?;
         until(Duration::from_secs(5), || {
             shared.lock().ok().is_some_and(|g| {
                 g.shell().right_panel().tcc_card.is_none()
@@ -599,12 +557,12 @@ fn fresh_db_startup_auto_audits_dr_and_right_panel_cta_unlocks_documents_tickets
         Ok(())
     })();
 
+    let shutdown_res = fixture.shutdown();
     stop.store(true, Ordering::Release);
-    let mux_join = mux_h.join().map_err(|_| "mux loop thread panicked")?;
     let auth_join = auth_h.join().map_err(|_| "authd thread panicked")?;
-    server.stop();
+    drop(hub);
     res?;
-    mux_join?;
+    shutdown_res?;
     auth_join?;
     Ok(())
 }
@@ -625,9 +583,8 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
         fs::create_dir_all(&mux_app)?;
         let _bundle_env = EnvGuard::set("OWO_APP_BUNDLE_DIRS", &apps.to_string_lossy());
 
-        let socket = tmp.path().join("owod.sock");
-        let mut server =
-            HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?)?;
+        let hub = IsolatedHub::start_in_dir(tmp.path())?;
+        let socket = hub.socket().to_path_buf();
 
         let dr_stable = Arc::new(AtomicBool::new(true));
         let audit_calls = Arc::new(AtomicUsize::new(0));
@@ -645,21 +602,17 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
         let auth_h = thread::spawn(move || daemon.run_until(&auth_stop));
 
         // Default auto_perm_audit_fallback == true must fire auth.perm_audit ONCE automatically!
-        let mut rt = MuxRuntime::new_live(
-            UptimeClock::new(),
-            MetalOffscreenTarget::new()?,
-            MockAudioBackend::new(),
-            Some(docs_repo),
-        )?
-        .with_owo_home(tmp.path().to_owned());
-        rt.set_tcc_home_override(Some(fake_home));
-        rt.set_mux_tcc_probe_override(Vec::new());
-
-        let shared = Arc::new(Mutex::new(rt));
-        let mux_stop = Arc::clone(&stop);
-        let mux_rt = Arc::clone(&shared);
-        let mux_sock = socket.clone();
-        let mux_h = thread::spawn(move || run_owod_mux_loop(&mux_sock, mux_rt, mux_stop));
+        let fixture = MuxControlFixture::builder("owo-597-mux-fallback")
+            .attach_to_hub(&hub)
+            .use_live_host_probe()
+            .initial_cwd(docs_repo)
+            .with_runtime_setup(move |rt| {
+                rt.set_tcc_home_override(Some(fake_home));
+                rt.set_mux_tcc_probe_override(Vec::new());
+                Ok(())
+            })
+            .spawn()?;
+        let shared = Arc::clone(fixture.runtime());
 
         let res = (|| -> TestResult {
             until_msg(Duration::from_secs(5), "Part A1: Mux fallback -> Stable", || {
@@ -677,12 +630,12 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
             Ok(())
         })();
 
+        let shutdown_res = fixture.shutdown();
         stop.store(true, Ordering::Release);
-        let mux_join = mux_h.join().map_err(|_| "mux loop thread panicked")?;
         let auth_join = auth_h.join().map_err(|_| "authd thread panicked")?;
-        server.stop();
+        drop(hub);
         res?;
-        mux_join?;
+        shutdown_res?;
         auth_join?;
     }
 
@@ -702,9 +655,8 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
         let calls_file = tmp.path().join("helper-calls.log");
         let helper = create_counting_workspace_helper(tmp.path(), &calls_file)?;
 
-        let socket = tmp.path().join("owod.sock");
-        let mut server =
-            HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?)?;
+        let hub = IsolatedHub::start_in_dir(tmp.path())?;
+        let socket = hub.socket().to_path_buf();
 
         let dr_stable = Arc::new(AtomicBool::new(true));
         let audit_calls = Arc::new(AtomicUsize::new(0));
@@ -731,26 +683,22 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
 
         let probe_calls = Arc::new(AtomicUsize::new(0));
         let probe_ref = Arc::clone(&probe_calls);
-        let mut rt = MuxRuntime::new_live(
-            UptimeClock::new(),
-            MetalOffscreenTarget::new()?,
-            MockAudioBackend::new(),
-            Some(docs_repo),
-        )?
-        .with_owo_home(tmp.path().to_owned());
-        rt.set_tcc_home_override(Some(fake_home));
-        rt.set_mux_tcc_probe_override(Vec::new());
-        rt.set_auto_perm_audit_fallback(false);
-        rt.set_tcc_folder_probe(Arc::new(move |_path| {
-            probe_ref.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }));
-
-        let shared = Arc::new(Mutex::new(rt));
-        let mux_stop = Arc::clone(&stop);
-        let mux_rt = Arc::clone(&shared);
-        let mux_sock = socket.clone();
-        let mux_h = thread::spawn(move || run_owod_mux_loop(&mux_sock, mux_rt, mux_stop));
+        let fixture = MuxControlFixture::builder("owo-597-cmdr-unaudited")
+            .attach_to_hub(&hub)
+            .use_live_host_probe()
+            .initial_cwd(docs_repo)
+            .with_runtime_setup(move |rt| {
+                rt.set_tcc_home_override(Some(fake_home));
+                rt.set_mux_tcc_probe_override(Vec::new());
+                rt.set_auto_perm_audit_fallback(false);
+                rt.set_tcc_folder_probe(Arc::new(move |_path| {
+                    probe_ref.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }));
+                Ok(())
+            })
+            .spawn()?;
+        let shared = Arc::clone(fixture.runtime());
 
         let res = (|| -> TestResult {
             until_msg(Duration::from_secs(5), "Part A2: initial DrUnaudited card", || {
@@ -766,18 +714,7 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
             assert!(!calls_file.exists());
 
             // Press Cmd+R while DrUnaudited -> audits dev.owo.mux -> unlocks -> loads tickets!
-            {
-                let mut g = shared.lock().map_err(|_| "lock")?;
-                let _ = g.inject(&InjectBatchParams {
-                    surface: Some("mux".into()),
-                    events: vec![InjectEvent::KeyTap {
-                        key: "r".into(),
-                        modifiers: vec!["cmd".into()],
-                        count: 1,
-                    }],
-                    extra: Map::new(),
-                })?;
-            }
+            let _ = fixture.press_key("r", true, false)?;
             until_msg(Duration::from_secs(5), "Part A2: Cmd+R audit+unlock -> #597 ticket", || {
                 shared.lock().ok().is_some_and(|g| {
                     g.tcc_gate().dr_state() == TccDrState::Stable
@@ -799,12 +736,12 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
             Ok(())
         })();
 
+        let shutdown_res = fixture.shutdown();
         stop.store(true, Ordering::Release);
-        let mux_join = mux_h.join().map_err(|_| "mux loop thread panicked")?;
         let auth_join = auth_h.join().map_err(|_| "authd thread panicked")?;
-        server.stop();
+        drop(hub);
         res?;
-        mux_join?;
+        shutdown_res?;
         auth_join?;
     }
 
@@ -824,9 +761,8 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
         let calls_file = tmp.path().join("helper-calls.log");
         let helper = create_counting_workspace_helper(tmp.path(), &calls_file)?;
 
-        let socket = tmp.path().join("owod.sock");
-        let mut server =
-            HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?)?;
+        let hub = IsolatedHub::start_in_dir(tmp.path())?;
+        let socket = hub.socket().to_path_buf();
 
         let dr_stable = Arc::new(AtomicBool::new(false));
         let audit_calls = Arc::new(AtomicUsize::new(0));
@@ -850,25 +786,21 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
 
         let probe_calls = Arc::new(AtomicUsize::new(0));
         let probe_ref = Arc::clone(&probe_calls);
-        let mut rt = MuxRuntime::new_live(
-            UptimeClock::new(),
-            MetalOffscreenTarget::new()?,
-            MockAudioBackend::new(),
-            Some(docs_repo.clone()),
-        )?
-        .with_owo_home(tmp.path().to_owned());
-        rt.set_tcc_home_override(Some(fake_home));
-        rt.set_mux_tcc_probe_override(Vec::new());
-        rt.set_tcc_folder_probe(Arc::new(move |_path| {
-            probe_ref.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }));
-
-        let shared = Arc::new(Mutex::new(rt));
-        let mux_stop = Arc::clone(&stop);
-        let mux_rt = Arc::clone(&shared);
-        let mux_sock = socket.clone();
-        let mux_h = thread::spawn(move || run_owod_mux_loop(&mux_sock, mux_rt, mux_stop));
+        let fixture = MuxControlFixture::builder("owo-597-adhoc")
+            .attach_to_hub(&hub)
+            .use_live_host_probe()
+            .initial_cwd(docs_repo.clone())
+            .with_runtime_setup(move |rt| {
+                rt.set_tcc_home_override(Some(fake_home));
+                rt.set_mux_tcc_probe_override(Vec::new());
+                rt.set_tcc_folder_probe(Arc::new(move |_path| {
+                    probe_ref.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }));
+                Ok(())
+            })
+            .spawn()?;
+        let shared = Arc::clone(fixture.runtime());
 
         let res = (|| -> TestResult {
             until_msg(Duration::from_secs(5), "Part B: adhoc -> DrUnstable card", || {
@@ -884,32 +816,18 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
             // Explicit Cmd+R while DrUnstable MUST NOT bypass, probe, or spawn helpers.
             {
                 let mut g = shared.lock().map_err(|_| "lock")?;
-                let (_, rects) = g.shell_mut().build_scene(1440, 900, 1.0, 11_000)?;
+                let (_, rects) = g.build_scene(1440, 900, 1.0)?;
                 assert!(
                     !rects.iter().any(|r| r.id == "right_tickets_empty_cta"),
                     "DrUnstable card must NOT render an Unlock bypass CTA"
                 );
                 assert!(rects.iter().any(|r| r.id == "right_tickets_empty_audit"));
                 assert!(rects.iter().any(|r| r.id == "right_tickets_empty_health"));
-                let _ = g.inject(&InjectBatchParams {
-                    surface: Some("mux".into()),
-                    events: vec![
-                        InjectEvent::KeyTap {
-                            key: "r".into(),
-                            modifiers: vec!["cmd".into()],
-                            count: 1,
-                        },
-                        InjectEvent::PointerClick {
-                            x: 0.0,
-                            y: 0.0,
-                            button: Some("left".into()),
-                            count: 1,
-                            target_id: Some("right_tickets_empty_health".into()),
-                            meta: false,
-                        },
-                    ],
-                    extra: Map::new(),
-                })?;
+            }
+            let _ = fixture.press_key("r", true, false)?;
+            let _ = fixture.click_target("right_tickets_empty_health")?;
+            {
+                let g = shared.lock().map_err(|_| "lock")?;
                 assert_eq!(
                     g.shell().monitor_wire().mode(),
                     MonitorOverlay::Monitor,
@@ -922,12 +840,12 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
             Ok(())
         })();
 
+        let shutdown_res = fixture.shutdown();
         stop.store(true, Ordering::Release);
-        let mux_join = mux_h.join().map_err(|_| "mux loop thread panicked")?;
         let auth_join = auth_h.join().map_err(|_| "authd thread panicked")?;
-        server.stop();
+        drop(hub);
         res?;
-        mux_join?;
+        shutdown_res?;
         auth_join?;
     }
 

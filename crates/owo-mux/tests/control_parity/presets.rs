@@ -1,27 +1,19 @@
 //! Session tile replay. Mux runs its normal bridge on all three paths so
 //! the independent view must observe external writes without echoing them.
-use super::{invoke_frontend, until, Entry, Result, RpcClient, LIMIT};
-use owo_ctl::{InjectBatchParams, InjectEvent};
-use owo_mux::{
-    audio_queue::MockAudioBackend,
-    clock::UptimeClock,
-    render_target::MetalOffscreenTarget,
-    runtime_bridge::{run_owod_mux_loop, MuxRuntime},
+use super::{
+    assert_parity_traces_match, assert_real_fault_rejected, invoke_frontend, until, Entry,
+    FixtureTempDir, IsolatedHub, MuxControlFixture, Result, RpcClient,
 };
+use owo_ctl::InjectEvent;
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-
-type Runtime = MuxRuntime<MetalOffscreenTarget, UptimeClock, MockAudioBackend>;
-type Shared = Arc<Mutex<Runtime>>;
 
 fn tap(count: u8) -> InjectEvent {
     InjectEvent::KeyTap {
@@ -37,14 +29,7 @@ fn click(id: &str) -> InjectEvent {
         button: Some("left".into()),
         count: 1,
         target_id: Some(id.to_owned()),
-                meta: false,
-    }
-}
-fn batch(events: Vec<InjectEvent>) -> InjectBatchParams {
-    InjectBatchParams {
-        surface: Some("mux".into()),
-        events,
-        extra: Map::new(),
+        meta: false,
     }
 }
 
@@ -55,9 +40,11 @@ fn state(observer: &mut RpcClient<UnixStream>) -> Result<Value> {
     Ok(json!([payload["session_count"], payload["live_pty_count"]]))
 }
 
-fn observed(mux: &Shared) -> Result<Value> {
+fn observed(fixture: &MuxControlFixture) -> Result<Value> {
     Ok(serde_json::to_value(
-        mux.lock()
+        fixture
+            .runtime()
+            .lock()
             .map_err(|_| "mux lock")?
             .shell()
             .custom_session_presets(),
@@ -94,7 +81,7 @@ enum Scenario {
     Timeout,
 }
 
-fn edit(mux: &Shared, name: &str, command: &str, icon: &str) -> Result {
+fn edit(fixture: &MuxControlFixture, name: &str, command: &str, icon: &str) -> Result {
     let mut actions = if name == "Check" {
         vec![tap(2), click("session_picker_new_preset")]
     } else {
@@ -116,21 +103,24 @@ fn edit(mux: &Shared, name: &str, command: &str, icon: &str) -> Result {
         click(&format!("session_picker_preset_icon_{icon}")),
         click("session_picker_preset_save"),
     ]);
-    mux.lock()
-        .map_err(|_| "mux lock")?
-        .inject(&batch(actions))?;
+    let _ = fixture.inject_typed(&actions)?;
     Ok(())
 }
 
-fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
+fn exercise(
+    entry: Entry,
+    root: &Path,
+    scenario: Scenario,
+    inject_duplicate_leaf: bool,
+) -> Result<Value> {
     let close = scenario == Scenario::Close;
     let launch = !matches!(scenario, Scenario::Catalog | Scenario::Close);
     let quick = scenario == Scenario::Quick;
     let timeout = scenario == Scenario::Timeout;
-    let socket = root.join("owod.sock");
     let data = root.join("ptyd");
     fs::create_dir(&data)?;
-    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+    let hub = IsolatedHub::start_in_dir(root)?;
+    let socket = hub.socket().to_path_buf();
     let resolver = Arc::new(TimedOutWorkspace {
         root: root.to_owned(),
         attempts: 0.into(),
@@ -144,7 +134,8 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
     };
     let mut daemon = PtydDaemon::start(socket.clone(), service)?;
     until(|| Ok(daemon.is_connected()))?;
-    let mut observer = RpcClient::connect(&socket, LIMIT)?;
+
+    let mut observer = hub.connect_client()?;
     observer.dispatch_dynamic(
         "ptyd",
         "session_create",
@@ -171,22 +162,14 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
         )?;
         until(|| Ok(state(&mut observer)? == json!([1, 1])))?;
     }
-    let mux = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            MetalOffscreenTarget::new()?,
-            MockAudioBackend::new(),
-            Some(cwd.to_owned()),
-        )?
-        .with_owo_home(root.to_owned()),
-    ));
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker = {
-        let signal = stop.clone();
-        let sock = socket.clone();
-        let runtime = mux.clone();
-        thread::spawn(move || run_owod_mux_loop(&sock, runtime, signal))
-    };
+
+    let fixture = MuxControlFixture::builder(format!("t5p-{entry:?}"))
+        .attach_to_hub(&hub)
+        .use_live_host_probe()
+        .initial_cwd(cwd.to_owned())
+        .spawn()?;
+    let mux = Arc::clone(fixture.runtime());
+
     let result = (|| -> Result<Value> {
         until(|| {
             Ok(mux
@@ -217,14 +200,13 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
                     .any(|row| row.id == "local-2"))
             })?;
             if matches!(entry, Entry::Simulator) {
-                let mut rt = mux.lock().map_err(|_| "mux lock")?;
-                rt.inject(&batch(vec![InjectEvent::PointerHold {
+                let _ = fixture.inject_typed(&[InjectEvent::PointerHold {
                     x: 0.,
                     y: 0.,
                     duration_ms: 1650,
                     button: Some("left".into()),
                     target_id: Some("session_close_local-2".into()),
-                }]))?;
+                }])?;
             } else {
                 let reply = frontend("session_close", json!({"session_id":"local-2"}))?;
                 assert_eq!(reply["closed"], true, "{reply}");
@@ -232,8 +214,8 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
             until(|| Ok(state(&mut observer)? == json!([1, 1]) && root.join("marker").exists()))?;
         } else if quick {
             if matches!(entry, Entry::Simulator) {
+                let _ = fixture.inject_typed(&[tap(1)])?;
                 let mut rt = mux.lock().map_err(|_| "mux lock")?;
-                rt.inject(&batch(vec![tap(1)]))?;
                 let deadline = rt.now_ms() + owo_mux::headless::DOUBLE_TAP_WINDOW_MS;
                 assert!(rt.shell_mut().poll_pending_chords(deadline));
             } else {
@@ -245,11 +227,9 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
             }
             until(|| Ok(state(&mut observer)? == json!([2, 2])))?;
         } else if launch {
-            until(|| Ok(observed(&mux)? == json!([preset])))?;
+            until(|| Ok(observed(&fixture)? == json!([preset])))?;
             if matches!(entry, Entry::Simulator) {
-                mux.lock()
-                    .map_err(|_| "mux lock")?
-                    .inject(&batch(vec![tap(2), click("session_picker_custom_check")]))?;
+                let _ = fixture.inject_typed(&[tap(2), click("session_picker_custom_check")])?;
             } else {
                 let reply = frontend(
                     "session_create",
@@ -283,7 +263,7 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
                 preset["args"] = json!(["-c", "echo two words", ""]);
                 if matches!(entry, Entry::Simulator) {
                     edit(
-                        &mux,
+                        &fixture,
                         name,
                         &format!(
                             "{} -c 'echo two words' ''",
@@ -304,10 +284,10 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
                     )?;
                     Ok(
                         listed["presets"] == json!([preset])
-                            && observed(&mux)? == listed["presets"],
+                            && observed(&fixture)? == listed["presets"],
                     )
                 })?;
-                let items = observed(&mux)?;
+                let items = observed(&fixture)?;
                 if !matches!(entry, Entry::Simulator) {
                     assert_eq!(frontend("preset", json!({"op":"list"}))?["presets"], items);
                     assert_eq!(
@@ -350,10 +330,9 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
                     "{rejected_icon}"
                 );
             }
-            assert_eq!(observed(&mux)?, json!([preset]));
+            assert_eq!(observed(&fixture)?, json!([preset]));
             if matches!(entry, Entry::Simulator) {
-                let delete = batch(vec![click("session_picker_custom_del_check")]);
-                mux.lock().map_err(|_| "mux lock")?.inject(&delete)?;
+                let _ = fixture.click_target("session_picker_custom_del_check")?;
             } else {
                 assert_eq!(
                     frontend("preset", json!({"op":"remove","id":"check"}))?["presets"],
@@ -361,8 +340,40 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
                 );
             }
             until(|| {
-                Ok(observed(&mux)? == json!([])
+                Ok(observed(&fixture)? == json!([])
                     && fs::read_to_string(data.join("session-presets.json"))? == "[]")
+            })?;
+        }
+        if inject_duplicate_leaf {
+            // REAL fixture-level preset upsert + remove bounce through `owod`:
+            // final catalog, state, and marker stay identical while `ptyd.session.changed`
+            // `events` advances by +2.
+            let bounce = json!({
+                "id": "fault-bounce",
+                "name": "Fault Bounce",
+                "agent_kind": "shell",
+                "workspace_mode": "current",
+                "command": "/bin/sh",
+                "args": []
+            });
+            let _ = invoke_frontend(
+                Entry::Cli,
+                &socket,
+                "ptyd",
+                "preset",
+                json!({"op": "upsert", "preset": bounce}),
+            )?;
+            let _ = invoke_frontend(
+                Entry::Cli,
+                &socket,
+                "ptyd",
+                "preset",
+                json!({"op": "remove", "id": "fault-bounce"}),
+            )?;
+            until(|| {
+                Ok(!observed(&fixture)?
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|p| p["id"] == "fault-bounce")))
             })?;
         }
         // Observe past the bridge's two-second bootstrap retry window after a timeout.
@@ -383,16 +394,14 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
             if timeout { 2 } else { 0 }
         );
         let launched = launch && !timeout;
-        assert_eq!(
-            events,
-            if timeout {
-                0
-            } else if launch || close {
-                1
-            } else {
-                3
-            }
-        );
+        let expected_events = (if timeout {
+            0
+        } else if launch || close {
+            1
+        } else {
+            3
+        }) + if inject_duplicate_leaf { 2 } else { 0 };
+        assert_eq!(events, expected_events);
         assert_eq!(
             marker,
             if close {
@@ -411,23 +420,25 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
                 json!([1, 1])
             }
         );
-        Ok(
-            json!({"timeout":timeout,"outcomes":outcomes,"state":counts,"events":events,"marker":marker,"catalog":observed(&mux)?}),
-        )
+        Ok(json!({
+            "timeout": timeout,
+            "outcomes": outcomes,
+            "state": counts,
+            "events": events,
+            "marker": marker,
+            "catalog": observed(&fixture)?
+        }))
     })();
-    stop.store(true, Ordering::SeqCst);
-    worker
-        .join()
-        .map_err(|_| "Mux worker panic")?
-        .map_err(|e| e.to_string())?;
+
+    let shutdown_res = fixture.shutdown();
     daemon.stop();
+    shutdown_res?;
     result
 }
 
 fn replay(case: Scenario) -> Result {
     let launch = case != Scenario::Catalog;
     let timeout = case == Scenario::Timeout;
-    let mut baseline = None;
     let action = if case == Scenario::Close {
         "ptyd.session_close"
     } else if launch {
@@ -435,44 +446,44 @@ fn replay(case: Scenario) -> Result {
     } else {
         "ptyd.preset"
     };
+    let scenario = if case == Scenario::Close {
+        "close"
+    } else if case == Scenario::Quick {
+        "quick"
+    } else if timeout {
+        "timeout"
+    } else if launch {
+        "launch"
+    } else {
+        "catalog"
+    };
+    let mut traces = Vec::new();
     for (entry, label) in [
         (Entry::Simulator, "Mux"),
         (Entry::Cli, "CLI"),
         (Entry::Mcp, "MCP"),
     ] {
-        let scenario = if case == Scenario::Close {
-            "close"
-        } else if case == Scenario::Quick {
-            "quick"
-        } else if timeout {
-            "timeout"
-        } else if launch {
-            "launch"
-        } else {
-            "catalog"
-        };
-        let root =
-            std::env::temp_dir().join(format!("t5p-{scenario}-{}-{label}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let result = exercise(entry, &root, case);
-        fs::remove_dir_all(&root)?;
-        let trace = result?;
+        let root = FixtureTempDir::new(&format!("t5p-{scenario}-{label}"))?;
+        let trace = exercise(entry, root.path(), case, false)?;
         println!("{}", json!({"action":action,"entry":label,"trace":trace}));
-        if let Some(expected) = &baseline {
-            assert_eq!(expected, &trace)
-        } else {
-            baseline = Some(trace.clone())
-        }
-        let mut duplicate = trace.clone();
-        duplicate["events"] = json!(99);
-        assert_ne!(Some(duplicate), baseline);
+        traces.push(trace);
     }
+    assert_parity_traces_match(&traces, action)?;
+    let fault_root = FixtureTempDir::new(&format!("t5p-{scenario}-fault"))?;
+    let fault = exercise(Entry::Mcp, fault_root.path(), case, true)?;
+    assert_real_fault_rejected(
+        &traces[0],
+        &fault,
+        &["timeout", "outcomes", "state", "marker", "catalog"],
+        action,
+    )?;
     println!(
         "{}",
-        json!({"action":action,"case":if case==Scenario::Close{"hold to close"}else if case==Scenario::Quick{"single tap terminal"}else if timeout{"workspace timeout"}else if launch{"saved tile launch"}else{"save, inspect, edit, reject and delete"},"status":"verified"})
+        json!({"action":action,"case":if case==Scenario::Close{"hold to close"}else if case==Scenario::Quick{"single tap terminal"}else if timeout{"workspace timeout"}else if launch{"saved tile launch"}else{"save, inspect, edit, reject and delete"},"duplicate_control":"detected","status":"verified"})
     );
     Ok(())
 }
+
 pub(super) fn catalog() -> Result {
     replay(Scenario::Catalog)
 }
@@ -485,18 +496,18 @@ pub(super) fn close() -> Result {
     replay(Scenario::Close)
 }
 
-fn exercise_agent(entry: Entry, root: &Path) -> Result<Value> {
-    let socket = root.join("owod.sock");
+fn exercise_agent(entry: Entry, root: &Path, inject_duplicate_leaf: bool) -> Result<Value> {
     let data = root.join("ptyd");
     fs::create_dir(&data)?;
-    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+    let hub = IsolatedHub::start_in_dir(root)?;
+    let socket = hub.socket().to_path_buf();
     let mut daemon = PtydDaemon::start(
         socket.clone(),
         PtydService::open(PtydConfig::in_dir(&data))?,
     )?;
     until(|| Ok(daemon.is_connected()))?;
 
-    let mut observer = RpcClient::connect(&socket, LIMIT)?;
+    let mut observer = hub.connect_client()?;
     observer.dispatch_dynamic(
         "ptyd",
         "session_create",
@@ -510,22 +521,12 @@ fn exercise_agent(entry: Entry, root: &Path) -> Result<Value> {
     )?;
     until(|| Ok(state(&mut observer)? == json!([1, 1])))?;
 
-    let mux = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            MetalOffscreenTarget::new()?,
-            MockAudioBackend::new(),
-            Some(root.to_owned()),
-        )?
-        .with_owo_home(root.to_owned()),
-    ));
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker = {
-        let signal = stop.clone();
-        let sock = socket.clone();
-        let runtime = mux.clone();
-        thread::spawn(move || run_owod_mux_loop(&sock, runtime, signal))
-    };
+    let fixture = MuxControlFixture::builder(format!("t5-agent-{entry:?}"))
+        .attach_to_hub(&hub)
+        .use_live_host_probe()
+        .initial_cwd(root.to_owned())
+        .spawn()?;
+    let mux = Arc::clone(fixture.runtime());
 
     let result = (|| -> Result<Value> {
         until(|| {
@@ -612,7 +613,7 @@ fn exercise_agent(entry: Entry, root: &Path) -> Result<Value> {
                 modifiers: vec!["cmd".into()],
                 count: 1,
             };
-            mux.lock().map_err(|_| "mux lock")?.inject(&batch(vec![
+            let _ = fixture.inject_typed(&[
                 tap(2),
                 click("session_picker_new_preset"),
                 select.clone(),
@@ -631,7 +632,7 @@ fn exercise_agent(entry: Entry, root: &Path) -> Result<Value> {
                     modifiers: Vec::new(),
                     count: 1,
                 },
-            ]))?;
+            ])?;
         } else {
             let saved = frontend("preset", json!({"op": "upsert", "preset": pi_preset}))?;
             assert_eq!(saved["presets"], json!([pi_preset]));
@@ -643,20 +644,22 @@ fn exercise_agent(entry: Entry, root: &Path) -> Result<Value> {
                 serde_json::from_value(json!({"op": "list"}))?,
                 None,
             )?;
-            Ok(listed["presets"] == json!([pi_preset]) && observed(&mux)? == json!([pi_preset]))
+            Ok(listed["presets"] == json!([pi_preset]) && observed(&fixture)? == json!([pi_preset]))
         })?;
 
         // Launch the `pi` manifest session across Mux UI (`⌘N×2` -> `session_picker_agent_pi`),
         // CLI (`ptyd.session_create preset_id=pi`), and MCP (`ptyd.session_create preset_id=pi`).
         if matches!(entry, Entry::Simulator) {
-            let mut rt = mux.lock().map_err(|_| "mux lock")?;
-            rt.inject(&batch(vec![tap(2)]))?;
-            let (_scene, hits) = rt.build_scene(1024, 768, 1.0)?;
-            assert!(
-                hits.iter().any(|r| r.id == "session_picker_agent_pi"),
-                "live Mux Session Picker must expose Pi manifest card"
-            );
-            rt.inject(&batch(vec![click("session_picker_agent_pi")]))?;
+            let _ = fixture.inject_typed(&[tap(2)])?;
+            {
+                let mut rt = mux.lock().map_err(|_| "mux lock")?;
+                let (_scene, hits) = rt.build_scene(1024, 768, 1.0)?;
+                assert!(
+                    hits.iter().any(|r| r.id == "session_picker_agent_pi"),
+                    "live Mux Session Picker must expose Pi manifest card"
+                );
+            }
+            let _ = fixture.click_target("session_picker_agent_pi")?;
         } else {
             let unknown = frontend(
                 "session_create",
@@ -728,6 +731,34 @@ fn exercise_agent(entry: Entry, root: &Path) -> Result<Value> {
                 .is_none())
         })?;
 
+        if inject_duplicate_leaf {
+            // REAL fixture-level agent upsert + remove bounce through `owod`:
+            // final agent count, marker, and preset stay identical while `events` bumps 4 -> 6.
+            let _ = invoke_frontend(
+                Entry::Cli,
+                &socket,
+                "ptyd",
+                "agent",
+                json!({"op": "upsert", "agent": pi}),
+            )?;
+            let _ = invoke_frontend(
+                Entry::Cli,
+                &socket,
+                "ptyd",
+                "agent",
+                json!({"op": "remove", "id": "pi"}),
+            )?;
+            until(|| {
+                Ok(mux
+                    .lock()
+                    .map_err(|_| "mux lock")?
+                    .shell()
+                    .agent_registry()
+                    .get("pi")
+                    .is_none())
+            })?;
+        }
+
         thread::sleep(Duration::from_millis(100));
         let counts = state(&mut observer)?;
         let events = observer
@@ -735,11 +766,11 @@ fn exercise_agent(entry: Entry, root: &Path) -> Result<Value> {
             .iter()
             .filter(|m| m.as_str() == "event.emit")
             .count();
-        // 1 agent upsert + 1 preset upsert + 1 session_create + 1 agent remove = 4 events.
-        assert_eq!(events, 4);
+        // 1 agent upsert + 1 preset upsert + 1 session_create + 1 agent remove = 4 events (+2 on fault).
+        assert_eq!(events, if inject_duplicate_leaf { 6 } else { 4 });
         Ok(json!({
             "agent_profile": pi_profile,
-            "preset_agent_kind": observed(&mux)?[0]["agent_kind"],
+            "preset_agent_kind": observed(&fixture)?[0]["agent_kind"],
             "state": counts,
             "events": events,
             "marker": fs::read_to_string(root.join("marker"))?,
@@ -747,46 +778,42 @@ fn exercise_agent(entry: Entry, root: &Path) -> Result<Value> {
         }))
     })();
 
-    stop.store(true, Ordering::SeqCst);
-    worker
-        .join()
-        .map_err(|_| "Mux worker panic")?
-        .map_err(|e| e.to_string())?;
+    let shutdown_res = fixture.shutdown();
     daemon.stop();
+    shutdown_res?;
     result
 }
 
 pub(super) fn agent() -> Result {
-    struct TempDirGuard(std::path::PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let mut baseline = None;
+    let mut traces = Vec::new();
     for (entry, label) in [
         (Entry::Simulator, "Mux"),
         (Entry::Cli, "CLI"),
         (Entry::Mcp, "MCP"),
     ] {
-        let root = TempDirGuard(
-            std::env::temp_dir().join(format!("t5-agent-{}-{label}", std::process::id())),
-        );
-        fs::DirBuilder::new().mode(0o700).create(&root.0)?;
-        let trace = exercise_agent(entry, &root.0)?;
+        let root = FixtureTempDir::new(&format!("t5-agent-{label}"))?;
+        let trace = exercise_agent(entry, root.path(), false)?;
         println!("{}", json!({"action":"ptyd.agent","entry":label,"trace":trace}));
-        if let Some(expected) = &baseline {
-            assert_eq!(expected, &trace);
-        } else {
-            baseline = Some(trace.clone());
-        }
-        let mut duplicate = trace.clone();
-        duplicate["events"] = json!(99);
-        assert_ne!(Some(duplicate), baseline);
+        traces.push(trace);
     }
+    assert_parity_traces_match(&traces, "ptyd.agent")?;
+    let fault_root = FixtureTempDir::new("t5-agent-fault")?;
+    let fault = exercise_agent(Entry::Mcp, fault_root.path(), true)?;
+    assert_real_fault_rejected(
+        &traces[0],
+        &fault,
+        &[
+            "agent_profile",
+            "preset_agent_kind",
+            "state",
+            "marker",
+            "final_agent_count",
+        ],
+        "ptyd.agent",
+    )?;
     println!(
         "{}",
-        json!({"action":"ptyd.agent","case":"pi manifest, preset, launch, monogram and remove parity across Mux, CLI and MCP","status":"verified"})
+        json!({"action":"ptyd.agent","case":"pi manifest, preset, launch, monogram and remove parity across Mux, CLI and MCP","duplicate_control":"detected","status":"verified"})
     );
     Ok(())
 }

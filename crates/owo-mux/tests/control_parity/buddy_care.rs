@@ -1,52 +1,39 @@
-//! Tier 5 Control parity for `buddy.care` (human habitat heart click + CLI + MCP over `owod`).
-use super::{invoke_frontend, until, Entry, Result, RpcClient, LIMIT};
+//! Tier 5 Control parity for `buddy.care` (human habitat heart click + CLI + MCP over `owod`)
+//! and `buddy.prop_event` (habitat prop click + CLI + MCP over `owod`).
+use super::{
+    assert_parity_traces_match, assert_real_fault_rejected, invoke_frontend, until, Entry,
+    IsolatedHub, MuxControlFixture, Result,
+};
 use owo_buddyd::{
     run_owod_service_loop, BuddyDb, BuddyService, BuddyServiceConfig, BUDDY_DB_FILENAME,
     BUDDY_SERVICE_ID, STATE_KEY_AMBIENT,
 };
-use owo_ctl::{InjectBatchParams, InjectEvent, SimClock};
-use owo_mux::{
-    audio_queue::MockAudioBackend,
-    clock::ManualClock,
-    render_target::MetalOffscreenTarget,
-    runtime_bridge::{run_owod_mux_loop, MuxRuntime},
-};
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+use owo_ctl::SimClock;
 use serde_json::{json, Map, Value};
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-#[derive(Debug, Clone, PartialEq)]
-struct CareTrace {
-    hearts: u8,
-    happiness: u8,
-    pose: String,
-    quip: Option<String>,
-    marker: Option<String>,
-    ledger_entries: usize,
+fn read_ambient_entry(hub: &IsolatedHub) -> Result<Option<Value>> {
+    let res = hub.state_get(BUDDY_SERVICE_ID, STATE_KEY_AMBIENT)?;
+    Ok(res["entries"].as_array().and_then(|arr| arr.first()).cloned())
 }
 
-fn exercise(entry: Entry, root: &Path) -> Result<(CareTrace, Option<Value>)> {
-    let socket = root.join("owod.sock");
-    let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+fn read_ambient(hub: &IsolatedHub) -> Result<Option<Value>> {
+    Ok(read_ambient_entry(hub)?.and_then(|e| e.get("payload").cloned()))
+}
+
+fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<(Value, Option<Value>)> {
+    let hub = IsolatedHub::start(&format!("t5-buddy-care-{entry:?}"))?;
+    let socket = hub.socket().to_path_buf();
 
     // Seed ancient-temple biome + buddy.enabled so `owo-buddyd` stays live and Mux renders clickable habitat hearts.
-    {
-        let mut admin = RpcClient::connect(&socket, LIMIT)?;
-        let params: Map<String, Value> = serde_json::from_value(json!({
-            "entries": [
-                { "key": "display.biome", "value": "ancient-temple" },
-                { "key": "buddy.enabled", "value": true }
-            ]
-        }))?;
-        let _ = admin.call_raw("config.set", params)?;
-    }
+    let _ = hub.config_set("display.biome", json!("ancient-temple"))?;
+    let _ = hub.config_set("buddy.enabled", json!(true))?;
 
-    let buddy_root = root.join("buddy");
+    let buddy_root = hub.root().join("buddy");
     let mut cfg = BuddyServiceConfig::new(buddy_root.clone());
     cfg.display_biome = "ancient-temple".to_owned();
     cfg.buddy_enabled = true;
@@ -62,70 +49,32 @@ fn exercise(entry: Entry, root: &Path) -> Result<(CareTrace, Option<Value>)> {
     };
 
     let result = (|| -> Result<_> {
-        let mut observer = RpcClient::connect(&socket, LIMIT)?;
-        let mut read_ambient = || -> Result<Option<Value>> {
-            let params: Map<String, Value> = serde_json::from_value(json!({
-                "service_id": BUDDY_SERVICE_ID,
-                "key": STATE_KEY_AMBIENT
-            }))?;
-            let res = observer.call_raw("state.get", params)?;
-            Ok(Value::Object(res)["entries"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .and_then(|e| e.get("payload"))
-                .cloned())
-        };
-        until(|| {
-            Ok(read_ambient()?.is_some_and(|p| p["hearts"] == json!(2)))
-        })?;
+        until(|| Ok(read_ambient(&hub)?.is_some_and(|p| p["hearts"] == json!(2))))?;
 
         let reply = match entry {
             Entry::Settings => {
                 // Production Mux runtime loop: human clicks `habitat_hearts`, which dispatches
                 // `service.call("buddy", "care", {"action":"pet"})` through `owod`.
-                let mut mux = MuxRuntime::new(
-                    ManualClock::new(10_000),
-                    MetalOffscreenTarget::new()?,
-                    MockAudioBackend::new(),
-                )?;
-                let temple_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../spec/packs/biomes/ancient-temple");
-                let _ = owo_mux::pack_loader::load_biome_pack_dir(
-                    &temple_dir,
-                    mux.shell_mut().palette_registry_mut(),
-                )?;
-                mux.shell_mut().apply_biome_from_config("ancient-temple");
-                mux.shell_mut().set_buddy_enabled(true);
-                let shared_mux = Arc::new(Mutex::new(mux));
-                let stop_mux = Arc::new(AtomicBool::new(false));
-                let mux_handle = {
-                    let path = socket.clone();
-                    let rt = Arc::clone(&shared_mux);
-                    let signal = Arc::clone(&stop_mux);
-                    thread::spawn(move || run_owod_mux_loop(&path, rt, signal))
-                };
-                let click_res = (|| -> Result<()> {
-                    let mut guard = shared_mux.lock().map_err(|_| "mux lock")?;
-                    let batch = InjectBatchParams {
-                        surface: Some("mux".into()),
-                        events: vec![InjectEvent::PointerClick {
-                            x: 0.0,
-                            y: 0.0,
-                            button: Some("left".into()),
-                            count: 1,
-                            target_id: Some("habitat_hearts".into()),
-                meta: false,
-                        }],
-                        extra: Map::new(),
-                    };
-                    let _ = guard.inject(&batch)?;
-                    drop(guard);
-                    until(|| Ok(read_ambient()?.is_some_and(|p| p["hearts"] == json!(3))))?;
-                    Ok(())
-                })();
-                stop_mux.store(true, Ordering::SeqCst);
-                let _ = mux_handle.join();
-                click_res?;
+                let fixture = MuxControlFixture::builder("buddy-care-ui")
+                    .attach_to_hub(&hub)
+                    .clock_ms(10_000)
+                    .demo_mode(true)
+                    .staged_packs(true)
+                    .with_runtime_setup(|app| {
+                        app.apply_config_map(
+                            json!({
+                                "display.biome": "ancient-temple",
+                                "buddy.enabled": true
+                            })
+                            .as_object()
+                            .ok_or("config map")?,
+                        )?;
+                        Ok(())
+                    })
+                    .spawn()?;
+                fixture.click_target("habitat_hearts")?;
+                until(|| Ok(read_ambient(&hub)?.is_some_and(|p| p["hearts"] == json!(3))))?;
+                fixture.shutdown()?;
                 None
             }
             Entry::Cli | Entry::Mcp => {
@@ -143,13 +92,14 @@ fn exercise(entry: Entry, root: &Path) -> Result<(CareTrace, Option<Value>)> {
                     "invalid buddy.care action must fail closed: {rejected}"
                 );
                 assert_eq!(
-                    read_ambient()?.and_then(|p| p["hearts"].as_u64()),
+                    read_ambient(&hub)?.and_then(|p| p["hearts"].as_u64()),
                     Some(2),
                     "rejected care action must leave hearts unchanged"
                 );
-                let reply = invoke_frontend(entry, &socket, "buddy", "care", json!({"action": "pet"}))?
-                    .ok_or("missing buddy.care reply")?;
-                until(|| Ok(read_ambient()?.is_some_and(|p| p["hearts"] == json!(3))))?;
+                let reply =
+                    invoke_frontend(entry, &socket, "buddy", "care", json!({"action": "pet"}))?
+                        .ok_or("missing buddy.care reply")?;
+                until(|| Ok(read_ambient(&hub)?.is_some_and(|p| p["hearts"] == json!(3))))?;
                 Some(reply)
             }
             Entry::Keyboard | Entry::Simulator => {
@@ -157,8 +107,14 @@ fn exercise(entry: Entry, root: &Path) -> Result<(CareTrace, Option<Value>)> {
             }
         };
 
-        let after = read_ambient()?.ok_or("missing buddy.ambient after care")?;
-        let status = observer.dispatch_dynamic("buddy", "status", Map::new(), None)?;
+        if inject_duplicate_leaf {
+            // REAL fixture-level duplicate `buddy.care` delivery through `owod`: hearts stay
+            // clamped at 3 and happiness at 100 while real SQLite `ledger_entries` increments to 2.
+            let _ = invoke_frontend(Entry::Cli, &socket, "buddy", "care", json!({"action": "pet"}))?;
+        }
+
+        let after = read_ambient(&hub)?.ok_or("missing buddy.ambient after care")?;
+        let status = hub.dispatch_dynamic("buddy", "status", Map::new())?;
         assert_eq!(status.get("hearts"), Some(&json!(3)));
 
         let db = BuddyDb::open_readonly(&buddy_root.join(BUDDY_DB_FILENAME))?;
@@ -169,21 +125,14 @@ fn exercise(entry: Entry, root: &Path) -> Result<(CareTrace, Option<Value>)> {
         drop(db);
 
         Ok((
-            CareTrace {
-                hearts: u8::try_from(after["hearts"].as_u64().ok_or("missing hearts")?)?,
-                happiness: u8::try_from(
-                    after["stats"]["happiness"]
-                        .as_u64()
-                        .ok_or("missing happiness")?,
-                )?,
-                pose: after["pose"]
-                    .as_str()
-                    .ok_or("missing pose")?
-                    .to_owned(),
-                quip: after["quip"].as_str().map(ToOwned::to_owned),
-                marker: after["marker"].as_str().map(ToOwned::to_owned),
-                ledger_entries,
-            },
+            json!({
+                "hearts": after["hearts"],
+                "happiness": after["stats"]["happiness"],
+                "pose": after["pose"],
+                "quip": after["quip"],
+                "marker": after["marker"],
+                "ledger_entries": ledger_entries,
+            }),
             reply,
         ))
     })();
@@ -197,31 +146,23 @@ pub(super) fn replay() -> Result {
     let mut traces = Vec::new();
     let mut replies = Vec::new();
     for entry in [Entry::Settings, Entry::Cli, Entry::Mcp] {
-        let root = std::env::temp_dir().join(format!("t5-buddy-care-{}-{entry:?}", std::process::id()));
-        if root.exists() {
-            fs::remove_dir_all(&root)?;
-        }
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let res = exercise(entry, &root);
-        let _ = fs::remove_dir_all(&root);
-        let (trace, reply) = res?;
-        println!("buddy.care {entry:?} {trace:?} reply={reply:?}");
-        assert_eq!(trace.hearts, 3);
-        assert_eq!(trace.happiness, 100);
-        assert_eq!(trace.pose, "happy");
-        assert_eq!(trace.quip.as_deref(), Some("*purr* thanks!"));
-        assert_eq!(trace.marker.as_deref(), Some("heart"));
+        let (trace, reply) = exercise(entry, false)?;
+        println!("buddy.care {entry:?} {trace} reply={reply:?}");
+        assert_eq!(trace["hearts"], json!(3));
+        assert_eq!(trace["happiness"], json!(100));
+        assert_eq!(trace["pose"], json!("happy"));
+        assert_eq!(trace["quip"], json!("*purr* thanks!"));
+        assert_eq!(trace["marker"], json!("heart"));
         assert_eq!(
-            trace.ledger_entries, 1,
+            trace["ledger_entries"],
+            json!(1),
             "must record exactly 1 care ledger entry with zero duplicate delivery"
         );
         traces.push(trace);
         replies.extend(reply);
     }
 
-    for trace in &traces[1..] {
-        assert_eq!(&traces[0], trace, "human/CLI/MCP buddy.care traces diverged");
-    }
+    assert_parity_traces_match(&traces, "buddy.care")?;
     assert_eq!(replies.len(), 2);
     assert_eq!(
         replies[0], replies[1],
@@ -231,10 +172,10 @@ pub(super) fn replay() -> Result {
     assert_eq!(replies[0]["delta_hearts"], json!(1));
     assert_eq!(replies[0]["already_full"], json!(false));
 
-    // Deliberately divergent trace must be caught by comparison.
-    let mut divergent = traces[2].clone();
-    divergent.ledger_entries += 1;
-    assert_ne!(traces[0], divergent);
+    // Real fixture-level duplicate `buddy.care` pet: final hearts/happiness stay identical (3/100)
+    // while SQLite ledger records 2 entries and comparator rejects it.
+    let (fault, _) = exercise(Entry::Mcp, true)?;
+    assert_real_fault_rejected(&traces[0], &fault, &["hearts", "happiness"], "buddy.care")?;
 
     println!(
         "{}",
@@ -248,29 +189,21 @@ pub(super) fn replay() -> Result {
     Ok(())
 }
 
-fn exercise_prop_event(entry: Entry, root: &Path) -> Result<(u8, String, Option<Value>)> {
-    let socket = root.join("owod.sock");
-    let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
-    {
-        let mut admin = RpcClient::connect(&socket, LIMIT)?;
-        let params: Map<String, Value> = serde_json::from_value(json!({
-            "entries": [
-                { "key": "display.biome", "value": "ancient-temple" },
-                { "key": "buddy.enabled", "value": true }
-            ]
-        }))?;
-        let _ = admin.call_raw("config.set", params)?;
-    }
+fn exercise_prop_event(entry: Entry, inject_duplicate_leaf: bool) -> Result<(Value, Option<Value>)> {
+    let hub = IsolatedHub::start(&format!("t5-buddy-prop-{entry:?}"))?;
+    let socket = hub.socket().to_path_buf();
+    let _ = hub.config_set("display.biome", json!("ancient-temple"))?;
+    let _ = hub.config_set("buddy.enabled", json!(true))?;
 
-    let buddy_root = root.join("buddy");
+    let buddy_root = hub.root().join("buddy");
     let prop_dir = buddy_root
         .join("global")
         .join("props")
         .join("temple-brazier");
     fs::create_dir_all(&prop_dir)?;
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let prop_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../spec/schemas/v2/fixtures/valid/prop-pack-temple-brazier.json");
-    fs::copy(&fixture, prop_dir.join("prop.json"))?;
+    fs::copy(&prop_fixture, prop_dir.join("prop.json"))?;
     let png = owo_packs::encode_rgba_png(144, 72, &vec![255u8; 144 * 72 * 4])?;
     fs::write(prop_dir.join("temple-brazier.png"), png)?;
 
@@ -288,66 +221,30 @@ fn exercise_prop_event(entry: Entry, root: &Path) -> Result<(u8, String, Option<
     };
 
     let result = (|| -> Result<_> {
-        let mut observer = RpcClient::connect(&socket, LIMIT)?;
-        let mut read_ambient = || -> Result<Option<Value>> {
-            let params: Map<String, Value> = serde_json::from_value(json!({
-                "service_id": BUDDY_SERVICE_ID,
-                "key": STATE_KEY_AMBIENT
-            }))?;
-            let res = observer.call_raw("state.get", params)?;
-            Ok(Value::Object(res)["entries"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .and_then(|e| e.get("payload"))
-                .cloned())
-        };
-        until(|| Ok(read_ambient()?.is_some_and(|p| p["hearts"] == json!(2))))?;
+        until(|| Ok(read_ambient(&hub)?.is_some_and(|p| p["hearts"] == json!(2))))?;
 
         let reply = match entry {
             Entry::Settings => {
-                let mut mux = MuxRuntime::new(
-                    ManualClock::new(10_000),
-                    MetalOffscreenTarget::new()?,
-                    MockAudioBackend::new(),
-                )?;
-                let temple_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../spec/packs/biomes/ancient-temple");
-                let _ = owo_mux::pack_loader::load_biome_pack_dir(
-                    &temple_dir,
-                    mux.shell_mut().palette_registry_mut(),
-                )?;
-                mux.shell_mut().apply_biome_from_config("ancient-temple");
-                mux.shell_mut().set_buddy_enabled(true);
-                let shared_mux = Arc::new(Mutex::new(mux));
-                let stop_mux = Arc::new(AtomicBool::new(false));
-                let mux_handle = {
-                    let path = socket.clone();
-                    let rt = Arc::clone(&shared_mux);
-                    let signal = Arc::clone(&stop_mux);
-                    thread::spawn(move || run_owod_mux_loop(&path, rt, signal))
-                };
-                let click_res = (|| -> Result<()> {
-                    let mut guard = shared_mux.lock().map_err(|_| "mux lock")?;
-                    let batch = InjectBatchParams {
-                        surface: Some("mux".into()),
-                        events: vec![InjectEvent::PointerClick {
-                            x: 0.0,
-                            y: 0.0,
-                            button: Some("left".into()),
-                            count: 1,
-                            target_id: Some("habitat_prop_left".into()),
-                meta: false,
-                        }],
-                        extra: Map::new(),
-                    };
-                    let _ = guard.inject(&batch)?;
-                    drop(guard);
-                    until(|| Ok(read_ambient()?.is_some_and(|p| p["hearts"] == json!(3))))?;
-                    Ok(())
-                })();
-                stop_mux.store(true, Ordering::SeqCst);
-                let _ = mux_handle.join();
-                click_res?;
+                let fixture = MuxControlFixture::builder("buddy-prop-ui")
+                    .attach_to_hub(&hub)
+                    .clock_ms(10_000)
+                    .demo_mode(true)
+                    .staged_packs(true)
+                    .with_runtime_setup(|app| {
+                        app.apply_config_map(
+                            json!({
+                                "display.biome": "ancient-temple",
+                                "buddy.enabled": true
+                            })
+                            .as_object()
+                            .ok_or("config map")?,
+                        )?;
+                        Ok(())
+                    })
+                    .spawn()?;
+                fixture.click_target("habitat_prop_left")?;
+                until(|| Ok(read_ambient(&hub)?.is_some_and(|p| p["hearts"] == json!(3))))?;
+                fixture.shutdown()?;
                 None
             }
             Entry::Cli | Entry::Mcp => {
@@ -359,16 +256,39 @@ fn exercise_prop_event(entry: Entry, root: &Path) -> Result<(u8, String, Option<
                     json!({"prop_id": "temple-brazier", "event": "tap"}),
                 )?
                 .ok_or("missing prop_event reply")?;
-                until(|| Ok(read_ambient()?.is_some_and(|p| p["hearts"] == json!(3))))?;
+                until(|| Ok(read_ambient(&hub)?.is_some_and(|p| p["hearts"] == json!(3))))?;
                 Some(r)
             }
             Entry::Keyboard | Entry::Simulator => return Err("unsupported entry".into()),
         };
 
-        let after = read_ambient()?.ok_or("missing ambient after prop_event")?;
-        let hearts = u8::try_from(after["hearts"].as_u64().ok_or("missing hearts")?)?;
-        let pose = after["pose"].as_str().ok_or("missing pose")?.to_owned();
-        Ok((hearts, pose, reply))
+        let seq_after_first = hub.state_seq()?;
+        if inject_duplicate_leaf {
+            // REAL fixture-level duplicate `buddy.prop_event` through `owod`: hearts stay clamped
+            // at 3 while StateTable advances and buddy transitions from happy/heart -> excited/sparkle.
+            let _ = invoke_frontend(
+                Entry::Cli,
+                &socket,
+                "buddy",
+                "prop_event",
+                json!({"prop_id": "temple-brazier", "event": "tap"}),
+            )?;
+            until(|| {
+                Ok(hub.state_seq()? > seq_after_first
+                    && read_ambient(&hub)?.is_some_and(|p| p["pose"] == json!("excited")))
+            })?;
+        }
+
+        let after_entry = read_ambient_entry(&hub)?.ok_or("missing ambient after prop_event")?;
+        let after = &after_entry["payload"];
+        Ok((
+            json!({
+                "hearts": after["hearts"],
+                "pose": after["pose"],
+                "marker": after["marker"],
+            }),
+            reply,
+        ))
     })();
 
     stop_buddy.store(true, Ordering::SeqCst);
@@ -380,25 +300,22 @@ pub(super) fn prop_event_replay() -> Result {
     let mut traces = Vec::new();
     let mut replies = Vec::new();
     for entry in [Entry::Settings, Entry::Cli, Entry::Mcp] {
-        let root = std::env::temp_dir()
-            .join(format!("t5-buddy-prop-{}-{entry:?}", std::process::id()));
-        if root.exists() {
-            fs::remove_dir_all(&root)?;
-        }
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let res = exercise_prop_event(entry, &root);
-        let _ = fs::remove_dir_all(&root);
-        let (hearts, pose, reply) = res?;
-        assert_eq!(hearts, 3);
-        assert_eq!(pose, "happy");
-        traces.push((hearts, pose));
+        let (trace, reply) = exercise_prop_event(entry, false)?;
+        assert_eq!(trace["hearts"], json!(3));
+        assert_eq!(trace["pose"], json!("happy"));
+        traces.push(trace);
         replies.extend(reply);
     }
-    assert_eq!(traces[0], traces[1]);
-    assert_eq!(traces[1], traces[2]);
+    assert_parity_traces_match(&traces, "buddy.prop_event")?;
     assert_eq!(replies.len(), 2);
     assert_eq!(replies[0]["hearts"], json!(3));
     assert_eq!(replies[0], replies[1]);
+
+    // Real fixture-level duplicate `buddy.prop_event` tap: final hearts==3 matches identically
+    // while real StateTable `ambient_rev` and `pose` diverge and comparator rejects it.
+    let (fault, _) = exercise_prop_event(Entry::Mcp, true)?;
+    assert_real_fault_rejected(&traces[0], &fault, &["hearts"], "buddy.prop_event")?;
+
     println!(
         "{}",
         json!({

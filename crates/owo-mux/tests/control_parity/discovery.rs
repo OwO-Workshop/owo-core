@@ -1,20 +1,17 @@
 //! Read-only parity against the real broker, using an isolated product connection.
-use super::{until, Result, LIMIT};
+use super::{until, IsolatedHub, Result, LIMIT};
 use owo_cli::{
     control,
     mcp::McpServer,
-    rpc_client::{default_hello_params, RpcClient},
+    rpc_client::default_hello_params,
 };
 use owo_ctl::{read_frame, write_frame, CtlClient, Envelope, PeerRole, MAX_FRAME_BYTES};
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Value};
-use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
 
-fn replay(root: &Path) -> Result {
-    let socket = root.join("owod.sock");
-    let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
-    let mut cli = RpcClient::connect(&socket, LIMIT)?;
-    let mut mcp = McpServer::new(RpcClient::connect(&socket, LIMIT)?);
+fn replay(hub: &IsolatedHub) -> Result {
+    let socket = hub.socket().to_path_buf();
+    let mut cli = hub.connect_client()?;
+    let mut mcp = McpServer::new(hub.connect_client()?);
     let mut call = |name: &str, args: Value| -> Result<Value> {
         let reply = mcp
             .handle_json_rpc(&json!({
@@ -162,9 +159,6 @@ fn replay(root: &Path) -> Result {
 
 #[test]
 fn live_discovery_and_state() -> Result {
-    let root = std::env::temp_dir().join(format!("t5-read-{}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&root)?;
-    let outcome = replay(&root);
-    fs::remove_dir_all(&root)?;
-    outcome
+    let hub = IsolatedHub::start("t5-read")?;
+    replay(&hub)
 }

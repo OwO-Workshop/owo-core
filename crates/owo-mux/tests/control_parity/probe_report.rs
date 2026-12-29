@@ -1,12 +1,13 @@
 //! Replay `auth.probe_report` (#301) from the terminal probe, CLI and MCP against a fresh owner
 //! holding a credential-less `gh/default` placeholder.
-use super::{invoke_frontend, Entry, Result, RpcClient, TempDirGuard, LIMIT};
+use super::{
+    assert_real_fault_rejected, invoke_frontend, Entry, FixtureTempDir, IsolatedHub, Result, LIMIT,
+};
 use owo_authd::probe::{submit_probe_reports_to_owod, ProbeObservation};
 use owo_authd::{
     AuthConfig, AuthDaemon, AuthProvider, AuthService, AuthStore, HelperProbeRunner,
     MemoryKeychainBackend, ProfileStatus, UpsertProfileInput,
 };
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -40,9 +41,9 @@ fn report(entry: Option<Entry>, socket: &Path, args: Value) -> Result<Option<Str
     }
 }
 
-fn exercise(root: &Path, entry: Option<Entry>) -> Result<Value> {
-    let socket = root.join("owod.sock");
-    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+fn exercise(root: &Path, entry: Option<Entry>, inject_fault_report: bool) -> Result<Value> {
+    let hub = IsolatedHub::start_in_dir(root)?;
+    let socket = hub.socket().to_path_buf();
     let (store, _) = AuthStore::open(&root.join("auth.db"))?;
     let mut owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
     owner.upsert_profile(&UpsertProfileInput {
@@ -62,7 +63,7 @@ fn exercise(root: &Path, entry: Option<Entry>) -> Result<Value> {
     let signal = stop.clone();
     let auth = thread::spawn(move || daemon.run_until(&signal));
     let result = (|| -> Result<Value> {
-        let mut observer = RpcClient::connect(&socket, LIMIT)?;
+        let mut observer = hub.connect_client()?;
         // Register a decoupled `ModelApi` (`anthropic`) profile with an in-memory Keychain secret.
         let _ = observer.dispatch_dynamic(
             "auth",
@@ -96,6 +97,15 @@ fn exercise(root: &Path, entry: Option<Entry>) -> Result<Value> {
             &socket,
             json!({"provider":"anthropic","profile":"work","status":"expiring"}),
         )?;
+        if inject_fault_report {
+            // REAL fixture-level extraneous `auth.probe_report` flipping anthropic/work -> fresh
+            // through `owod`: gh profiles stay identical while anthropic status diverges.
+            let _ = report(
+                entry,
+                &socket,
+                json!({"provider":"anthropic","profile":"work","status":"fresh"}),
+            )?;
+        }
         let model_api_rejected = report(
             entry,
             &socket,
@@ -157,9 +167,9 @@ fn exercise(root: &Path, entry: Option<Entry>) -> Result<Value> {
     result
 }
 
-fn exercise_auth_probe(root: &Path, entry: Entry) -> Result<Value> {
-    let socket = root.join("owod.sock");
-    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+fn exercise_auth_probe(root: &Path, entry: Entry, inject_duplicate_probe: bool) -> Result<Value> {
+    let hub = IsolatedHub::start_in_dir(root)?;
+    let socket = hub.socket().to_path_buf();
     let helper = root.join("probe-helper");
     let calls_file = root.join("probe-calls");
     fs::write(&calls_file, "")?;
@@ -189,7 +199,7 @@ fn exercise_auth_probe(root: &Path, entry: Entry) -> Result<Value> {
     let signal = stop.clone();
     let auth = thread::spawn(move || daemon.run_until(&signal));
     let result = (|| -> Result<Value> {
-        let mut observer = RpcClient::connect(&socket, LIMIT)?;
+        let mut observer = hub.connect_client()?;
         // Register two `ModelApi` profiles: one with a Keychain credential (`anthropic/work`,
         // unknown -> fresh) and one without (`openai/empty`, unknown -> needs_login) to prove
         // in-daemon Keychain probing never spawns the external Tier 1 helper.
@@ -244,6 +254,17 @@ fn exercise_auth_probe(root: &Path, entry: Entry) -> Result<Value> {
             json!({"host_id":"local","provider":"gh"}),
         )?
         .ok_or("missing auth.probe reply")?;
+        if inject_duplicate_probe {
+            // REAL fixture-level duplicate `auth.probe` for `gh` through `owod`: final profiles
+            // match identically while real helper spawn count increments 1 -> 2.
+            let _ = invoke_frontend(
+                entry,
+                &socket,
+                "auth",
+                "probe",
+                json!({"host_id":"local","provider":"gh"}),
+            )?;
+        }
         let helper_calls_after_gh = fs::read_to_string(&calls_file)?.lines().count();
 
         let list = observer.dispatch_dynamic(
@@ -322,20 +343,25 @@ pub(super) fn replay() -> Result {
         (Some(Entry::Cli), "CLI"),
         (Some(Entry::Mcp), "MCP"),
     ] {
-        let root = TempDirGuard::new(&format!("pr-{label}"))?;
-        let trace = exercise(root.path(), entry)?;
+        let root = FixtureTempDir::new(&format!("pr-{label}"))?;
+        let trace = exercise(root.path(), entry, false)?;
         println!(
             "{}",
             json!({"action":"auth.probe_report","entry":label,"trace":trace})
         );
         assert_eq!(trace, expected, "{label}");
-        let mut divergent = trace;
-        divergent["anthropic"][0][2] = json!("fresh");
-        assert_ne!(divergent, expected);
     }
+    let fault_root = FixtureTempDir::new("pr-fault")?;
+    let fault = exercise(fault_root.path(), Some(Entry::Mcp), true)?;
+    assert_real_fault_rejected(
+        &expected,
+        &fault,
+        &["gh", "accepted_error", "switched_error"],
+        "auth.probe_report",
+    )?;
     println!(
         "{}",
-        json!({"action":"auth.probe_report","case":"Tier 1 gh discovery/switch/fail + decoupled ModelApi anthropic update & unknown rejection + legacy claude rejection","status":"verified"})
+        json!({"action":"auth.probe_report","case":"Tier 1 gh discovery/switch/fail + decoupled ModelApi anthropic update & unknown rejection + legacy claude rejection","duplicate_control":"detected","status":"verified"})
     );
 
     let expected_probe = json!({
@@ -349,20 +375,25 @@ pub(super) fn replay() -> Result {
         "openai": [["empty", "model_api", "needs_login", false]],
     });
     for (entry, label) in [(Entry::Cli, "CLI"), (Entry::Mcp, "MCP")] {
-        let root = TempDirGuard::new(&format!("ap-{label}"))?;
-        let trace = exercise_auth_probe(root.path(), entry)?;
+        let root = FixtureTempDir::new(&format!("ap-{label}"))?;
+        let trace = exercise_auth_probe(root.path(), entry, false)?;
         println!(
             "{}",
             json!({"action":"auth.probe","entry":label,"trace":trace})
         );
         assert_eq!(trace, expected_probe, "{label}");
-        let mut divergent = trace;
-        divergent["helper_calls_after_model_api"] = json!(1);
-        assert_ne!(divergent, expected_probe);
     }
+    let probe_fault_root = FixtureTempDir::new("ap-fault")?;
+    let probe_fault = exercise_auth_probe(probe_fault_root.path(), Entry::Mcp, true)?;
+    assert_real_fault_rejected(
+        &expected_probe,
+        &probe_fault,
+        &["gh", "anthropic", "openai", "helper_calls_after_model_api"],
+        "auth.probe",
+    )?;
     println!(
         "{}",
-        json!({"action":"auth.probe","case":"Decoupled ModelApi in-daemon Keychain probe (fresh + needs_login, 0 helper calls) + Tier 1 gh helper probe via CLI and MCP","status":"verified"})
+        json!({"action":"auth.probe","case":"Decoupled ModelApi in-daemon Keychain probe (fresh + needs_login, 0 helper calls) + Tier 1 gh helper probe via CLI and MCP","duplicate_control":"detected","status":"verified"})
     );
     Ok(())
 }

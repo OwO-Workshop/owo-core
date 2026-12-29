@@ -7,80 +7,22 @@
 //!   the session (`title_pinned: true`), propagates immediately into `MuxRuntime`, and prevents
 //!   subsequent passive OSC 2 updates from clobbering the pinned title.
 
-use std::fs;
-use std::io::Cursor;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+mod common;
 
-use owo_cli::mcp::McpServer;
-use owo_cli::rpc_client::{parse_service_call_arguments, RpcClient};
-use owo_ctl::UptimeClock;
-use owo_mux::audio_queue::MockAudioBackend;
-use owo_mux::raster::SceneRasterTarget;
-use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
+use std::fs;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{until_with, FixtureTempDir, IsolatedHub, MuxControlFixture};
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Value};
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const LIMIT: Duration = Duration::from_secs(6);
 
-fn until(label: &str, mut ready: impl FnMut() -> TestResult<bool>) -> TestResult {
-    let deadline = Instant::now() + LIMIT;
-    while !ready()? {
-        if Instant::now() >= deadline {
-            return Err(format!("timed out waiting for: {label}").into());
-        }
-        thread::sleep(Duration::from_millis(15));
-    }
-    Ok(())
-}
-
-fn call_ptyd_cli(socket: &Path, action: &str, input: Value) -> TestResult<Value> {
-    let input_str = input.to_string();
-    let owo_cli::Route::ServiceCall {
-        service,
-        action: parsed_action,
-        args,
-    } = owo_cli::parse_route(&["ptyd", action, "--json", &input_str])
-    else {
-        return Err(format!("CLI failed to route ptyd {action}").into());
-    };
-    let parsed_args = parse_service_call_arguments(&service, &parsed_action, &args)?;
-    let mut cli = RpcClient::connect(socket, LIMIT)?;
-    Ok(Value::Object(
-        cli.dispatch_dynamic(&service, &parsed_action, parsed_args, None)?,
-    ))
-}
-
-fn call_mcp_tool(socket: &Path, tool_name: &str, args: Value) -> TestResult<Value> {
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": { "name": tool_name, "arguments": args }
-    });
-    let mut mcp = McpServer::new(RpcClient::connect(socket, LIMIT)?);
-    let mut bytes = Vec::new();
-    mcp.serve_stdio(Cursor::new(format!("{req}\n")), &mut bytes)?;
-    let lines = String::from_utf8(bytes)?;
-    let resp: Value = lines
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .find(|v| v["id"] == 1)
-        .ok_or("missing MCP reply")?;
-    if let Some(err) = resp.get("error") {
-        return Err(format!("MCP JSON-RPC error: {err}").into());
-    }
-    let content_text = resp["result"]["content"][0]["text"]
-        .as_str()
-        .ok_or("missing MCP content text")?;
-    Ok(serde_json::from_str(content_text)?)
+fn until(label: &str, ready: impl FnMut() -> TestResult<bool>) -> TestResult {
+    until_with(LIMIT, ready).map_err(|_| format!("timed out waiting for: {label}").into())
 }
 
 fn find_session<'a>(list: &'a Value, sid: &str) -> Option<&'a Value> {
@@ -98,13 +40,8 @@ fn find_session<'a>(list: &'a Value, sid: &str) -> Option<&'a Value> {
 #[test]
 fn ticket_450_control_parity_osc_titles_and_manual_rename_pinning_via_cli_mcp_and_mux(
 ) -> TestResult {
-    let root = std::env::temp_dir().join(format!("owo-cp450-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&root)?;
-    let socket = root.join("owod.sock");
+    let root_guard = FixtureTempDir::new("owo-cp450")?;
+    let root = root_guard.path().to_path_buf();
     let hub_dir = root.join("hub");
     let ptyd_dir = root.join("ptyd");
     let work_dir = root.join("alpha-repo");
@@ -112,28 +49,19 @@ fn ticket_450_control_parity_osc_titles_and_manual_rename_pinning_via_cli_mcp_an
     fs::create_dir_all(&ptyd_dir)?;
     fs::create_dir_all(&work_dir)?;
 
-    let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    let hub = IsolatedHub::start_in_dir(&hub_dir)?;
+    let socket = hub.socket().to_path_buf();
     let mut ptyd_cfg = PtydConfig::in_dir(&ptyd_dir);
     ptyd_cfg.artifact_home = root.clone();
     let mut ptyd = PtydDaemon::start(socket.clone(), PtydService::open(ptyd_cfg)?)?;
     until("ptyd connected", || Ok(ptyd.is_connected()))?;
 
-    let mux_rt = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            SceneRasterTarget::new()?,
-            MockAudioBackend::new(),
-            Some(work_dir.clone()),
-        )?
-        .with_owo_home(root.clone()),
-    ));
-    let mux_stop = Arc::new(AtomicBool::new(false));
-    let mux_thread = {
-        let sock = socket.clone();
-        let rt = Arc::clone(&mux_rt);
-        let stop = Arc::clone(&mux_stop);
-        thread::spawn(move || run_owod_mux_loop(&sock, rt, stop))
-    };
+    let fixture = MuxControlFixture::builder("owo-cp450-mux")
+        .attach_to_hub(&hub)
+        .use_live_host_probe()
+        .initial_cwd(work_dir.clone())
+        .spawn()?;
+    let mux_rt = Arc::clone(fixture.runtime());
 
     let outcome = (|| -> TestResult {
         until("mux connected to owod", || {
@@ -145,8 +73,8 @@ fn ticket_450_control_parity_osc_titles_and_manual_rename_pinning_via_cli_mcp_an
 
         // 1. Create a live local PTY session via CLI RPC.
         let sid = "cp-450-sess";
-        let created = call_ptyd_cli(
-            &socket,
+        let created = hub.invoke_cli(
+            "ptyd",
             "session_create",
             json!({
                 "session_id": sid,
@@ -159,8 +87,8 @@ fn ticket_450_control_parity_osc_titles_and_manual_rename_pinning_via_cli_mcp_an
         assert_eq!(created["session"]["session_id"], json!(sid));
 
         // Emit OSC 133 active command and OSC 2 dynamic title from the real child PTY.
-        let _ = call_ptyd_cli(
-            &socket,
+        let _ = hub.invoke_cli(
+            "ptyd",
             "session_send",
             json!({
                 "session_id": sid,
@@ -169,15 +97,15 @@ fn ticket_450_control_parity_osc_titles_and_manual_rename_pinning_via_cli_mcp_an
         )?;
 
         until("CLI session_list observes dynamic_title", || {
-            let cli_list = call_ptyd_cli(&socket, "session_list", json!({}))?;
+            let cli_list = hub.invoke_cli("ptyd", "session_list", json!({}))?;
             Ok(find_session(&cli_list, sid)
                 .and_then(|s| s.get("dynamic_title"))
                 .and_then(Value::as_str)
                 == Some("Parity OSC Title"))
         })?;
 
-        let cli_list = call_ptyd_cli(&socket, "session_list", json!({}))?;
-        let mcp_list = call_mcp_tool(&socket, "owo_ptyd_session_list", json!({}))?;
+        let cli_list = hub.invoke_cli("ptyd", "session_list", json!({}))?;
+        let mcp_list = hub.invoke_mcp("ptyd", "session_list", json!({}))?;
         let cli_entry = find_session(&cli_list, sid).ok_or("missing sid in CLI list")?;
         let mcp_entry = find_session(&mcp_list, sid).ok_or("missing sid in MCP list")?;
         assert_eq!(cli_entry["dynamic_title"], json!("Parity OSC Title"));
@@ -194,9 +122,9 @@ fn ticket_450_control_parity_osc_titles_and_manual_rename_pinning_via_cli_mcp_an
         })?;
 
         // 2. Rename via MCP (`owo_ptyd_session_rename`) -> pins session across MCP, CLI, and Mux.
-        let mcp_renamed = call_mcp_tool(
-            &socket,
-            "owo_ptyd_session_rename",
+        let mcp_renamed = hub.invoke_mcp(
+            "ptyd",
+            "session_rename",
             json!({ "session_id": sid, "title": "MCP Pinned Title" }),
         )?;
         assert_eq!(mcp_renamed["session"]["title"], json!("MCP Pinned Title"));
@@ -209,8 +137,8 @@ fn ticket_450_control_parity_osc_titles_and_manual_rename_pinning_via_cli_mcp_an
         })?;
 
         // 3. Emit a new passive OSC 2 title from the live PTY -> must NOT clobber pinned name in CLI, MCP, or Mux.
-        let _ = call_ptyd_cli(
-            &socket,
+        let _ = hub.invoke_cli(
+            "ptyd",
             "session_send",
             json!({
                 "session_id": sid,
@@ -218,15 +146,15 @@ fn ticket_450_control_parity_osc_titles_and_manual_rename_pinning_via_cli_mcp_an
             }),
         )?;
         until("ptyd observes new passive OSC 2 dynamic_title", || {
-            let list = call_ptyd_cli(&socket, "session_list", json!({}))?;
+            let list = hub.invoke_cli("ptyd", "session_list", json!({}))?;
             Ok(find_session(&list, sid)
                 .and_then(|s| s.get("dynamic_title"))
                 .and_then(Value::as_str)
                 == Some("Passive Clobber Attempt"))
         })?;
 
-        let cli_after = call_ptyd_cli(&socket, "session_list", json!({}))?;
-        let mcp_after = call_mcp_tool(&socket, "owo_ptyd_session_list", json!({}))?;
+        let cli_after = hub.invoke_cli("ptyd", "session_list", json!({}))?;
+        let mcp_after = hub.invoke_mcp("ptyd", "session_list", json!({}))?;
         let cli_s = find_session(&cli_after, sid).ok_or("missing sid in CLI after")?;
         let mcp_s = find_session(&mcp_after, sid).ok_or("missing sid in MCP after")?;
         assert_eq!(cli_s["session"]["title"], json!("MCP Pinned Title"));
@@ -243,8 +171,8 @@ fn ticket_450_control_parity_osc_titles_and_manual_rename_pinning_via_cli_mcp_an
         }
 
         // 4. Rename again via CLI (`owo ptyd session_rename`) -> updates pinned name identically across CLI, MCP, and Mux.
-        let cli_renamed = call_ptyd_cli(
-            &socket,
+        let cli_renamed = hub.invoke_cli(
+            "ptyd",
             "session_rename",
             json!({ "session_id": sid, "title": "CLI Pinned Title" }),
         )?;
@@ -255,13 +183,12 @@ fn ticket_450_control_parity_osc_titles_and_manual_rename_pinning_via_cli_mcp_an
             Ok(g.shell().left_rail().effective_title_for_id(sid) == Some("CLI Pinned Title"))
         })?;
 
-        let _ = call_ptyd_cli(&socket, "session_close", json!({ "session_id": sid }));
+        let _ = hub.invoke_cli("ptyd", "session_close", json!({ "session_id": sid }));
         Ok(())
     })();
 
-    mux_stop.store(true, Ordering::Release);
-    let _ = mux_thread.join();
+    let shutdown_res = fixture.shutdown();
     ptyd.stop();
-    let _ = fs::remove_dir_all(&root);
+    shutdown_res?;
     outcome
 }

@@ -8,26 +8,23 @@
 
 mod common;
 
-use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::{until_with, MuxControlFixture};
 use owo_ctl::{
     ClientIdentity, CtlClient, HelloParams, InjectBatchParams, InjectEvent, PeerAuthPolicy,
-    PeerRole, UptimeClock, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
+    PeerRole, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
     PROTOCOL_VERSION_STR,
 };
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::clock::ManualClock;
 use owo_mux::raster::SceneRasterTarget;
-use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
+use owo_mux::runtime_bridge::MuxRuntime;
 use owo_mux::shell::{BoringShell, PtyShellAction};
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -83,14 +80,7 @@ fn connect_client(
 }
 
 fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if pred() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    pred()
+    until_with(timeout, || Ok(pred())).is_ok()
 }
 
 #[test]
@@ -169,40 +159,30 @@ fn shell_reconnect_selects_and_avatar_selects_inactive_before_buddy_picker() -> 
 #[test]
 fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_burst() -> TestResult
 {
-    let root = std::env::temp_dir().join(format!("owo-399-click-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root)?;
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
-    let socket = root.join("owod.sock");
-
-    let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&root))?)?;
-    let mut rt = MuxRuntime::new_live(
-        UptimeClock::new(),
-        SceneRasterTarget::new()?,
-        MockAudioBackend::new(),
-        Some(root.clone()),
-    )?
-    .with_owo_home(root.clone());
-
-    let ids = ["s1", "s2", "s3", "s4"];
-    let list = json!({"sessions": ids.map(|id| json!({"session_id": id, "live": true}))});
-    rt.apply_live_ptyd_sessions(list.as_object().ok_or("sessions")?);
     let mut _peers = Vec::new();
-    for id in ids {
-        let (stream, peer) = UnixStream::pair()?;
-        rt.attach_live_pty_for_session(id, id.into(), stream)?;
-        _peers.push(peer);
+    let pairs: Vec<(UnixStream, UnixStream)> = (0..4)
+        .map(|_| UnixStream::pair())
+        .collect::<std::io::Result<_>>()?;
+    let mut client_streams = Vec::new();
+    for (s, p) in pairs {
+        client_streams.push(s);
+        _peers.push(p);
     }
-    rt.shell_mut().require_selection_control();
 
-    let shared = Arc::new(Mutex::new(rt));
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker = {
-        let sock = socket.clone();
-        let mux = Arc::clone(&shared);
-        let sig = Arc::clone(&stop);
-        thread::spawn(move || run_owod_mux_loop(&sock, mux, sig))
-    };
+    let fixture = MuxControlFixture::builder("owo-399-click")
+        .with_runtime_setup(move |rt| {
+            let ids = ["s1", "s2", "s3", "s4"];
+            let list = json!({"sessions": ids.map(|id| json!({"session_id": id, "live": true}))});
+            rt.apply_live_ptyd_sessions(list.as_object().ok_or("sessions")?);
+            for (id, stream) in ids.into_iter().zip(client_streams) {
+                rt.attach_live_pty_for_session(id, id.into(), stream)?;
+            }
+            rt.shell_mut().require_selection_control();
+            Ok(())
+        })
+        .spawn()?;
+    let socket = fixture.socket().to_path_buf();
+    let shared = Arc::clone(fixture.runtime());
 
     let result = (|| -> TestResult {
         // Wait for mux service registration and connected session control.
@@ -408,48 +388,23 @@ fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_b
         Ok(())
     })();
 
-    stop.store(true, Ordering::Release);
-    worker.join().map_err(|_| "mux loop panic")??;
-    let _ = fs::remove_dir_all(&root);
+    fixture.shutdown()?;
     result
 }
 
 #[test]
 fn host_wake_skips_visible_bridge_poll_and_resumes_when_occluded() -> TestResult {
-    let root = std::env::temp_dir().join(format!("owo-399-wake-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root)?;
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
-    let socket = root.join("owod.sock");
-
-    let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&root))?)?;
-    let mut rt = MuxRuntime::new_live(
-        UptimeClock::new(),
-        SceneRasterTarget::new()?,
-        MockAudioBackend::new(),
-        Some(root.clone()),
-    )?
-    .with_owo_home(root.clone());
-
-    let sid = rt.shell().left_rail().active_session_id().to_owned();
     let (stream, mut peer) = UnixStream::pair()?;
-    rt.attach_live_pty_for_session(&sid, sid.clone(), stream)?;
-    let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let wakes_cb = Arc::clone(&wakes);
-    rt.set_host_wake_callback(Arc::new(move || {
-        wakes_cb.fetch_add(1, Ordering::SeqCst);
-    }));
-    // Simulate live window host startup tick owning PTY polling (as AppKit + kqueue PtyFdWakeup does).
-    let _ = rt.poll_active_terminal()?;
-
-    let shared = Arc::new(Mutex::new(rt));
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker = {
-        let sock = socket.clone();
-        let mux = Arc::clone(&shared);
-        let sig = Arc::clone(&stop);
-        thread::spawn(move || run_owod_mux_loop(&sock, mux, sig))
-    };
+    let fixture = MuxControlFixture::builder("owo-399-wake")
+        .with_runtime_setup(move |rt| {
+            let sid = rt.shell().left_rail().active_session_id().to_owned();
+            rt.attach_live_pty_for_session(&sid, sid.clone(), stream)?;
+            // Simulate live window host startup tick owning PTY polling (as AppKit + kqueue PtyFdWakeup does).
+            let _ = rt.poll_active_terminal()?;
+            Ok(())
+        })
+        .spawn()?;
+    let shared = Arc::clone(fixture.runtime());
 
     let result = (|| -> TestResult {
         assert!(wait_until(Duration::from_secs(3), || {
@@ -491,7 +446,7 @@ fn host_wake_skips_visible_bridge_poll_and_resumes_when_occluded() -> TestResult
             // so owo-ptyd never hits its 2s write timeout, while suppressing host_wake (0 fps).
             guard.pacer_mut().set_occluded(true);
         }
-        let wakes_before_occluded = wakes.load(Ordering::SeqCst);
+        let wakes_before_occluded = fixture.host_wake_count();
         peer.write_all(b"occluded-bridge-drain\r\n")?;
         peer.flush()?;
         assert!(
@@ -507,16 +462,14 @@ fn host_wake_skips_visible_bridge_poll_and_resumes_when_occluded() -> TestResult
             "run_owod_mux_loop must resume draining PTYs while window is occluded"
         );
         assert_eq!(
-            wakes.load(Ordering::SeqCst),
+            fixture.host_wake_count(),
             wakes_before_occluded,
             "occluded bridge PTY drain must not wake AppKit host loop"
         );
         Ok(())
     })();
 
-    stop.store(true, Ordering::Release);
-    worker.join().map_err(|_| "mux loop panic")??;
-    let _ = fs::remove_dir_all(&root);
+    fixture.shutdown()?;
     result
 }
 

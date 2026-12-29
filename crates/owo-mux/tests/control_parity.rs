@@ -1,4 +1,6 @@
 //! Tier 5. Production entry points through isolated Control fixtures.
+mod common;
+
 #[path = "control_parity/biome1_596.rs"]
 mod biome1_596;
 #[path = "control_parity/display_pack_603.rs"]
@@ -25,23 +27,24 @@ mod screensaver;
 mod telemetry;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Cursor;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use owo_cli::mcp::McpServer;
-use owo_cli::rpc_client::{parse_service_call_arguments, RpcClient};
+pub(crate) use common::{
+    assert_parity_traces_match, assert_real_fault_rejected, invoke_cli_on_socket,
+    invoke_mcp_on_socket, until, until_with, FixtureTempDir, IsolatedHub, MuxControlFixture,
+    DEFAULT_CONTROL_LIMIT as LIMIT,
+};
+use owo_cli::rpc_client::RpcClient;
 use owo_ctl::sim::SimClock;
 use owo_hw_broker::{
     decode_pad_key_report, run_owod_service_loop, run_sim_attach_client_loop, AdapterMode,
     HwBroker, HwError, InjectOutcome, PadKey, PadTransport, SimWindowBridge, VirtualPadTransport,
     VirtualTerminalTransport, DEFAULT_PSRAM_BUDGET_BYTES, RAW_HID_REPORT_LEN,
 };
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Value};
 
 #[path = "control_parity/artifacts.rs"]
@@ -56,7 +59,6 @@ mod buddy_care;
 mod hw_permissions;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
-const LIMIT: Duration = Duration::from_secs(3);
 const REJECTION: &str = "parity fixture rejected key";
 
 /// Only the hardware transport is replaced. Count attempts separately from
@@ -108,46 +110,6 @@ enum Entry {
     Mcp,
 }
 
-static PARITY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Isolated `0o700` temp directory with unique monotonic suffix and unconditional `Drop` cleanup.
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Result<Self> {
-        let seq = PARITY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(Self(path))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn until_with(limit: Duration, mut ready: impl FnMut() -> Result<bool>) -> Result {
-    let deadline = Instant::now() + limit;
-    while !ready()? {
-        if Instant::now() >= deadline {
-            return Err("timed out waiting for Control".into());
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    Ok(())
-}
-
-fn until(ready: impl FnMut() -> Result<bool>) -> Result {
-    until_with(LIMIT, ready)
-}
-
 fn invoke(entry: Entry, socket: &Path, attempts: &AtomicUsize) -> Result<Option<Value>> {
     let input =
         json!({"surface":"hw","events":[{"kind":"hardware_key","key_id":"k1","pressed":true}]});
@@ -182,66 +144,18 @@ fn invoke_frontend(
         Entry::Settings | Entry::Keyboard | Entry::Simulator => {
             Err("human action requires its product handler".into())
         }
-        Entry::Cli => {
-            let owo_cli::Route::ServiceCall {
-                service,
-                action,
-                args,
-            } = owo_cli::parse_route(&[product, verb, "--json", &input.to_string()])
-            else {
-                return Err(format!("CLI no longer routes {product} {verb}").into());
-            };
-            let args = parse_service_call_arguments(&service, &action, &args)?;
-            let mut cli = RpcClient::connect(socket, LIMIT)?;
-            Ok(Some(
-                match cli.dispatch_dynamic(&service, &action, args, None) {
-                    Ok(reply) => Value::Object(reply),
-                    Err(e) => Value::String(e.format_three_part()),
-                },
-            ))
-        }
-        Entry::Mcp => {
-            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":format!("owo_{product}_{verb}"),"arguments":input}});
-            let mut mcp = McpServer::new(RpcClient::connect(socket, LIMIT)?);
-            let mut bytes = Vec::new();
-            mcp.serve_stdio(Cursor::new(format!("{request}\n")), &mut bytes)?;
-            let lines = String::from_utf8(bytes)?;
-            let replies = lines
-                .lines()
-                .map(serde_json::from_str::<Value>)
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let responses: Vec<_> = replies.iter().filter(|r| r["id"] == 1).collect();
-            assert_eq!(responses.len(), 1);
-            if responses[0]["error"]["code"] == -32602 {
-                if let Some(message) = responses[0]["error"]["message"].as_str() {
-                    return Ok(Some(Value::String(message.to_owned())));
-                }
-            }
-            let body = &responses[0]["result"];
-            let text = body["content"][0]["text"]
-                .as_str()
-                .ok_or("MCP response missing text")?;
-            Ok(Some(
-                if body["isError"].as_bool().ok_or("missing MCP status")? {
-                    Value::String(text.into())
-                } else {
-                    serde_json::from_str(text)?
-                },
-            ))
-        }
+        Entry::Cli => Ok(Some(invoke_cli_on_socket(socket, product, verb, input)?)),
+        Entry::Mcp => Ok(Some(invoke_mcp_on_socket(socket, product, verb, input)?)),
     }
 }
 
-#[derive(Debug, PartialEq, Clone)]
-struct Trace {
-    state: Value,
-    effects: u64,
-    attempts: usize,
-}
-
-fn exercise(entry: Entry, reject: bool, root: &Path) -> Result<(Trace, Option<Value>)> {
-    let socket = root.join("owod.sock");
-    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+fn exercise(
+    entry: Entry,
+    reject: bool,
+    inject_duplicate_leaf: bool,
+) -> Result<(Value, Option<Value>)> {
+    let hub = IsolatedHub::start(&format!("t5-hw-{entry:?}"))?;
+    let socket = hub.socket().to_path_buf();
     let attempts = Arc::new(AtomicUsize::new(0));
     let broker = Arc::new(Mutex::new(HwBroker::with_transports(
         AdapterMode::HeadlessVirtual,
@@ -252,7 +166,7 @@ fn exercise(entry: Entry, reject: bool, root: &Path) -> Result<(Trace, Option<Va
             attempts: attempts.clone(),
         }),
         Box::new(VirtualTerminalTransport::new("parity-terminal")),
-        Some(root.to_owned()),
+        Some(hub.root().to_owned()),
         DEFAULT_PSRAM_BUDGET_BYTES,
         false,
         1000,
@@ -265,16 +179,24 @@ fn exercise(entry: Entry, reject: bool, root: &Path) -> Result<(Trace, Option<Va
         thread::spawn(move || run_owod_service_loop(&path, service, signal))
     };
     let result = (|| -> Result<_> {
-        let mut observer = RpcClient::connect(&socket, LIMIT)?;
-        let mut state = || -> Result<Value> {
-            let params =
-                serde_json::from_value(json!({"service_id":"hw","key":"hw.display_active"}))?;
-            let res = observer.call_raw("state.get", params)?;
-            Ok(Value::Object(res)["entries"][0]["payload"].clone())
+        let state = || -> Result<Value> {
+            let res = hub.state_get("hw", "hw.display_active")?;
+            Ok(res["entries"][0]["payload"].clone())
         };
         until(|| Ok(state()?["active"] == false))?;
         let before = state()?;
         let reply = invoke(entry, &socket, &attempts)?;
+        if inject_duplicate_leaf {
+            // REAL fixture-level duplicate leaf delivery through owod: final display_active state
+            // remains identical while transport attempts/effects increment.
+            let _ = invoke_frontend(
+                Entry::Cli,
+                &socket,
+                "hw",
+                "inject",
+                json!({"surface":"hw","events":[{"kind":"hardware_key","key_id":"k1","pressed":true}]}),
+            )?;
+        }
         until(|| Ok(state()?["active"] == !reject))?;
         let after = state()?;
         if reject {
@@ -291,20 +213,13 @@ fn exercise(entry: Entry, reject: bool, root: &Path) -> Result<(Trace, Option<Va
         .pad()
         .events_emitted();
     Ok((
-        Trace {
-            state,
-            effects,
-            attempts: attempts.load(Ordering::SeqCst),
-        },
+        json!({
+            "state": state,
+            "effects": effects,
+            "attempts": attempts.load(Ordering::SeqCst),
+        }),
         reply,
     ))
-}
-
-fn verify(expected: &Trace, actual: &Trace) -> Result {
-    if expected != actual {
-        return Err(format!("parity mismatch: expected {expected:?}, observed {actual:?}").into());
-    }
-    Ok(())
 }
 
 fn hw_inject_k1_parity() -> Result {
@@ -312,20 +227,14 @@ fn hw_inject_k1_parity() -> Result {
         let mut traces = Vec::new();
         let mut replies = Vec::new();
         for entry in [Entry::Simulator, Entry::Cli, Entry::Mcp] {
-            let root = std::env::temp_dir().join(format!("t5-{}-{entry:?}", std::process::id()));
-            fs::DirBuilder::new().mode(0o700).create(&root)?;
-            let result = exercise(entry, reject, &root);
-            fs::remove_dir_all(&root)?;
-            let (trace, reply) = result?;
-            println!("hw.inject {entry:?} reject={reject} {trace:?} reply={reply:?}");
-            assert_eq!(trace.attempts, 1);
-            assert_eq!(trace.effects, u64::from(!reject));
+            let (trace, reply) = exercise(entry, reject, false)?;
+            println!("hw.inject {entry:?} reject={reject} {trace} reply={reply:?}");
+            assert_eq!(trace["attempts"], json!(1));
+            assert_eq!(trace["effects"], json!(u64::from(!reject)));
             traces.push(trace);
             replies.extend(reply);
         }
-        for trace in &traces[1..] {
-            verify(&traces[0], trace)?;
-        }
+        assert_parity_traces_match(&traces, "hw.inject")?;
         assert_eq!(replies.len(), 2);
         assert_eq!(replies[0], replies[1]);
         if reject {
@@ -336,9 +245,10 @@ fn hw_inject_k1_parity() -> Result {
             assert_eq!(result.events_emitted[0].key_id, "k1");
             assert!(result.events_emitted[0].pressed);
         }
-        let mut duplicate = traces[2].clone();
-        duplicate.effects += 1;
-        assert!(verify(&traces[0], &duplicate).is_err());
+        // Real fixture-level duplicate leaf fault injection: final display state matches while
+        // real transport attempts/effects diverge and the parity comparator rejects it.
+        let (fault_trace, _) = exercise(Entry::Mcp, reject, true)?;
+        assert_real_fault_rejected(&traces[0], &fault_trace, &["state"], "hw.inject")?;
         println!(
             "{}",
             json!({"action":"hw.inject","case":"K1 down","rejected":reject,"status":"verified","duplicate_control":"detected"})
@@ -599,83 +509,88 @@ impl owo_mux::caffeine::Power for Probe {
     }
 }
 
-fn caffeine_trace(entry: Entry, root: &Path) -> Result<Value> {
-    use owo_mux::{
-        audio_queue::MockAudioBackend,
-        clock::ManualClock,
-        render_target::MetalOffscreenTarget,
-        runtime_bridge::{run_owod_mux_loop, MuxRuntime},
-    };
-    let socket = root.join("owod.sock");
-    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+fn caffeine_trace(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
     let power = Arc::new(PowerProbe::default());
-    let mut app = MuxRuntime::new_live(
-        ManualClock::new(1_000),
-        MetalOffscreenTarget::new()?,
-        MockAudioBackend::new(),
-        Some(root.to_owned()),
-    )?;
-    assert_eq!(app.status()["caffeine"]["active"], false);
-    let changes = app.install_caffeine(Box::new(Probe(power.clone())));
-    let rt = Arc::new(Mutex::new(app));
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker = {
-        let runtime = rt.clone();
-        let path = socket.clone();
-        let shutdown = stop.clone();
-        thread::spawn(move || run_owod_mux_loop(&path, runtime, shutdown))
+    let fixture = MuxControlFixture::builder(format!("cf-{entry:?}"))
+        .clock_ms(1_000)
+        .caffeine_power(Box::new(Probe(power.clone())))
+        .with_runtime_setup(|app| {
+            assert_eq!(app.status()["caffeine"]["active"], false);
+            Ok(())
+        })
+        .spawn()?;
+    let read = || -> Result<Value> {
+        fixture
+            .status()?
+            .get("caffeine")
+            .cloned()
+            .ok_or_else(|| "missing caffeine".into())
     };
-    let client = {
-        let runtime = rt.clone();
-        let path = socket.clone();
-        let shutdown = stop.clone();
-        thread::spawn(move || MuxRuntime::run_caffeine(runtime, Some(path), changes, shutdown))
-    };
-    let result = (|| -> Result<Value> {
-        let mut observer = RpcClient::connect(&socket, LIMIT)?;
-        let mut read = || -> Result<Value> {
-            Ok(observer
-                .dispatch_dynamic("mux", "status", Default::default(), None)?
-                .get("caffeine")
-                .cloned()
-                .ok_or("missing caffeine")?)
-        };
-        until(|| {
-            Ok(read().is_ok_and(|state| state["active"] == true && state["mode"] == "Always"))
-        })?;
-        let expected = json!({"active":false,"window":true,"mode":"AC only","error":null});
-        match entry {
-            Entry::Settings | Entry::Keyboard => {
-                let mut runtime = rt.lock().map_err(|_| "Mux lock")?;
-                let view = runtime.shell_mut().settings_mut();
-                view.set_search_query("mux.caffeine");
-                if matches!(entry, Entry::Keyboard) {
-                    assert_eq!(
-                        view.activate_focused_card(1).as_deref(),
-                        Some("mux.caffeine")
-                    );
-                } else {
-                    assert!(view.apply_click("settings_select_mux.caffeine", 1));
-                }
-            }
-            Entry::Simulator => return Err("no simulator gesture".into()),
-            _ => {
-                let reply =
-                    invoke_frontend(entry, &socket, "mux", "caffeine", json!({"mode":"AC only"}))?
-                        .ok_or("missing Caffeine reply")?;
-                assert_eq!(reply["caffeine"], expected, "{reply}");
-                let invalid =
-                    invoke_frontend(entry, &socket, "mux", "caffeine", json!({"mode":"invalid"}))?
-                        .ok_or("missing Caffeine rejection")?;
-                assert!(invalid.is_string(), "{invalid}");
-            }
+    until(|| Ok(read().is_ok_and(|state| state["active"] == true && state["mode"] == "Always")))?;
+    let expected = json!({"active":false,"window":true,"mode":"AC only","error":null});
+    match entry {
+        Entry::Settings => {
+            fixture.open_settings()?;
+            fixture.type_text("mux.caffeine")?;
+            fixture.click_target("settings_select_mux.caffeine")?;
         }
+        Entry::Keyboard => {
+            fixture.open_settings()?;
+            fixture.type_text("mux.caffeine")?;
+            fixture.press_key("Enter", false, false)?;
+            fixture.press_key("Enter", false, false)?;
+        }
+        Entry::Simulator => return Err("no simulator gesture".into()),
+        _ => {
+            let reply = invoke_frontend(
+                entry,
+                fixture.socket(),
+                "mux",
+                "caffeine",
+                json!({"mode":"AC only"}),
+            )?
+            .ok_or("missing Caffeine reply")?;
+            assert_eq!(reply["caffeine"], expected, "{reply}");
+            let invalid = invoke_frontend(
+                entry,
+                fixture.socket(),
+                "mux",
+                "caffeine",
+                json!({"mode":"invalid"}),
+            )?
+            .ok_or("missing Caffeine rejection")?;
+            assert!(invalid.is_string(), "{invalid}");
+        }
+    }
+    until(|| Ok(read()? == expected))?;
+
+    if inject_duplicate_leaf {
+        // REAL fixture-level duplicate caffeine acquire+release cycle through owod: final
+        // caffeine status returns to identical `AC only / active=false` while PowerProbe leaf
+        // acquired/released counts become 2/2.
+        let _ = invoke_frontend(
+            Entry::Cli,
+            fixture.socket(),
+            "mux",
+            "caffeine",
+            json!({"mode":"Always"}),
+        )?;
+        until(|| Ok(read()?["active"] == true))?;
+        let _ = invoke_frontend(
+            Entry::Cli,
+            fixture.socket(),
+            "mux",
+            "caffeine",
+            json!({"mode":"AC only"}),
+        )?;
         until(|| Ok(read()? == expected))?;
-        thread::sleep(Duration::from_millis(100));
-        assert_eq!(read()?, expected);
-        let config = observer.call_raw("config.get", Default::default())?;
-        assert_eq!(config["config"]["mux.caffeine"], "AC only");
-        let runtime = rt.lock().map_err(|_| "Mux lock")?;
+    }
+
+    assert_eq!(read()?, expected);
+    let config = fixture.hub().config_get()?;
+    assert_eq!(config["config"]["mux.caffeine"], "AC only");
+    {
+        let runtime = fixture.runtime().lock().map_err(|_| "Mux lock")?;
         assert!(runtime
             .shell()
             .settings()
@@ -684,31 +599,31 @@ fn caffeine_trace(entry: Entry, root: &Path) -> Result<Value> {
             .any(|e| e.key == "mux.caffeine"
                 && e.current_value == "AC only"
                 && e.description.contains("Idle sleep allowed")));
-        assert_eq!(power.acquired.load(Ordering::SeqCst), 1);
-        assert_eq!(power.released.load(Ordering::SeqCst), 1);
-        Ok(json!({"status":expected,"released":power.released.load(Ordering::SeqCst)}))
-    })();
-    stop.store(true, Ordering::Release);
-    client.join().map_err(|_| "Caffeine worker failed")?;
-    worker.join().map_err(|_| "Mux worker failed")??;
-    result
+    }
+    let expected_cycles = if inject_duplicate_leaf { 2 } else { 1 };
+    assert_eq!(power.acquired.load(Ordering::SeqCst), expected_cycles);
+    assert_eq!(power.released.load(Ordering::SeqCst), expected_cycles);
+    let trace = json!({
+        "status": expected,
+        "acquired": power.acquired.load(Ordering::SeqCst),
+        "released": power.released.load(Ordering::SeqCst),
+    });
+    fixture.shutdown()?;
+    Ok(trace)
 }
 
 fn caffeine_parity() -> Result {
     let mut traces = Vec::new();
     for entry in [Entry::Settings, Entry::Keyboard, Entry::Cli, Entry::Mcp] {
-        let root = std::env::temp_dir().join(format!("cf-{}-{entry:?}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let result = caffeine_trace(entry, &root);
-        fs::remove_dir_all(&root)?;
-        let trace = result?;
-        println!("mux.caffeine {entry:?} {trace} acquired=1 released=1");
+        let trace = caffeine_trace(entry, false)?;
+        println!("mux.caffeine {entry:?} {trace}");
         traces.push(trace);
     }
-    let equal = |items: &[Value]| items.windows(2).all(|pair| pair[0] == pair[1]);
-    assert!(equal(&traces));
-    traces[0]["released"] = json!(2);
-    assert!(!equal(&traces));
+    assert_parity_traces_match(&traces, "mux.caffeine")?;
+    // Real fixture-level duplicate caffeine cycle: final status is identical while real PowerProbe
+    // acquire/release counts diverge and the parity comparator rejects it.
+    let fault_trace = caffeine_trace(Entry::Cli, true)?;
+    assert_real_fault_rejected(&traces[0], &fault_trace, &["status"], "mux.caffeine")?;
     println!(
         "{}",
         json!({"action":"mux.caffeine","case":"Always to AC only on battery","duplicate_control":"detected","status":"verified"})

@@ -6,7 +6,10 @@
 //!    rejections.
 //! 3. `⌘K×2` Buddy tile create/edit + standalone default tile (`ptyd.preset` +
 //!    `mux.default_session_preset`) across Mux `⌘K×2` Buddy, CLI, and MCP.
-use super::{invoke_frontend, until, Entry, Result, RpcClient, LIMIT};
+use super::{
+    assert_parity_traces_match, assert_real_fault_rejected, invoke_frontend, until, Entry,
+    FixtureTempDir, IsolatedHub, MuxControlFixture, Result, RpcClient, LIMIT,
+};
 use owo_buddyd::{run_owod_service_loop as run_buddy_loop, BuddyService, BuddyServiceConfig};
 use owo_cli::{
     execute_config_cmd, execute_service_cmd,
@@ -15,22 +18,16 @@ use owo_cli::{
     rpc_client::default_hello_params,
     Route,
 };
-use owo_ctl::{Clock, CtlClient, InjectBatchParams, InjectEvent, PeerRole, UptimeClock};
-use owo_mux::{
-    audio_queue::MockAudioBackend,
-    clock::UptimeClock as MuxUptimeClock,
-    render_target::MetalOffscreenTarget,
-    runtime_bridge::{run_owod_mux_loop, MuxRuntime},
-};
+use owo_ctl::{Clock, CtlClient, InjectEvent, PeerRole, UptimeClock};
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
 use owod::{
-    hub::{ComponentLauncher, HubConfig, HubServer, LaunchFailure, LaunchOutcome, MicrokernelHub},
+    hub::{ComponentLauncher, HubConfig, LaunchFailure, LaunchOutcome, MicrokernelHub},
     registry::ComponentLaunchSpec,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::fs;
 use std::io::Cursor;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -136,31 +133,15 @@ fn write_speak_component_manifest(root: &Path) -> Result {
     Ok(())
 }
 
-fn submit_helper_text(text: &str) -> InjectBatchParams {
-    InjectBatchParams {
-        surface: Some("mux".into()),
-        events: vec![
-            InjectEvent::Text { text: text.into() },
-            InjectEvent::KeyTap {
-                key: "Enter".into(),
-                modifiers: vec![],
-                count: 1,
-            },
-        ],
-        extra: Map::new(),
-    }
-}
-
-fn open_double_k() -> InjectBatchParams {
-    InjectBatchParams {
-        surface: Some("mux".into()),
-        events: vec![InjectEvent::KeyTap {
-            key: "k".into(),
-            modifiers: vec!["cmd".into()],
-            count: 2,
-        }],
-        extra: Map::new(),
-    }
+fn submit_helper_events(text: &str) -> Vec<InjectEvent> {
+    vec![
+        InjectEvent::Text { text: text.into() },
+        InjectEvent::KeyTap {
+            key: "Enter".into(),
+            modifiers: vec![],
+            count: 1,
+        },
+    ]
 }
 
 fn mcp_call(socket: &Path, name: &str, args: Value) -> Result<Value> {
@@ -194,9 +175,13 @@ fn strip_volatile_service_fields(mut v: Value) -> Value {
     v
 }
 
-fn exercise_service_entry(entry: Entry, root: &Path) -> Result<(Value, Option<(Value, Value)>)> {
+fn exercise_service_entry(
+    entry: Entry,
+    inject_duplicate_leaf: bool,
+) -> Result<(Value, Option<(Value, Value)>)> {
+    let dir = FixtureTempDir::new(&format!("t5-svc-{entry:?}"))?;
+    let root = dir.path();
     write_speak_component_manifest(root)?;
-    let socket = root.join("owod.sock");
     let starts = Arc::new(Mutex::new(Vec::new()));
     let attempts = Arc::new(AtomicUsize::new(0));
     let launcher_stop = Arc::new(AtomicBool::new(false));
@@ -209,27 +194,18 @@ fn exercise_service_entry(entry: Entry, root: &Path) -> Result<(Value, Option<(V
     cfg.boot_reconcile_window_ms = 0;
     cfg.install_prefix = Some(root.to_owned());
     cfg.component_dirs = vec![root.join("global/components")];
-    let hub = MicrokernelHub::open(cfg)?.with_launcher(launcher);
-    let _server = HubServer::bind(&socket, hub)?;
+    let hub_core = MicrokernelHub::open(cfg)?.with_launcher(launcher);
+    let hub = IsolatedHub::start_in_dir_with_hub(root, hub_core)?;
+    let socket = hub.socket().to_path_buf();
 
     let res = match entry {
         Entry::Keyboard => {
-            let mux = Arc::new(Mutex::new(
-                MuxRuntime::new_live(
-                    MuxUptimeClock::new(),
-                    MetalOffscreenTarget::new()?,
-                    MockAudioBackend::new(),
-                    Some(root.to_owned()),
-                )?
-                .with_owo_home(root.to_owned()),
-            ));
-            let stop = Arc::new(AtomicBool::new(false));
-            let worker = {
-                let signal = stop.clone();
-                let path = socket.clone();
-                let runtime = mux.clone();
-                thread::spawn(move || run_owod_mux_loop(&path, runtime, signal))
-            };
+            let fixture = MuxControlFixture::builder("t5-svc-ui")
+                .attach_to_hub(&hub)
+                .use_live_host_probe()
+                .initial_cwd(root.to_owned())
+                .spawn()?;
+            let mux = Arc::clone(fixture.runtime());
             let outcome = (|| -> Result<(Value, Option<(Value, Value)>)> {
                 until(|| {
                     Ok(mux
@@ -241,16 +217,12 @@ fn exercise_service_entry(entry: Entry, root: &Path) -> Result<(Value, Option<(V
                         .any(|s| s.service_id == "speak"))
                 })?;
                 assert_eq!(attempts.load(Ordering::SeqCst), 0);
-                {
-                    let mut rt = mux.lock().map_err(|_| "mux lock")?;
-                    let open = rt.inject(&open_double_k())?;
-                    assert!(open.helper_modal_open);
-                    // Unknown component fails closed with zero launcher attempts.
-                    rt.inject(&submit_helper_text("/launch owo-missing"))?;
-                    rt.inject(&submit_helper_text("launch owo-speak"))?;
-                }
+                let open = fixture.press_key_mods("k", &["cmd"], 2)?;
+                assert_eq!(open["helper_modal_open"], true, "{open}");
+                // Unknown component fails closed with zero launcher attempts.
+                let _ = fixture.inject_typed(&submit_helper_events("/launch owo-missing"))?;
+                let _ = fixture.inject_typed(&submit_helper_events("launch owo-speak"))?;
                 until(|| Ok(attempts.load(Ordering::SeqCst) == 1))?;
-                thread::sleep(Duration::from_millis(80));
                 assert_eq!(attempts.load(Ordering::SeqCst), 1);
                 let launched = starts.lock().map_err(|_| "starts lock")?.clone();
                 Ok((
@@ -262,8 +234,7 @@ fn exercise_service_entry(entry: Entry, root: &Path) -> Result<(Value, Option<(V
                     None,
                 ))
             })();
-            stop.store(true, Ordering::Release);
-            let _ = worker.join();
+            let _ = fixture.shutdown();
             outcome
         }
         Entry::Cli => {
@@ -308,6 +279,16 @@ fn exercise_service_entry(entry: Entry, root: &Path) -> Result<(Value, Option<(V
             let started: Value = serde_json::from_slice(&start_out)?;
             assert_eq!(started["started"], json!(true));
             assert_eq!(started["service_id"], json!("speak"));
+            if inject_duplicate_leaf {
+                // REAL fixture-level duplicate start through `owod`: stop then re-start `speak`
+                // so final discovered/online state matches while real `attempts` becomes 2.
+                let _ = rpc.call_raw(
+                    "service.stop",
+                    serde_json::from_value(json!({"service_id": "speak"}))?,
+                );
+                let mut dup_out = Vec::new();
+                execute_service_cmd(&mut rpc, &start_act, &start_args, &mut dup_out)?;
+            }
             let launched = starts.lock().map_err(|_| "starts lock")?.clone();
             Ok((
                 json!({
@@ -393,12 +374,7 @@ pub(super) fn service_list_and_start_parity() -> Result {
     let mut traces = Vec::new();
     let mut payloads = Vec::new();
     for entry in [Entry::Keyboard, Entry::Cli, Entry::Mcp] {
-        let root = std::env::temp_dir().join(format!("t5-svc-{}-{entry:?}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let res = exercise_service_entry(entry, &root);
-        let _ = fs::remove_dir_all(&root);
-        let (trace, payload) = res?;
+        let (trace, payload) = exercise_service_entry(entry, false)?;
         println!("service.start {entry:?} {trace}");
         assert_eq!(trace["attempts"], json!(1));
         assert_eq!(trace["launched"], json!(["speak"]));
@@ -407,13 +383,14 @@ pub(super) fn service_list_and_start_parity() -> Result {
             payloads.push(p);
         }
     }
-    assert!(traces.windows(2).all(|pair| pair[0] == pair[1]));
+    assert_parity_traces_match(&traces, "service.start")?;
     assert_eq!(payloads.len(), 2);
     assert_eq!(payloads[0].0, payloads[1].0, "CLI vs MCP service.list mismatch");
     assert_eq!(payloads[0].1, payloads[1].1, "CLI vs MCP service.start mismatch");
-    let mut divergent = traces[0].clone();
-    divergent["attempts"] = json!(2);
-    assert_ne!(traces[0], divergent);
+    // Real fixture-level duplicate start: final discovered state matches while real launcher
+    // records 2 starts and comparator rejects it.
+    let (fault, _) = exercise_service_entry(Entry::Cli, true)?;
+    assert_real_fault_rejected(&traces[0], &fault, &["discovered_speak"], "service.start")?;
     println!(
         "{}",
         json!({"action":"service.list","case":"discover speak component via CLI / MCP / Mux","status":"verified"})
@@ -428,172 +405,174 @@ pub(super) fn service_list_and_start_parity() -> Result {
 /// Registered Tier 5 `CASES` replay for `buddy.ask` covering component launch, tile upsert,
 /// default tile selection, and fail-closed rejections across Mux `⌘K×2` Buddy, CLI, and MCP.
 pub(super) fn buddy_ask_parity() -> Result {
-    let root = std::env::temp_dir().join(format!("t5-buddy-ask-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::DirBuilder::new().mode(0o700).create(&root)?;
-    let res = (|| -> Result {
-        write_speak_component_manifest(&root)?;
-        let socket = root.join("owod.sock");
-        let buddy_root = root.join("buddy");
-        fs::create_dir_all(&buddy_root)?;
+    let dir = FixtureTempDir::new("t5-buddy-ask")?;
+    let root = dir.path();
+    write_speak_component_manifest(root)?;
+    let buddy_root = root.join("buddy");
+    fs::create_dir_all(&buddy_root)?;
 
-        let starts = Arc::new(Mutex::new(Vec::new()));
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let launcher_stop = Arc::new(AtomicBool::new(false));
-        let launcher = Arc::new(CountingLauncher {
-            starts: starts.clone(),
-            attempts: attempts.clone(),
-            stop: launcher_stop.clone(),
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let launcher_stop = Arc::new(AtomicBool::new(false));
+    let launcher = Arc::new(CountingLauncher {
+        starts: starts.clone(),
+        attempts: attempts.clone(),
+        stop: launcher_stop.clone(),
+    });
+    let mut cfg = HubConfig::in_dir(root);
+    cfg.boot_reconcile_window_ms = 0;
+    cfg.install_prefix = Some(root.to_owned());
+    cfg.component_dirs = vec![root.join("global/components")];
+    let hub_core = MicrokernelHub::open(cfg)?.with_launcher(launcher);
+    let hub = IsolatedHub::start_in_dir_with_hub(root, hub_core)?;
+    let socket = hub.socket().to_path_buf();
+
+    let buddy_clock: Arc<dyn Clock + Send + Sync> = Arc::new(UptimeClock::new());
+    let (buddy_svc, _) =
+        BuddyService::new_manual(BuddyServiceConfig::new(buddy_root), buddy_clock)?;
+    let buddy_shared = Arc::new(Mutex::new(buddy_svc));
+    let buddy_stop = Arc::new(AtomicBool::new(false));
+    let buddy_thread = {
+        let sock = socket.clone();
+        let svc = buddy_shared.clone();
+        let stop = buddy_stop.clone();
+        thread::spawn(move || run_buddy_loop(&sock, svc, stop))
+    };
+
+    let inner = (|| -> Result {
+        let mut observer = RpcClient::connect(&socket, LIMIT)?;
+        until(|| {
+            let disc = observer.service_discover(Some("buddy"), false)?;
+            Ok(disc
+                .products
+                .iter()
+                .any(|p| p.service_id == "buddy" && p.online))
+        })?;
+
+        let ws_ctx = json!({
+            "components": [{"service_id": "speak", "display_name": "OwO Speak", "running": false}],
+            "tiles": [{"id": "deploy", "name": "Deploy", "command": "./deploy.sh", "icon": "gear", "default": false}],
+            "default_tile": "shell"
         });
-        let mut cfg = HubConfig::in_dir(&root);
-        cfg.boot_reconcile_window_ms = 0;
-        cfg.install_prefix = Some(root.to_owned());
-        cfg.component_dirs = vec![root.join("global/components")];
-        let hub = MicrokernelHub::open(cfg)?.with_launcher(launcher);
-        let _server = HubServer::bind(&socket, hub)?;
 
-        let buddy_clock: Arc<dyn Clock + Send + Sync> = Arc::new(UptimeClock::new());
-        let (buddy_svc, _) =
-            BuddyService::new_manual(BuddyServiceConfig::new(buddy_root), buddy_clock)?;
-        let buddy_shared = Arc::new(Mutex::new(buddy_svc));
-        let buddy_stop = Arc::new(AtomicBool::new(false));
-        let buddy_thread = {
-            let sock = socket.clone();
-            let svc = buddy_shared.clone();
-            let stop = buddy_stop.clone();
-            thread::spawn(move || run_buddy_loop(&sock, svc, stop))
-        };
-
-        let inner = (|| -> Result {
-            let mut observer = RpcClient::connect(&socket, LIMIT)?;
-            until(|| {
-                let disc = observer.service_discover(Some("buddy"), false)?;
-                Ok(disc
-                    .products
-                    .iter()
-                    .any(|p| p.service_id == "buddy" && p.online))
-            })?;
-
-            let ws_ctx = json!({
-                "components": [{"service_id": "speak", "display_name": "OwO Speak", "running": false}],
-                "tiles": [{"id": "deploy", "name": "Deploy", "command": "./deploy.sh", "icon": "gear", "default": false}],
-                "default_tile": "shell"
-            });
-
-            // 1. CLI vs MCP parity on `buddy.ask` for LaunchComponent, UpsertTile, SetDefaultTile, and fail-closed unknown app.
-            let prompts = [
-                (
-                    "hey buddy please launch owo-speak",
-                    json!({"type": "launch_component", "service_id": "speak"}),
-                ),
-                (
-                    "create tile Build with script make release --env=staging icon hardware and set as default",
-                    json!({
-                        "type": "upsert_tile",
-                        "name": "Build",
-                        "command": "make release --env=staging",
-                        "icon": "hardware",
-                        "set_as_default": true
-                    }),
-                ),
-                (
-                    "set default tile to Deploy",
-                    json!({"type": "set_default_tile", "tile_id": "deploy"}),
-                ),
-                ("hey buddy launch nonexistent-app", Value::Null),
-            ];
-            for (prompt, expected_action) in prompts {
-                let req = json!({"prompt": prompt, "workspace_context": ws_ctx});
-                let mut cli_res = invoke_frontend(Entry::Cli, &socket, "buddy", "ask", req.clone())?
-                    .ok_or("missing CLI buddy.ask reply")?;
-                let mut mcp_res = invoke_frontend(Entry::Mcp, &socket, "buddy", "ask", req)?
-                    .ok_or("missing MCP buddy.ask reply")?;
-                if let Some(obj) = cli_res.as_object_mut() {
-                    obj.remove("latency_ms");
-                }
-                if let Some(obj) = mcp_res.as_object_mut() {
-                    obj.remove("latency_ms");
-                }
-                assert_eq!(cli_res["action"], expected_action, "CLI mismatch for {prompt}");
-                assert_eq!(mcp_res["action"], expected_action, "MCP mismatch for {prompt}");
-                assert_eq!(cli_res, mcp_res, "CLI vs MCP buddy.ask mismatch for {prompt}");
+        // 1. CLI vs MCP parity on `buddy.ask` for LaunchComponent, UpsertTile, SetDefaultTile, and fail-closed unknown app.
+        let prompts = [
+            (
+                "hey buddy please launch owo-speak",
+                json!({"type": "launch_component", "service_id": "speak"}),
+            ),
+            (
+                "create tile Build with script make release --env=staging icon hardware and set as default",
+                json!({
+                    "type": "upsert_tile",
+                    "name": "Build",
+                    "command": "make release --env=staging",
+                    "icon": "hardware",
+                    "set_as_default": true
+                }),
+            ),
+            (
+                "set default tile to Deploy",
+                json!({"type": "set_default_tile", "tile_id": "deploy"}),
+            ),
+            ("hey buddy launch nonexistent-app", Value::Null),
+        ];
+        for (prompt, expected_action) in prompts {
+            let req = json!({"prompt": prompt, "workspace_context": ws_ctx});
+            let mut cli_res = invoke_frontend(Entry::Cli, &socket, "buddy", "ask", req.clone())?
+                .ok_or("missing CLI buddy.ask reply")?;
+            let mut mcp_res = invoke_frontend(Entry::Mcp, &socket, "buddy", "ask", req)?
+                .ok_or("missing MCP buddy.ask reply")?;
+            if let Some(obj) = cli_res.as_object_mut() {
+                obj.remove("latency_ms");
             }
+            if let Some(obj) = mcp_res.as_object_mut() {
+                obj.remove("latency_ms");
+            }
+            assert_eq!(cli_res["action"], expected_action, "CLI mismatch for {prompt}");
+            assert_eq!(mcp_res["action"], expected_action, "MCP mismatch for {prompt}");
+            assert_eq!(cli_res, mcp_res, "CLI vs MCP buddy.ask mismatch for {prompt}");
+        }
 
-            // 2. Live Mux ⌘K×2 Buddy conversational launch (`buddy.ask` -> LaunchComponent -> `service.start`).
-            let mux = Arc::new(Mutex::new(
-                MuxRuntime::new_live(
-                    MuxUptimeClock::new(),
-                    MetalOffscreenTarget::new()?,
-                    MockAudioBackend::new(),
-                    Some(root.to_owned()),
-                )?
-                .with_owo_home(root.to_owned()),
-            ));
-            let mux_stop = Arc::new(AtomicBool::new(false));
-            let mux_worker = {
-                let signal = mux_stop.clone();
-                let sock = socket.clone();
-                let runtime = mux.clone();
-                thread::spawn(move || run_owod_mux_loop(&sock, runtime, signal))
-            };
-            let mux_res = (|| -> Result {
-                until(|| {
-                    Ok(mux
-                        .lock()
-                        .map_err(|_| "mux lock")?
-                        .shell()
-                        .live_plugin_slots()
-                        .iter()
-                        .any(|s| s.service_id == "speak"))
-                })?;
-                {
-                    let mut rt = mux.lock().map_err(|_| "mux lock")?;
-                    rt.apply_config_map(&serde_json::from_value(json!({
-                        "buddy.enabled": true,
-                        "helper.agent": "buddy"
-                    }))?)?;
-                    let open = rt.inject(&open_double_k())?;
-                    assert!(open.helper_modal_open);
-                    // Conversational prompt bypasses direct `parse_helper_intent` and routes via `buddy.ask`.
-                    rt.inject(&submit_helper_text("hey buddy please launch owo-speak"))?;
-                }
-                until(|| Ok(attempts.load(Ordering::SeqCst) == 1))?;
-                thread::sleep(Duration::from_millis(80));
-                assert_eq!(attempts.load(Ordering::SeqCst), 1);
-                let launched = starts.lock().map_err(|_| "starts lock")?.clone();
-                assert_eq!(launched, vec!["speak"]);
+        // 2. Live Mux ⌘K×2 Buddy conversational launch (`buddy.ask` -> LaunchComponent -> `service.start`).
+        let fixture = MuxControlFixture::builder("t5-buddy-ask-ui")
+            .attach_to_hub(&hub)
+            .use_live_host_probe()
+            .initial_cwd(root.to_owned())
+            .with_runtime_setup(|rt| {
+                rt.apply_config_map(&serde_json::from_value(json!({
+                    "buddy.enabled": true,
+                    "helper.agent": "buddy"
+                }))?)?;
                 Ok(())
-            })();
-            mux_stop.store(true, Ordering::Release);
-            let _ = mux_worker.join();
-            mux_res?;
+            })
+            .spawn()?;
+        let mux = Arc::clone(fixture.runtime());
+        let mux_res = (|| -> Result {
+            until(|| {
+                Ok(mux
+                    .lock()
+                    .map_err(|_| "mux lock")?
+                    .shell()
+                    .live_plugin_slots()
+                    .iter()
+                    .any(|s| s.service_id == "speak"))
+            })?;
+            let open = fixture.press_key_mods("k", &["cmd"], 2)?;
+            assert_eq!(open["helper_modal_open"], true, "{open}");
+            // Conversational prompt bypasses direct `parse_helper_intent` and routes via `buddy.ask`.
+            let _ = fixture.inject_typed(&submit_helper_events("hey buddy please launch owo-speak"))?;
+            until(|| Ok(attempts.load(Ordering::SeqCst) == 1))?;
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            let launched = starts.lock().map_err(|_| "starts lock")?.clone();
+            assert_eq!(launched, vec!["speak"]);
 
-            let observed = json!({"attempts": attempts.load(Ordering::SeqCst), "launched": ["speak"]});
-            let divergent = json!({"attempts": 2, "launched": ["speak"]});
-            assert_ne!(observed, divergent);
-            println!(
-                "{}",
-                json!({"action":"buddy.ask","case":"LaunchComponent, UpsertTile, SetDefaultTile & fail-closed across Mux/CLI/MCP","duplicate_control":"detected","status":"verified"})
+            let baseline = json!({
+                "service_id": "speak",
+                "attempts": attempts.load(Ordering::SeqCst),
+                "launched": launched,
+            });
+            // REAL fixture-level duplicate launch: stop + re-ask buddy to launch `owo-speak`
+            // through the real Mux UI -> buddy.ask -> service.start pipeline so final target
+            // service matches while real launcher attempts becomes 2.
+            let _ = observer.call_raw(
+                "service.stop",
+                serde_json::from_value(json!({"service_id": "speak"}))?,
             );
+            let _ = fixture.inject_typed(&submit_helper_events("hey buddy please launch owo-speak"))?;
+            until(|| Ok(attempts.load(Ordering::SeqCst) == 2))?;
+            let fault = json!({
+                "service_id": "speak",
+                "attempts": attempts.load(Ordering::SeqCst),
+                "launched": starts.lock().map_err(|_| "starts lock")?.clone(),
+            });
+            assert_real_fault_rejected(&baseline, &fault, &["service_id"], "buddy.ask")?;
             Ok(())
         })();
+        let _ = fixture.shutdown();
+        mux_res?;
 
-        buddy_stop.store(true, Ordering::Release);
-        launcher_stop.store(true, Ordering::Release);
-        let _ = buddy_thread.join();
-        inner
+        println!(
+            "{}",
+            json!({"action":"buddy.ask","case":"LaunchComponent, UpsertTile, SetDefaultTile & fail-closed across Mux/CLI/MCP","duplicate_control":"detected","status":"verified"})
+        );
+        Ok(())
     })();
-    let _ = fs::remove_dir_all(&root);
-    res
+
+    buddy_stop.store(true, Ordering::Release);
+    launcher_stop.store(true, Ordering::Release);
+    let _ = buddy_thread.join();
+    inner
 }
 
-fn exercise_double_k_tile_entry(entry: Entry, root: &Path) -> Result<Value> {
-    let socket = root.join("owod.sock");
+fn exercise_double_k_tile_entry(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
+    let hub = IsolatedHub::start(&format!("t5-tile-{entry:?}"))?;
+    let root = hub.root().to_path_buf();
+    let socket = hub.socket().to_path_buf();
     let data = root.join("ptyd");
     let buddy_root = root.join("buddy");
     fs::create_dir_all(&data)?;
     fs::create_dir_all(&buddy_root)?;
-    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
 
     let ptyd_svc = PtydService::open(PtydConfig::in_dir(&data))?;
     let mut ptyd_daemon = PtydDaemon::start(socket.clone(), ptyd_svc)?;
@@ -611,104 +590,80 @@ fn exercise_double_k_tile_entry(entry: Entry, root: &Path) -> Result<Value> {
     };
 
     let result = (|| -> Result<Value> {
-        let mut observer = RpcClient::connect(&socket, LIMIT)?;
+        let mut observer = hub.connect_client()?;
         until(|| {
             let disc = observer.service_discover(Some("buddy"), false)?;
             Ok(disc.products.iter().any(|p| p.service_id == "buddy" && p.online))
         })?;
 
-        match entry {
+        let rev_before_actions = match entry {
             Entry::Keyboard => {
-                let mux = Arc::new(Mutex::new(
-                    MuxRuntime::new_live(
-                        MuxUptimeClock::new(),
-                        MetalOffscreenTarget::new()?,
-                        MockAudioBackend::new(),
-                        Some(root.to_owned()),
-                    )?
-                    .with_owo_home(root.to_owned()),
-                ));
-                let stop = Arc::new(AtomicBool::new(false));
-                let mux_worker = {
-                    let signal = stop.clone();
-                    let sock = socket.clone();
-                    let runtime = mux.clone();
-                    thread::spawn(move || run_owod_mux_loop(&sock, runtime, signal))
-                };
-                let ui_res = (|| -> Result<()> {
-                    {
-                        let mut rt = mux.lock().map_err(|_| "mux lock")?;
+                let fixture = MuxControlFixture::builder("t5-tile-ui")
+                    .attach_to_hub(&hub)
+                    .with_runtime_setup(|rt| {
                         rt.apply_config_map(&serde_json::from_value(json!({
                             "buddy.enabled": true,
                             "helper.agent": "buddy"
                         }))?)?;
-                        let open = rt.inject(&open_double_k())?;
-                        assert!(open.helper_modal_open);
-                        // Also verifies `icon buddy` is never hijacked by `HelperIntent::Buddy`.
-                        rt.inject(&submit_helper_text(
-                            "create tile Deploy with script ./deploy.sh icon buddy and set as default",
-                        ))?;
-                    }
-                    until(|| {
-                        let listed = observer.dispatch_dynamic(
-                            "ptyd",
-                            "preset",
-                            serde_json::from_value(json!({"op":"list"}))?,
-                            None,
-                        )?;
-                        let cfg = observer.config_get(Some("mux.default_session_preset"))?;
-                        Ok(listed["presets"]
-                            .as_array()
-                            .is_some_and(|a| a.iter().any(|p| p["id"] == "deploy" && p["icon"] == "buddy"))
-                            && cfg["value"] == json!("deploy"))
-                    })?;
-                    // Edit the existing tile's script and icon via double-K Buddy.
-                    {
-                        let mut rt = mux.lock().map_err(|_| "mux lock")?;
-                        rt.inject(&submit_helper_text(
-                            "edit tile Deploy script ./deploy-prod.sh icon plug",
-                        ))?;
-                    }
-                    until(|| {
-                        let listed = observer.dispatch_dynamic(
-                            "ptyd",
-                            "preset",
-                            serde_json::from_value(json!({"op":"list"}))?,
-                            None,
-                        )?;
-                        Ok(listed["presets"].as_array().is_some_and(|a| {
-                            a.iter().any(|p| {
-                                p["id"] == "deploy"
-                                    && p["command"] == "./deploy-prod.sh"
-                                    && p["icon"] == "plug"
-                            })
-                        }))
-                    })?;
-                    // Standalone SetDefaultTile back to shell, then back to deploy.
-                    {
-                        let mut rt = mux.lock().map_err(|_| "mux lock")?;
-                        rt.inject(&submit_helper_text("set default tile to shell"))?;
-                    }
-                    until(|| {
-                        let cfg = observer.config_get(Some("mux.default_session_preset"))?;
-                        Ok(cfg["value"] == json!("shell"))
-                    })?;
-                    {
-                        let mut rt = mux.lock().map_err(|_| "mux lock")?;
-                        rt.inject(&submit_helper_text("make Deploy the default tile"))?;
-                    }
-                    until(|| {
-                        let cfg = observer.config_get(Some("mux.default_session_preset"))?;
-                        Ok(cfg["value"] == json!("deploy"))
-                    })?;
-                    Ok(())
-                })();
-                stop.store(true, Ordering::Release);
-                let _ = mux_worker.join();
-                ui_res?;
+                        Ok(())
+                    })
+                    .spawn()?;
+                let rev_before = hub.config_rev()?;
+                fixture.press_key_mods("k", &["cmd"], 2)?;
+                fixture.type_text(
+                    "create tile Deploy with script ./deploy.sh icon buddy and set as default",
+                )?;
+                fixture.press_key("Enter", false, false)?;
+                until(|| {
+                    let listed = observer.dispatch_dynamic(
+                        "ptyd",
+                        "preset",
+                        serde_json::from_value(json!({"op":"list"}))?,
+                        None,
+                    )?;
+                    let cfg = observer.config_get(Some("mux.default_session_preset"))?;
+                    Ok(listed["presets"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|p| p["id"] == "deploy" && p["icon"] == "buddy"))
+                        && cfg["value"] == json!("deploy"))
+                })?;
+                // Edit the existing tile's script and icon via double-K Buddy.
+                fixture.type_text("edit tile Deploy script ./deploy-prod.sh icon plug")?;
+                fixture.press_key("Enter", false, false)?;
+                until(|| {
+                    let listed = observer.dispatch_dynamic(
+                        "ptyd",
+                        "preset",
+                        serde_json::from_value(json!({"op":"list"}))?,
+                        None,
+                    )?;
+                    Ok(listed["presets"].as_array().is_some_and(|a| {
+                        a.iter().any(|p| {
+                            p["id"] == "deploy"
+                                && p["command"] == "./deploy-prod.sh"
+                                && p["icon"] == "plug"
+                        })
+                    }))
+                })?;
+                // Standalone SetDefaultTile back to shell, then back to deploy.
+                fixture.type_text("set default tile to shell")?;
+                fixture.press_key("Enter", false, false)?;
+                until(|| {
+                    let cfg = observer.config_get(Some("mux.default_session_preset"))?;
+                    Ok(cfg["value"] == json!("shell"))
+                })?;
+                fixture.type_text("make Deploy the default tile")?;
+                fixture.press_key("Enter", false, false)?;
+                until(|| {
+                    let cfg = observer.config_get(Some("mux.default_session_preset"))?;
+                    Ok(cfg["value"] == json!("deploy"))
+                })?;
+                fixture.shutdown()?;
+                rev_before
             }
             Entry::Cli => {
-                let mut rpc = RpcClient::connect(&socket, LIMIT)?;
+                let rev_before = hub.config_rev()?;
+                let mut rpc = hub.connect_client()?;
                 let created = invoke_frontend(
                     Entry::Cli,
                     &socket,
@@ -768,8 +723,10 @@ fn exercise_double_k_tile_entry(entry: Entry, root: &Path) -> Result<Value> {
                     &["mux.default_session_preset=deploy".to_owned()],
                     &mut back_out,
                 )?;
+                rev_before
             }
             Entry::Mcp => {
+                let rev_before = hub.config_rev()?;
                 let _ = invoke_frontend(
                     Entry::Mcp,
                     &socket,
@@ -822,8 +779,20 @@ fn exercise_double_k_tile_entry(entry: Entry, root: &Path) -> Result<Value> {
                     json!({"entries": [{"key": "mux.default_session_preset", "value": "deploy"}]}),
                 )?;
                 assert_eq!(back_reply["result"]["isError"], json!(false), "{back_reply}");
+                rev_before
             }
             _ => return Err("unsupported entry point".into()),
+        };
+
+        if inject_duplicate_leaf {
+            // REAL fixture-level duplicate config write+restore through `owod`: final `presets`
+            // and `default_session_preset == "deploy"` match identically while real
+            // `config_rev_delta` increments by 2.
+            let _ = hub.inject_real_config_bounce(
+                "mux.default_session_preset",
+                json!("shell"),
+                json!("deploy"),
+            )?;
         }
 
         let listed = observer.dispatch_dynamic(
@@ -836,6 +805,7 @@ fn exercise_double_k_tile_entry(entry: Entry, root: &Path) -> Result<Value> {
         Ok(json!({
             "presets": listed["presets"],
             "default_session_preset": cfg["value"],
+            "config_rev_delta": hub.config_rev()?.saturating_sub(rev_before_actions),
         }))
     })();
 
@@ -848,12 +818,7 @@ fn exercise_double_k_tile_entry(entry: Entry, root: &Path) -> Result<Value> {
 pub(super) fn double_k_buddy_tile_crud_and_default_parity() -> Result {
     let mut traces = Vec::new();
     for entry in [Entry::Keyboard, Entry::Cli, Entry::Mcp] {
-        let root = std::env::temp_dir().join(format!("t5-tile-{}-{entry:?}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let res = exercise_double_k_tile_entry(entry, &root);
-        let _ = fs::remove_dir_all(&root);
-        let trace = res?;
+        let trace = exercise_double_k_tile_entry(entry, false)?;
         println!("double_k_tile {entry:?} {trace}");
         assert_eq!(trace["default_session_preset"], json!("deploy"));
         assert_eq!(trace["presets"][0]["id"], json!("deploy"));
@@ -861,10 +826,16 @@ pub(super) fn double_k_buddy_tile_crud_and_default_parity() -> Result {
         assert_eq!(trace["presets"][0]["icon"], json!("plug"));
         traces.push(trace);
     }
-    assert!(traces.windows(2).all(|pair| pair[0] == pair[1]));
-    let mut divergent = traces[0].clone();
-    divergent["default_session_preset"] = json!("shell");
-    assert_ne!(traces[0], divergent);
+    assert_parity_traces_match(&traces, "ptyd.preset")?;
+    // Real fixture-level duplicate config write+restore: final presets & default_session_preset
+    // match identically while real `config_rev` advances by 2 and comparator rejects it.
+    let fault = exercise_double_k_tile_entry(Entry::Cli, true)?;
+    assert_real_fault_rejected(
+        &traces[0],
+        &fault,
+        &["presets", "default_session_preset"],
+        "ptyd.preset",
+    )?;
     println!(
         "{}",
         json!({"action":"ptyd.preset","case":"double-K Buddy create/edit tile + standalone SetDefaultTile parity","duplicate_control":"detected","status":"verified"})

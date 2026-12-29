@@ -10,20 +10,17 @@
 //!   Settings UI (hit-tested `inject_batch_in_viewport`), `owo config set`, and `owo mcp`
 //!   (`owo_config_set`) over an isolated `owod` hub, plus `host_wake` wakeup verification.
 
-use std::fs;
-use std::io::{Cursor, Read, Write};
+mod common;
+
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use owo_cli::execute_config_cmd;
-use owo_cli::mcp::McpServer;
-use owo_cli::rpc_client::RpcClient;
+use common::{assert_parity_traces_match, assert_real_fault_rejected, until, MuxControlFixture};
 use owo_ctl::{InjectBatchParams, InjectEvent};
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::clock::ManualClock;
@@ -33,15 +30,12 @@ use owo_mux::frame_pacing::{
 };
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::Rect;
-use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
+use owo_mux::runtime_bridge::MuxRuntime;
 use owo_mux::shell::{compute_v16_layout, BoringShell, MuxCursorKind};
 use owo_mux::terminal_vt::TermModes;
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-const CONTROL_LIMIT: Duration = Duration::from_secs(4);
 
 fn batch(events: Vec<InjectEvent>) -> InjectBatchParams {
     InjectBatchParams {
@@ -49,17 +43,6 @@ fn batch(events: Vec<InjectEvent>) -> InjectBatchParams {
         events,
         extra: Map::new(),
     }
-}
-
-fn until(mut ready: impl FnMut() -> TestResult<bool>) -> TestResult {
-    let deadline = Instant::now() + CONTROL_LIMIT;
-    while !ready()? {
-        if Instant::now() >= deadline {
-            return Err("timed out waiting for expected Control/Mux state".into());
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -670,208 +653,145 @@ enum ParityEntry {
     Mcp,
 }
 
-fn run_option_as_alt_parity_trace(entry: ParityEntry, key: &str, root: &Path) -> TestResult<Value> {
-    let socket = root.join("owod.sock");
-    let hub = MicrokernelHub::open(HubConfig::in_dir(root))?;
-    let _server = HubServer::bind(&socket, hub)?;
+fn run_option_as_alt_parity_trace(
+    entry: ParityEntry,
+    key: &str,
+    inject_duplicate_leaf: bool,
+) -> TestResult<Value> {
+    let fixture = MuxControlFixture::builder(format!("oa-{entry:?}"))
+        .clock_ms(40_000)
+        .demo_mode(true)
+        .with_runtime_setup(|app| {
+            assert!(!app.left_option_as_alt(), "left_option_as_alt defaults false");
+            assert!(
+                !app.right_option_as_alt(),
+                "right_option_as_alt defaults false"
+            );
+            Ok(())
+        })
+        .spawn()?;
+    let wakes_before_write = fixture.host_wake_count();
 
-    let clock = ManualClock::new(40_000);
-    let mut app = MuxRuntime::new(
-        clock,
-        SceneRasterTarget::new()?,
-        MockAudioBackend::default(),
-    )?;
-    let host_wakes = Arc::new(AtomicUsize::new(0));
-    let wakes_cb = Arc::clone(&host_wakes);
-    app.set_host_wake_callback(Arc::new(move || {
-        wakes_cb.fetch_add(1, Ordering::SeqCst);
-    }));
-    assert!(
-        !app.left_option_as_alt(),
-        "left_option_as_alt defaults false"
-    );
-    assert!(
-        !app.right_option_as_alt(),
-        "right_option_as_alt defaults false"
-    );
-
-    let rt = Arc::new(Mutex::new(app));
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker = {
-        let runtime = Arc::clone(&rt);
-        let path = socket.clone();
-        let shutdown = Arc::clone(&stop);
-        thread::spawn(move || run_owod_mux_loop(&path, runtime, shutdown))
-    };
-
-    let result = (|| -> TestResult<Value> {
-        let mut observer = RpcClient::connect(&socket, CONTROL_LIMIT)?;
-        until(|| {
-            Ok(observer
-                .dispatch_dynamic("mux", "status", Map::new(), None)
-                .is_ok())
-        })?;
-        let wakes_before_write = host_wakes.load(Ordering::SeqCst);
-
-        match entry {
-            ParityEntry::SettingsUi => {
-                let mut guard = rt.lock().map_err(|_| "Mux lock")?;
-                // Route through real `BoringShell::inject_batch_in_viewport` Settings UI hit-testing.
-                let _ = guard.inject_in_viewport(
-                    &batch(vec![InjectEvent::KeyTap {
-                        key: ",".into(),
-                        modifiers: vec!["cmd".into()],
-                        count: 1,
-                    }]),
-                    1_440,
-                    900,
-                )?;
-                guard.shell_mut().settings_mut().set_search_query(key);
-                let _ = guard.inject_in_viewport(
-                    &batch(vec![InjectEvent::PointerClick {
-                        x: 0.0,
-                        y: 0.0,
-                        button: Some("left".into()),
-                        count: 1,
-                        target_id: Some(format!("settings_toggle_{key}")),
-                        meta: false,
-                    }]),
-                    1_440,
-                    900,
-                )?;
-            }
-            ParityEntry::Cli => {
-                let mut cli = RpcClient::connect(&socket, CONTROL_LIMIT)?;
-                let mut out = Vec::new();
-                execute_config_cmd(&mut cli, "set", &[format!("{key}=true")], &mut out)?;
-            }
-            ParityEntry::Mcp => {
-                let request = json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "owo_config_set",
-                        "arguments": {
-                            "entries": [{"key": key, "value": true}]
-                        }
-                    }
-                });
-                let mut mcp = McpServer::new(RpcClient::connect(&socket, CONTROL_LIMIT)?);
-                let mut bytes = Vec::new();
-                mcp.serve_stdio(Cursor::new(format!("{request}\n")), &mut bytes)?;
-                let lines = String::from_utf8(bytes)?;
-                let replies = lines
-                    .lines()
-                    .map(serde_json::from_str::<Value>)
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                let response = replies
-                    .iter()
-                    .find(|r| r["id"] == 1)
-                    .ok_or("missing MCP owo_config_set response")?;
-                assert!(
-                    response.get("error").is_none(),
-                    "MCP owo_config_set failed: {response}"
-                );
-            }
+    match entry {
+        ParityEntry::SettingsUi => {
+            fixture.open_settings()?;
+            fixture.type_text(key)?;
+            fixture.click_target(&format!("settings_toggle_{key}"))?;
         }
+        ParityEntry::Cli => {
+            let _ = fixture.hub().invoke_cli_config_set(key, "true")?;
+        }
+        ParityEntry::Mcp => {
+            let response = fixture.hub().invoke_mcp_config_set(key, json!(true))?;
+            assert!(
+                response.get("error").is_none(),
+                "MCP owo_config_set failed: {response}"
+            );
+        }
+    }
 
-        // Converge both owod retained config AND live MuxRuntime state.
+    // Converge both owod retained config AND live MuxRuntime state.
+    until(|| {
+        let cfg = fixture.hub().config_get()?;
+        let persisted = cfg["config"][key] == json!(true);
+        let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
+        let live = if key == "mux.left_option_as_alt" {
+            guard.left_option_as_alt()
+        } else {
+            guard.right_option_as_alt()
+        };
+        Ok(persisted && live)
+    })?;
+
+    // Remote CLI/MCP writes must wake a parked AppKit host via `host_wake`.
+    if !matches!(entry, ParityEntry::SettingsUi) {
+        assert!(
+            fixture.host_wake_count() > wakes_before_write,
+            "remote {entry:?} config write must invoke host_wake so parked AppKit repaints"
+        );
+    }
+
+    // Verify no spurious Undo history pollution on idempotent duplicate CLI write.
+    if matches!(entry, ParityEntry::Cli) {
+        let rev_before_dup = fixture.hub().config_rev()?;
+        let _ = fixture.hub().invoke_cli_config_set(key, "true")?;
+        let rev_after_dup = fixture.hub().config_rev()?;
+        assert_eq!(
+            rev_after_dup, rev_before_dup,
+            "idempotent duplicate write must cost zero extra config revisions"
+        );
+    }
+
+    if inject_duplicate_leaf {
+        // REAL fixture-level duplicate write + restore through `owod`: final persisted & live
+        // booleans match identically while real `config_rev` increments by 2.
+        let _ = fixture
+            .hub()
+            .inject_real_config_bounce(key, json!(false), json!(true))?;
         until(|| {
-            let cfg = observer.call_raw("config.get", Map::new())?;
-            let persisted = cfg["config"][key] == json!(true);
-            let guard = rt.lock().map_err(|_| "Mux lock")?;
+            let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
             let live = if key == "mux.left_option_as_alt" {
                 guard.left_option_as_alt()
             } else {
                 guard.right_option_as_alt()
             };
-            Ok(persisted && live)
+            Ok(live)
         })?;
+    }
 
-        // Remote CLI/MCP writes must wake a parked AppKit host via `host_wake`.
-        if !matches!(entry, ParityEntry::SettingsUi) {
-            assert!(
-                host_wakes.load(Ordering::SeqCst) > wakes_before_write,
-                "remote {entry:?} config write must invoke host_wake so parked AppKit repaints"
-            );
-        }
-
-        // Verify no spurious Undo history pollution on remote config.get sync.
-        let cfg_before_dup = observer.call_raw("config.get", Map::new())?;
-        let rev_before_dup = cfg_before_dup["config_rev"].as_u64().unwrap_or(0);
-        if matches!(entry, ParityEntry::Cli) {
-            let mut cli = RpcClient::connect(&socket, CONTROL_LIMIT)?;
-            let mut out = Vec::new();
-            execute_config_cmd(&mut cli, "set", &[format!("{key}=true")], &mut out)?;
-            let cfg_after_dup = observer.call_raw("config.get", Map::new())?;
-            let rev_after_dup = cfg_after_dup["config_rev"].as_u64().unwrap_or(0);
-            assert_eq!(
-                rev_after_dup, rev_before_dup,
-                "idempotent duplicate write must cost zero extra config revisions"
-            );
-        }
-
-        let cfg = observer.call_raw("config.get", Map::new())?;
-        let guard = rt.lock().map_err(|_| "Mux lock")?;
+    let cfg = fixture.hub().config_get()?;
+    let config_rev = cfg["config_rev"].as_u64().unwrap_or(0);
+    let trace = {
+        let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
         let status = guard.status();
-        Ok(json!({
+        json!({
             "key": key,
             "persisted": cfg["config"][key],
             "live_left": guard.left_option_as_alt(),
             "live_right": guard.right_option_as_alt(),
             "status_left": status["left_option_as_alt"],
             "status_right": status["right_option_as_alt"],
-        }))
-    })();
-
-    stop.store(true, Ordering::Release);
-    worker.join().map_err(|_| "Mux worker join failed")??;
-    result
+            "config_rev": config_rev,
+        })
+    };
+    fixture.shutdown()?;
+    Ok(trace)
 }
 
 #[test]
 fn option_as_alt_tier5_control_parity_across_settings_cli_and_mcp() -> TestResult {
-    for (key_idx, (key, expected_left, expected_right)) in [
+    for (key, expected_left, expected_right) in [
         ("mux.left_option_as_alt", true, false),
         ("mux.right_option_as_alt", false, true),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ] {
         let mut traces = Vec::new();
-        for (entry_idx, entry) in [ParityEntry::SettingsUi, ParityEntry::Cli, ParityEntry::Mcp]
-            .into_iter()
-            .enumerate()
-        {
-            let root = std::env::temp_dir()
-                .join(format!("oa-{}-{key_idx}-{entry_idx}", std::process::id()));
-            let _ = fs::remove_dir_all(&root);
-            fs::DirBuilder::new().mode(0o700).create(&root)?;
-            let res = run_option_as_alt_parity_trace(entry, key, &root);
-            let _ = fs::remove_dir_all(&root);
-            let trace = res?;
+        for entry in [ParityEntry::SettingsUi, ParityEntry::Cli, ParityEntry::Mcp] {
+            let trace = run_option_as_alt_parity_trace(entry, key, false)?;
             println!("{key} {entry:?} {trace}");
+            assert_eq!(trace["persisted"], json!(true));
+            assert_eq!(trace["live_left"], json!(expected_left));
+            assert_eq!(trace["live_right"], json!(expected_right));
+            assert_eq!(trace["status_left"], json!(expected_left));
+            assert_eq!(trace["status_right"], json!(expected_right));
             traces.push(trace);
         }
-        let expected = json!({
-            "key": key,
-            "persisted": true,
-            "live_left": expected_left,
-            "live_right": expected_right,
-            "status_left": expected_left,
-            "status_right": expected_right,
-        });
-        for trace in &traces {
-            assert_eq!(trace, &expected);
-        }
-        // Negative divergence comparator sanity check (`spec/control-parity/README.md`).
-        let mut mutated = traces.clone();
-        mutated[0]["live_left"] = json!(!expected_left);
-        assert!(
-            !mutated.windows(2).all(|w| w[0] == w[1]),
-            "parity comparator must detect synthetic divergence"
-        );
+        assert_parity_traces_match(&traces, key)?;
+        // Real fixture-level duplicate config write+restore: final persisted/live/status values
+        // are identical while real `config_rev` increments by 2 and comparator rejects it.
+        let fault = run_option_as_alt_parity_trace(ParityEntry::Cli, key, true)?;
+        assert_real_fault_rejected(
+            &traces[0],
+            &fault,
+            &[
+                "key",
+                "persisted",
+                "live_left",
+                "live_right",
+                "status_left",
+                "status_right",
+            ],
+            key,
+        )?;
     }
     println!(
         "{}",

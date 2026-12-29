@@ -12,6 +12,7 @@ pub mod external_view;
 pub mod fps_overlay;
 pub mod frame_pacing;
 pub mod headless;
+pub mod host_probe;
 pub mod left_rail;
 pub mod live_data;
 pub mod metal_renderer;
@@ -46,6 +47,7 @@ pub mod terminal_workspace;
 pub mod text_editor;
 pub mod top_bar;
 pub mod wire_constellation;
+pub mod workspace_data_engine;
 
 /// Canonical ProMotion display target refresh rate in Hz.
 pub const TARGET_REFRESH_HZ: u32 = 120;

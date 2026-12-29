@@ -7,15 +7,11 @@
 //! path literals (`ADR-0002`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::CString;
-use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::str::FromStr;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use owo_ctl::agent_profile::{
     canonical_profile_id, detect_agent_profile, probe_local_ctx_for_profile, profile_by_id,
@@ -23,17 +19,18 @@ use owo_ctl::agent_profile::{
 };
 use owo_ctl::{
     aggregate_scope_permission, is_permission_denied_io_error, is_permission_denied_message,
-    ArtifactKind, ArtifactRef, TccDrState, TccGateBlockReason, TccGateDecision, TccProtectedFolder,
-    TccScopeGate, TccScopePermission,
+    ArtifactKind, ArtifactRef, Clock, TccDrState, TccGateBlockReason, TccGateDecision,
+    TccProtectedFolder, TccScopeGate, TccScopePermission, UptimeClock,
 };
 use serde_json::{Map, Value};
 
+use crate::host_probe::{HostProbePort, LiveMacOsHostProbe};
+use crate::left_rail::SessionLinkState;
 use crate::monitor_wire::{
     app_display_name_for_bundle, canonical_bundle_id_for_service, canonical_permission_label,
     is_bare_daemon_bundle_id, permission_why_copy, service_id_for_bundle, DaemonHealthRow,
     MuxTccProbeEntry, PermissionGuideState, PermissionHealthRow,
 };
-use crate::left_rail::SessionLinkState;
 use crate::right_panel::{ArtifactEntry, DictationEntry, TicketEntry};
 use crate::top_bar::{AuthProviderStatus, AuthProviderSummary};
 
@@ -43,9 +40,9 @@ pub const DEFAULT_MAX_ARTIFACTS: usize = 25;
 /// Default relative workspace folder scanned for session artifacts (`mux.artifacts_dir`).
 pub const DEFAULT_ARTIFACTS_DIR: &str = "artifacts";
 
-const SYSTEM_METRICS_INTERVAL: Duration = Duration::from_millis(1_500);
-const AGENT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(2);
-const WORKSPACE_ARTIFACTS_INTERVAL: Duration = Duration::from_secs(5);
+pub(crate) const SYSTEM_METRICS_INTERVAL: Duration = Duration::from_millis(1_500);
+pub(crate) const AGENT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const WORKSPACE_ARTIFACTS_INTERVAL: Duration = Duration::from_secs(5);
 /// Poll interval for cached owner ticket snapshots (`OwO-Workshop/owo-core-v2#120`).
 pub const GITHUB_ISSUES_INTERVAL: Duration = Duration::from_secs(10);
 const POLLER_SLEEP_SLICE: Duration = Duration::from_millis(100);
@@ -76,7 +73,7 @@ impl TicketStatus {
 ///
 /// Precedence: `closed`/`done` > `blocked`/`needs-human` > `runbook:*`/`in_progress`/`in-progress`/`wip`/`working` > `open`.
 #[must_use]
-pub fn classify_ticket_status(raw_state: &str, labels: &[String]) -> TicketStatus {
+pub(crate) fn classify_ticket_status(raw_state: &str, labels: &[String]) -> TicketStatus {
     let state = raw_state.trim().to_ascii_lowercase();
     if matches!(state.as_str(), "closed" | "done") {
         return TicketStatus::Done;
@@ -221,7 +218,7 @@ pub struct PsProcEntry {
 /// Maps a wire `owo-ptyd` `link_state` string (`connected`/`local`, `reconnecting`/`degraded`,
 /// `disconnected`/`offline`) into a canonical [`SessionLinkState`].
 #[must_use]
-pub fn parse_ptyd_link_state(raw: Option<&str>) -> SessionLinkState {
+pub(crate) fn parse_ptyd_link_state(raw: Option<&str>) -> SessionLinkState {
     match raw
         .map(str::trim)
         .unwrap_or_default()
@@ -282,7 +279,7 @@ pub enum LiveDataUpdate {
 
 /// Formats a plain-English paused status banner for a TCC-gated folder scope.
 #[must_use]
-pub fn format_tcc_paused_status(
+pub(crate) fn format_tcc_paused_status(
     folder: TccProtectedFolder,
     reason: TccGateBlockReason,
 ) -> String {
@@ -316,7 +313,7 @@ pub fn format_tcc_paused_status(
 /// Maps tri-state DR status (`Unstable` when `dev.owo.mux` or any bare daemon failed audit,
 /// `Stable` when `dev.owo.mux` is affirmatively `dr_stable == Some(true)`, else `Unaudited`)
 /// and aggregates per-folder status fail-closed (most-restrictive wins).
-pub fn sync_tcc_gate_from_permissions(
+pub(crate) fn sync_tcc_gate_from_permissions(
     gate: &mut TccScopeGate,
     rows: &[PermissionHealthRow],
 ) {
@@ -362,20 +359,7 @@ pub fn sync_tcc_gate_from_permissions(
 /// Returns the local machine's short hostname (stripping `.local`), falling back to `"localhost"`.
 #[must_use]
 pub fn local_hostname() -> String {
-    let mut buf = [0u8; 256];
-    // SAFETY: `buf` is a writable stack buffer of length `buf.len()`.
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
-    if rc != 0 {
-        return "localhost".to_owned();
-    }
-    let nul_pos = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    let raw = String::from_utf8_lossy(&buf[..nul_pos]).trim().to_owned();
-    let trimmed = raw.strip_suffix(".local").unwrap_or(&raw).trim();
-    if trimmed.is_empty() {
-        "localhost".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
+    LiveMacOsHostProbe.local_hostname()
 }
 
 /// Extracts a concise session/workspace display name from a working directory path.
@@ -388,29 +372,29 @@ pub fn workspace_name_from_cwd(cwd: &Path) -> String {
         .map_or_else(|| "shell".to_owned(), str::to_owned)
 }
 
+/// Resolves the current user's `$HOME` directory via [`HostProbePort`].
+#[must_use]
+pub(crate) fn user_home_dir_with_probe<P: HostProbePort + ?Sized>(probe: &P) -> Option<PathBuf> {
+    probe.env_var_os("HOME").map(PathBuf::from)
+}
+
 /// Resolves the current user's `$HOME` directory via environment variable (never hardcoded paths).
 #[must_use]
-pub fn user_home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
+    user_home_dir_with_probe(&LiveMacOsHostProbe)
 }
 
 /// Returns current wall-clock Unix timestamp in milliseconds (0 if system clock predates epoch).
 #[must_use]
-pub fn current_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
+pub(crate) fn current_unix_ms() -> u64 {
+    LiveMacOsHostProbe.unix_now_ms()
 }
 
 pub use owo_ctl::artifacts::format_relative_age;
 
 /// Formats a remaining TTL duration in milliseconds into a compact human string (`14m`, `4h`, `28d`).
 #[must_use]
-pub fn format_ttl_remaining(expires_at_unix_ms: Option<u64>, now_unix_ms: u64) -> String {
+pub(crate) fn format_ttl_remaining(expires_at_unix_ms: Option<u64>, now_unix_ms: u64) -> String {
     let Some(exp) = expires_at_unix_ms else {
         return "—".to_owned();
     };
@@ -453,7 +437,7 @@ fn store_latest_cpu_cluster(overall: u8, p_pct: Option<u8>, e_pct: Option<u8>) {
 /// Returns the most recently sampled Apple Silicon `(p_core_pct, e_core_pct)` when its overall
 /// CPU% matches `expected_overall_pct`, or `None` on homogeneous / synthetic snapshots.
 #[must_use]
-pub fn latest_cpu_cluster_pcts(expected_overall_pct: u8) -> Option<(u8, u8)> {
+pub(crate) fn latest_cpu_cluster_pcts(expected_overall_pct: u8) -> Option<(u8, u8)> {
     let packed = LATEST_CPU_CLUSTER_PACKED.load(std::sync::atomic::Ordering::Acquire);
     if (packed & 0x8000_0000_u32) == 0 {
         return None;
@@ -470,21 +454,14 @@ pub fn latest_cpu_cluster_pcts(expected_overall_pct: u8) -> Option<(u8, u8)> {
 /// Returns the cached host Apple Silicon `(p_core_count, e_core_count)` topology from
 /// `hw.perflevel0.logicalcpu` / `hw.perflevel1.logicalcpu` (`(0, 0)` on homogeneous/non-macOS).
 #[must_use]
-pub fn host_cpu_cluster_topology() -> (u8, u8) {
-    #[cfg(target_os = "macos")]
-    {
-        macos_hw::host_cpu_cluster_topology()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        (0, 0)
-    }
+pub(crate) fn host_cpu_cluster_topology() -> (u8, u8) {
+    LiveMacOsHostProbe.cpu_cluster_topology()
 }
 
 /// Computes `(p_core_pct, e_core_pct)` from a per-core percentage slice given Apple Silicon
 /// `(p_cores, e_cores)` counts (XNU orders E-cores at `0..e_cores` and P-cores at `e_cores..`).
 #[must_use]
-pub fn compute_cluster_pcts_from_per_core(
+pub(crate) fn compute_cluster_pcts_from_per_core(
     per_core: &[u8],
     p_cores: u8,
     e_cores: u8,
@@ -503,8 +480,9 @@ pub fn compute_cluster_pcts_from_per_core(
 
 /// Pure helper computing per-core, optional P/E-cluster, and overall CPU percentages from raw
 /// `[user, sys, idle, nice]` tick arrays and optional previous tick baseline.
+#[cfg(test)]
 #[must_use]
-pub fn compute_cpu_sample(current: &[[u32; 4]], prev: Option<&[[u32; 4]]>) -> Option<CpuSample> {
+pub(crate) fn compute_cpu_sample(current: &[[u32; 4]], prev: Option<&[[u32; 4]]>) -> Option<CpuSample> {
     compute_cpu_sample_with_topology(current, prev, 0, 0)
 }
 
@@ -514,7 +492,7 @@ pub fn compute_cpu_sample(current: &[[u32; 4]], prev: Option<&[[u32; 4]]>) -> Op
 /// On Apple Silicon Darwin XNU, logical CPU indices `0..e_cores` are Efficiency cores and
 /// `e_cores..e_cores+p_cores` are Performance cores.
 #[must_use]
-pub fn compute_cpu_sample_with_topology(
+pub(crate) fn compute_cpu_sample_with_topology(
     current: &[[u32; 4]],
     prev: Option<&[[u32; 4]]>,
     p_cores: u8,
@@ -607,7 +585,7 @@ pub fn compute_cpu_sample_with_topology(
 /// `app = (internal - purgeable) * page_size`, `wired = wire * page_size`,
 /// `compressed = compressor * page_size`, `used = app + wired + compressed`.
 #[must_use]
-pub fn compute_activity_monitor_memory(
+pub(crate) fn compute_activity_monitor_memory(
     total_bytes: u64,
     internal_pages: u32,
     purgeable_pages: u32,
@@ -640,39 +618,27 @@ pub fn compute_activity_monitor_memory(
     })
 }
 
-/// Samples real per-core CPU utilization (`C0..CN`) and overall CPU % on macOS via Mach
-/// `host_processor_info` (`PROCESSOR_CPU_LOAD_INFO`). Returns `None` on unsupported platforms
-/// or OS error (fail-closed, never panics).
-pub fn sample_cpu_cores(prev: &mut Option<Vec<[u32; 4]>>) -> Option<CpuSample> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_hw::sample_cpu_cores(prev)
+/// Samples per-core CPU utilization (`C0..CN`) and overall CPU % through [`HostProbePort`].
+pub(crate) fn sample_cpu_cores_with_probe<P: HostProbePort + ?Sized>(
+    probe: &P,
+    prev: &mut Option<Vec<[u32; 4]>>,
+) -> Option<CpuSample> {
+    let cur = probe.sample_cpu_ticks()?;
+    let (p_cores, e_cores) = probe.cpu_cluster_topology();
+    let sample = compute_cpu_sample_with_topology(&cur, prev.as_deref(), p_cores, e_cores);
+    if let Some(ref s) = sample {
+        store_latest_cpu_cluster(s.overall_pct, s.p_core_pct, s.e_core_pct);
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = prev;
-        None
-    }
+    *prev = Some(cur);
+    sample
 }
 
-/// Samples real host RAM Active / Wired / Cached / Total via Darwin `host_statistics64`
-/// (`HOST_VM_INFO64`) and `sysctlbyname("hw.memsize")`.
+/// Samples root filesystem capacity and any mounted external volume through [`HostProbePort`].
 #[must_use]
-pub fn sample_memory() -> Option<MemorySample> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_hw::sample_memory()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
-}
-
-/// Samples real root filesystem capacity (`statvfs("/")`) and any mounted external volume.
-#[must_use]
-pub fn sample_volumes() -> Option<VolumesSample> {
-    let (sys_used_gb, sys_total_gb, ssd_used_pct) = statvfs_usage(Path::new("/"))?;
+pub(crate) fn sample_volumes_with_probe<P: HostProbePort + ?Sized>(
+    probe: &P,
+) -> Option<VolumesSample> {
+    let (sys_used_gb, sys_total_gb, ssd_used_pct) = probe.statvfs_usage(Path::new("/"))?;
     let mut ext_ssd_name: Option<String> = None;
     let mut ext_ssd_used_gb: f32 = 0.0;
     let mut ext_ssd_total_tb: f32 = 0.0;
@@ -680,26 +646,24 @@ pub fn sample_volumes() -> Option<VolumesSample> {
 
     // Build macOS mount-root path dynamically without embedding forbidden path literals (ADR-0002).
     let mounts_dir = Path::new("/").join("Volumes");
-    if let Ok(entries) = fs::read_dir(&mounts_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
+    if let Ok(entries) = probe.read_dir(&mounts_dir) {
+        for entry in entries {
+            let Some(name_str) = entry.file_name.to_str() else {
                 continue;
             };
             if name_str.is_empty() || name_str.starts_with('.') {
                 continue;
             }
-            let path = entry.path();
-            if let Ok(meta) = fs::symlink_metadata(&path) {
-                if meta.file_type().is_symlink() {
-                    if let Ok(target) = fs::read_link(&path) {
+            if let Ok(meta) = probe.symlink_metadata(&entry.path) {
+                if meta.is_symlink() {
+                    if let Ok(target) = probe.read_link(&entry.path) {
                         if target == Path::new("/") {
                             continue;
                         }
                     }
                 }
             }
-            if let Some((used_gb, total_gb, _)) = statvfs_usage(&path) {
+            if let Some((used_gb, total_gb, _)) = probe.statvfs_usage(&entry.path) {
                 if total_gb > best_ext_gb {
                     best_ext_gb = total_gb;
                     ext_ssd_name = Some(name_str.to_owned());
@@ -720,275 +684,8 @@ pub fn sample_volumes() -> Option<VolumesSample> {
     })
 }
 
-fn statvfs_usage(path: &Path) -> Option<(f32, f32, u8)> {
-    let raw = path.to_str()?;
-    let c_path = CString::new(raw).ok()?;
-    // SAFETY: `libc::statvfs` is plain-old-data.
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `c_path` is a valid NUL-terminated path and `st` is writable.
-    if unsafe { libc::statvfs(c_path.as_ptr(), &raw mut st) } != 0 || st.f_blocks == 0 {
-        return None;
-    }
-    let frsize = if st.f_frsize > 0 {
-        st.f_frsize as u64
-    } else {
-        st.f_bsize as u64
-    };
-    if frsize == 0 {
-        return None;
-    }
-    let total_blocks = u64::from(st.f_blocks);
-    let avail_blocks = u64::from(st.f_bavail).min(total_blocks);
-    let used_blocks = total_blocks.saturating_sub(avail_blocks);
-    let total_bytes = total_blocks.saturating_mul(frsize);
-    let used_bytes = used_blocks.saturating_mul(frsize);
-    if total_bytes == 0 {
-        return None;
-    }
-    let pct = used_blocks
-        .saturating_mul(100)
-        .checked_div(total_blocks)
-        .map_or(0, |v| v.min(100) as u8);
-    let gb_div = 1_000_000_000.0_f64;
-    let total_gb = (total_bytes as f64 / gb_div) as f32;
-    let used_gb = (used_bytes as f64 / gb_div) as f32;
-    Some((used_gb, total_gb, pct))
-}
-
-#[cfg(target_os = "macos")]
-mod macos_hw {
-    use std::ffi::CStr;
-    use std::mem::{size_of, zeroed};
-    use std::sync::OnceLock;
-
-    use super::{
-        compute_activity_monitor_memory, compute_cpu_sample_with_topology,
-        store_latest_cpu_cluster, CpuSample, MemorySample,
-    };
-
-    const KERN_SUCCESS: libc::c_int = 0;
-    const PROCESSOR_CPU_LOAD_INFO: libc::c_int = 2;
-    const HOST_VM_INFO64: libc::c_int = 4;
-    const CPU_STATE_MAX: usize = 4;
-
-    #[repr(C)]
-    struct VmStatistics64 {
-        free_count: u32,
-        active_count: u32,
-        inactive_count: u32,
-        wire_count: u32,
-        zero_fill_count: u64,
-        reactivations: u64,
-        pageins: u64,
-        pageouts: u64,
-        faults: u64,
-        cow_faults: u64,
-        lookups: u64,
-        hits: u64,
-        purges: u64,
-        purgeable_count: u32,
-        speculative_count: u32,
-        decompressions: u64,
-        compressions: u64,
-        swapins: u64,
-        swapouts: u64,
-        compressor_page_count: u32,
-        throttled_count: u32,
-        external_page_count: u32,
-        internal_page_count: u32,
-        total_uncompressed_pages_in_compressor: u64,
-    }
-
-    unsafe extern "C" {
-        static mach_task_self_: u32;
-        fn mach_host_self() -> u32;
-        fn mach_port_deallocate(task: u32, name: u32) -> libc::c_int;
-        fn host_processor_info(
-            host: u32,
-            flavor: libc::c_int,
-            out_processor_count: *mut u32,
-            out_processor_info: *mut *mut i32,
-            out_processor_info_cnt: *mut u32,
-        ) -> libc::c_int;
-        fn host_statistics64(
-            host_priv: u32,
-            flavor: libc::c_int,
-            host_info_out: *mut i32,
-            host_info_out_cnt: *mut u32,
-        ) -> libc::c_int;
-        fn vm_deallocate(target_task: u32, address: usize, size: usize) -> libc::c_int;
-    }
-
-    struct HostPort(u32);
-    impl HostPort {
-        fn acquire() -> Self {
-            // SAFETY: Returns Mach send right for the local host port.
-            Self(unsafe { mach_host_self() })
-        }
-    }
-    impl Drop for HostPort {
-        fn drop(&mut self) {
-            if self.0 != 0 {
-                // SAFETY: Releases the Mach send right acquired by `mach_host_self`.
-                unsafe {
-                    let _ = mach_port_deallocate(mach_task_self_, self.0);
-                }
-            }
-        }
-    }
-
-    struct MachVmBuf {
-        ptr: *mut i32,
-        byte_len: usize,
-    }
-    impl Drop for MachVmBuf {
-        fn drop(&mut self) {
-            if !self.ptr.is_null() && self.byte_len > 0 {
-                // SAFETY: Deallocates the out-of-line Mach VM buffer returned by `host_processor_info`.
-                unsafe {
-                    let _ = vm_deallocate(mach_task_self_, self.ptr as usize, self.byte_len);
-                }
-            }
-        }
-    }
-
-    fn read_sysctl_u8(key: &CStr) -> u8 {
-        let mut val: u32 = 0;
-        let mut len = size_of::<u32>();
-        // SAFETY: Valid NUL-terminated sysctl key and writable stack `u32`.
-        let rc = unsafe {
-            libc::sysctlbyname(
-                key.as_ptr(),
-                (&raw mut val).cast::<libc::c_void>(),
-                &raw mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc == 0 {
-            u8::try_from(val).unwrap_or(u8::MAX)
-        } else {
-            0
-        }
-    }
-
-    pub(super) fn host_cpu_cluster_topology() -> (u8, u8) {
-        static TOPOLOGY: OnceLock<(u8, u8)> = OnceLock::new();
-        *TOPOLOGY.get_or_init(|| {
-            // Single-cluster VMs (e.g. Apple Virtualization.framework `hw.nperflevels == 1`) have
-            // homogeneous vCPUs and must fall back to aggregate CPU% cleanly.
-            if read_sysctl_u8(c"hw.nperflevels") < 2 {
-                return (0, 0);
-            }
-            let p_cores = read_sysctl_u8(c"hw.perflevel0.logicalcpu");
-            let e_cores = read_sysctl_u8(c"hw.perflevel1.logicalcpu");
-            if p_cores > 0 && e_cores > 0 {
-                (p_cores, e_cores)
-            } else {
-                (0, 0)
-            }
-        })
-    }
-
-    pub(super) fn sample_cpu_cores(prev: &mut Option<Vec<[u32; 4]>>) -> Option<CpuSample> {
-        let host = HostPort::acquire();
-        let mut num_cpu: u32 = 0;
-        let mut info_ptr: *mut i32 = std::ptr::null_mut();
-        let mut info_cnt: u32 = 0;
-        // SAFETY: Valid Mach host port and writable out-pointers for `PROCESSOR_CPU_LOAD_INFO`.
-        let kr = unsafe {
-            host_processor_info(
-                host.0,
-                PROCESSOR_CPU_LOAD_INFO,
-                &raw mut num_cpu,
-                &raw mut info_ptr,
-                &raw mut info_cnt,
-            )
-        };
-        if kr != KERN_SUCCESS || info_ptr.is_null() || num_cpu == 0 {
-            return None;
-        }
-        let byte_len = (info_cnt as usize).saturating_mul(size_of::<i32>());
-        let _guard = MachVmBuf {
-            ptr: info_ptr,
-            byte_len,
-        };
-        let expected = (num_cpu as usize).checked_mul(CPU_STATE_MAX)?;
-        if (info_cnt as usize) < expected {
-            return None;
-        }
-        // SAFETY: Mach allocated at least `info_cnt` contiguous `i32` entries; freed when `_guard` drops.
-        let raw_slice = unsafe { std::slice::from_raw_parts(info_ptr, expected) };
-        let mut cur = Vec::with_capacity(num_cpu as usize);
-        for chunk in raw_slice.as_chunks::<CPU_STATE_MAX>().0 {
-            cur.push([
-                chunk[0] as u32,
-                chunk[1] as u32,
-                chunk[2] as u32,
-                chunk[3] as u32,
-            ]);
-        }
-        let (p_cores, e_cores) = host_cpu_cluster_topology();
-        let sample = compute_cpu_sample_with_topology(&cur, prev.as_deref(), p_cores, e_cores);
-        if let Some(ref s) = sample {
-            store_latest_cpu_cluster(s.overall_pct, s.p_core_pct, s.e_core_pct);
-        }
-        *prev = Some(cur);
-        sample
-    }
-
-    pub(super) fn sample_memory() -> Option<MemorySample> {
-        let key: &CStr = c"hw.memsize";
-        let mut total_bytes: u64 = 0;
-        let mut len = size_of::<u64>();
-        // SAFETY: Valid NUL-terminated sysctl key and writable stack `u64`.
-        let rc = unsafe {
-            libc::sysctlbyname(
-                key.as_ptr(),
-                (&raw mut total_bytes).cast::<libc::c_void>(),
-                &raw mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc != 0 || total_bytes == 0 {
-            return None;
-        }
-        // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and is thread-safe.
-        let page_raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if page_raw <= 0 {
-            return None;
-        }
-        let page_size = page_raw as u64;
-        // SAFETY: `VmStatistics64` is plain-old-data.
-        let mut vm: VmStatistics64 = unsafe { zeroed() };
-        let mut count = (size_of::<VmStatistics64>() / size_of::<i32>()) as u32;
-        let host = HostPort::acquire();
-        // SAFETY: `vm` is stack-allocated and matches `HOST_VM_INFO64`.
-        let kr = unsafe {
-            host_statistics64(
-                host.0,
-                HOST_VM_INFO64,
-                (&raw mut vm).cast::<i32>(),
-                &raw mut count,
-            )
-        };
-        if kr != KERN_SUCCESS {
-            return None;
-        }
-        compute_activity_monitor_memory(
-            total_bytes,
-            vm.internal_page_count,
-            vm.purgeable_count,
-            vm.wire_count,
-            vm.compressor_page_count,
-            page_size,
-        )
-    }
-}
-
 /// Parses `gh issue list --json number,title,state,labels,body,url` JSON into [`TicketEntry`]s.
-pub fn parse_gh_issues_json(
+pub(crate) fn parse_gh_issues_json(
     raw_json: &str,
     fallback_repo: Option<&str>,
 ) -> Result<Vec<TicketEntry>, String> {
@@ -1099,7 +796,7 @@ fn extract_repo_from_github_url(url: &str) -> Option<String> {
 /// Parses a GitHub `origin` remote URL (`git@github.com:owner/repo.git`,
 /// `https://github.com/owner/repo.git`, `ssh://git@github.com/owner/repo.git`) into `"owner/repo"`.
 #[must_use]
-pub fn parse_github_remote_url(raw_url: &str) -> Option<String> {
+pub(crate) fn parse_github_remote_url(raw_url: &str) -> Option<String> {
     let trimmed = raw_url.trim().trim_end_matches('/');
     let rest = trimmed
         .strip_prefix("git@github.com:")
@@ -1116,7 +813,8 @@ pub fn parse_github_remote_url(raw_url: &str) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
-fn observe_mux_io_err_with_symlink(
+fn observe_mux_io_err_with_symlink<P: HostProbePort + ?Sized>(
+    probe: &P,
     gate: &mut TccScopeGate,
     primary: &Path,
     fallback: Option<&Path>,
@@ -1128,7 +826,7 @@ fn observe_mux_io_err_with_symlink(
     gate.observe_io_error(primary, err)
         .or_else(|| fallback.and_then(|p| gate.observe_io_error(p, err)))
         .or_else(|| {
-            fs::read_link(primary).ok().and_then(|target| {
+            probe.read_link(primary).ok().and_then(|target| {
                 let resolved = if target.is_absolute() {
                     target
                 } else {
@@ -1139,7 +837,8 @@ fn observe_mux_io_err_with_symlink(
         })
 }
 
-fn canonicalize_and_gate(
+fn canonicalize_and_gate<P: HostProbePort + ?Sized>(
+    probe: &P,
     path: &Path,
     mut gate: Option<&mut TccScopeGate>,
 ) -> Result<PathBuf, (TccProtectedFolder, TccGateBlockReason)> {
@@ -1148,7 +847,7 @@ fn canonicalize_and_gate(
             return Err((folder, reason));
         }
     }
-    match fs::canonicalize(path) {
+    match probe.canonicalize(path) {
         Ok(canon) => {
             if let Some(ref mut g) = gate {
                 if canon != path {
@@ -1161,7 +860,7 @@ fn canonicalize_and_gate(
         }
         Err(err) => {
             if let Some(ref mut g) = gate {
-                if let Some(folder) = observe_mux_io_err_with_symlink(g, path, None, &err) {
+                if let Some(folder) = observe_mux_io_err_with_symlink(probe, g, path, None, &err) {
                     return Err((folder, TccGateBlockReason::EpermLatched));
                 }
             }
@@ -1170,7 +869,8 @@ fn canonicalize_and_gate(
     }
 }
 
-fn scan_workspace_artifacts_impl(
+pub(crate) fn scan_workspace_artifacts_with_probe<P: HostProbePort + ?Sized>(
+    probe: &P,
     cwd: &Path,
     artifacts_dir: &str,
     max_items: usize,
@@ -1179,7 +879,7 @@ fn scan_workspace_artifacts_impl(
     if max_items == 0 || is_placeholder_cwd(cwd) {
         return Ok(Vec::new());
     }
-    let canon_cwd = canonicalize_and_gate(cwd, gate.as_deref_mut())?;
+    let canon_cwd = canonicalize_and_gate(probe, cwd, gate.as_deref_mut())?;
     let dir_name = artifacts_dir.trim();
     let effective_dir = if dir_name.is_empty() {
         DEFAULT_ARTIFACTS_DIR
@@ -1189,10 +889,10 @@ fn scan_workspace_artifacts_impl(
     let rel_or_abs = Path::new(effective_dir);
     let mut candidate_dirs: Vec<PathBuf> = Vec::with_capacity(2);
     if rel_or_abs.is_absolute() {
-        let _ = canonicalize_and_gate(rel_or_abs, gate.as_deref_mut())?;
+        let _ = canonicalize_and_gate(probe, rel_or_abs, gate.as_deref_mut())?;
         candidate_dirs.push(rel_or_abs.to_path_buf());
     } else {
-        let workspace_root = resolve_workspace_root(&canon_cwd);
+        let workspace_root = resolve_workspace_root_with_probe(probe, &canon_cwd);
         if let Some(ref mut g) = gate {
             if let TccGateDecision::Paused { folder, reason } = g.gate_path(&workspace_root) {
                 return Err((folder, reason));
@@ -1204,19 +904,19 @@ fn scan_workspace_artifacts_impl(
 
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
-    let mut items: Vec<(SystemTime, String, &'static str, PathBuf)> = Vec::new();
+    let mut items: Vec<(u64, String, &'static str, PathBuf)> = Vec::new();
     for dir in candidate_dirs {
         if let Some(ref mut g) = gate {
             if let TccGateDecision::Paused { folder, reason } = g.gate_path(&dir) {
                 return Err((folder, reason));
             }
         }
-        let canon_dir = match fs::canonicalize(&dir) {
+        let canon_dir = match probe.canonicalize(&dir) {
             Ok(c) => c,
             Err(err) => {
                 if let Some(ref mut g) = gate {
                     if let Some(folder) =
-                        observe_mux_io_err_with_symlink(g, &dir, Some(&canon_cwd), &err)
+                        observe_mux_io_err_with_symlink(probe, g, &dir, Some(&canon_cwd), &err)
                     {
                         return Err((folder, TccGateBlockReason::EpermLatched));
                     }
@@ -1234,12 +934,12 @@ fn scan_workspace_artifacts_impl(
         if !visited_dirs.insert(canon_dir.clone()) {
             continue;
         }
-        let rd = match fs::read_dir(&dir) {
+        let entries = match probe.read_dir(&dir) {
             Ok(rd) => rd,
             Err(err) => {
                 if let Some(ref mut g) = gate {
                     if let Some(folder) =
-                        observe_mux_io_err_with_symlink(g, &canon_dir, Some(&dir), &err)
+                        observe_mux_io_err_with_symlink(probe, g, &canon_dir, Some(&dir), &err)
                     {
                         return Err((folder, TccGateBlockReason::EpermLatched));
                     }
@@ -1247,30 +947,29 @@ fn scan_workspace_artifacts_impl(
                 continue;
             }
         };
-        for entry in rd.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
+        for entry in entries {
+            let Some(name_str) = entry.file_name.to_str() else {
                 continue;
             };
             if name_str.is_empty() || name_str.starts_with('.') {
                 continue;
             }
-            let full = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&full) else {
+            let full = entry.path;
+            let Ok(meta) = probe.symlink_metadata(&full) else {
                 continue;
             };
-            if !meta.file_type().is_file() {
+            if !meta.is_file() {
                 continue;
             }
             let Some(kind) = artifact_kind_from_path(&full) else {
                 continue;
             };
-            let dedup_key = fs::canonicalize(&full).unwrap_or_else(|_| full.clone());
+            let dedup_key = probe.canonicalize(&full).unwrap_or_else(|_| full.clone());
             if !seen_paths.insert(dedup_key) {
                 continue;
             }
-            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-            items.push((mtime, name_str.to_owned(), kind, full));
+            let mtime_secs = meta.modified_unix_secs().unwrap_or(0);
+            items.push((mtime_secs, name_str.to_owned(), kind, full));
         }
     }
 
@@ -1278,19 +977,18 @@ fn scan_workspace_artifacts_impl(
         g.observe_success(&canon_cwd);
         g.observe_success(cwd);
     }
-    let now = SystemTime::now();
+    let now_secs = probe.unix_now_ms() / 1_000;
     items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     Ok(items
         .into_iter()
         .take(max_items)
-        .map(|(mtime, title, kind, path)| {
-            let updated_label = if mtime == UNIX_EPOCH {
+        .map(|(mtime_secs, title, kind, path)| {
+            let updated_label = if mtime_secs == 0 {
                 "—".to_owned()
+            } else if now_secs >= mtime_secs {
+                format_relative_age(now_secs.saturating_sub(mtime_secs))
             } else {
-                now.duration_since(mtime).ok().map_or_else(
-                    || "just now".to_owned(),
-                    |d| format_relative_age(d.as_secs()),
-                )
+                "just now".to_owned()
             };
             ArtifactEntry {
                 title,
@@ -1304,33 +1002,10 @@ fn scan_workspace_artifacts_impl(
         .collect())
 }
 
-/// Scans the configured workspace artifacts folder behind [`TccScopeGate`], performing ZERO
-/// filesystem syscalls when `cwd` falls inside a paused/unapproved/DR-unstable/EPERM-latched folder.
-pub fn scan_workspace_artifacts_gated(
-    cwd: &Path,
-    artifacts_dir: &str,
-    max_items: usize,
-    gate: &mut TccScopeGate,
-) -> Result<Vec<ArtifactEntry>, (TccProtectedFolder, TccGateBlockReason)> {
-    scan_workspace_artifacts_impl(cwd, artifacts_dir, max_items, Some(gate))
-}
-
-/// Scans the configured workspace artifacts folder (default `"artifacts"`, configurable via
-/// `mux.artifacts_dir`) under `cwd` and its enclosing git workspace root.
-/// Skips dotfiles, directories, symlinks, and non-artifact files; sorted newest-first.
-#[must_use]
-pub fn scan_workspace_artifacts(
-    cwd: &Path,
-    artifacts_dir: &str,
-    max_items: usize,
-) -> Vec<ArtifactEntry> {
-    scan_workspace_artifacts_impl(cwd, artifacts_dir, max_items, None).unwrap_or_default()
-}
-
 /// Parses a local markdown issue tracker (`docs/agents/issue-tracker.md`) supporting both
 /// markdown tables (`| #12 | Title | open | labels |`) and checklist items (`- [ ] #12 Title`).
 #[must_use]
-pub fn parse_issue_tracker_markdown(content: &str, repo_label: &str) -> Vec<TicketEntry> {
+pub(crate) fn parse_issue_tracker_markdown(content: &str, repo_label: &str) -> Vec<TicketEntry> {
     let mut tickets = Vec::new();
     let mut next_seq = 1usize;
 
@@ -1434,12 +1109,16 @@ pub fn parse_issue_tracker_markdown(content: &str, repo_label: &str) -> Vec<Tick
     tickets
 }
 
-fn parse_local_ticket_file(path: &Path, repo_label: &str) -> Option<TicketEntry> {
+fn parse_local_ticket_file<P: HostProbePort + ?Sized>(
+    probe: &P,
+    path: &Path,
+    repo_label: &str,
+) -> Option<TicketEntry> {
     let stem = path.file_stem()?.to_str()?.trim();
     if stem.is_empty() || stem.starts_with('.') {
         return None;
     }
-    let content = fs::read_to_string(path).ok()?;
+    let content = probe.read_to_string(path).ok()?;
     let mut title: Option<String> = None;
     let mut raw_state = "open".to_owned();
     let mut labels: Vec<String> = Vec::new();
@@ -1503,22 +1182,26 @@ fn parse_local_ticket_file(path: &Path, repo_label: &str) -> Option<TicketEntry>
 /// ticket source (`docs/agents/issue-tracker.md` or a `tickets/` directory with at least one
 /// `.md` file). Callers MUST ensure `cwd` is cleared by [`TccScopeGate`] first.
 #[must_use]
-pub fn has_local_ticket_source(cwd: &Path) -> bool {
+pub(crate) fn has_local_ticket_source_with_probe<P: HostProbePort + ?Sized>(
+    probe: &P,
+    cwd: &Path,
+) -> bool {
     if is_placeholder_cwd(cwd) {
         return false;
     }
-    let root = resolve_workspace_root(cwd);
+    let root = resolve_workspace_root_with_probe(probe, cwd);
     for base in [cwd, root.as_path()] {
-        if base.join("docs").join("agents").join("issue-tracker.md").is_file() {
+        let tracker = base.join("docs").join("agents").join("issue-tracker.md");
+        if probe.metadata(&tracker).is_ok_and(|m| m.is_file()) {
             return true;
         }
         let tickets_dir = base.join("tickets");
-        if tickets_dir.is_dir() {
-            if let Ok(rd) = fs::read_dir(&tickets_dir) {
-                let has_md = rd.flatten().any(|e| {
-                    let p = e.path();
-                    p.is_file()
-                        && p.extension()
+        if probe.metadata(&tickets_dir).is_ok_and(|m| m.is_dir()) {
+            if let Ok(entries) = probe.read_dir(&tickets_dir) {
+                let has_md = entries.into_iter().any(|e| {
+                    probe.metadata(&e.path).is_ok_and(|m| m.is_file())
+                        && e.path
+                            .extension()
                             .and_then(|ext| ext.to_str())
                             .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
                 });
@@ -1534,26 +1217,33 @@ pub fn has_local_ticket_source(cwd: &Path) -> bool {
 /// Returns `true` when `cwd` is inside a git repository or contains local markdown tickets.
 /// Callers MUST ensure `cwd` is cleared by [`TccScopeGate`] before invoking.
 #[must_use]
-pub fn workspace_has_ticket_source(cwd: &Path) -> bool {
+pub(crate) fn workspace_has_ticket_source_with_probe<P: HostProbePort + ?Sized>(
+    probe: &P,
+    cwd: &Path,
+) -> bool {
     !is_placeholder_cwd(cwd)
-        && (resolve_git_repo_root(cwd).is_some() || has_local_ticket_source(cwd))
+        && (resolve_git_repo_root_with_probe(probe, cwd).is_some()
+            || has_local_ticket_source_with_probe(probe, cwd))
 }
 
 /// Scans `cwd` (and its enclosing git workspace root) for local tickets in
 /// `docs/agents/issue-tracker.md` or `tickets/*.md`.
 /// Returns `Some(tickets)` if a local ticket source exists, or `None` to fall back to GitHub.
 #[must_use]
-pub fn scan_local_tickets(cwd: &Path) -> Option<Vec<TicketEntry>> {
+pub(crate) fn scan_local_tickets_with_probe<P: HostProbePort + ?Sized>(
+    probe: &P,
+    cwd: &Path,
+) -> Option<Vec<TicketEntry>> {
     if is_placeholder_cwd(cwd) {
         return None;
     }
-    let root = resolve_workspace_root(cwd);
+    let root = resolve_workspace_root_with_probe(probe, cwd);
     let repo_label = workspace_name_from_cwd(&root);
 
     for base in [cwd, root.as_path()] {
         let tracker = base.join("docs").join("agents").join("issue-tracker.md");
-        if tracker.is_file() {
-            if let Ok(content) = fs::read_to_string(&tracker) {
+        if probe.metadata(&tracker).is_ok_and(|m| m.is_file()) {
+            if let Ok(content) = probe.read_to_string(&tracker) {
                 return Some(parse_issue_tracker_markdown(&content, &repo_label));
             }
         }
@@ -1561,15 +1251,15 @@ pub fn scan_local_tickets(cwd: &Path) -> Option<Vec<TicketEntry>> {
 
     for base in [cwd, root.as_path()] {
         let tickets_dir = base.join("tickets");
-        if tickets_dir.is_dir() {
-            let Ok(rd) = fs::read_dir(&tickets_dir) else {
+        if probe.metadata(&tickets_dir).is_ok_and(|m| m.is_dir()) {
+            let Ok(entries) = probe.read_dir(&tickets_dir) else {
                 continue;
             };
-            let mut md_paths: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
+            let mut md_paths: Vec<PathBuf> = entries
+                .into_iter()
+                .map(|e| e.path)
                 .filter(|p| {
-                    p.is_file()
+                    probe.metadata(p).is_ok_and(|m| m.is_file())
                         && p.extension()
                             .and_then(|e| e.to_str())
                             .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
@@ -1578,7 +1268,7 @@ pub fn scan_local_tickets(cwd: &Path) -> Option<Vec<TicketEntry>> {
             md_paths.sort();
             let tickets: Vec<TicketEntry> = md_paths
                 .iter()
-                .filter_map(|p| parse_local_ticket_file(p, &repo_label))
+                .filter_map(|p| parse_local_ticket_file(probe, p, &repo_label))
                 .collect();
             return Some(tickets);
         }
@@ -1587,19 +1277,20 @@ pub fn scan_local_tickets(cwd: &Path) -> Option<Vec<TicketEntry>> {
     None
 }
 
-fn fetch_workspace_tickets_impl(
+pub(crate) fn fetch_workspace_tickets_with_probe<P: HostProbePort + ?Sized>(
+    probe: &P,
     cwd: &Path,
     mut gate: Option<&mut TccScopeGate>,
 ) -> Result<IssuesRefresh, (TccProtectedFolder, TccGateBlockReason)> {
-    let canon_cwd = canonicalize_and_gate(cwd, gate.as_deref_mut())?;
-    let root = resolve_workspace_root(&canon_cwd);
+    let canon_cwd = canonicalize_and_gate(probe, cwd, gate.as_deref_mut())?;
+    let root = resolve_workspace_root_with_probe(probe, &canon_cwd);
     if let Some(ref mut g) = gate {
         if let TccGateDecision::Paused { folder, reason } = g.gate_path(&root) {
             return Err((folder, reason));
         }
     }
 
-    if let Some(tickets) = scan_local_tickets(&canon_cwd) {
+    if let Some(tickets) = scan_local_tickets_with_probe(probe, &canon_cwd) {
         if let Some(ref mut g) = gate {
             g.observe_success(&root);
             g.observe_success(&canon_cwd);
@@ -1617,8 +1308,13 @@ fn fetch_workspace_tickets_impl(
     }
 
     let root_str = root.to_string_lossy();
-    let (git_ok, git_out, git_err) =
-        run_readonly_cli("git", &["-C", root_str.as_ref(), "remote", "get-url", "origin"]);
+    let (git_ok, git_out, git_err) = match probe.run_readonly_cli(
+        "git",
+        &["-C", root_str.as_ref(), "remote", "get-url", "origin"],
+    ) {
+        Ok(out) => (out.success, out.stdout, out.stderr),
+        Err(err) => (false, String::new(), err.to_string()),
+    };
     if !git_ok && is_permission_denied_message(&git_err) {
         if let Some(ref mut g) = gate {
             if let Some(folder) = g
@@ -1640,7 +1336,7 @@ fn fetch_workspace_tickets_impl(
         });
     };
 
-    let (gh_ok, gh_out, _) = run_readonly_cli(
+    let (gh_ok, gh_out) = match probe.run_readonly_cli(
         "gh",
         &[
             "issue",
@@ -1652,7 +1348,10 @@ fn fetch_workspace_tickets_impl(
             "--json",
             "number,title,state,labels,url",
         ],
-    );
+    ) {
+        Ok(out) => (out.success, out.stdout),
+        Err(_) => (false, String::new()),
+    };
     if !gh_ok {
         return Ok(IssuesRefresh {
             tickets: Vec::new(),
@@ -1684,38 +1383,21 @@ fn fetch_workspace_tickets_impl(
     }
 }
 
-/// Resolves workspace tickets behind [`TccScopeGate`], performing ZERO filesystem syscalls or
-/// `git`/`gh` spawns when `cwd` falls inside a paused/unapproved/DR-unstable/EPERM-latched folder.
-pub fn fetch_workspace_tickets_gated(
-    cwd: &Path,
-    gate: &mut TccScopeGate,
-) -> Result<IssuesRefresh, (TccProtectedFolder, TccGateBlockReason)> {
-    fetch_workspace_tickets_impl(cwd, Some(gate))
-}
-
-/// Resolves workspace tickets for `cwd`: prefers local tickets (`docs/agents/issue-tracker.md` or
-/// `tickets/*.md`), otherwise queries open GitHub issues via `gh issue list` for the workspace's
-/// `origin` GitHub remote. Fails open cleanly when `gh` is missing or offline.
-#[must_use]
-pub fn fetch_workspace_tickets(cwd: &Path) -> IssuesRefresh {
-    fetch_workspace_tickets_impl(cwd, None).unwrap_or_else(|_| IssuesRefresh {
-        tickets: Vec::new(),
-        empty_message: "No local tickets or GitHub remote".to_owned(),
-    })
-}
-
 /// Resolves the enclosing git repository root by walking `dir` and its ancestors for a `.git`
 /// directory or git-worktree `.git` file. Returns `None` if `dir` is not inside a git repo.
 #[must_use]
-pub fn resolve_git_repo_root(dir: &Path) -> Option<PathBuf> {
-    let resolved = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let start = if resolved.is_file() {
+pub(crate) fn resolve_git_repo_root_with_probe<P: HostProbePort + ?Sized>(
+    probe: &P,
+    dir: &Path,
+) -> Option<PathBuf> {
+    let resolved = probe.canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let start = if probe.metadata(&resolved).is_ok_and(|m| m.is_file()) {
         resolved.parent()?
     } else {
         resolved.as_path()
     };
     for ancestor in start.ancestors() {
-        if fs::symlink_metadata(ancestor.join(".git")).is_ok() {
+        if probe.symlink_metadata(&ancestor.join(".git")).is_ok() {
             return Some(ancestor.to_path_buf());
         }
     }
@@ -1725,22 +1407,25 @@ pub fn resolve_git_repo_root(dir: &Path) -> Option<PathBuf> {
 /// Resolves the canonical workspace root for `dir`: the enclosing git repo root when inside a
 /// repository, or the canonicalized directory path itself otherwise.
 #[must_use]
-pub fn resolve_workspace_root(dir: &Path) -> PathBuf {
-    resolve_git_repo_root(dir)
-        .unwrap_or_else(|| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
+pub(crate) fn resolve_workspace_root_with_probe<P: HostProbePort + ?Sized>(
+    probe: &P,
+    dir: &Path,
+) -> PathBuf {
+    resolve_git_repo_root_with_probe(probe, dir)
+        .unwrap_or_else(|| probe.canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
 }
 
 /// Resolves the OwO artifacts directory (`$OWO_HOME/artifacts`, defaulting to `$HOME/.owo/artifacts`).
+#[cfg(test)]
 #[must_use]
-pub fn resolve_artifacts_dir(owo_home_override: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn resolve_artifacts_dir_with_probe<P: HostProbePort + ?Sized>(
+    probe: &P,
+    owo_home_override: Option<&Path>,
+) -> Option<PathBuf> {
     let base = owo_home_override
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("OWO_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
-        .or_else(|| user_home_dir().map(|h| h.join(".owo")))?;
+        .or_else(|| probe.env_var_os("OWO_HOME").map(PathBuf::from))
+        .or_else(|| user_home_dir_with_probe(probe).map(|h| h.join(".owo")))?;
     Some(base.join("artifacts"))
 }
 
@@ -1773,7 +1458,7 @@ fn artifact_kind_from_ref(artifact: &ArtifactRef, path: &Path) -> String {
 /// Converts a validated `owo-ctl` [`ArtifactRef`] into a Right Panel [`ArtifactEntry`].
 /// Returns `None` fail-closed if [`ArtifactRef::validate`] rejects the handle.
 #[must_use]
-pub fn artifact_entry_from_ref(
+pub(crate) fn artifact_entry_from_ref(
     artifact: &ArtifactRef,
     updated_unix_ms: Option<u64>,
     now_unix_ms: u64,
@@ -1812,7 +1497,7 @@ pub fn artifact_entry_from_ref(
 
 /// Extracts and validates any [`ArtifactRef`] payloads embedded in an `owod` state or event map.
 #[must_use]
-pub fn extract_artifact_refs(payload: &Map<String, Value>) -> Vec<ArtifactRef> {
+pub(crate) fn extract_artifact_refs(payload: &Map<String, Value>) -> Vec<ArtifactRef> {
     let mut out = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut push_value = |val: &Value| {
@@ -1844,7 +1529,7 @@ pub fn extract_artifact_refs(payload: &Map<String, Value>) -> Vec<ArtifactRef> {
 /// Merges live `owod` [`ArtifactRef`] entries (newest first) with `$OWO_HOME/artifacts/` entries,
 /// deduplicating by path (or title when path is absent) and capping at `max_items`.
 #[must_use]
-pub fn merge_artifacts(
+pub(crate) fn merge_artifacts(
     dir_artifacts: &[ArtifactEntry],
     live_refs: &[ArtifactEntry],
     max_items: usize,
@@ -1876,51 +1561,44 @@ pub fn merge_artifacts(
     merged
 }
 
-/// Stateful per-PID Darwin `proc_pid_rusage` (`RUSAGE_INFO_V4`) sampler for live daemon CPU%
-/// (delta between samples) and physical memory footprint (`mem_mb`). Fails closed (`0.0`, `0`)
-/// on `EPERM`, exited/invalid PIDs, or non-macOS hosts.
+/// Stateful per-PID CPU% (delta between samples) and physical memory footprint (`mem_mb`)
+/// sampler driven strictly by monotonic `now_ms: u64` from [`Clock`] and [`HostProbePort`].
+/// Fails closed (`0.0`, `0`) on `EPERM`, exited/invalid PIDs, or unseeded probes.
 #[derive(Debug, Default)]
 pub struct DaemonProcessSampler {
-    prev: HashMap<u32, (Instant, u64)>,
-    #[cfg(target_os = "macos")]
-    timebase: Option<(u32, u32)>,
+    prev: HashMap<u32, (u64, u64)>,
 }
 
 impl DaemonProcessSampler {
-    /// Samples live `(cpu_pct, mem_mb)` for `pid` at wall-clock `now`.
+    /// Samples `(cpu_pct, mem_mb)` for `pid` at `now_ms` through `probe`.
     /// First sample for a PID populates `mem_mb` and seeds CPU ticks (`cpu_pct = 0.0`); subsequent
     /// samples compute real delta CPU%. Fails closed `(0.0, 0)` on `EPERM` or invalid/exited PIDs.
-    #[cfg(target_os = "macos")]
-    pub fn sample_pid(&mut self, pid: u32, now: Instant) -> (f32, u32) {
-        let Some(raw) = crate::fps_overlay::read_darwin_rusage_for_pid(pid) else {
+    pub fn sample_pid_with_probe<P: HostProbePort + ?Sized>(
+        &mut self,
+        probe: &P,
+        pid: u32,
+        now_ms: u64,
+    ) -> (f32, u32) {
+        let Some(raw) = probe.sample_pid_rusage(pid) else {
             self.prev.remove(&pid);
             return (0.0, 0);
         };
-        let total_ticks = raw.user_time.saturating_add(raw.system_time);
         let mem_mb = u32::try_from(
             ((raw.phys_footprint_bytes as f64) / (1024.0 * 1024.0)).round() as u64,
         )
         .unwrap_or(u32::MAX)
         .max(u32::from(raw.phys_footprint_bytes > 0));
 
-        let cpu_pct = match self.prev.insert(pid, (now, total_ticks)) {
-            Some((prev_at, prev_ticks)) if now > prev_at => {
-                let wall_ns = now.saturating_duration_since(prev_at).as_nanos();
-                let delta_ticks = total_ticks.saturating_sub(prev_ticks);
-                let (numer, denom) = *self
-                    .timebase
-                    .get_or_insert_with(crate::fps_overlay::query_mach_timebase);
+        let cpu_pct = match self.prev.insert(pid, (now_ms, raw.total_ticks)) {
+            Some((prev_ms, prev_ticks)) if now_ms > prev_ms => {
+                let wall_ns = u128::from(now_ms.saturating_sub(prev_ms)).saturating_mul(1_000_000);
+                let delta_ticks = raw.total_ticks.saturating_sub(prev_ticks);
+                let (numer, denom) = raw.timebase;
                 crate::fps_overlay::compute_cpu_pct_from_ticks(delta_ticks, wall_ns, numer, denom)
             }
             _ => 0.0,
         };
         (cpu_pct, mem_mb)
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub fn sample_pid(&mut self, _pid: u32, _now: Instant) -> (f32, u32) {
-        self.prev.clear();
-        (0.0, 0)
     }
 
     /// Drops cached CPU-tick baselines for PIDs that are no longer online.
@@ -1931,12 +1609,13 @@ impl DaemonProcessSampler {
 
 /// Maps an `owod` `service.health` (or `service.list`) JSON result onto the canonical OwO v2
 /// daemon rows, returning `(daemons, speak_online)`. Stopped services truthfully show `online: false`.
+#[cfg(test)]
 #[must_use]
-pub fn map_service_health_to_daemons(
+pub(crate) fn map_service_health_to_daemons(
     result: &Map<String, Value>,
     owod_online: bool,
 ) -> (Vec<DaemonHealthRow>, bool) {
-    map_service_health_to_daemons_with_sampler(result, owod_online, None, Instant::now())
+    map_service_health_to_daemons_with_sampler::<LiveMacOsHostProbe>(result, owod_online, None)
 }
 
 /// Component metadata cached from `service.component.list` for dynamic `SYSTEM HEALTH & VERSIONS`.
@@ -1950,7 +1629,7 @@ pub struct ComponentHealthMeta {
 
 /// Checks whether a running `build_commit` matches an expected installed commit (prefix-aware).
 #[must_use]
-pub fn commits_match_prefix(running: &str, expected: &str) -> bool {
+pub(crate) fn commits_match_prefix(running: &str, expected: &str) -> bool {
     let a = running.trim().to_ascii_lowercase();
     let b = expected.trim().to_ascii_lowercase();
     if a.is_empty() || b.is_empty() {
@@ -1964,7 +1643,7 @@ pub fn commits_match_prefix(running: &str, expected: &str) -> bool {
 
 /// Maps a service ID to the corresponding `updater:status` `installed_commits` product key.
 #[must_use]
-pub fn product_key_for_service(service_id: &str) -> &'static str {
+pub(crate) fn product_key_for_service(service_id: &str) -> &'static str {
     match service_id {
         "speak" => "speak",
         "macros" => "macros",
@@ -1977,7 +1656,7 @@ pub fn product_key_for_service(service_id: &str) -> &'static str {
 
 /// Extracts normalized `(product -> commit_sha)` map from an `updater:status` StateTable payload.
 #[must_use]
-pub fn extract_installed_commits(payload: &Map<String, Value>) -> BTreeMap<String, String> {
+pub(crate) fn extract_installed_commits(payload: &Map<String, Value>) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     if let Some(commits) = payload.get("installed_commits").and_then(Value::as_object) {
         for (prod, val) in commits {
@@ -2085,7 +1764,7 @@ fn parse_permission_item(
 
 /// Parses a single `<svc>:permissions` StateTable payload into canonical [`PermissionHealthRow`]s.
 #[must_use]
-pub fn parse_permissions_state_entry(
+pub(crate) fn parse_permissions_state_entry(
     service_id: &str,
     payload: &Map<String, Value>,
 ) -> Vec<PermissionHealthRow> {
@@ -2147,7 +1826,7 @@ fn parse_dr_stable_field(
 /// `auth.perm_audit` RPC result (`items[]`, plus optional `latched_folders` / `paused_scopes` and
 /// `bare_daemon_warnings` extensions) into canonical [`PermissionHealthRow`]s.
 #[must_use]
-pub fn parse_auth_permissions_local(payload: &Map<String, Value>) -> Vec<PermissionHealthRow> {
+pub(crate) fn parse_auth_permissions_local(payload: &Map<String, Value>) -> Vec<PermissionHealthRow> {
     let mut rows = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
 
@@ -2311,7 +1990,7 @@ fn canonical_permission_dedup_key(row: &PermissionHealthRow) -> (String, String)
 /// `dev.owo.speak` and `dev.owo.hardware` vs `dev.owo.hw-broker`), preferring live service
 /// status while preserving DR health, latch flags, and restart metadata.
 #[must_use]
-pub fn merge_permission_health_rows(
+pub(crate) fn merge_permission_health_rows(
     auth_rows: &[PermissionHealthRow],
     service_rows: &[PermissionHealthRow],
 ) -> Vec<PermissionHealthRow> {
@@ -2362,7 +2041,7 @@ pub fn merge_permission_health_rows(
 /// Strictly validates a macOS System Settings deep link before passing it to `/usr/bin/open`.
 /// Rejects any non-`x-apple.systempreferences:com.apple.` URL, traversal (`..` / `//`),
 /// oversized string, non-ASCII / forbidden characters, or whitespace/control characters.
-pub fn validate_system_settings_url(raw: &str) -> Result<&str, &'static str> {
+pub(crate) fn validate_system_settings_url(raw: &str) -> Result<&str, &'static str> {
     const PREFIX: &str = "x-apple.systempreferences:";
     if raw.len() > 256 {
         return Err("System Settings deep link length is invalid");
@@ -2384,7 +2063,7 @@ pub fn validate_system_settings_url(raw: &str) -> Result<&str, &'static str> {
 
 /// Parses an `owo-authd` `auth.perm_guide` JSON result into a [`PermissionGuideState`].
 #[must_use]
-pub fn parse_perm_guide_response(
+pub(crate) fn parse_perm_guide_response(
     payload: &Map<String, Value>,
     unlock_folder: Option<String>,
     dr_blocked: bool,
@@ -2479,7 +2158,7 @@ pub fn parse_perm_guide_response(
 /// Builds a DR-blocked walkthrough when `Unlock <Folder> Access` detects an unstable bundle or
 /// bare-daemon Designated Requirement during pre-unlock `auth.perm_audit`.
 #[must_use]
-pub fn build_dr_blocked_unlock_guide(
+pub(crate) fn build_dr_blocked_unlock_guide(
     bundle_id: &str,
     permission: &str,
     folder_label: &str,
@@ -2525,7 +2204,7 @@ pub fn build_dr_blocked_unlock_guide(
 /// Builds a verified Files & Folders walkthrough when `owo-authd` has not yet added folder slugs
 /// to its catalog (after DR health has already been verified).
 #[must_use]
-pub fn build_fallback_folder_unlock_guide(
+pub(crate) fn build_fallback_folder_unlock_guide(
     bundle_id: &str,
     permission: &str,
     folder_label: &str,
@@ -2566,7 +2245,7 @@ pub fn build_fallback_folder_unlock_guide(
 /// Builds an inline error walkthrough when `auth.perm_guide` cannot be fetched (avoiding silent
 /// dead-end clicks in Settings or `⌘M`).
 #[must_use]
-pub fn build_perm_guide_error_state(
+pub(crate) fn build_perm_guide_error_state(
     bundle_id: &str,
     permission: &str,
     error_detail: &str,
@@ -2604,7 +2283,7 @@ pub fn build_perm_guide_error_state(
 /// Only affirmatively observed `granted` states are emitted by default so clean installs never
 /// surface false-positive alerts for optional permissions `OwO Mux` does not require.
 #[must_use]
-pub fn classify_mux_tcc_preflight(
+pub(crate) fn classify_mux_tcc_preflight(
     input_monitoring_access: u32,
     accessibility_trusted: bool,
     screen_capture_preflight: bool,
@@ -2634,7 +2313,7 @@ pub fn classify_mux_tcc_preflight(
 /// Appends `"not_determined"` revocations for any optional Mux preflight permission that was
 /// previously reported `"granted"` in `auth:permissions.local` and is no longer granted.
 #[must_use]
-pub fn reconcile_mux_tcc_revocations(
+pub(crate) fn reconcile_mux_tcc_revocations(
     mut current: Vec<MuxTccProbeEntry>,
     existing_rows: &[PermissionHealthRow],
 ) -> Vec<MuxTccProbeEntry> {
@@ -2655,42 +2334,18 @@ pub fn reconcile_mux_tcc_revocations(
 }
 
 /// Performs strictly read-only, non-prompting macOS TCC preflight checks for `OwO Mux`
-/// (`dev.owo.mux`). Never triggers OS permission dialogs or touches protected user folders.
+/// (`dev.owo.mux`) through [`HostProbePort`].
 #[must_use]
-pub fn probe_mux_tcc_permissions() -> Vec<MuxTccProbeEntry> {
-    #[cfg(target_os = "macos")]
-    {
-        const K_IO_HID_REQUEST_TYPE_LISTEN_EVENT: u32 = 1;
-        #[link(name = "IOKit", kind = "framework")]
-        extern "C" {
-            fn IOHIDCheckAccess(request_type: u32) -> u32;
-        }
-        #[link(name = "ApplicationServices", kind = "framework")]
-        extern "C" {
-            // macOS `Boolean` is `unsigned char` (`u8`); never map directly to Rust `bool`.
-            fn AXIsProcessTrusted() -> u8;
-        }
-        #[link(name = "CoreGraphics", kind = "framework")]
-        extern "C" {
-            fn CGPreflightScreenCaptureAccess() -> bool;
-        }
-        // SAFETY: All three macOS preflight functions are documented read-only queries taking
-        // constant/no arguments and never trigger interactive TCC permission prompts.
-        let hid_raw = unsafe { IOHIDCheckAccess(K_IO_HID_REQUEST_TYPE_LISTEN_EVENT) };
-        let ax_ok = unsafe { AXIsProcessTrusted() } != 0;
-        let sc_ok = unsafe { CGPreflightScreenCaptureAccess() };
-        classify_mux_tcc_preflight(hid_raw, ax_ok, sc_ok)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Vec::new()
-    }
+pub(crate) fn probe_mux_tcc_permissions_with_probe<P: HostProbePort + ?Sized>(
+    probe: &P,
+) -> Vec<MuxTccProbeEntry> {
+    probe.probe_mux_tcc_permissions()
 }
 
 /// Fail-closed verifier for pre-unlock `auth.perm_audit` responses: returns `Ok(())` ONLY when
 /// `target_bundle_id` is affirmatively audited with `dr_stable == true` AND zero unstable
 /// target/bare-daemon bundles are reported.
-pub fn verify_unlock_dr_audit(
+pub(crate) fn verify_unlock_dr_audit(
     audit_payload: &Map<String, Value>,
     target_bundle_id: &str,
 ) -> Result<(), Vec<String>> {
@@ -2778,7 +2433,7 @@ fn normalize_daemon_service_id(raw: &str) -> &str {
 /// `installed_commits`, adding any dynamically discovered components not in `CANONICAL_DAEMONS`
 /// and marking `version_mismatch` whenever an online service's `build_commit` differs from
 /// its installed release commit.
-pub fn reconcile_daemon_versions(
+pub(crate) fn reconcile_daemon_versions(
     daemons: &mut Vec<DaemonHealthRow>,
     components: &BTreeMap<String, ComponentHealthMeta>,
     installed_commits: &BTreeMap<String, String>,
@@ -2834,14 +2489,13 @@ pub fn reconcile_daemon_versions(
 }
 
 /// Maps an `owod` `service.health` JSON result onto the canonical OwO v2 daemon rows, optionally
-/// sampling live per-daemon CPU% and `mem_mb` via [`DaemonProcessSampler`] using `hub_pid` and
-/// each service's `owner.pid` (failing closed to `0.0%` / `0 MB` on `EPERM` or invalid PIDs).
+/// sampling live per-daemon CPU% and `mem_mb` via [`DaemonProcessSampler`] + [`HostProbePort`]
+/// at monotonic timestamp `now_ms` (failing closed to `0.0%` / `0 MB` on `EPERM` or invalid PIDs).
 #[must_use]
-pub fn map_service_health_to_daemons_with_sampler(
+pub(crate) fn map_service_health_to_daemons_with_sampler<P: HostProbePort + ?Sized>(
     result: &Map<String, Value>,
     owod_online: bool,
-    mut sampler: Option<&mut DaemonProcessSampler>,
-    now: Instant,
+    mut sampler: Option<(&mut DaemonProcessSampler, &P, u64)>,
 ) -> (Vec<DaemonHealthRow>, bool) {
     type HealthTuple = (bool, f32, u32, Option<u32>, Option<String>, Option<String>);
     let mut by_id: BTreeMap<String, HealthTuple> = BTreeMap::new();
@@ -2934,9 +2588,12 @@ pub fn map_service_health_to_daemons_with_sampler(
          version: Option<String>,
          build_commit: Option<String>| {
             if online {
-                if let (Some(pid), Some(proc_sampler)) = (pid, sampler.as_deref_mut()) {
+                if let (Some(pid), Some((proc_sampler, probe, now_ms))) =
+                    (pid, sampler.as_mut())
+                {
                     live_pids.insert(pid);
-                    let (sampled_cpu, sampled_mem) = proc_sampler.sample_pid(pid, now);
+                    let (sampled_cpu, sampled_mem) =
+                        proc_sampler.sample_pid_with_probe(*probe, pid, *now_ms);
                     if sampled_mem > 0 || sampled_cpu > 0.0 {
                         if cpu_pct == 0.0 {
                             cpu_pct = sampled_cpu;
@@ -3068,7 +2725,7 @@ pub fn map_service_health_to_daemons_with_sampler(
         );
     }
 
-    if let Some(proc_sampler) = sampler {
+    if let Some((proc_sampler, _, _)) = sampler {
         proc_sampler.retain_pids(&live_pids);
     }
     let speak_online = by_id.get("speak").is_some_and(|(on, ..)| *on);
@@ -3145,7 +2802,7 @@ pub fn canonical_auth_provider_key(id: &str) -> String {
 /// Matches canonical provider aliases (`github`/`gh`, `tailscale`/`ts`) case-insensitively while
 /// keeping `agy` and `gemini` distinct, letting `owo-authd` entries override matching CLI entries.
 #[must_use]
-pub fn merge_auth_providers(
+pub(crate) fn merge_auth_providers(
     cli_providers: &[AuthProviderSummary],
     authd_providers: &[AuthProviderSummary],
 ) -> Vec<AuthProviderSummary> {
@@ -3180,20 +2837,10 @@ pub fn merge_auth_providers(
     merged
 }
 
-fn run_readonly_cli(program: &str, args: &[&str]) -> (bool, String, String) {
-    match Command::new(program).args(args).output() {
-        Ok(out) => (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        ),
-        Err(_) => (false, "not installed".to_owned(), String::new()),
-    }
-}
-
 /// Parses `ps -Ao pid=,ppid=,args=` stdout into structured [`PsProcEntry`] rows.
+#[cfg(test)]
 #[must_use]
-pub fn parse_ps_table(stdout: &str) -> Vec<PsProcEntry> {
+pub(crate) fn parse_ps_table(stdout: &str) -> Vec<PsProcEntry> {
     let mut out = Vec::new();
     for raw_line in stdout.lines() {
         let trimmed = raw_line.trim();
@@ -3230,47 +2877,10 @@ pub struct ProcessRuntimeMeta {
     /// Live working directory from `PROC_PIDVNODEPATHINFO`.
     pub cwd: Option<PathBuf>,
     /// Process start time from `PROC_PIDTBSDINFO`.
-    pub start_time: Option<SystemTime>,
+    pub start_time: Option<std::time::SystemTime>,
     /// Open `.json`/`.jsonl` vnode paths from `PROC_PIDLISTFDS` + `PROC_PIDFDVNODEPATHINFO`.
     pub open_paths: Vec<PathBuf>,
 }
-
-#[cfg(target_os = "macos")]
-fn c_char_grid_to_path(grid: &[[libc::c_char; 32]; 32]) -> Option<PathBuf> {
-    use std::ffi::OsString;
-    use std::os::unix::ffi::OsStringExt;
-
-    let bytes: Vec<u8> = grid
-        .iter()
-        .flatten()
-        .take_while(|&&ch| ch != 0)
-        .map(|&ch| ch as u8)
-        .collect();
-    if bytes.is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(OsString::from_vec(bytes)))
-}
-
-#[cfg(target_os = "macos")]
-#[repr(C)]
-struct ProcFileInfo {
-    fi_openflags: u32,
-    fi_status: u32,
-    fi_offset: libc::off_t,
-    fi_type: i32,
-    fi_guardflags: u32,
-}
-
-#[cfg(target_os = "macos")]
-#[repr(C)]
-struct VnodeFdInfoWithPath {
-    pfi: ProcFileInfo,
-    pvip: libc::vnode_info_path,
-}
-
-#[cfg(target_os = "macos")]
-const PROC_PIDFDVNODEPATHINFO_FLAVOR: libc::c_int = 2;
 
 /// Returns `true` when `path` is empty or the root placeholder `"/"` (reported before `OSC 7`).
 #[must_use]
@@ -3278,163 +2888,12 @@ pub(crate) fn is_placeholder_cwd(path: &Path) -> bool {
     path.as_os_str().is_empty() || path == Path::new("/")
 }
 
-/// Queries a local process's live current working directory via macOS
-/// `proc_pidinfo(PROC_PIDVNODEPATHINFO)`. Returns `None` on non-macOS, invalid PIDs, or OS errors.
-#[cfg(target_os = "macos")]
-#[must_use]
-pub fn probe_process_cwd(pid: u32) -> Option<PathBuf> {
-    use std::ffi::c_void;
-
-    let pid_i32 = libc::c_int::try_from(pid).ok()?;
-    if pid_i32 <= 0 {
-        return None;
-    }
-    // SAFETY: `libc::proc_vnodepathinfo` is a C POD struct; zero-initialization is valid.
-    let mut vnode_info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
-    let vnode_size = libc::c_int::try_from(std::mem::size_of::<libc::proc_vnodepathinfo>()).ok()?;
-    // SAFETY: `vnode_info` points to `vnode_size` writable bytes for `PROC_PIDVNODEPATHINFO`.
-    let vnode_ret = unsafe {
-        libc::proc_pidinfo(
-            pid_i32,
-            libc::PROC_PIDVNODEPATHINFO,
-            0,
-            (&mut vnode_info as *mut libc::proc_vnodepathinfo).cast::<c_void>(),
-            vnode_size,
-        )
-    };
-    (vnode_ret == vnode_size)
-        .then(|| c_char_grid_to_path(&vnode_info.pvi_cdir.vip_path))
-        .flatten()
-}
-
-#[cfg(target_os = "macos")]
-fn inspect_process_runtime_meta(pid: u32) -> ProcessRuntimeMeta {
-    use std::ffi::c_void;
-
-    let Ok(pid_i32) = libc::c_int::try_from(pid) else {
-        return ProcessRuntimeMeta::default();
-    };
-    if pid_i32 <= 0 {
-        return ProcessRuntimeMeta::default();
-    }
-
-    // 1. Live process CWD (`PROC_PIDVNODEPATHINFO`).
-    let cwd = probe_process_cwd(pid);
-
-    // 2. Process start time (`PROC_PIDTBSDINFO`).
-    // SAFETY: `libc::proc_bsdinfo` is a C POD struct; zero-initialization is valid.
-    let mut bsd_info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let start_time = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>())
-        .ok()
-        .and_then(|bsd_size| {
-            // SAFETY: `bsd_info` points to `bsd_size` writable bytes for `PROC_PIDTBSDINFO`.
-            let bsd_ret = unsafe {
-                libc::proc_pidinfo(
-                    pid_i32,
-                    libc::PROC_PIDTBSDINFO,
-                    0,
-                    (&mut bsd_info as *mut libc::proc_bsdinfo).cast::<c_void>(),
-                    bsd_size,
-                )
-            };
-            if bsd_ret == bsd_size && bsd_info.pbi_start_tvsec > 0 {
-                let nanos = u32::try_from(bsd_info.pbi_start_tvusec.min(999_999))
-                    .unwrap_or(0)
-                    .saturating_mul(1_000);
-                UNIX_EPOCH.checked_add(Duration::new(bsd_info.pbi_start_tvsec, nanos))
-            } else {
-                None
-            }
-        });
-
-    // 3. Open transcript-like file descriptors (`PROC_PIDLISTFDS` + `PROC_PIDFDVNODEPATHINFO`),
-    //    strictly bounded to 512 FDs and filtered to `.jsonl`/`.json` regular paths.
-    const MAX_INSPECTED_FDS: usize = 512;
-    const FD_LIST_HEADROOM: usize = 16;
-    let mut open_paths = Vec::new();
-    // SAFETY: Passing NULL with size 0 queries the required buffer size for `PROC_PIDLISTFDS`.
-    let list_bytes =
-        unsafe { libc::proc_pidinfo(pid_i32, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-    let fd_entry_size = std::mem::size_of::<libc::proc_fdinfo>();
-    if list_bytes > 0 && fd_entry_size > 0 {
-        let count = ((list_bytes as usize) / fd_entry_size)
-            .saturating_add(FD_LIST_HEADROOM)
-            .min(MAX_INSPECTED_FDS);
-        // SAFETY: `libc::proc_fdinfo` is a C POD struct; zero-initialization is valid.
-        let mut fds: Vec<libc::proc_fdinfo> = vec![unsafe { std::mem::zeroed() }; count];
-        if let Ok(buf_bytes) = libc::c_int::try_from(fds.len().saturating_mul(fd_entry_size)) {
-            // SAFETY: `fds` holds `buf_bytes` writable bytes for `PROC_PIDLISTFDS`.
-            let actual_bytes = unsafe {
-                libc::proc_pidinfo(
-                    pid_i32,
-                    libc::PROC_PIDLISTFDS,
-                    0,
-                    fds.as_mut_ptr().cast::<c_void>(),
-                    buf_bytes,
-                )
-            };
-            let fdv_size = libc::c_int::try_from(std::mem::size_of::<VnodeFdInfoWithPath>()).ok();
-            if actual_bytes > 0 {
-                if let Some(fdv_size) = fdv_size {
-                    let filled = ((actual_bytes as usize) / fd_entry_size).min(fds.len());
-                    for fd_info in &fds[..filled] {
-                        if fd_info.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
-                            continue;
-                        }
-                        // SAFETY: `VnodeFdInfoWithPath` matches `struct vnode_fdinfowithpath` in `<sys/proc_info.h>` (C POD).
-                        let mut fdv: VnodeFdInfoWithPath = unsafe { std::mem::zeroed() };
-                        // SAFETY: `fdv` points to `fdv_size` writable bytes for `PROC_PIDFDVNODEPATHINFO`.
-                        let fdv_ret = unsafe {
-                            libc::proc_pidfdinfo(
-                                pid_i32,
-                                fd_info.proc_fd,
-                                PROC_PIDFDVNODEPATHINFO_FLAVOR,
-                                (&mut fdv as *mut VnodeFdInfoWithPath).cast::<c_void>(),
-                                fdv_size,
-                            )
-                        };
-                        if fdv_ret == fdv_size {
-                            if let Some(path) = c_char_grid_to_path(&fdv.pvip.vip_path) {
-                                if matches!(
-                                    path.extension().and_then(|e| e.to_str()),
-                                    Some("jsonl" | "json")
-                                ) && !open_paths.contains(&path)
-                                {
-                                    open_paths.push(path);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    ProcessRuntimeMeta {
-        cwd,
-        start_time,
-        open_paths,
-    }
-}
-
-/// Queries a local process's live current working directory (macOS only; returns `None` elsewhere).
-#[cfg(not(target_os = "macos"))]
-#[must_use]
-pub fn probe_process_cwd(_pid: u32) -> Option<PathBuf> {
-    None
-}
-
-#[cfg(not(target_os = "macos"))]
-fn inspect_process_runtime_meta(_pid: u32) -> ProcessRuntimeMeta {
-    ProcessRuntimeMeta::default()
-}
-
 /// Walks `procs` breadth-first starting at `root_pid` and returns the shallowest descendant
 /// process matching a specific coding-agent [`AgentProfile`], along with its `agent_pid` and argv
 /// (for `--resume` / `--conversation` extraction). Returns `None` when the subtree contains only
 /// plain shells/utilities.
 #[must_use]
-pub fn resolve_descendant_agent_process(
+pub(crate) fn resolve_descendant_agent_process(
     root_pid: u32,
     procs: &[PsProcEntry],
 ) -> Option<(u32, &'static dyn AgentProfile, Vec<String>)> {
@@ -3484,8 +2943,9 @@ pub fn resolve_descendant_agent_process(
 
 /// Pure testable Layer B session telemetry probe using a pre-captured `ps` snapshot and explicit
 /// directory overrides (zero subprocesses, zero OS process queries, zero credentials).
+#[cfg(test)]
 #[must_use]
-pub fn probe_sessions_agent_telemetry_with_ps(
+pub(crate) fn probe_sessions_agent_telemetry_with_ps(
     targets: &[SessionPollTarget],
     ps_procs: &[PsProcEntry],
     home_dir: Option<&Path>,
@@ -3507,13 +2967,15 @@ pub fn probe_sessions_agent_telemetry_with_ps(
 struct TelemetryProbes<'a> {
     full_meta: &'a mut dyn FnMut(u32) -> ProcessRuntimeMeta,
     cwd_only: Option<&'a mut dyn FnMut(u32) -> Option<PathBuf>>,
+    canonicalize: &'a mut dyn FnMut(&Path) -> PathBuf,
 }
 
 /// Testable Layer B session telemetry probe parameterized by a per-PID [`ProcessRuntimeMeta`]
 /// seam (live CWD, process start time, open transcript FDs) plus cross-session ambiguity refusal
 /// when multiple live sessions share the same `(profile, canonical_cwd)`.
+#[cfg(test)]
 #[must_use]
-pub fn probe_sessions_agent_telemetry_with_meta<F>(
+pub(crate) fn probe_sessions_agent_telemetry_with_meta<F>(
     targets: &[SessionPollTarget],
     ps_procs: &[PsProcEntry],
     home_dir: Option<&Path>,
@@ -3525,9 +2987,15 @@ pub fn probe_sessions_agent_telemetry_with_meta<F>(
 where
     F: FnMut(u32) -> ProcessRuntimeMeta,
 {
+    let mut canon = |p: &Path| {
+        LiveMacOsHostProbe
+            .canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
     let mut probes = TelemetryProbes {
         full_meta: &mut resolve_proc_meta,
         cwd_only: None,
+        canonicalize: &mut canon,
     };
     probe_sessions_agent_telemetry_with_probes(
         targets,
@@ -3665,7 +3133,7 @@ fn probe_sessions_agent_telemetry_with_probes(
             .or_else(|| target.cwd.clone());
         let canonical_cwd = effective_cwd
             .as_deref()
-            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+            .map(|p| (probes.canonicalize)(p));
 
         if supports_ctx {
             if let Some(ref canon) = canonical_cwd {
@@ -3732,7 +3200,7 @@ fn probe_sessions_agent_telemetry_with_probes(
 /// Layout: `argc: i32` (native endian), NUL-terminated `exec_path`, zero or more NUL padding
 /// bytes, then `argc` NUL-terminated `argv[]` strings.
 #[must_use]
-pub fn parse_kern_procargs2(buf: &[u8]) -> Option<(String, Vec<String>)> {
+pub(crate) fn parse_kern_procargs2(buf: &[u8]) -> Option<(String, Vec<String>)> {
     if buf.len() < 4 {
         return None;
     }
@@ -3780,175 +3248,13 @@ pub fn parse_kern_procargs2(buf: &[u8]) -> Option<(String, Vec<String>)> {
     Some((program, args))
 }
 
-#[cfg(target_os = "macos")]
-fn read_process_argv_sysctl(pid: u32) -> Option<(String, Vec<String>)> {
-    let pid_i32 = libc::c_int::try_from(pid).ok()?;
-    if pid_i32 <= 0 {
-        return None;
-    }
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid_i32];
-    let mut size: usize = 0;
-    // SAFETY: Querying required buffer length for `KERN_PROCARGS2` on `pid_i32`.
-    if unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            std::ptr::null_mut(),
-            &raw mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    } != 0
-        || size < 4
-    {
-        return None;
-    }
-    // Reject oversize buffers instead of clamping: XNU returns zeroed/tail envp when len < size.
-    const MAX_PROCARGS_BYTES: usize = 1024 * 1024;
-    if size > MAX_PROCARGS_BYTES {
-        return None;
-    }
-    let mut buf = vec![0u8; size];
-    let mut out_len = size;
-    // SAFETY: `buf` has `out_len` writable bytes matching `KERN_PROCARGS2`.
-    if unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            buf.as_mut_ptr().cast::<libc::c_void>(),
-            &raw mut out_len,
-            std::ptr::null_mut(),
-            0,
-        )
-    } != 0
-    {
-        return None;
-    }
-    buf.truncate(out_len.min(buf.len()));
-    parse_kern_procargs2(&buf)
-}
-
-#[cfg(target_os = "macos")]
-fn bsd_comm_string(bsd: &libc::proc_bsdinfo) -> String {
-    let name_bytes: Vec<u8> = bsd
-        .pbi_name
-        .iter()
-        .take_while(|&&c| c != 0)
-        .map(|&c| c as u8)
-        .collect();
-    if !name_bytes.is_empty() {
-        return String::from_utf8_lossy(&name_bytes).into_owned();
-    }
-    let comm_bytes: Vec<u8> = bsd
-        .pbi_comm
-        .iter()
-        .take_while(|&&c| c != 0)
-        .map(|&c| c as u8)
-        .collect();
-    String::from_utf8_lossy(&comm_bytes).into_owned()
-}
-
-/// Captures descendant process metadata directly via Darwin `proc_listallpids` +
-/// `proc_pidinfo(PROC_PIDTBSDINFO)` + targeted `sysctl(KERN_PROCARGS2)` (zero `ps` forks!).
-#[cfg(target_os = "macos")]
+/// Captures a descendant process snapshot via [`HostProbePort`] and probes Layer B local
+/// transcript telemetry for tracked PTYs.
 #[must_use]
-pub fn sample_descendant_proc_table(root_pids: &[u32]) -> Vec<PsProcEntry> {
-    use std::ffi::c_void;
-
-    if root_pids.is_empty() {
-        return Vec::new();
-    }
-    // SAFETY: `proc_listallpids(NULL, 0)` returns the PID COUNT (not bytes).
-    let needed_pids = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    if needed_pids <= 0 {
-        return Vec::new();
-    }
-    let pid_size = std::mem::size_of::<libc::c_int>();
-    let cap = (needed_pids as usize).saturating_add(64).min(32_768);
-    let mut pids = vec![0 as libc::c_int; cap];
-    let Ok(buf_bytes) = libc::c_int::try_from(pids.len().saturating_mul(pid_size)) else {
-        return Vec::new();
-    };
-    // SAFETY: `pids` holds `buf_bytes` writable bytes for `proc_listallpids`.
-    let count_raw = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast::<c_void>(), buf_bytes) };
-    if count_raw <= 0 {
-        return Vec::new();
-    }
-    let count = (count_raw as usize).min(pids.len());
-    let Ok(bsd_size) = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()) else {
-        return Vec::new();
-    };
-
-    let mut bsd_by_pid: HashMap<u32, (u32, String)> = HashMap::with_capacity(count);
-    let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
-
-    for &raw_pid in &pids[..count] {
-        if raw_pid <= 0 {
-            continue;
-        }
-        // SAFETY: `libc::proc_bsdinfo` is a C POD struct.
-        let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        // SAFETY: `bsd` has `bsd_size` writable bytes for `PROC_PIDTBSDINFO`.
-        let ret = unsafe {
-            libc::proc_pidinfo(
-                raw_pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                (&raw mut bsd).cast::<c_void>(),
-                bsd_size,
-            )
-        };
-        if ret != bsd_size {
-            continue;
-        }
-        let pid = bsd.pbi_pid;
-        let ppid = bsd.pbi_ppid;
-        bsd_by_pid.insert(pid, (ppid, bsd_comm_string(&bsd)));
-        children_by_ppid.entry(ppid).or_default().push(pid);
-    }
-
-    // BFS strictly within the subtrees of `root_pids` so `KERN_PROCARGS2` only inspects
-    // relevant terminal/agent descendants.
-    let mut queue = std::collections::VecDeque::new();
-    let mut visited = HashSet::new();
-    for &rpid in root_pids {
-        if rpid > 0 && visited.insert(rpid) {
-            queue.push_back(rpid);
-        }
-    }
-    let mut entries = Vec::new();
-    while let Some(pid) = queue.pop_front() {
-        if entries.len() >= 256 {
-            break;
-        }
-        if let Some((ppid, comm)) = bsd_by_pid.get(&pid) {
-            let (program, args) = read_process_argv_sysctl(pid).unwrap_or_else(|| {
-                (comm.clone(), Vec::new())
-            });
-            if !program.is_empty() {
-                entries.push(PsProcEntry {
-                    pid,
-                    ppid: *ppid,
-                    program,
-                    args,
-                });
-            }
-        }
-        if let Some(kids) = children_by_ppid.get(&pid) {
-            for &kid in kids {
-                if visited.insert(kid) {
-                    queue.push_back(kid);
-                }
-            }
-        }
-    }
-    entries
-}
-
-/// Captures a descendant process snapshot via Darwin `proc_listallpids` + `PROC_PIDTBSDINFO`
-/// (zero `ps` forks on macOS) and probes Layer B local transcript telemetry for tracked PTYs.
-#[must_use]
-pub fn probe_sessions_agent_telemetry(targets: &[SessionPollTarget]) -> Vec<LiveDataUpdate> {
+pub(crate) fn probe_sessions_agent_telemetry_with_port<P: HostProbePort + ?Sized>(
+    probe: &P,
+    targets: &[SessionPollTarget],
+) -> Vec<LiveDataUpdate> {
     if targets.is_empty() {
         return Vec::new();
     }
@@ -3960,27 +3266,18 @@ pub fn probe_sessions_agent_telemetry(targets: &[SessionPollTarget]) -> Vec<Live
     let ps_procs = if root_pids.is_empty() {
         Vec::new()
     } else {
-        #[cfg(target_os = "macos")]
-        {
-            sample_descendant_proc_table(&root_pids)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Vec::new()
-        }
+        probe.sample_descendant_proc_table(&root_pids)
     };
-    let home = user_home_dir();
-    let codex_home = std::env::var_os("CODEX_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let mut full_meta = inspect_process_runtime_meta;
-    let mut cwd_only = probe_process_cwd;
+    let home = user_home_dir_with_probe(probe);
+    let codex_home = probe.env_var_os("CODEX_HOME").map(PathBuf::from);
+    let claude_dir = probe.env_var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+    let mut full_meta = |pid| probe.inspect_process_runtime_meta(pid);
+    let mut cwd_only = |pid| probe.probe_process_cwd(pid);
+    let mut canon = |p: &Path| probe.canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let mut probes = TelemetryProbes {
         full_meta: &mut full_meta,
         cwd_only: Some(&mut cwd_only),
+        canonicalize: &mut canon,
     };
     probe_sessions_agent_telemetry_with_probes(
         targets,
@@ -3988,7 +3285,7 @@ pub fn probe_sessions_agent_telemetry(targets: &[SessionPollTarget]) -> Vec<Live
         home.as_deref(),
         codex_home.as_deref(),
         claude_dir.as_deref(),
-        current_unix_ms(),
+        probe.unix_now_ms(),
         &mut probes,
     )
 }
@@ -4005,7 +3302,7 @@ fn parse_auth_status(raw: &str) -> AuthProviderStatus {
 /// Maps an `owo-authd` `auth.list` JSON result into [`AuthProviderSummary`] entries.
 /// Returns an empty `Vec` when no auth profiles are configured (zero fake providers).
 #[must_use]
-pub fn map_auth_list_to_providers(
+pub(crate) fn map_auth_list_to_providers(
     result: &Map<String, Value>,
     now_unix_ms: u64,
 ) -> Vec<AuthProviderSummary> {
@@ -4106,7 +3403,7 @@ const MIN_UNIX_EPOCH_MS: u64 = 1_000_000_000_000;
 /// Maps an `owo-speak` `speak.dictation_list` JSON result into [`DictationEntry`] records,
 /// ordered newest-first when numeric timestamps are present.
 #[must_use]
-pub fn map_speak_dictations(result: &Map<String, Value>, now_unix_ms: u64) -> Vec<DictationEntry> {
+pub(crate) fn map_speak_dictations(result: &Map<String, Value>, now_unix_ms: u64) -> Vec<DictationEntry> {
     let Some(items) = ["dictations", "records", "items", "entries"]
         .into_iter()
         .find_map(|key| result.get(key).and_then(Value::as_array))
@@ -4287,7 +3584,7 @@ pub fn map_ptyd_sessions(
 
 /// Parses an `owo-ptyd` `folder_list` JSON result into authoritative [`LivePtyFolderMeta`] entries.
 #[must_use]
-pub fn map_ptyd_folders(result: &Map<String, Value>) -> Vec<LivePtyFolderMeta> {
+pub(crate) fn map_ptyd_folders(result: &Map<String, Value>) -> Vec<LivePtyFolderMeta> {
     let Some(items) = result.get("folders").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -4320,29 +3617,274 @@ pub fn map_ptyd_folders(result: &Map<String, Value>) -> Vec<LivePtyFolderMeta> {
     out
 }
 
-/// Snapshot tuple returned by [`MetricsProbe`].
+/// Snapshot tuple returned by host metrics sampling.
 pub type SystemMetricsSnapshot = (
     Option<CpuSample>,
     Option<MemorySample>,
     Option<VolumesSample>,
 );
 
-/// Host CPU/RAM/SSD sampler callback for [`LiveDataPoller`].
-pub type MetricsProbe = Box<dyn FnMut() -> SystemMetricsSnapshot + Send>;
+/// Read-only inputs supplied to [`LivePollSchedule`] on each tick.
+#[derive(Debug, Clone, Copy)]
+pub struct LivePollInputs<'a> {
+    pub session_targets: &'a [SessionPollTarget],
+    pub active_workspace: Option<(&'a str, &'a Path)>,
+    pub artifacts_dir: &'a str,
+    pub auth_owner_online: bool,
+    pub ptyd_owner_online: bool,
+}
 
-type AgentTelemetryProbe = Box<dyn FnMut(&[SessionPollTarget]) -> Vec<LiveDataUpdate> + Send>;
+/// Deterministic `Clock`-driven poll scheduler for host metrics, local agent telemetry,
+/// workspace artifacts, and workspace tickets (`#604`).
+///
+/// Driven strictly by monotonic `now_ms: u64` timestamps from [`Clock`] (zero wall-clock `Instant`,
+/// zero threads, zero `thread::sleep`), shared identically between synchronous
+/// [`crate::workspace_data_engine::WorkspaceDataEngine::tick`] and background [`LiveDataPoller`].
+#[derive(Debug)]
+pub struct LivePollSchedule {
+    prev_cpu_ticks: Option<Vec<[u32; 4]>>,
+    last_metrics_ms: Option<u64>,
+    last_agent_telemetry_ms: Option<u64>,
+    last_artifacts_ms: Option<u64>,
+    last_artifacts_key: Option<(String, PathBuf, String)>,
+    last_tickets_ms: Option<u64>,
+    last_tickets_key: Option<(String, PathBuf)>,
+    last_paused_key: Option<(String, PathBuf, TccProtectedFolder, TccGateBlockReason)>,
+    metrics_interval_ms: u64,
+    poll_workspace: bool,
+}
 
-/// Injectable workspace artifacts probe used by [`LiveDataPoller`] tests.
-pub type WorkspaceArtifactsProbe = Box<
-    dyn FnMut(&Path, &str, usize, &mut TccScopeGate) -> Result<Vec<ArtifactEntry>, (TccProtectedFolder, TccGateBlockReason)>
-        + Send,
->;
+impl LivePollSchedule {
+    /// Creates a fresh poll schedule with `metrics_interval` and optional workspace polling.
+    #[must_use]
+    pub fn new(metrics_interval: Duration, poll_workspace: bool) -> Self {
+        let metrics_interval_ms =
+            u64::try_from(metrics_interval.as_millis()).unwrap_or(u64::MAX);
+        Self {
+            prev_cpu_ticks: None,
+            last_metrics_ms: None,
+            last_agent_telemetry_ms: None,
+            last_artifacts_ms: None,
+            last_artifacts_key: None,
+            last_tickets_ms: None,
+            last_tickets_key: None,
+            last_paused_key: None,
+            metrics_interval_ms,
+            poll_workspace,
+        }
+    }
 
-/// Injectable workspace tickets probe used by [`LiveDataPoller`] tests.
-pub type WorkspaceTicketsProbe = Box<
-    dyn FnMut(&Path, &mut TccScopeGate) -> Result<IssuesRefresh, (TccProtectedFolder, TccGateBlockReason)>
-        + Send,
->;
+    /// Samples host CPU, RAM, and volume metrics when due at `now_ms` (or on `force_refresh`).
+    pub fn tick_metrics<P: HostProbePort + ?Sized>(
+        &mut self,
+        probe: &P,
+        now_ms: u64,
+        force_refresh: bool,
+    ) -> Option<LiveDataUpdate> {
+        let due = force_refresh
+            || self
+                .last_metrics_ms
+                .is_none_or(|t| now_ms.saturating_sub(t) >= self.metrics_interval_ms);
+        if !due {
+            return None;
+        }
+        let cpu = sample_cpu_cores_with_probe(probe, &mut self.prev_cpu_ticks);
+        let memory = probe.sample_memory();
+        let volumes = sample_volumes_with_probe(probe);
+        self.last_metrics_ms = Some(now_ms);
+        Some(LiveDataUpdate::SystemMetrics {
+            cpu,
+            memory,
+            volumes,
+        })
+    }
+
+    /// Samples descendant agent telemetry when due at `now_ms` (or on `force_refresh`).
+    pub fn tick_agent_telemetry<P: HostProbePort + ?Sized>(
+        &mut self,
+        probe: &P,
+        now_ms: u64,
+        force_refresh: bool,
+        session_targets: &[SessionPollTarget],
+    ) -> Vec<LiveDataUpdate> {
+        let agent_interval_ms =
+            u64::try_from(AGENT_TELEMETRY_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+        let due = force_refresh
+            || self
+                .last_agent_telemetry_ms
+                .is_none_or(|t| now_ms.saturating_sub(t) >= agent_interval_ms);
+        if !due {
+            return Vec::new();
+        }
+        let updates = if session_targets.is_empty() {
+            Vec::new()
+        } else {
+            probe_sessions_agent_telemetry_with_port(probe, session_targets)
+        };
+        self.last_agent_telemetry_ms = Some(now_ms);
+        updates
+    }
+
+    fn emit_tcc_paused_dedup(
+        &mut self,
+        session_id: &str,
+        cwd: &Path,
+        folder: TccProtectedFolder,
+        reason: TccGateBlockReason,
+    ) -> Option<LiveDataUpdate> {
+        let key = (session_id.to_owned(), cwd.to_path_buf(), folder, reason);
+        if self.last_paused_key.as_ref() != Some(&key) {
+            self.last_paused_key = Some(key);
+            return Some(LiveDataUpdate::TccScopePaused {
+                session_id: session_id.to_owned(),
+                cwd: cwd.to_path_buf(),
+                folder,
+                reason,
+            });
+        }
+        None
+    }
+
+    /// Polls workspace artifacts when due at `now_ms` (gated by `tcc_gate` and `ptyd_owner_online`).
+    pub fn tick_workspace_artifacts<P: HostProbePort + ?Sized>(
+        &mut self,
+        probe: &P,
+        now_ms: u64,
+        force_refresh: bool,
+        inputs: &LivePollInputs<'_>,
+        tcc_gate: &mut TccScopeGate,
+    ) -> Option<LiveDataUpdate> {
+        let (session_id, cwd) = inputs.active_workspace?;
+        if !self.poll_workspace || is_placeholder_cwd(cwd) {
+            return None;
+        }
+        if let TccGateDecision::Paused { folder, reason } = tcc_gate.gate_path(cwd) {
+            return self.emit_tcc_paused_dedup(session_id, cwd, folder, reason);
+        }
+        self.last_paused_key = None;
+        if inputs.ptyd_owner_online {
+            return None;
+        }
+        let interval_ms =
+            u64::try_from(WORKSPACE_ARTIFACTS_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+        let art_key = (
+            session_id.to_owned(),
+            cwd.to_path_buf(),
+            inputs.artifacts_dir.to_owned(),
+        );
+        let due = force_refresh
+            || self.last_artifacts_key.as_ref() != Some(&art_key)
+            || self
+                .last_artifacts_ms
+                .is_none_or(|t| now_ms.saturating_sub(t) >= interval_ms);
+        if !due {
+            return None;
+        }
+        match scan_workspace_artifacts_with_probe(
+            probe,
+            cwd,
+            inputs.artifacts_dir,
+            DEFAULT_MAX_ARTIFACTS,
+            Some(tcc_gate),
+        ) {
+            Ok(files) => {
+                tcc_gate.observe_success(cwd);
+                self.last_artifacts_key = Some(art_key);
+                self.last_artifacts_ms = Some(now_ms);
+                Some(LiveDataUpdate::SessionArtifacts {
+                    session_id: session_id.to_owned(),
+                    cwd: cwd.to_path_buf(),
+                    files,
+                })
+            }
+            Err((folder, reason)) => {
+                if reason == TccGateBlockReason::EpermLatched {
+                    tcc_gate.latch_eperm(folder);
+                }
+                self.emit_tcc_paused_dedup(session_id, cwd, folder, reason)
+            }
+        }
+    }
+
+    /// Polls workspace tickets when due at `now_ms` (gated by `tcc_gate` and `auth_owner_online`).
+    pub fn tick_workspace_tickets<P: HostProbePort + ?Sized>(
+        &mut self,
+        probe: &P,
+        now_ms: u64,
+        force_refresh: bool,
+        inputs: &LivePollInputs<'_>,
+        tcc_gate: &mut TccScopeGate,
+    ) -> Option<LiveDataUpdate> {
+        let (session_id, cwd) = inputs.active_workspace?;
+        if !self.poll_workspace || is_placeholder_cwd(cwd) || inputs.auth_owner_online {
+            return None;
+        }
+        if !tcc_gate.check_path(cwd).is_allowed() {
+            return None;
+        }
+        let interval_ms = u64::try_from(GITHUB_ISSUES_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+        let tkt_key = (session_id.to_owned(), cwd.to_path_buf());
+        let due = force_refresh
+            || self.last_tickets_key.as_ref() != Some(&tkt_key)
+            || self
+                .last_tickets_ms
+                .is_none_or(|t| now_ms.saturating_sub(t) >= interval_ms);
+        if !due {
+            return None;
+        }
+        match fetch_workspace_tickets_with_probe(probe, cwd, Some(tcc_gate)) {
+            Ok(refresh) => {
+                tcc_gate.observe_success(cwd);
+                self.last_tickets_key = Some(tkt_key);
+                self.last_tickets_ms = Some(now_ms);
+                Some(LiveDataUpdate::SessionGithubIssues {
+                    session_id: session_id.to_owned(),
+                    cwd: cwd.to_path_buf(),
+                    refresh,
+                    updated_unix_ms: probe.unix_now_ms(),
+                })
+            }
+            Err((folder, reason)) => {
+                if reason == TccGateBlockReason::EpermLatched {
+                    tcc_gate.latch_eperm(folder);
+                }
+                self.emit_tcc_paused_dedup(session_id, cwd, folder, reason)
+            }
+        }
+    }
+
+    /// Runs one deterministic synchronous scheduling tick at `now_ms`, returning all emitted updates.
+    pub fn tick<P: HostProbePort + ?Sized>(
+        &mut self,
+        probe: &P,
+        now_ms: u64,
+        force_refresh: bool,
+        inputs: &LivePollInputs<'_>,
+        tcc_gate: &mut TccScopeGate,
+    ) -> Vec<LiveDataUpdate> {
+        let mut updates = Vec::new();
+        if let Some(metrics) = self.tick_metrics(probe, now_ms, force_refresh) {
+            updates.push(metrics);
+        }
+        updates.extend(self.tick_agent_telemetry(
+            probe,
+            now_ms,
+            force_refresh,
+            inputs.session_targets,
+        ));
+        if let Some(art) =
+            self.tick_workspace_artifacts(probe, now_ms, force_refresh, inputs, tcc_gate)
+        {
+            updates.push(art);
+        }
+        if let Some(tkt) =
+            self.tick_workspace_tickets(probe, now_ms, force_refresh, inputs, tcc_gate)
+        {
+            updates.push(tkt);
+        }
+        updates
+    }
+}
 
 struct PollerSignal {
     shutdown: bool,
@@ -4352,191 +3894,120 @@ struct PollerSignal {
 
 pub type LiveWakeCallback = Arc<dyn Fn() + Send + Sync>;
 
+struct PollerSharedState {
+    session_targets: Mutex<Vec<SessionPollTarget>>,
+    active_workspace: Mutex<Option<(String, PathBuf)>>,
+    artifacts_dir: Mutex<String>,
+    tcc_gate: Mutex<TccScopeGate>,
+    single_owner_online: Mutex<(bool, bool)>,
+    wake_callback: Mutex<Option<LiveWakeCallback>>,
+    signal: (Mutex<PollerSignal>, Condvar),
+}
+
+impl PollerSharedState {
+    fn new(initial_tcc_gate: TccScopeGate) -> Self {
+        Self {
+            session_targets: Mutex::new(Vec::new()),
+            active_workspace: Mutex::new(None),
+            artifacts_dir: Mutex::new(DEFAULT_ARTIFACTS_DIR.to_owned()),
+            tcc_gate: Mutex::new(initial_tcc_gate),
+            single_owner_online: Mutex::new((false, false)),
+            wake_callback: Mutex::new(None),
+            signal: (
+                Mutex::new(PollerSignal {
+                    shutdown: false,
+                    paused: false,
+                    refresh_gen: 0,
+                }),
+                Condvar::new(),
+            ),
+        }
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.signal.0.lock().ok().is_none_or(|g| g.shutdown)
+    }
+}
+
 /// Background live-data poller for host metrics, local agent-session telemetry, workspace
 /// artifacts (configurable `mux.artifacts_dir`), and workspace tickets (local or GitHub)
 /// without ever stalling the render loop.
+///
+/// Driven through [`HostProbePort`] and [`Clock`] (zero wall-clock `Instant`), preserving the `#596`
+/// `0.0%` idle Condvar pause gate and `#597` tri-state TCC scope gating.
 pub struct LiveDataPoller {
     rx: mpsc::Receiver<LiveDataUpdate>,
-    session_targets: Arc<Mutex<Vec<SessionPollTarget>>>,
-    active_workspace: Arc<Mutex<Option<(String, PathBuf)>>>,
-    artifacts_dir: Arc<Mutex<String>>,
-    tcc_gate: Arc<Mutex<TccScopeGate>>,
-    single_owner_online: Arc<Mutex<(bool, bool)>>,
-    wake_callback: Arc<Mutex<Option<LiveWakeCallback>>>,
-    signal: Arc<(Mutex<PollerSignal>, Condvar)>,
+    shared: Arc<PollerSharedState>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl LiveDataPoller {
-    /// Spawns the background live-data sampler (host metrics, local agent telemetry, workspace
-    /// artifacts, and workspace tickets).
+    /// Spawns the background live-data sampler backed by [`LiveMacOsHostProbe`] and [`UptimeClock`].
     #[must_use]
     pub fn spawn(_initial_cwd: PathBuf) -> Self {
-        Self::spawn_system_default()
+        Self::spawn_with_probe_and_clock(
+            Arc::new(LiveMacOsHostProbe),
+            Arc::new(UptimeClock::new()),
+            TccScopeGate::new(),
+            true,
+            SYSTEM_METRICS_INTERVAL,
+        )
     }
 
     /// Compatibility entry point.
     #[must_use]
     pub fn spawn_with_owo_home(_initial_cwd: PathBuf, _owo_home: Option<PathBuf>) -> Self {
-        Self::spawn_system_default()
+        Self::spawn(_initial_cwd)
     }
 
-    /// Spawns the background sampler with an injected host-metrics probe (used by tests).
+    /// Spawns the background sampler with an explicit [`HostProbePort`], [`Clock`], initial
+    /// [`TccScopeGate`], workspace polling toggle, and metrics cadence.
     #[must_use]
-    pub fn spawn_with_metrics_probe(sample_metrics: MetricsProbe) -> Self {
-        Self::spawn_with_metrics_probe_and_interval(sample_metrics, SYSTEM_METRICS_INTERVAL)
-    }
-
-    /// Spawns the background sampler with an injected host-metrics probe and custom metrics
-    /// cadence (used by tests to prove pause/wake behavior across multiple intervals quickly).
-    #[must_use]
-    pub fn spawn_with_metrics_probe_and_interval(
-        sample_metrics: MetricsProbe,
-        metrics_interval: Duration,
-    ) -> Self {
-        Self::spawn_internal(
-            sample_metrics,
-            Box::new(|_| Vec::new()),
-            Box::new(scan_workspace_artifacts_gated),
-            Box::new(fetch_workspace_tickets_gated),
-            TccScopeGate::new(),
-            false,
-            metrics_interval,
-        )
-    }
-
-    /// Spawns a test poller with injectable workspace artifact/ticket probes and a deterministic
-    /// [`TccScopeGate`] (zero host metrics/process sampling).
-    #[must_use]
-    pub fn spawn_with_workspace_probes(
-        tcc_gate: TccScopeGate,
-        probe_artifacts: WorkspaceArtifactsProbe,
-        probe_tickets: WorkspaceTicketsProbe,
-    ) -> Self {
-        Self::spawn_internal(
-            Box::new(|| (None, None, None)),
-            Box::new(|_| Vec::new()),
-            probe_artifacts,
-            probe_tickets,
-            tcc_gate,
-            true,
-            SYSTEM_METRICS_INTERVAL,
-        )
-    }
-
-    fn spawn_system_default() -> Self {
-        let mut prev_cpu_ticks: Option<Vec<[u32; 4]>> = None;
-        Self::spawn_internal(
-            Box::new(move || {
-                (
-                    sample_cpu_cores(&mut prev_cpu_ticks),
-                    sample_memory(),
-                    sample_volumes(),
-                )
-            }),
-            Box::new(probe_sessions_agent_telemetry),
-            Box::new(scan_workspace_artifacts_gated),
-            Box::new(fetch_workspace_tickets_gated),
-            TccScopeGate::new(),
-            true,
-            SYSTEM_METRICS_INTERVAL,
-        )
-    }
-
-    // Keep probe closures explicit until #604 collapses LiveDataPoller behind HostProbePort.
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_internal(
-        sample_metrics: MetricsProbe,
-        probe_agent_telemetry: AgentTelemetryProbe,
-        probe_artifacts: WorkspaceArtifactsProbe,
-        probe_tickets: WorkspaceTicketsProbe,
+    pub fn spawn_with_probe_and_clock(
+        probe: Arc<dyn HostProbePort>,
+        clock: Arc<dyn Clock + Send + Sync>,
         initial_tcc_gate: TccScopeGate,
         poll_workspace: bool,
         metrics_interval: Duration,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
-        let session_targets = Arc::new(Mutex::new(Vec::new()));
-        let active_workspace = Arc::new(Mutex::new(None));
-        let artifacts_dir = Arc::new(Mutex::new(DEFAULT_ARTIFACTS_DIR.to_owned()));
-        let tcc_gate = Arc::new(Mutex::new(initial_tcc_gate));
-        let single_owner_online = Arc::new(Mutex::new((false, false)));
-        let wake_callback: Arc<Mutex<Option<LiveWakeCallback>>> = Arc::new(Mutex::new(None));
-        let signal = Arc::new((
-            Mutex::new(PollerSignal {
-                shutdown: false,
-                paused: false,
-                refresh_gen: 0,
-            }),
-            Condvar::new(),
-        ));
-
-        let worker_sessions = Arc::clone(&session_targets);
-        let worker_workspace = Arc::clone(&active_workspace);
-        let worker_artifacts_dir = Arc::clone(&artifacts_dir);
-        let worker_tcc_gate = Arc::clone(&tcc_gate);
-        let worker_owners = Arc::clone(&single_owner_online);
-        let worker_wake = Arc::clone(&wake_callback);
-        let worker_sig = Arc::clone(&signal);
+        let shared = Arc::new(PollerSharedState::new(initial_tcc_gate));
+        let worker_shared = Arc::clone(&shared);
+        let schedule = LivePollSchedule::new(metrics_interval, poll_workspace);
         let handle = thread::Builder::new()
             .name("owo-mux-live-data".to_owned())
             .spawn(move || {
-                run_live_data_loop(
-                    tx,
-                    worker_sessions,
-                    worker_workspace,
-                    worker_artifacts_dir,
-                    worker_tcc_gate,
-                    worker_owners,
-                    worker_wake,
-                    worker_sig,
-                    sample_metrics,
-                    probe_agent_telemetry,
-                    probe_artifacts,
-                    probe_tickets,
-                    poll_workspace,
-                    metrics_interval,
-                );
+                run_live_data_loop(tx, worker_shared, probe, clock, schedule);
             })
             .ok();
-
-        Self {
-            rx,
-            session_targets,
-            active_workspace,
-            artifacts_dir,
-            tcc_gate,
-            single_owner_online,
-            wake_callback,
-            signal,
-            handle,
-        }
+        Self { rx, shared, handle }
     }
 
     /// Registers a coalesced host wake callback invoked whenever a fresh live metrics update is
     /// enqueued so a visible parked Biome #1 window repaints immediately (`#596`).
     pub fn set_wake_callback(&self, callback: Option<LiveWakeCallback>) {
-        if let Ok(mut guard) = self.wake_callback.lock() {
+        if let Ok(mut guard) = self.shared.wake_callback.lock() {
             *guard = callback;
         }
     }
 
     /// Overrides `$HOME` on the poller's [`TccScopeGate`] (tests).
     pub fn set_tcc_home_override(&self, home: Option<PathBuf>) {
-        if let Ok(mut gate) = self.tcc_gate.lock() {
+        if let Ok(mut gate) = self.shared.tcc_gate.lock() {
             gate.set_home_override(home);
         }
     }
 
     /// Updates tri-state DR status on the poller's [`TccScopeGate`].
     pub fn set_tcc_dr_state(&self, dr_state: TccDrState) {
-        if let Ok(mut gate) = self.tcc_gate.lock() {
+        if let Ok(mut gate) = self.shared.tcc_gate.lock() {
             gate.set_dr_state(dr_state);
         }
     }
 
     /// Synchronizes the poller's [`TccScopeGate`] from merged `permissions.local` rows.
     pub fn sync_tcc_from_permissions(&self, rows: &[PermissionHealthRow]) {
-        if let Ok(mut gate) = self.tcc_gate.lock() {
+        if let Ok(mut gate) = self.shared.tcc_gate.lock() {
             sync_tcc_gate_from_permissions(&mut gate, rows);
         }
     }
@@ -4545,6 +4016,7 @@ impl LiveDataPoller {
     /// the poller immediately so workspace scans resume cleanly.
     pub fn unlock_tcc_scope(&self, folder: TccProtectedFolder) -> bool {
         let unlocked = self
+            .shared
             .tcc_gate
             .lock()
             .ok()
@@ -4559,7 +4031,7 @@ impl LiveDataPoller {
     /// workspace git/ticket probes; when `ptyd_online == true`, signed `owo-ptyd` owns workspace
     /// artifact scans so `OwO Mux` never triggers duplicate parallel TCC probes.
     pub fn set_single_owner_online(&self, auth_online: bool, ptyd_online: bool) {
-        if let Ok(mut owners) = self.single_owner_online.lock() {
+        if let Ok(mut owners) = self.shared.single_owner_online.lock() {
             *owners = (auth_online, ptyd_online);
         }
     }
@@ -4568,7 +4040,7 @@ impl LiveDataPoller {
     /// polling, waking the background poller immediately when changed.
     pub fn set_active_workspace(&self, session_id: String, cwd: PathBuf) {
         let next = Some((session_id, cwd));
-        if let Ok(mut guard) = self.active_workspace.lock() {
+        if let Ok(mut guard) = self.shared.active_workspace.lock() {
             if *guard != next {
                 *guard = next;
                 drop(guard);
@@ -4588,7 +4060,7 @@ impl LiveDataPoller {
                 t.to_owned()
             }
         };
-        if let Ok(mut guard) = self.artifacts_dir.lock() {
+        if let Ok(mut guard) = self.shared.artifacts_dir.lock() {
             if *guard != normalized {
                 *guard = normalized;
                 drop(guard);
@@ -4600,7 +4072,7 @@ impl LiveDataPoller {
     /// Replaces the tracked live PTY sessions polled every ~2s for descendant agent detection
     /// and Layer B local transcript CTX.
     pub fn set_session_targets(&self, targets: Vec<SessionPollTarget>) {
-        if let Ok(mut guard) = self.session_targets.lock() {
+        if let Ok(mut guard) = self.shared.session_targets.lock() {
             if *guard != targets {
                 *guard = targets;
             }
@@ -4609,7 +4081,7 @@ impl LiveDataPoller {
 
     /// Request immediate local sampling. The Control bridge handles explicit owner refreshes.
     pub fn trigger_refresh(&self) {
-        let (lock, cvar) = &*self.signal;
+        let (lock, cvar) = &self.shared.signal;
         if let Ok(mut guard) = lock.lock() {
             guard.refresh_gen = guard.refresh_gen.wrapping_add(1);
             cvar.notify_all();
@@ -4621,7 +4093,7 @@ impl LiveDataPoller {
     /// unconditionally on a `Condvar` with zero timer wakeups; resuming triggers an immediate
     /// refresh so live metrics snap current on window reveal.
     pub fn set_paused(&self, paused: bool) {
-        let (lock, cvar) = &*self.signal;
+        let (lock, cvar) = &self.shared.signal;
         if let Ok(mut guard) = lock.lock() {
             if guard.paused != paused {
                 guard.paused = paused;
@@ -4636,7 +4108,7 @@ impl LiveDataPoller {
     /// Returns `true` when background polling is currently parked for window occlusion/hide.
     #[must_use]
     pub fn is_paused(&self) -> bool {
-        self.signal.0.lock().ok().is_some_and(|g| g.paused)
+        self.shared.signal.0.lock().ok().is_some_and(|g| g.paused)
     }
 
     /// Non-blocking drain of all pending [`LiveDataUpdate`] messages ready for the UI.
@@ -4652,7 +4124,7 @@ impl LiveDataPoller {
 
 impl Drop for LiveDataPoller {
     fn drop(&mut self) {
-        let (lock, cvar) = &*self.signal;
+        let (lock, cvar) = &self.shared.signal;
         if let Ok(mut guard) = lock.lock() {
             guard.shutdown = true;
             cvar.notify_all();
@@ -4663,78 +4135,47 @@ impl Drop for LiveDataPoller {
     }
 }
 
-fn poller_is_shutdown(signal: &(Mutex<PollerSignal>, Condvar)) -> bool {
-    signal.0.lock().ok().is_none_or(|g| g.shutdown)
+fn fail_closed_lock_gate() -> TccScopeGate {
+    let mut gate = TccScopeGate::new();
+    gate.set_dr_state(TccDrState::Unstable);
+    gate
 }
 
-fn fail_closed_lock_decision(cwd: &Path) -> TccGateDecision {
-    let folder = TccProtectedFolder::classify(cwd);
-    if folder.is_protected() {
-        TccGateDecision::Paused {
-            folder,
-            reason: TccGateBlockReason::DrUnstable,
-        }
-    } else {
-        TccGateDecision::Allowed
-    }
-}
-
-fn emit_tcc_paused(
-    tx: &mpsc::Sender<LiveDataUpdate>,
-    last_paused_key: &mut Option<(String, PathBuf, TccProtectedFolder, TccGateBlockReason)>,
-    session_id: &str,
+fn sync_tcc_outcome_back(
+    shared_gate: &Mutex<TccScopeGate>,
     cwd: &Path,
-    folder: TccProtectedFolder,
-    reason: TccGateBlockReason,
-) -> bool {
-    let paused_key = (session_id.to_owned(), cwd.to_path_buf(), folder, reason);
-    if last_paused_key.as_ref() != Some(&paused_key) {
-        if tx
-            .send(LiveDataUpdate::TccScopePaused {
-                session_id: session_id.to_owned(),
-                cwd: cwd.to_path_buf(),
-                folder,
-                reason,
-            })
-            .is_err()
-        {
-            return false;
+    update: &Option<LiveDataUpdate>,
+) {
+    let Ok(mut gate) = shared_gate.lock() else {
+        return;
+    };
+    match update {
+        Some(LiveDataUpdate::SessionArtifacts { .. } | LiveDataUpdate::SessionGithubIssues { .. }) => {
+            gate.observe_success(cwd);
         }
-        *last_paused_key = Some(paused_key);
+        Some(LiveDataUpdate::TccScopePaused {
+            folder,
+            reason: TccGateBlockReason::EpermLatched,
+            ..
+        }) => {
+            gate.latch_eperm(*folder);
+        }
+        _ => {}
     }
-    true
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_live_data_loop(
     tx: mpsc::Sender<LiveDataUpdate>,
-    session_targets: Arc<Mutex<Vec<SessionPollTarget>>>,
-    active_workspace: Arc<Mutex<Option<(String, PathBuf)>>>,
-    artifacts_dir: Arc<Mutex<String>>,
-    tcc_gate: Arc<Mutex<TccScopeGate>>,
-    single_owner_online: Arc<Mutex<(bool, bool)>>,
-    wake_callback: Arc<Mutex<Option<LiveWakeCallback>>>,
-    signal: Arc<(Mutex<PollerSignal>, Condvar)>,
-    mut sample_metrics: MetricsProbe,
-    mut probe_agent_telemetry: AgentTelemetryProbe,
-    mut probe_artifacts: WorkspaceArtifactsProbe,
-    mut probe_tickets: WorkspaceTicketsProbe,
-    poll_workspace: bool,
-    metrics_interval: Duration,
+    shared: Arc<PollerSharedState>,
+    probe: Arc<dyn HostProbePort>,
+    clock: Arc<dyn Clock + Send + Sync>,
+    mut schedule: LivePollSchedule,
 ) {
-    let mut last_metrics_at: Option<Instant> = None;
-    let mut last_agent_telemetry_at: Option<Instant> = None;
-    let mut last_artifacts_at: Option<Instant> = None;
-    let mut last_artifacts_key: Option<(String, PathBuf, String)> = None;
-    let mut last_tickets_at: Option<Instant> = None;
-    let mut last_tickets_key: Option<(String, PathBuf)> = None;
-    let mut last_paused_key: Option<(String, PathBuf, TccProtectedFolder, TccGateBlockReason)> =
-        None;
     let mut seen_refresh_gen: u64 = 0;
 
     loop {
         let (shutdown, current_refresh_gen) = {
-            let (lock, cvar) = &*signal;
+            let (lock, cvar) = &shared.signal;
             let Ok(mut guard) = lock.lock() else {
                 break;
             };
@@ -4752,213 +4193,108 @@ fn run_live_data_loop(
         let force_refresh = current_refresh_gen != seen_refresh_gen;
         seen_refresh_gen = current_refresh_gen;
 
-        let now = Instant::now();
-        let need_metrics = force_refresh
-            || last_metrics_at.is_none_or(|t| now.saturating_duration_since(t) >= metrics_interval);
-        if need_metrics {
-            let (cpu, memory, volumes) = sample_metrics();
-            if tx
-                .send(LiveDataUpdate::SystemMetrics {
-                    cpu,
-                    memory,
-                    volumes,
-                })
-                .is_err()
-            {
+        let now_ms = clock.now_ms();
+        if let Some(metrics) = schedule.tick_metrics(&probe, now_ms, force_refresh) {
+            if tx.send(metrics).is_err() {
                 break;
             }
-            if let Some(cb) = wake_callback.lock().ok().and_then(|g| g.clone()) {
+            if let Some(cb) = shared.wake_callback.lock().ok().and_then(|g| g.clone()) {
                 cb();
             }
-            last_metrics_at = Some(Instant::now());
         }
 
-        if poller_is_shutdown(&signal) {
+        if shared.is_shutdown() {
             break;
         }
 
-        let need_agent_telemetry = force_refresh
-            || last_agent_telemetry_at
-                .is_none_or(|t| now.saturating_duration_since(t) >= AGENT_TELEMETRY_INTERVAL);
-        if need_agent_telemetry {
-            let targets_snap = session_targets
-                .lock()
-                .ok()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            if !targets_snap.is_empty() {
-                for update in probe_agent_telemetry(&targets_snap) {
-                    if tx.send(update).is_err() {
-                        return;
-                    }
-                }
+        let targets_snap = shared
+            .session_targets
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        for update in schedule.tick_agent_telemetry(&probe, clock.now_ms(), force_refresh, &targets_snap) {
+            if tx.send(update).is_err() {
+                return;
             }
-            last_agent_telemetry_at = Some(Instant::now());
         }
 
-        if poller_is_shutdown(&signal) {
+        if shared.is_shutdown() {
             break;
         }
 
-        if poll_workspace {
-            let ws_snap = active_workspace.lock().ok().and_then(|g| g.clone());
+        if schedule.poll_workspace {
+            let ws_snap = shared.active_workspace.lock().ok().and_then(|g| g.clone());
             if let Some((session_id, cwd)) = ws_snap.filter(|(_, p)| !is_placeholder_cwd(p)) {
-                let (auth_owner_online, ptyd_owner_online) = single_owner_online
+                let (auth_owner_online, ptyd_owner_online) = shared
+                    .single_owner_online
                     .lock()
                     .ok()
                     .map(|g| *g)
                     .unwrap_or((false, false));
+                let art_dir = shared
+                    .artifacts_dir
+                    .lock()
+                    .ok()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|| DEFAULT_ARTIFACTS_DIR.to_owned());
 
-                let (gate_decision, gate_snapshot) = match tcc_gate.lock() {
-                    Ok(mut g) => (g.gate_path(&cwd), Some(g.clone())),
-                    Err(_) => (fail_closed_lock_decision(&cwd), None),
+                let poll_inputs = LivePollInputs {
+                    session_targets: &[],
+                    active_workspace: Some((&session_id, &cwd)),
+                    artifacts_dir: &art_dir,
+                    auth_owner_online,
+                    ptyd_owner_online,
                 };
 
-                if let TccGateDecision::Paused { folder, reason } = gate_decision {
-                    if !emit_tcc_paused(
-                        &tx,
-                        &mut last_paused_key,
-                        &session_id,
-                        &cwd,
-                        folder,
-                        reason,
-                    ) {
+                // Never hold `shared.tcc_gate.lock()` across filesystem scans or CLI subprocesses.
+                let mut local_gate = shared
+                    .tcc_gate
+                    .lock()
+                    .map_or_else(|_| fail_closed_lock_gate(), |g| g.clone());
+                let art_upd = schedule.tick_workspace_artifacts(
+                    &probe,
+                    clock.now_ms(),
+                    force_refresh,
+                    &poll_inputs,
+                    &mut local_gate,
+                );
+                sync_tcc_outcome_back(&shared.tcc_gate, &cwd, &art_upd);
+                if let Some(upd) = art_upd {
+                    if tx.send(upd).is_err() {
                         break;
                     }
-                } else {
-                    last_paused_key = None;
+                }
 
-                    if !ptyd_owner_online {
-                        let art_dir = artifacts_dir
-                            .lock()
-                            .ok()
-                            .map(|g| g.clone())
-                            .unwrap_or_else(|| DEFAULT_ARTIFACTS_DIR.to_owned());
-                        let art_key = (session_id.clone(), cwd.clone(), art_dir.clone());
-                        let need_artifacts = force_refresh
-                            || last_artifacts_key.as_ref() != Some(&art_key)
-                            || last_artifacts_at.is_none_or(|t| {
-                                now.saturating_duration_since(t) >= WORKSPACE_ARTIFACTS_INTERVAL
-                            });
-                        if need_artifacts {
-                            // Never hold `tcc_gate.lock()` across filesystem scans.
-                            let mut local_gate =
-                                gate_snapshot.clone().unwrap_or_else(TccScopeGate::new);
-                            let art_res = probe_artifacts(
-                                &cwd,
-                                &art_dir,
-                                DEFAULT_MAX_ARTIFACTS,
-                                &mut local_gate,
-                            );
-                            match art_res {
-                                Ok(files) => {
-                                    if let Ok(mut g) = tcc_gate.lock() {
-                                        g.observe_success(&cwd);
-                                    }
-                                    if tx
-                                        .send(LiveDataUpdate::SessionArtifacts {
-                                            session_id: session_id.clone(),
-                                            cwd: cwd.clone(),
-                                            files,
-                                        })
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                    last_artifacts_key = Some(art_key);
-                                    last_artifacts_at = Some(Instant::now());
-                                }
-                                Err((folder, reason)) => {
-                                    if reason == TccGateBlockReason::EpermLatched {
-                                        if let Ok(mut g) = tcc_gate.lock() {
-                                            g.latch_eperm(folder);
-                                        }
-                                    }
-                                    if !emit_tcc_paused(
-                                        &tx,
-                                        &mut last_paused_key,
-                                        &session_id,
-                                        &cwd,
-                                        folder,
-                                        reason,
-                                    ) {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                if shared.is_shutdown() {
+                    break;
+                }
 
-                    if poller_is_shutdown(&signal) {
+                let mut ticket_gate = shared
+                    .tcc_gate
+                    .lock()
+                    .map_or_else(|_| fail_closed_lock_gate(), |g| g.clone());
+                let tkt_upd = schedule.tick_workspace_tickets(
+                    &probe,
+                    clock.now_ms(),
+                    force_refresh,
+                    &poll_inputs,
+                    &mut ticket_gate,
+                );
+                sync_tcc_outcome_back(&shared.tcc_gate, &cwd, &tkt_upd);
+                if let Some(upd) = tkt_upd {
+                    if tx.send(upd).is_err() {
                         break;
-                    }
-
-                    // Re-check gate before ticket probe in case artifact probe just latched EPERM.
-                    let (still_allowed, ticket_gate_snapshot) = match tcc_gate.lock() {
-                        Ok(g) => (g.check_path(&cwd).is_allowed(), Some(g.clone())),
-                        Err(_) => (fail_closed_lock_decision(&cwd).is_allowed(), None),
-                    };
-
-                    if still_allowed && !auth_owner_online {
-                        let tkt_key = (session_id.clone(), cwd.clone());
-                        let need_tickets = force_refresh
-                            || last_tickets_key.as_ref() != Some(&tkt_key)
-                            || last_tickets_at.is_none_or(|t| {
-                                now.saturating_duration_since(t) >= GITHUB_ISSUES_INTERVAL
-                            });
-                        if need_tickets {
-                            // Never hold `tcc_gate.lock()` across `git`/`gh` subprocesses.
-                            let mut local_gate =
-                                ticket_gate_snapshot.unwrap_or_else(TccScopeGate::new);
-                            let tkt_res = probe_tickets(&cwd, &mut local_gate);
-                            match tkt_res {
-                                Ok(refresh) => {
-                                    if let Ok(mut g) = tcc_gate.lock() {
-                                        g.observe_success(&cwd);
-                                    }
-                                    if tx
-                                        .send(LiveDataUpdate::SessionGithubIssues {
-                                            session_id,
-                                            cwd,
-                                            refresh,
-                                            updated_unix_ms: current_unix_ms(),
-                                        })
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                    last_tickets_key = Some(tkt_key);
-                                    last_tickets_at = Some(Instant::now());
-                                }
-                                Err((folder, reason)) => {
-                                    if reason == TccGateBlockReason::EpermLatched {
-                                        if let Ok(mut g) = tcc_gate.lock() {
-                                            g.latch_eperm(folder);
-                                        }
-                                    }
-                                    if !emit_tcc_paused(
-                                        &tx,
-                                        &mut last_paused_key,
-                                        &session_id,
-                                        &cwd,
-                                        folder,
-                                        reason,
-                                    ) {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             }
         }
 
-        if poller_is_shutdown(&signal) {
+        if shared.is_shutdown() {
             break;
         }
 
-        let (lock, cvar) = &*signal;
+        let (lock, cvar) = &shared.signal;
         if let Ok(guard) = lock.lock() {
             let _ = cvar.wait_timeout_while(guard, POLLER_SLEEP_SLICE, |s| {
                 !s.shutdown && !s.paused && s.refresh_gen == seen_refresh_gen
@@ -4976,44 +4312,40 @@ pub struct BinaryIdentity {
     pub mtime_nanos: u32,
 }
 
-/// Inspects `path` (following symlinks) and returns its [`BinaryIdentity`] if it is an existing,
-/// executable regular file.
+/// Inspects `path` (following symlinks) via [`HostProbePort`] and returns its [`BinaryIdentity`]
+/// if it is an existing, executable regular file.
 #[must_use]
-pub fn inspect_executable_identity(path: &Path) -> Option<BinaryIdentity> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || (meta.mode() & 0o111) == 0 {
-        return None;
-    }
-    let mtime_nanos = u32::try_from(meta.mtime_nsec()).unwrap_or(0);
-    Some(BinaryIdentity {
-        dev: meta.dev(),
-        ino: meta.ino(),
-        mtime_secs: meta.mtime(),
-        mtime_nanos,
-    })
+pub(crate) fn inspect_executable_identity_with_probe<P: HostProbePort + ?Sized>(
+    probe: &P,
+    path: &Path,
+) -> Option<BinaryIdentity> {
+    let meta = probe.metadata(path).ok()?;
+    meta.is_executable_file().then(|| meta.to_binary_identity())
 }
 
-/// Resolves `$OWO_HOME/global/releases/current/owo-mux` without hardcoding any machine paths.
+/// Resolves `$OWO_HOME/global/releases/current/owo-mux` via [`HostProbePort`] without hardcoding
+/// any machine paths.
 #[must_use]
-pub fn resolve_release_current_binary(owo_home_override: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn resolve_release_current_binary_with_probe<P: HostProbePort + ?Sized>(
+    probe: &P,
+    owo_home_override: Option<&Path>,
+) -> Option<PathBuf> {
     let base = owo_home_override
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("OWO_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".owo"))
-        })?;
+        .or_else(|| probe.env_var_os("OWO_HOME").map(PathBuf::from))
+        .or_else(|| user_home_dir_with_probe(probe).map(|h| h.join(".owo")))?;
     Some(
         base.join("global")
             .join("releases")
             .join("current")
             .join("owo-mux"),
     )
+}
+
+/// Resolves `$OWO_HOME/global/releases/current/owo-mux` without hardcoding any machine paths.
+#[must_use]
+pub fn resolve_release_current_binary(owo_home_override: Option<&Path>) -> Option<PathBuf> {
+    resolve_release_current_binary_with_probe(&LiveMacOsHostProbe, owo_home_override)
 }
 
 #[derive(Debug, Clone)]
@@ -5023,46 +4355,62 @@ struct WatchedBinary {
 }
 
 impl WatchedBinary {
-    fn capture(path: PathBuf) -> Self {
-        let startup_identity = inspect_executable_identity(&path);
+    fn capture<P: HostProbePort + ?Sized>(probe: &P, path: PathBuf) -> Self {
+        let startup_identity = inspect_executable_identity_with_probe(probe, &path);
         Self {
             path,
             startup_identity,
         }
     }
 
-    fn has_changed(&self) -> bool {
+    fn has_changed<P: HostProbePort + ?Sized>(&self, probe: &P) -> bool {
         let Some(start) = self.startup_identity else {
             return false;
         };
-        inspect_executable_identity(&self.path).is_some_and(|now| now != start)
+        inspect_executable_identity_with_probe(probe, &self.path).is_some_and(|now| now != start)
     }
 
-    fn is_executable_now(&self) -> bool {
-        inspect_executable_identity(&self.path).is_some()
+    fn is_executable_now<P: HostProbePort + ?Sized>(&self, probe: &P) -> bool {
+        inspect_executable_identity_with_probe(probe, &self.path).is_some()
     }
 }
 
 /// Tracks startup `(dev, ino, mtime)` of `current_exe` and the release-channel symlink
-/// (`$OWO_HOME/global/releases/current/owo-mux`) to detect on-disk binary updates for `Cmd+R`
-/// and resolve the target binary for `Cmd+Shift+R`.
+/// (`$OWO_HOME/global/releases/current/owo-mux`) through [`HostProbePort`] to detect on-disk
+/// binary updates for `Cmd+R` and resolve the target binary for `Cmd+Shift+R`.
 #[derive(Debug, Clone)]
-pub struct BinaryWatch {
+pub struct BinaryWatch<P: HostProbePort = LiveMacOsHostProbe> {
+    probe: P,
     primary_exe: Option<WatchedBinary>,
     release_exe: Option<WatchedBinary>,
 }
 
-impl BinaryWatch {
-    /// Snapshots executable identities at process startup.
+impl BinaryWatch<LiveMacOsHostProbe> {
+    /// Snapshots executable identities at process startup using [`LiveMacOsHostProbe`].
     #[must_use]
     pub fn capture(current_exe: Option<PathBuf>, release_exe: Option<PathBuf>) -> Self {
+        Self::capture_with_probe(LiveMacOsHostProbe, current_exe, release_exe)
+    }
+}
+
+impl<P: HostProbePort> BinaryWatch<P> {
+    /// Snapshots executable identities using an explicit [`HostProbePort`] (zero disk I/O in tests).
+    #[must_use]
+    pub fn capture_with_probe(
+        probe: P,
+        current_exe: Option<PathBuf>,
+        release_exe: Option<PathBuf>,
+    ) -> Self {
         let dedup_release = match (&current_exe, release_exe) {
             (Some(cur), Some(rel)) if cur == &rel => None,
             (_, rel) => rel,
         };
+        let primary_exe = current_exe.map(|p| WatchedBinary::capture(&probe, p));
+        let release_exe = dedup_release.map(|p| WatchedBinary::capture(&probe, p));
         Self {
-            primary_exe: current_exe.map(WatchedBinary::capture),
-            release_exe: dedup_release.map(WatchedBinary::capture),
+            probe,
+            primary_exe,
+            release_exe,
         }
     }
 
@@ -5071,12 +4419,12 @@ impl BinaryWatch {
     #[must_use]
     pub fn updated_binary_path(&self) -> Option<PathBuf> {
         if let Some(ref rel) = self.release_exe {
-            if rel.has_changed() {
+            if rel.has_changed(&self.probe) {
                 return Some(rel.path.clone());
             }
         }
         if let Some(ref primary) = self.primary_exe {
-            if primary.has_changed() {
+            if primary.has_changed(&self.probe) {
                 return Some(primary.path.clone());
             }
         }
@@ -5091,12 +4439,12 @@ impl BinaryWatch {
             return Some(updated);
         }
         if let Some(ref primary) = self.primary_exe {
-            if primary.is_executable_now() {
+            if primary.is_executable_now(&self.probe) {
                 return Some(primary.path.clone());
             }
         }
         if let Some(ref rel) = self.release_exe {
-            if rel.is_executable_now() {
+            if rel.is_executable_now(&self.probe) {
                 return Some(rel.path.clone());
             }
         }
@@ -5106,7 +4454,12 @@ impl BinaryWatch {
 
 #[cfg(test)]
 mod daemon_health_tests {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use super::*;
+    use crate::clock::ManualClock;
+    use crate::host_probe::FakeHostProbe;
     use serde_json::json;
 
     #[test]
@@ -5125,10 +4478,13 @@ mod daemon_health_tests {
             .as_object()
             .ok_or("expected JSON object for health snapshot")?;
 
+        let clock = ManualClock::new(10_000);
         let mut sampler = DaemonProcessSampler::default();
-        let t0 = Instant::now();
-        let (rows0, speak_on) =
-            map_service_health_to_daemons_with_sampler(health_map, true, Some(&mut sampler), t0);
+        let (rows0, speak_on) = map_service_health_to_daemons_with_sampler(
+            health_map,
+            true,
+            Some((&mut sampler, &LiveMacOsHostProbe, clock.now_ms())),
+        );
         assert!(!speak_on);
 
         let owod = rows0
@@ -5173,12 +4529,11 @@ mod daemon_health_tests {
                 acc = acc.wrapping_add(i.wrapping_mul(31));
             }
             std::hint::black_box(acc);
-            let t1 = t0 + Duration::from_millis(20);
+            clock.advance_ms(20);
             let (rows1, _) = map_service_health_to_daemons_with_sampler(
                 health_map,
                 true,
-                Some(&mut sampler),
-                t1,
+                Some((&mut sampler, &LiveMacOsHostProbe, clock.now_ms())),
             );
             let owod1 = rows1
                 .iter()
@@ -5263,7 +4618,7 @@ mod daemon_health_tests {
         )?;
 
         assert_eq!(
-            resolve_git_repo_root(&shared_sub),
+            resolve_git_repo_root_with_probe(&LiveMacOsHostProbe, &shared_sub),
             Some(fs::canonicalize(&shared_repo)?)
         );
 
@@ -5436,12 +4791,12 @@ mod daemon_health_tests {
         {
             let open_probe_file = root.join("live-open-fd-check.jsonl");
             let _held = fs::File::create(&open_probe_file)?;
-            let self_cwd = probe_process_cwd(std::process::id());
+            let self_cwd = LiveMacOsHostProbe.probe_process_cwd(std::process::id());
             assert!(
                 self_cwd.is_some(),
                 "probe_process_cwd must resolve live CWD for current process"
             );
-            let self_meta = inspect_process_runtime_meta(std::process::id());
+            let self_meta = LiveMacOsHostProbe.inspect_process_runtime_meta(std::process::id());
             assert_eq!(self_meta.cwd, self_cwd);
             assert!(
                 self_meta.start_time.is_some(),
@@ -5482,9 +4837,11 @@ mod daemon_health_tests {
             cwd_only_calls += 1;
             (pid == 777).then(|| PathBuf::from("/tmp/owo-410-shell-repo"))
         };
+        let mut canon = |p: &Path| p.to_path_buf();
         let mut probes = TelemetryProbes {
             full_meta: &mut full_meta,
             cwd_only: Some(&mut cwd_only),
+            canonicalize: &mut canon,
         };
         let updates = probe_sessions_agent_telemetry_with_probes(
             &targets,
@@ -5531,9 +4888,11 @@ mod daemon_health_tests {
             cwd_only_calls += 1;
             (pid == 888).then(|| PathBuf::from("/tmp/owo-453-cd-repo"))
         };
+        let mut canon = |p: &Path| p.to_path_buf();
         let mut probes = TelemetryProbes {
             full_meta: &mut full_meta,
             cwd_only: Some(&mut cwd_only),
+            canonicalize: &mut canon,
         };
         let updates = probe_sessions_agent_telemetry_with_probes(
             &targets,
@@ -5623,9 +4982,11 @@ mod daemon_health_tests {
             cwd_only_pids.push(pid);
             Some(repo.clone())
         };
+        let mut canon = |p: &Path| p.to_path_buf();
         let mut probes = TelemetryProbes {
             full_meta: &mut full_meta,
             cwd_only: Some(&mut cwd_only),
+            canonicalize: &mut canon,
         };
 
         let updates = probe_sessions_agent_telemetry_with_probes(
@@ -5662,8 +5023,9 @@ mod daemon_health_tests {
             other => return Err(format!("unexpected update: {other:?}").into()),
         }
 
-        // Direct public entry point returns empty with zero `ps` spawns when all targets are explicit.
-        let explicit_only = probe_sessions_agent_telemetry(&targets[..1]);
+        // Direct entry point returns empty with zero `ps` spawns when all targets are explicit.
+        let explicit_only =
+            probe_sessions_agent_telemetry_with_port(&LiveMacOsHostProbe, &targets[..1]);
         assert!(explicit_only.is_empty());
 
         let _ = fs::remove_dir_all(&root);
@@ -5683,12 +5045,21 @@ mod daemon_health_tests {
         fs::write(root.join("artifacts").join(".hidden.md"), "hidden")?;
         fs::write(root.join("docs").join("out").join("diagram.png"), [0u8; 8])?;
 
-        let default_entries = scan_workspace_artifacts(&root, DEFAULT_ARTIFACTS_DIR, 10);
+        let default_entries = scan_workspace_artifacts_with_probe(
+            &LiveMacOsHostProbe,
+            &root,
+            DEFAULT_ARTIFACTS_DIR,
+            10,
+            None,
+        )
+        .unwrap_or_default();
         assert_eq!(default_entries.len(), 1);
         assert_eq!(default_entries[0].title, "report.md");
         assert_eq!(default_entries[0].kind, "Markdown");
 
-        let custom_entries = scan_workspace_artifacts(&root, "docs/out", 10);
+        let custom_entries =
+            scan_workspace_artifacts_with_probe(&LiveMacOsHostProbe, &root, "docs/out", 10, None)
+                .unwrap_or_default();
         assert_eq!(custom_entries.len(), 1);
         assert_eq!(custom_entries[0].title, "diagram.png");
         assert_eq!(custom_entries[0].kind, "PNG");
@@ -5699,134 +5070,106 @@ mod daemon_health_tests {
 
     #[test]
     fn live_data_poller_gates_protected_folders_with_zero_probes_and_consolidates_owners() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
         let fake_home = Path::new("/").join("home").join("alice");
         let docs_repo = fake_home.join("Documents").join("workspace").join("repo");
-        let art_calls = Arc::new(AtomicUsize::new(0));
-        let tkt_calls = Arc::new(AtomicUsize::new(0));
-        let fail_eperm = Arc::new(AtomicBool::new(true));
-
-        let art_calls_c = Arc::clone(&art_calls);
-        let fail_eperm_c = Arc::clone(&fail_eperm);
-        let tkt_calls_c = Arc::clone(&tkt_calls);
-
-        let poller = LiveDataPoller::spawn_with_workspace_probes(
-            TccScopeGate::with_home(Some(fake_home)),
-            Box::new(move |cwd, _dir, _max, gate| {
-                art_calls_c.fetch_add(1, Ordering::SeqCst);
-                if fail_eperm_c.load(Ordering::SeqCst) {
-                    let err = std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "Operation not permitted",
-                    );
-                    if let Some(folder) = gate.observe_io_error(cwd, &err) {
-                        return Err((folder, TccGateBlockReason::EpermLatched));
-                    }
-                }
-                gate.observe_success(cwd);
-                Ok(Vec::new())
-            }),
-            Box::new(move |_cwd, _gate| {
-                tkt_calls_c.fetch_add(1, Ordering::SeqCst);
-                Ok(IssuesRefresh {
-                    tickets: Vec::new(),
-                    empty_message: "No open issues".to_owned(),
-                })
-            }),
+        let probe = FakeHostProbe::new();
+        probe.add_file(docs_repo.join("artifacts/plan.md"), "# Plan", 1_700_000_000);
+        probe.add_file(
+            docs_repo.join("docs/agents/issue-tracker.md"),
+            "- [ ] #99 Protected ticket\n",
+            1_700_000_000,
         );
+        probe.set_path_error(&docs_repo, Some(std::io::ErrorKind::PermissionDenied));
 
-        let wait_for_pause = |expected: TccGateBlockReason| {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                for upd in poller.drain_updates() {
-                    if matches!(
-                        upd,
-                        LiveDataUpdate::TccScopePaused {
-                            folder: TccProtectedFolder::Documents,
-                            reason,
-                            ..
-                        } if reason == expected
-                    ) {
-                        return true;
-                    }
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            false
+        let clock = ManualClock::new(10_000);
+        let mut gate = TccScopeGate::with_home(Some(fake_home));
+        let mut schedule = LivePollSchedule::new(SYSTEM_METRICS_INTERVAL, true);
+
+        let tick_once = |sched: &mut LivePollSchedule,
+                         gate: &mut TccScopeGate,
+                         force: bool,
+                         auth_on: bool,
+                         ptyd_on: bool| {
+            let inputs = LivePollInputs {
+                session_targets: &[],
+                active_workspace: Some(("s1", docs_repo.as_path())),
+                artifacts_dir: DEFAULT_ARTIFACTS_DIR,
+                auth_owner_online: auth_on,
+                ptyd_owner_online: ptyd_on,
+            };
+            sched.tick(&probe, clock.now_ms(), force, &inputs, gate)
         };
 
-        let wait_for_metrics_tick = || {
-            poller.trigger_refresh();
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                for upd in poller.drain_updates() {
-                    if matches!(upd, LiveDataUpdate::SystemMetrics { .. }) {
-                        return true;
-                    }
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            false
+        let has_pause = |updates: &[LiveDataUpdate], expected: TccGateBlockReason| {
+            updates.iter().any(|u| {
+                matches!(
+                    u,
+                    LiveDataUpdate::TccScopePaused {
+                        folder: TccProtectedFolder::Documents,
+                        reason,
+                        ..
+                    } if *reason == expected
+                )
+            })
         };
 
-        poller.set_active_workspace("s1".to_owned(), docs_repo.clone());
-        assert!(wait_for_pause(TccGateBlockReason::DrUnaudited));
-        assert!(wait_for_metrics_tick());
-        assert_eq!(art_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(tkt_calls.load(Ordering::SeqCst), 0);
+        let u0 = tick_once(&mut schedule, &mut gate, false, false, false);
+        assert!(has_pause(&u0, TccGateBlockReason::DrUnaudited));
+        assert_eq!(probe.counts().read_dir, 0);
+        assert_eq!(probe.counts().read_to_string, 0);
 
-        poller.set_tcc_dr_state(TccDrState::Unstable);
-        poller.trigger_refresh();
-        assert!(wait_for_pause(TccGateBlockReason::DrUnstable));
-        assert_eq!(art_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(tkt_calls.load(Ordering::SeqCst), 0);
+        gate.set_dr_state(TccDrState::Unstable);
+        let u1 = tick_once(&mut schedule, &mut gate, true, false, false);
+        assert!(has_pause(&u1, TccGateBlockReason::DrUnstable));
+        assert_eq!(probe.counts().read_dir, 0);
 
-        poller.set_tcc_dr_state(TccDrState::Stable);
-        poller.trigger_refresh();
-        assert!(wait_for_pause(TccGateBlockReason::PermissionUnapproved));
-        assert_eq!(art_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(tkt_calls.load(Ordering::SeqCst), 0);
+        gate.set_dr_state(TccDrState::Stable);
+        let u2 = tick_once(&mut schedule, &mut gate, true, false, false);
+        assert!(has_pause(&u2, TccGateBlockReason::PermissionUnapproved));
+        assert_eq!(probe.counts().read_dir, 0);
 
-        assert!(poller.unlock_tcc_scope(TccProtectedFolder::Documents));
-        assert!(wait_for_pause(TccGateBlockReason::EpermLatched));
-        assert_eq!(art_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(tkt_calls.load(Ordering::SeqCst), 0);
-        assert!(wait_for_metrics_tick());
-        assert_eq!(art_calls.load(Ordering::SeqCst), 1);
+        assert!(gate.unlock_scope(TccProtectedFolder::Documents));
+        let u3 = tick_once(&mut schedule, &mut gate, true, false, false);
+        assert!(has_pause(&u3, TccGateBlockReason::EpermLatched));
+        let canon_after_eperm = probe.counts().canonicalize;
+        assert!(canon_after_eperm >= 1);
+        // Subsequent ticks while EpermLatched must execute ZERO additional FS probes.
+        clock.advance_ms(30_000);
+        let _ = tick_once(&mut schedule, &mut gate, true, false, false);
+        assert_eq!(probe.counts().canonicalize, canon_after_eperm);
+        assert_eq!(probe.counts().read_dir, 0);
+        assert_eq!(probe.counts().read_to_string, 0);
 
-        fail_eperm.store(false, Ordering::SeqCst);
-        assert!(poller.unlock_tcc_scope(TccProtectedFolder::Documents));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && tkt_calls.load(Ordering::SeqCst) == 0 {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(art_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(tkt_calls.load(Ordering::SeqCst), 1);
+        // Clear fault and unlock: both artifacts and tickets scan cleanly.
+        probe.set_path_error(&docs_repo, None);
+        assert!(gate.unlock_scope(TccProtectedFolder::Documents));
+        let u4 = tick_once(&mut schedule, &mut gate, true, false, false);
+        assert!(u4.iter().any(|u| matches!(u, LiveDataUpdate::SessionArtifacts { files, .. } if files.len() == 1)));
+        assert!(u4.iter().any(|u| matches!(u, LiveDataUpdate::SessionGithubIssues { refresh, .. } if refresh.tickets.len() == 1)));
 
-        // Partial and full single-owner consolidation.
-        poller.set_single_owner_online(true, false);
-        assert!(wait_for_metrics_tick());
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && art_calls.load(Ordering::SeqCst) < 3 {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(art_calls.load(Ordering::SeqCst), 3);
-        assert_eq!(tkt_calls.load(Ordering::SeqCst), 1);
+        // Single-owner consolidation: auth_online skips tickets; ptyd_online skips artifacts.
+        let rdir_before = probe.counts().read_dir;
+        let rstr_before = probe.counts().read_to_string;
+        let u5 = tick_once(&mut schedule, &mut gate, true, true, false);
+        assert!(u5.iter().any(|u| matches!(u, LiveDataUpdate::SessionArtifacts { .. })));
+        assert!(!u5.iter().any(|u| matches!(u, LiveDataUpdate::SessionGithubIssues { .. })));
+        assert!(probe.counts().read_dir > rdir_before);
+        assert_eq!(probe.counts().read_to_string, rstr_before);
 
-        poller.set_single_owner_online(false, true);
-        assert!(wait_for_metrics_tick());
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && tkt_calls.load(Ordering::SeqCst) < 2 {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(art_calls.load(Ordering::SeqCst), 3);
-        assert_eq!(tkt_calls.load(Ordering::SeqCst), 2);
+        let rdir_mid = probe.counts().read_dir;
+        let u6 = tick_once(&mut schedule, &mut gate, true, false, true);
+        assert!(!u6.iter().any(|u| matches!(u, LiveDataUpdate::SessionArtifacts { .. })));
+        assert!(u6.iter().any(|u| matches!(u, LiveDataUpdate::SessionGithubIssues { .. })));
+        assert_eq!(probe.counts().read_dir, rdir_mid);
+        assert!(probe.counts().read_to_string > rstr_before);
 
-        poller.set_single_owner_online(true, true);
-        assert!(wait_for_metrics_tick());
-        assert_eq!(art_calls.load(Ordering::SeqCst), 3);
-        assert_eq!(tkt_calls.load(Ordering::SeqCst), 2);
+        let rdir_end = probe.counts().read_dir;
+        let rstr_end = probe.counts().read_to_string;
+        let u7 = tick_once(&mut schedule, &mut gate, true, true, true);
+        assert!(!u7.iter().any(|u| matches!(u, LiveDataUpdate::SessionArtifacts { .. })));
+        assert!(!u7.iter().any(|u| matches!(u, LiveDataUpdate::SessionGithubIssues { .. })));
+        assert_eq!(probe.counts().read_dir, rdir_end);
+        assert_eq!(probe.counts().read_to_string, rstr_end);
     }
 
     #[test]
@@ -5859,25 +5202,41 @@ mod daemon_health_tests {
 
         let mut gate = TccScopeGate::with_home(Some(fake_home));
         assert_eq!(
-            scan_workspace_artifacts_gated(&docs_repo, DEFAULT_ARTIFACTS_DIR, 10, &mut gate),
+            scan_workspace_artifacts_with_probe(
+                &LiveMacOsHostProbe,
+                &docs_repo,
+                DEFAULT_ARTIFACTS_DIR,
+                10,
+                Some(&mut gate),
+            ),
             Err((TccProtectedFolder::Documents, TccGateBlockReason::DrUnaudited))
         );
         assert_eq!(
-            scan_workspace_artifacts_gated(&sym_into_docs, DEFAULT_ARTIFACTS_DIR, 10, &mut gate),
+            scan_workspace_artifacts_with_probe(
+                &LiveMacOsHostProbe,
+                &sym_into_docs,
+                DEFAULT_ARTIFACTS_DIR,
+                10,
+                Some(&mut gate),
+            ),
             Err((TccProtectedFolder::Documents, TccGateBlockReason::DrUnaudited))
         );
         assert_eq!(
-            fetch_workspace_tickets_gated(&docs_repo, &mut gate),
+            fetch_workspace_tickets_with_probe(&LiveMacOsHostProbe, &docs_repo, Some(&mut gate)),
             Err((TccProtectedFolder::Documents, TccGateBlockReason::DrUnaudited))
         );
         assert_eq!(
-            fetch_workspace_tickets_gated(&sym_into_docs, &mut gate),
+            fetch_workspace_tickets_with_probe(
+                &LiveMacOsHostProbe,
+                &sym_into_docs,
+                Some(&mut gate),
+            ),
             Err((TccProtectedFolder::Documents, TccGateBlockReason::DrUnaudited))
         );
 
         gate.set_dr_state(TccDrState::Unstable);
         assert_eq!(
-            fetch_workspace_tickets_gated(&docs_repo, &mut gate),
+            fetch_workspace_tickets_with_probe(&LiveMacOsHostProbe, &docs_repo, Some(&mut gate)),
             Err((TccProtectedFolder::Documents, TccGateBlockReason::DrUnstable))
         );
 
@@ -5908,7 +5267,7 @@ mod daemon_health_tests {
         sync_tcc_gate_from_permissions(&mut gate, &conflicted_rows);
         assert!(gate.dr_stable());
         assert_eq!(
-            fetch_workspace_tickets_gated(&docs_repo, &mut gate),
+            fetch_workspace_tickets_with_probe(&LiveMacOsHostProbe, &docs_repo, Some(&mut gate)),
             Err((TccProtectedFolder::Documents, TccGateBlockReason::PermissionDenied))
         );
 
@@ -5923,11 +5282,18 @@ mod daemon_health_tests {
             .ok_or("obj")?,
         );
         sync_tcc_gate_from_permissions(&mut gate, &granted_rows);
-        let arts = scan_workspace_artifacts_gated(&docs_repo, DEFAULT_ARTIFACTS_DIR, 10, &mut gate)
-            .map_err(|e| format!("unexpected pause: {e:?}"))?;
+        let arts = scan_workspace_artifacts_with_probe(
+            &LiveMacOsHostProbe,
+            &docs_repo,
+            DEFAULT_ARTIFACTS_DIR,
+            10,
+            Some(&mut gate),
+        )
+        .map_err(|e| format!("unexpected pause: {e:?}"))?;
         assert_eq!(arts.len(), 1);
-        let tkts = fetch_workspace_tickets_gated(&docs_repo, &mut gate)
-            .map_err(|e| format!("unexpected pause: {e:?}"))?;
+        let tkts =
+            fetch_workspace_tickets_with_probe(&LiveMacOsHostProbe, &docs_repo, Some(&mut gate))
+                .map_err(|e| format!("unexpected pause: {e:?}"))?;
         assert_eq!(tkts.tickets.len(), 1);
         assert!(
             format_tcc_paused_status(
@@ -5971,7 +5337,7 @@ mod daemon_health_tests {
 ",
         )?;
 
-        let local = scan_local_tickets(&root);
+        let local = scan_local_tickets_with_probe(&LiveMacOsHostProbe, &root);
         assert!(local.is_some());
         let tickets = local.unwrap_or_default();
         assert_eq!(tickets.len(), 4);
@@ -5992,7 +5358,7 @@ mod daemon_health_tests {
             root.join("tickets").join("42.md"),
             "# Fix right panel\nstatus: in_progress\nlabels: [mux, p1]\nDetails here.\n",
         )?;
-        let dir_tickets = scan_local_tickets(&root).unwrap_or_default();
+        let dir_tickets = scan_local_tickets_with_probe(&LiveMacOsHostProbe, &root).unwrap_or_default();
         assert_eq!(dir_tickets.len(), 1);
         assert_eq!(dir_tickets[0].id, "#42");
         assert_eq!(dir_tickets[0].title, "Fix right panel");
@@ -6236,7 +5602,7 @@ mod daemon_health_tests {
             let self_pid = std::process::id();
             let child = ChildGuard(std::process::Command::new("/bin/sleep").arg("5").spawn()?);
             let child_pid = child.0.id();
-            let procs = sample_descendant_proc_table(&[self_pid]);
+            let procs = LiveMacOsHostProbe.sample_descendant_proc_table(&[self_pid]);
             assert!(
                 procs.iter().any(|p| p.pid == self_pid),
                 "proc_listallpids + PROC_PIDTBSDINFO must discover self pid without forking ps"
@@ -6249,7 +5615,7 @@ mod daemon_health_tests {
             // SAFETY: `getppid` is a read-only POSIX syscall with no preconditions.
             let parent_pid = u32::try_from(unsafe { libc::getppid() }).unwrap_or(0);
             if parent_pid > 1 {
-                let ancestor_procs = sample_descendant_proc_table(&[parent_pid]);
+                let ancestor_procs = LiveMacOsHostProbe.sample_descendant_proc_table(&[parent_pid]);
                 assert!(
                     ancestor_procs.iter().any(|p| p.pid == parent_pid)
                         && ancestor_procs.iter().any(|p| p.pid == self_pid)
@@ -6260,10 +5626,20 @@ mod daemon_health_tests {
         }
 
         let live_src = include_str!("live_data.rs");
+        let prod_src = live_src
+            .split_once("\n#[cfg(test)]\nmod daemon_health_tests")
+            .map_or(live_src, |(head, _)| head);
         let forbidden_ps = concat!("run_readonly_cli(\"p", "s\"");
-        let forbidden_cmd_ps = concat!("Command::new(\"p", "s\"");
-        assert!(!live_src.contains(forbidden_ps), "live_data.rs must not fork ps");
-        assert!(!live_src.contains(forbidden_cmd_ps), "live_data.rs must not fork ps");
+        let forbidden_cmd = concat!("Command::", "new(");
+        let forbidden_instant = concat!("Instant::", "now(");
+        let forbidden_fs = concat!("std::", "fs::");
+        let forbidden_libc = concat!("libc", "::");
+        assert!(!prod_src.contains(forbidden_ps), "live_data.rs must not fork ps");
+        assert!(!prod_src.contains(forbidden_cmd), "live_data.rs must isolate subprocesses behind HostProbePort");
+        assert!(!prod_src.contains(forbidden_instant), "live_data.rs must route time through Clock, never Instant::now()");
+        assert!(!prod_src.contains(forbidden_fs), "live_data.rs must isolate filesystem probes behind HostProbePort");
+        assert!(!prod_src.contains(forbidden_libc), "live_data.rs must isolate libc FFI behind HostProbePort");
+        assert!(!prod_src.contains("unsafe "), "live_data.rs production code must contain zero unsafe blocks");
 
         // 4. Fleet health includes `owo-mux` self (live PID sampled) and `owo-printd` (`print` & `printd`),
         //    and `reconcile_daemon_versions` normalizes `"printd"` without duplicating `"print"`.
@@ -6279,8 +5655,7 @@ mod daemon_health_tests {
         let (mut rows, _) = map_service_health_to_daemons_with_sampler(
             health_map,
             true,
-            Some(&mut sampler),
-            Instant::now(),
+            Some((&mut sampler, &LiveMacOsHostProbe, 10_000)),
         );
         let mut components = BTreeMap::new();
         components.insert(
@@ -6372,9 +5747,9 @@ mod daemon_health_tests {
         fs::create_dir_all(with_tickets_dir.join("tickets"))?;
         fs::write(with_tickets_dir.join("tickets").join("001.md"), "# Item\n")?;
 
-        assert!(!workspace_has_ticket_source(&plain));
-        assert!(workspace_has_ticket_source(&with_tracker));
-        assert!(workspace_has_ticket_source(&with_tickets_dir));
+        assert!(!workspace_has_ticket_source_with_probe(&LiveMacOsHostProbe, &plain));
+        assert!(workspace_has_ticket_source_with_probe(&LiveMacOsHostProbe, &with_tracker));
+        assert!(workspace_has_ticket_source_with_probe(&LiveMacOsHostProbe, &with_tickets_dir));
         assert!(
             format_tcc_paused_status(
                 TccProtectedFolder::Documents,
@@ -6392,27 +5767,18 @@ mod daemon_health_tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let sample_calls = Arc::new(AtomicUsize::new(0));
+        let probe = FakeHostProbe::new();
+        probe.set_cpu_topology(1, 1);
+        probe.set_cpu_ticks(Some(vec![[25, 0, 75, 0], [25, 0, 75, 0]]));
         let wake_calls = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&sample_calls);
         let wake_counter = Arc::clone(&wake_calls);
+        let clock = Arc::new(UptimeClock::new());
         // Use a 50ms test interval so pausing for 260ms spans >5 poll periods while staying fast.
-        let poller = LiveDataPoller::spawn_with_metrics_probe_and_interval(
-            Box::new(move || {
-                counter.fetch_add(1, Ordering::SeqCst);
-                (
-                    Some(CpuSample {
-                        overall_pct: 25,
-                        per_core: vec![25, 25],
-                        p_core_count: 1,
-                        e_core_count: 1,
-                        p_core_pct: Some(30),
-                        e_core_pct: Some(20),
-                    }),
-                    None,
-                    None,
-                )
-            }),
+        let poller = LiveDataPoller::spawn_with_probe_and_clock(
+            Arc::new(probe.clone()),
+            Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
+            TccScopeGate::new(),
+            false,
             Duration::from_millis(50),
         );
         poller.set_wake_callback(Some(Arc::new(move || {
@@ -6420,24 +5786,24 @@ mod daemon_health_tests {
         })));
 
         // Wait for initial sample to land.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while sample_calls.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        let deadline_ms = clock.now_ms().saturating_add(2_000);
+        while probe.counts().cpu_ticks == 0 && clock.now_ms() < deadline_ms {
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(sample_calls.load(Ordering::SeqCst) >= 1);
+        assert!(probe.counts().cpu_ticks >= 1);
         let _ = poller.drain_updates();
 
         // Pause poller (`window occluded / minimized`): must park across >5 poll intervals with zero wakeups.
         poller.set_paused(true);
         assert!(poller.is_paused());
         thread::sleep(Duration::from_millis(30));
-        let count_while_paused = sample_calls.load(Ordering::SeqCst);
+        let count_while_paused = probe.counts().cpu_ticks;
         let wakes_while_paused = wake_calls.load(Ordering::SeqCst);
         // Triggering refresh while paused must NOT wake sampling until resumed.
         poller.trigger_refresh();
         thread::sleep(Duration::from_millis(260));
         assert_eq!(
-            sample_calls.load(Ordering::SeqCst),
+            probe.counts().cpu_ticks,
             count_while_paused,
             "paused LiveDataPoller must execute zero sample_metrics polls across >5 intervals while occluded"
         );
@@ -6451,21 +5817,517 @@ mod daemon_health_tests {
         // Resume poller (`window revealed`): must immediately wake, sample fresh metrics, and notify host wake.
         poller.set_paused(false);
         assert!(!poller.is_paused());
-        let resume_deadline = Instant::now() + Duration::from_secs(2);
-        while (sample_calls.load(Ordering::SeqCst) == count_while_paused
+        let resume_deadline_ms = clock.now_ms().saturating_add(2_000);
+        while (probe.counts().cpu_ticks == count_while_paused
             || wake_calls.load(Ordering::SeqCst) == wakes_while_paused)
-            && Instant::now() < resume_deadline
+            && clock.now_ms() < resume_deadline_ms
         {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            sample_calls.load(Ordering::SeqCst) > count_while_paused,
+            probe.counts().cpu_ticks > count_while_paused,
             "resuming LiveDataPoller must immediately sample fresh host metrics"
         );
         assert!(
             wake_calls.load(Ordering::SeqCst) > wakes_while_paused,
             "fresh live metrics must invoke host wake callback so parked Biome #1 repaints"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn mac_permissions_parser_url_boundary_and_dr_verification() -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Validate strict System Settings deep-link boundary (positive + negative cases).
+        assert!(validate_system_settings_url(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+        )
+        .is_ok());
+        assert!(validate_system_settings_url("https://evil.example/phish").is_err());
+        assert!(validate_system_settings_url("file:///etc/passwd").is_err());
+        assert!(validate_system_settings_url("x-apple.systempreferences:").is_err());
+        assert!(validate_system_settings_url("x-apple.systempreferences://evil.com").is_err());
+        assert!(
+            validate_system_settings_url("x-apple.systempreferences:com.apple.foo/../bar").is_err()
+        );
+        assert!(validate_system_settings_url("x-apple.systempreferences:org.other.pane").is_err());
+        assert!(validate_system_settings_url(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy\n"
+        )
+        .is_err());
+
+        // 2. Fail-closed DR audit verification.
+        assert!(verify_unlock_dr_audit(
+            serde_json::json!({ "bundles": [], "items": [] })
+                .as_object()
+                .ok_or("obj")?,
+            "dev.owo.mux"
+        )
+        .is_err());
+        assert!(verify_unlock_dr_audit(
+            serde_json::json!({ "bundles": [{ "bundle_id": "dev.owo.mux" }], "items": [] })
+                .as_object()
+                .ok_or("obj")?,
+            "dev.owo.mux"
+        )
+        .is_err());
+        assert!(verify_unlock_dr_audit(
+            serde_json::json!({
+                "bundles": [{ "bundle_id": "dev.owo.speak", "dr_stable": true }],
+                "items": []
+            })
+            .as_object()
+            .ok_or("obj")?,
+            "dev.owo.mux"
+        )
+        .is_err());
+        assert!(verify_unlock_dr_audit(
+            serde_json::json!({
+                "bundles": [{ "bundle_id": "dev.owo.mux", "dr_stable": true }],
+                "items": []
+            })
+            .as_object()
+            .ok_or("obj")?,
+            "dev.owo.mux"
+        )
+        .is_ok());
+
+        // 3. Non-prompting Mux TCC preflight & revocation reconciliation.
+        assert!(classify_mux_tcc_preflight(1, false, false).is_empty());
+        assert!(classify_mux_tcc_preflight(2, false, false).is_empty());
+        let observed = classify_mux_tcc_preflight(0, true, false);
+        assert_eq!(observed.len(), 2);
+        assert_eq!(observed[0].permission, "input_monitoring");
+        assert_eq!(observed[0].status, "granted");
+        assert_eq!(observed[1].permission, "accessibility");
+        assert_eq!(observed[1].status, "granted");
+        let prev_auth = parse_auth_permissions_local(
+            serde_json::json!({
+                "items": [
+                    { "bundle_id": "dev.owo.mux", "id": "accessibility", "status": "granted", "dr_stable": true }
+                ]
+            })
+            .as_object()
+            .ok_or("prev auth obj")?,
+        );
+        let revocations = reconcile_mux_tcc_revocations(Vec::new(), &prev_auth);
+        assert_eq!(revocations.len(), 1);
+        assert_eq!(revocations[0].permission, "accessibility");
+        assert_eq!(revocations[0].status, "not_determined");
+
+        // 4. Unify auth:permissions.local with <svc>:permissions and bundle aliases.
+        let hw_payload = serde_json::json!({
+            "schema_version": 1,
+            "items": [{
+                "id": "input_monitoring",
+                "label": "Input Monitoring",
+                "required": true,
+                "status": "granted",
+                "requires_restart": true
+            }]
+        });
+        let speak_payload = serde_json::json!({
+            "schema_version": 1,
+            "items": [{
+                "id": "microphone",
+                "label": "Microphone",
+                "required": true,
+                "status": "granted",
+                "requires_restart": false
+            }]
+        });
+        let auth_payload = serde_json::json!({
+            "schema_version": 1,
+            "host_id": "local",
+            "items": [
+                { "bundle_id": "dev.owo.hardware", "id": "input_monitoring", "status": "denied", "dr_stable": true },
+                { "bundle_id": "dev.owo-workshop.owo-speak", "id": "microphone", "status": "granted", "dr_stable": true },
+                { "bundle_id": "dev.owo.authd", "id": "local_network", "status": "granted", "dr_stable": false },
+                { "bundle_id": "dev.owo.mux", "id": "code_signing", "status": "denied", "dr_stable": false, "dr_fingerprint": "cdhash:deadbeef" },
+                { "bundle_id": "dev.owo.ptyd", "id": "code_signing", "status": "denied", "dr_stable": false, "dr_fingerprint": "cdhash:feedface", "target_kind": "daemon" },
+                { "bundle_id": "dev.owo.mux", "id": "documents_folder", "status": "paused", "latched": true, "dr_stable": true }
+            ]
+        });
+        let mut svc_rows = parse_permissions_state_entry("hw", hw_payload.as_object().ok_or("hw")?);
+        svc_rows.extend(parse_permissions_state_entry(
+            "speak",
+            speak_payload.as_object().ok_or("speak")?,
+        ));
+        let auth_rows =
+            parse_auth_permissions_local(auth_payload.as_object().ok_or("auth")?);
+        let merged = merge_permission_health_rows(&auth_rows, &svc_rows);
+        assert_eq!(merged.len(), 6);
+        let hw_merged = merged
+            .iter()
+            .find(|r| r.id == "input_monitoring")
+            .ok_or("missing merged hw row")?;
+        assert!(hw_merged.from_service_permissions);
+        assert!(hw_merged.from_auth_registry);
+        assert_eq!(hw_merged.status, "granted");
+        assert!(hw_merged.requires_restart);
+        let unaudited_authd = merged
+            .iter()
+            .find(|r| r.bundle_id == "dev.owo.authd" && r.id == "local_network")
+            .ok_or("missing unaudited authd row")?;
+        assert!(!unaudited_authd.has_unstable_dr());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_macos_samplers_return_sane_non_zero_metrics() {
+        let mut prev = None;
+        let cpu1 = sample_cpu_cores_with_probe(&LiveMacOsHostProbe, &mut prev);
+        assert!(cpu1.is_some(), "sample_cpu_cores must succeed on macOS");
+        if let Some(c) = cpu1 {
+            assert!(!c.per_core.is_empty(), "must detect >= 1 CPU core");
+            assert!(c.overall_pct <= 100);
+            assert!(c.per_core.iter().all(|&p| p <= 100));
+        }
+        let cpu2 = sample_cpu_cores_with_probe(&LiveMacOsHostProbe, &mut prev);
+        assert!(cpu2.is_some(), "second delta sample_cpu_cores must succeed");
+
+        let mem = LiveMacOsHostProbe.sample_memory();
+        assert!(mem.is_some(), "sample_memory must succeed on macOS");
+        if let Some(m) = mem {
+            assert!(m.total_gb >= 1.0, "total RAM must be >= 1 GiB");
+            assert!(m.active_gb > 0.0, "active RAM must be > 0 GiB");
+            assert!(m.wired_gb > 0.0, "wired RAM must be > 0 GiB");
+            assert!(m.used_pct <= 100);
+        }
+
+        let vols = sample_volumes_with_probe(&LiveMacOsHostProbe);
+        assert!(vols.is_some(), "sample_volumes must succeed on macOS");
+        if let Some(v) = vols {
+            assert!(v.sys_ssd_total_gb > 1.0, "system SSD total must be > 1 GB");
+            assert!(v.ssd_used_pct <= 100);
+        }
+
+        assert!(!local_hostname().is_empty());
+    }
+
+    #[test]
+    fn compute_cpu_sample_handles_deltas_and_empty_safely() {
+        assert!(compute_cpu_sample(&[], None).is_none());
+        let t0 = vec![[100u32, 50, 850, 0], [200, 100, 700, 0]];
+        let s0 = compute_cpu_sample(&t0, None);
+        assert!(matches!(s0, Some(ref c) if c.per_core == vec![15, 30] && c.overall_pct == 22));
+
+        let t1 = vec![[150u32, 100, 950, 0], [300, 100, 800, 0]];
+        let s1 = compute_cpu_sample(&t1, Some(&t0));
+        assert!(matches!(s1, Some(ref c) if c.per_core == vec![50, 50] && c.overall_pct == 50));
+    }
+
+    #[test]
+    fn gh_issues_json_and_label_classification_unit_tests() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(GITHUB_ISSUES_INTERVAL, Duration::from_secs(10));
+        assert_eq!(
+            classify_ticket_status("OPEN", &["runbook:06-test".into()]),
+            TicketStatus::InProgress
+        );
+        assert_eq!(
+            classify_ticket_status("OPEN", &["runbook:08-sign-off".into()]),
+            TicketStatus::InProgress
+        );
+        assert_eq!(classify_ticket_status("OPEN", &["WIP".into()]), TicketStatus::InProgress);
+        assert_eq!(classify_ticket_status("OPEN", &["working".into()]), TicketStatus::InProgress);
+        assert_eq!(
+            classify_ticket_status("OPEN", &["in-progress".into()]),
+            TicketStatus::InProgress
+        );
+        assert_eq!(
+            classify_ticket_status("OPEN", &["in_progress".into()]),
+            TicketStatus::InProgress
+        );
+        assert_eq!(classify_ticket_status("OPEN", &["blocked".into()]), TicketStatus::Blocked);
+        assert_eq!(
+            classify_ticket_status("OPEN", &["runbook:06-test".into(), "needs-human".into()]),
+            TicketStatus::Blocked
+        );
+        assert_eq!(
+            classify_ticket_status("CLOSED", &["runbook:08-sign-off".into()]),
+            TicketStatus::Done
+        );
+        assert_eq!(classify_ticket_status("OPEN", &["bug".into()]), TicketStatus::Open);
+
+        let raw = r#"[
+          {
+            "number": 95,
+            "title": "Remove placeholder demo data",
+            "state": "OPEN",
+            "labels": [{"name": "dogfood"}, {"name": "runbook:03-implement"}],
+            "body": "Wire real workspace data across live mode.",
+            "url": "https://github.com/OwO-Workshop/owo-core-v2/issues/95"
+          },
+          {
+            "number": 96,
+            "title": "Crisp retina text",
+            "state": "OPEN",
+            "labels": [],
+            "body": "",
+            "url": "https://github.com/OwO-Workshop/owo-core-v2/issues/96"
+          },
+          {
+            "number": 123,
+            "title": "Blocked ticket",
+            "state": "OPEN",
+            "labels": [{"name": "runbook:08-sign-off"}, {"name": "needs-human"}],
+            "body": "Needs human approval.",
+            "url": "https://github.com/OwO-Workshop/owo-core-v2/issues/123"
+          }
+        ]"#;
+        let tickets = parse_gh_issues_json(raw, None)?;
+        assert_eq!(tickets.len(), 3);
+        assert_eq!(tickets[0].id, "#95");
+        assert_eq!(tickets[0].repo, "OwO-Workshop/owo-core-v2");
+        assert_eq!(tickets[0].status, "in_progress");
+        assert_eq!(tickets[0].labels, vec!["dogfood", "runbook:03-implement"]);
+        assert_eq!(
+            tickets[0].url.as_deref(),
+            Some("https://github.com/OwO-Workshop/owo-core-v2/issues/95")
+        );
+        assert_eq!(tickets[1].status, "open");
+        assert_eq!(tickets[1].body, "No description provided.");
+        assert_eq!(tickets[2].status, "blocked");
+        assert!(parse_gh_issues_json("not json", None).is_err());
+        assert!(parse_gh_issues_json("{}", None).is_err());
+        assert!(parse_gh_issues_json("[]", None)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn artifact_helpers_and_workspace_root_resolution_via_fake_probe(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let probe = FakeHostProbe::new();
+        probe.set_env("OWO_HOME", "/fake/owo");
+        assert_eq!(
+            resolve_artifacts_dir_with_probe(&probe, None),
+            Some(PathBuf::from("/fake/owo/artifacts"))
+        );
+        assert_eq!(
+            resolve_artifacts_dir_with_probe(&probe, Some(Path::new("/override/owo"))),
+            Some(PathBuf::from("/override/owo/artifacts"))
+        );
+
+        let ws_alpha = PathBuf::from("/fake/ws_alpha");
+        let ws_alpha_sub = ws_alpha.join("crates/core");
+        let ws_beta = PathBuf::from("/fake/ws_beta");
+        let ws_beta_sub = ws_beta.join("src");
+        let non_git = PathBuf::from("/fake/scratch-no-git");
+        probe.add_dir(ws_alpha.join(".git"));
+        probe.add_dir(&ws_alpha_sub);
+        probe.add_file(
+            ws_beta.join(".git"),
+            "gitdir: /tmp/fake-worktree\n",
+            1,
+        );
+        probe.add_dir(&ws_beta_sub);
+        probe.add_dir(&non_git);
+        assert_eq!(
+            resolve_git_repo_root_with_probe(&probe, &ws_alpha_sub),
+            Some(ws_alpha.clone())
+        );
+        assert_eq!(
+            resolve_git_repo_root_with_probe(&probe, &ws_beta_sub),
+            Some(ws_beta.clone())
+        );
+        assert!(resolve_git_repo_root_with_probe(&probe, &non_git).is_none());
+        assert_eq!(resolve_workspace_root_with_probe(&probe, &non_git), non_git);
+
+        let valid_ref = owo_ctl::ArtifactRef {
+            artifact_id: "art_live_shot_01".into(),
+            path: "/fake/owo/global/captures/shot.png".into(),
+            mime_type: "image/png".into(),
+            byte_len: 1024,
+            sha256: "a".repeat(64),
+            expires_at_unix_ms: None,
+            host_id: None,
+            kind: Some(owo_ctl::ArtifactKind::Screenshot),
+            extra: serde_json::Map::new(),
+        };
+        let ref_entry =
+            artifact_entry_from_ref(&valid_ref, Some(1_000), 121_000).ok_or("valid ArtifactRef")?;
+        assert_eq!(ref_entry.title, "shot.png");
+        assert_eq!(ref_entry.kind, "PNG");
+        assert_eq!(ref_entry.updated_label, "2m");
+
+        let bad_ref = serde_json::json!({
+            "artifact": {
+                "artifact_id": "art_bad",
+                "path": "/tmp/../etc/passwd",
+                "mime_type": "text/plain",
+                "byte_len": 10,
+                "sha256": "b".repeat(64)
+            }
+        });
+        assert!(extract_artifact_refs(bad_ref.as_object().ok_or("bad")?).is_empty());
+
+        let base_entry = ArtifactEntry {
+            title: "design-notes.md".into(),
+            path: Some(PathBuf::from("/fake/owo/artifacts/design-notes.md")),
+            kind: "Markdown".into(),
+            updated_label: "1m".into(),
+            preview: String::new(),
+            remote_ref: None,
+        };
+        let merged = merge_artifacts(&[base_entry], std::slice::from_ref(&ref_entry), 25);
+        assert_eq!(merged[0].title, "shot.png");
+        assert_eq!(merged[1].title, "design-notes.md");
+        Ok(())
+    }
+
+    #[test]
+    fn service_health_auth_merge_and_speak_dictations_unit_tests(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let now_ms = 1_776_000_000_000u64;
+        let health_val = serde_json::json!({
+            "services": [
+                { "service_id": "ptyd", "online": true },
+                { "service_id": "auth", "online": true },
+                { "service_id": "speak", "online": false }
+            ]
+        });
+        let (daemons, speak_on) =
+            map_service_health_to_daemons(health_val.as_object().ok_or("health")?, true);
+        assert!(!speak_on);
+        assert!(daemons.iter().any(|d| d.name == "owod" && d.online));
+        assert!(daemons.iter().any(|d| d.name == "owo-ptyd" && d.online));
+        assert!(daemons.iter().any(|d| d.name == "owo-authd" && d.online));
+        assert!(daemons.iter().any(|d| d.name == "owo-speak" && !d.online));
+        assert!(daemons.iter().any(|d| d.name == "owo-macros" && !d.online));
+
+        let empty_auth = serde_json::json!({ "enabled_providers": ["gh"], "profiles": [] });
+        assert!(
+            map_auth_list_to_providers(empty_auth.as_object().ok_or("empty")?, 10_000).is_empty()
+        );
+        let authd_json = serde_json::json!({
+            "enabled_providers": ["gh", "agy", "gemini", "claude"],
+            "profiles": [
+                { "provider": "gh", "profile": "work-org", "status": "fresh", "tier": "tier1_instant", "is_active": true, "expires_at_unix_ms": now_ms + 3_600_000 },
+                { "provider": "agy", "profile": "team-agy", "status": "expiring", "tier": "tier2_handoff", "is_active": true, "expires_at_unix_ms": now_ms + 600_000 },
+                { "provider": "claude", "profile": "personal", "status": "fresh", "tier": "tier2_handoff", "is_active": true, "expires_at_unix_ms": now_ms + 7_200_000 }
+            ]
+        });
+        let authd = map_auth_list_to_providers(authd_json.as_object().ok_or("authd")?, now_ms);
+        assert_eq!(authd.len(), 3);
+        assert_eq!(format_ttl_remaining(None, now_ms), "—");
+        assert_eq!(format_ttl_remaining(Some(now_ms - 1), now_ms), "expired");
+        let cli = vec![
+            AuthProviderSummary {
+                id: "gemini".into(),
+                label: "Gemini".into(),
+                description: String::new(),
+                tier: 2,
+                profile: "dev@example.com".into(),
+                profiles: vec!["dev@example.com".into()],
+                status: AuthProviderStatus::Fresh,
+                ttl_label: "cli".into(),
+                enabled: true,
+            },
+            AuthProviderSummary {
+                id: "github".into(),
+                label: "GitHub".into(),
+                description: String::new(),
+                tier: 1,
+                profile: "octocat".into(),
+                profiles: vec!["octocat".into()],
+                status: AuthProviderStatus::Fresh,
+                ttl_label: "cli".into(),
+                enabled: true,
+            },
+            AuthProviderSummary {
+                id: "tailscale".into(),
+                label: "Tailscale".into(),
+                description: String::new(),
+                tier: 1,
+                profile: "mbp".into(),
+                profiles: vec!["mbp".into()],
+                status: AuthProviderStatus::Fresh,
+                ttl_label: "cli".into(),
+                enabled: true,
+            },
+        ];
+        assert_eq!(merge_auth_providers(&cli, &[]).len(), 3);
+        let merged = merge_auth_providers(&cli, &authd);
+        assert_eq!(merged.len(), 5);
+        assert_eq!(merged[1].id, "gh");
+        assert_eq!(merged[1].profile, "work-org");
+        assert_eq!(merged[3].id, "agy");
+
+        let speak_uptime = serde_json::json!({
+            "records": [
+                { "id": "rec-older", "text": "cargo check --workspace", "created_at_ms": 12_500, "duration_ms": 1800 },
+                { "id": "rec-blank", "text": "   \n\t  ", "created_at_ms": 20_000, "duration_ms": 400 },
+                { "id": "rec-newer", "text": "open pull request for issue 125", "created_at_ms": 48_900, "duration_ms": 2400 }
+            ]
+        });
+        let entries = map_speak_dictations(speak_uptime.as_object().ok_or("speak")?, now_ms);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, "rec-newer");
+        assert_eq!(entries[0].duration_label, "2.4s");
+        assert_eq!(entries[0].time_label, "recent");
+
+        let legacy = serde_json::json!({
+            "dictations": null,
+            "entries": [{ "id": "entry-a", "text": "first", "time_label": "5m" }]
+        });
+        let legacy_entries = map_speak_dictations(legacy.as_object().ok_or("legacy")?, now_ms);
+        assert_eq!(legacy_entries.len(), 1);
+        assert_eq!(legacy_entries[0].time_label, "5m");
+        Ok(())
+    }
+
+    #[test]
+    fn probe_sessions_agent_telemetry_with_ps_unwraps_agy_and_isolates_shell(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "owo-live-data-agy-ps-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let conv_id = "conv-ps-unit";
+        let agy_log = dir
+            .join(".gemini/antigravity-cli/brain")
+            .join(conv_id)
+            .join(".system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(agy_log.parent().ok_or("parent")?)?;
+        std::fs::write(
+            &agy_log,
+            "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":60000,\"cache_read_tokens\":44858}\n",
+        )?;
+        let ps = parse_ps_table(&format!(
+            "17595 1 /bin/zsh\n17596 17595 /usr/local/bin/agy --resume {conv_id}\n17600 1 /bin/zsh\n"
+        ));
+        let targets = vec![
+            SessionPollTarget {
+                session_id: "pty-agy-1".into(),
+                child_pid: Some(17595),
+                cwd: Some(dir.clone()),
+                command: Some("/bin/zsh".into()),
+                agent_profile: Some("generic_shell".into()),
+                explicit_telemetry_active: false,
+            },
+            SessionPollTarget {
+                session_id: "pty-shell-2".into(),
+                child_pid: Some(17600),
+                cwd: Some(dir.clone()),
+                command: Some("/bin/zsh".into()),
+                agent_profile: Some("generic_shell".into()),
+                explicit_telemetry_active: false,
+            },
+        ];
+        let now_ms =
+            owo_ctl::agent_profile::parse_rfc3339_unix_ms("2026-12-16T16:12:42Z").ok_or("ts")?;
+        let updates =
+            probe_sessions_agent_telemetry_with_ps(&targets, &ps, Some(&dir), None, None, now_ms);
+        assert!(updates.iter().any(|u| matches!(
+            u,
+            LiveDataUpdate::SessionAgentTelemetry { session_id, ctx_pct: Some(20), .. } if session_id == "pty-agy-1"
+        )));
+        assert!(!updates.iter().any(|u| matches!(
+            u,
+            LiveDataUpdate::SessionAgentTelemetry { session_id, ctx_pct: Some(_), .. } if session_id == "pty-shell-2"
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

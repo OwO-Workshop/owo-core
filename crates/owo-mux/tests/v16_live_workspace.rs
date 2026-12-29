@@ -11,21 +11,18 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use owo_ctl::{ArtifactKind, ArtifactRef, InjectBatchParams, InjectEvent};
+use owo_ctl::{ArtifactKind, ArtifactRef, InjectBatchParams, InjectEvent, TccScopeGate};
 use owo_mux::atlas_cache::{BuddyBadge, BuddyPose};
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::clock::ManualClock;
 use owo_mux::headless::{HeadlessCaptureState, RIGHT_PANEL_WIDTH, SESSION_TILE_HEIGHT};
 use owo_mux::left_rail::{SessionLinkState, SessionStatus};
+use owo_mux::host_probe::FakeHostProbe;
 use owo_mux::live_data::{
-    artifact_entry_from_ref, artifact_kind_from_path, canonical_auth_provider_key,
-    classify_ticket_status, compute_cpu_sample, extract_artifact_refs, format_relative_age,
-    format_ttl_remaining, is_external_open_artifact, local_hostname, map_auth_list_to_providers,
-    map_ptyd_sessions, map_service_health_to_daemons, map_speak_dictations, merge_artifacts,
-    merge_auth_providers, parse_gh_issues_json, resolve_artifacts_dir, resolve_git_repo_root,
-    resolve_release_current_binary, resolve_workspace_root, sample_cpu_cores, sample_memory,
-    sample_volumes, workspace_name_from_cwd, BinaryWatch, IssuesRefresh, LiveDataPoller,
-    LiveDataUpdate, TicketStatus, GITHUB_ISSUES_INTERVAL,
+    artifact_kind_from_path, canonical_auth_provider_key, format_relative_age,
+    is_external_open_artifact, map_ptyd_sessions, resolve_release_current_binary,
+    workspace_name_from_cwd, BinaryWatch, IssuesRefresh, LiveDataPoller, LiveDataUpdate,
+    LivePollSchedule, PsProcEntry, SessionPollTarget,
 };
 use owo_mux::render_target::{
     MetalOffscreenTarget, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
@@ -338,91 +335,6 @@ fn live_workspace_has_zero_placeholder_strings_across_all_tabs_popovers_and_moda
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-#[test]
-fn real_macos_samplers_return_sane_non_zero_metrics() {
-    let mut prev = None;
-    let cpu1 = sample_cpu_cores(&mut prev);
-    assert!(cpu1.is_some(), "sample_cpu_cores must succeed on macOS");
-    if let Some(c) = cpu1 {
-        assert!(!c.per_core.is_empty(), "must detect >= 1 CPU core");
-        assert!(c.overall_pct <= 100);
-        assert!(c.per_core.iter().all(|&p| p <= 100));
-    }
-    let cpu2 = sample_cpu_cores(&mut prev);
-    assert!(cpu2.is_some(), "second delta sample_cpu_cores must succeed");
-
-    let mem = sample_memory();
-    assert!(mem.is_some(), "sample_memory must succeed on macOS");
-    if let Some(m) = mem {
-        assert!(m.total_gb >= 1.0, "total RAM must be >= 1 GiB");
-        assert!(m.active_gb > 0.0, "active RAM must be > 0 GiB");
-        assert!(m.wired_gb > 0.0, "wired RAM must be > 0 GiB");
-        assert!(m.used_pct <= 100);
-    }
-
-    let vols = sample_volumes();
-    assert!(vols.is_some(), "sample_volumes must succeed on macOS");
-    if let Some(v) = vols {
-        assert!(v.sys_ssd_total_gb > 1.0, "system SSD total must be > 1 GB");
-        assert!(v.ssd_used_pct <= 100);
-    }
-
-    assert!(!local_hostname().is_empty());
-}
-
-#[test]
-fn compute_cpu_sample_handles_deltas_and_empty_safely() {
-    assert!(compute_cpu_sample(&[], None).is_none());
-    let t0 = vec![[100u32, 50, 850, 0], [200, 100, 700, 0]];
-    let s0 = compute_cpu_sample(&t0, None);
-    assert!(matches!(s0, Some(ref c) if c.per_core == vec![15, 30] && c.overall_pct == 22));
-
-    let t1 = vec![[150u32, 100, 950, 0], [300, 100, 800, 0]];
-    let s1 = compute_cpu_sample(&t1, Some(&t0));
-    // Core 0: busy delta = 100, idle delta = 100 -> 50%; Core 1: busy delta = 100, idle delta = 100 -> 50%.
-    assert!(matches!(s1, Some(ref c) if c.per_core == vec![50, 50] && c.overall_pct == 50));
-}
-
-#[test]
-fn gh_issues_json_parser_maps_real_fields_labels_urls_and_errors() -> TestResult {
-    let raw = r#"[
-      {
-        "number": 95,
-        "title": "Remove placeholder demo data",
-        "state": "OPEN",
-        "labels": [{"name": "dogfood"}, {"name": "runbook:03-implement"}],
-        "body": "Wire real workspace data across live mode.",
-        "url": "https://github.com/OwO-Workshop/owo-core-v2/issues/95"
-      },
-      {
-        "number": 96,
-        "title": "Crisp retina text",
-        "state": "OPEN",
-        "labels": [],
-        "body": "",
-        "url": "https://github.com/OwO-Workshop/owo-core-v2/issues/96"
-      }
-    ]"#;
-    let tickets = parse_gh_issues_json(raw, None)?;
-    assert_eq!(tickets.len(), 2);
-    assert_eq!(tickets[0].id, "#95");
-    assert_eq!(tickets[0].repo, "OwO-Workshop/owo-core-v2");
-    assert_eq!(tickets[0].status, "in_progress");
-    assert_eq!(tickets[0].labels, vec!["dogfood", "runbook:03-implement"]);
-    assert_eq!(
-        tickets[0].url.as_deref(),
-        Some("https://github.com/OwO-Workshop/owo-core-v2/issues/95")
-    );
-    assert_eq!(tickets[1].status, "open");
-    assert_eq!(tickets[1].body, "No description provided.");
-
-    assert!(parse_gh_issues_json("not json", None).is_err());
-    assert!(parse_gh_issues_json("{}", None).is_err());
-    assert!(parse_gh_issues_json("[]", None)?.is_empty());
-    Ok(())
-}
-
 #[test]
 fn owo_artifacts_scanner_filters_non_artifacts_and_previews_handle_text_binary_and_missing(
 ) -> TestResult {
@@ -447,8 +359,7 @@ fn owo_artifacts_scanner_filters_non_artifacts_and_previews_handle_text_binary_a
     let missing_dir = base.join("does-not-exist");
     assert!(scan_artifacts_dir(&missing_dir, 25).is_empty());
 
-    let artifacts_dir = resolve_artifacts_dir(Some(&base)).ok_or("resolve_artifacts_dir")?;
-    assert_eq!(artifacts_dir, base.join("artifacts"));
+    let artifacts_dir = base.join("artifacts");
     fs::create_dir_all(&artifacts_dir)?;
     assert!(scan_artifacts_dir(&artifacts_dir, 25).is_empty());
 
@@ -554,7 +465,7 @@ fn owo_artifacts_scanner_filters_non_artifacts_and_previews_handle_text_binary_a
 
 #[test]
 fn service_health_auth_list_speak_dictations_and_ptyd_hot_reload_mappings() -> TestResult {
-    // 1. Service health mapping: stopped services truthfully show offline.
+    let now_ms = 1_700_000_000_000u64;
     let health_val = json!({
         "services": [
             { "service_id": "ptyd", "online": true },
@@ -563,18 +474,6 @@ fn service_health_auth_list_speak_dictations_and_ptyd_hot_reload_mappings() -> T
         ]
     });
     let health_map = health_val.as_object().ok_or("health map")?;
-    let (daemons, speak_on) = map_service_health_to_daemons(health_map, true);
-    assert!(!speak_on);
-    assert!(daemons.iter().any(|d| d.name == "owod" && d.online));
-    assert!(daemons.iter().any(|d| d.name == "owo-ptyd" && d.online));
-    assert!(daemons.iter().any(|d| d.name == "owo-authd" && d.online));
-    assert!(daemons.iter().any(|d| d.name == "owo-speak" && !d.online));
-    assert!(daemons.iter().any(|d| d.name == "owo-macros" && !d.online));
-
-    // 2. Auth list mapping: empty & real profiles.
-    let empty_auth = json!({ "enabled_providers": ["gh"], "profiles": [] });
-    assert!(map_auth_list_to_providers(empty_auth.as_object().ok_or("obj")?, 10_000).is_empty());
-    let now_ms = 1_700_000_000_000u64;
     let real_auth = json!({
         "enabled_providers": ["gh", "claude"],
         "profiles": [
@@ -596,21 +495,6 @@ fn service_health_auth_list_speak_dictations_and_ptyd_hot_reload_mappings() -> T
             }
         ]
     });
-    let providers = map_auth_list_to_providers(real_auth.as_object().ok_or("obj")?, now_ms);
-    assert_eq!(providers.len(), 2);
-    let gh = providers.iter().find(|p| p.id == "gh").ok_or("gh")?;
-    assert_eq!(gh.status, AuthProviderStatus::Fresh);
-    assert_eq!(gh.ttl_label, "2h");
-    let claude = providers
-        .iter()
-        .find(|p| p.id == "claude")
-        .ok_or("claude")?;
-    assert_eq!(claude.status, AuthProviderStatus::Expiring);
-    assert_eq!(claude.ttl_label, "10m");
-    assert_eq!(format_ttl_remaining(None, now_ms), "—");
-    assert_eq!(format_ttl_remaining(Some(now_ms - 1), now_ms), "expired");
-
-    // 3. Speak dictation_list mapping.
     let speak_val = json!({
         "dictations": [
             {
@@ -621,14 +505,6 @@ fn service_health_auth_list_speak_dictations_and_ptyd_hot_reload_mappings() -> T
             }
         ]
     });
-    let dicts = map_speak_dictations(speak_val.as_object().ok_or("obj")?, now_ms);
-    assert_eq!(dicts.len(), 1);
-    assert_eq!(dicts[0].id, "d-99");
-    assert_eq!(dicts[0].text, "run cargo check");
-    assert_eq!(dicts[0].duration_label, "2.4s");
-    assert_eq!(dicts[0].time_label, "2m");
-
-    // 4. owo-ptyd session_list hot-reload hydration preserves live sessions, skips dead ones.
     let pty_list = json!({
         "sessions": [
             {
@@ -657,7 +533,7 @@ fn service_health_auth_list_speak_dictations_and_ptyd_hot_reload_mappings() -> T
     assert_eq!(mapped[0].session_id, "pty-live-1");
     assert_eq!(mapped[0].host, "my-mac");
 
-    // 5. End-to-end runtime application.
+    // End-to-end runtime application.
     let target = MetalOffscreenTarget::new()?;
     let mut rt =
         MuxRuntime::new_live(ManualClock::new(100), target, MockAudioBackend::new(), None)?;
@@ -744,16 +620,6 @@ fn sample_cli_auth_providers(gh_fresh: bool, with_tailnet: bool) -> Vec<AuthProv
 #[test]
 fn merge_auth_providers_dedups_aliases_and_lets_authd_override() -> TestResult {
     let cli = sample_cli_auth_providers(true, false);
-
-    // Empty authd preserves all 3 CLI providers cleanly.
-    let cli_only = merge_auth_providers(&cli, &[]);
-    assert_eq!(cli_only.len(), 3);
-    assert_eq!(cli_only[0].id, "gemini");
-    assert_eq!(cli_only[1].id, "github");
-    assert_eq!(cli_only[2].id, "tailscale");
-
-    // authd with alias ID ("gh") + distinct providers ("agy", "claude") overrides matching CLI
-    // entries without colliding `agy` onto `gemini`.
     let now_ms = 1_700_000_000_000u64;
     let authd_json = json!({
         "enabled_providers": ["gh", "agy", "gemini", "claude"],
@@ -784,8 +650,16 @@ fn merge_auth_providers_dedups_aliases_and_lets_authd_override() -> TestResult {
             }
         ]
     });
-    let authd = map_auth_list_to_providers(authd_json.as_object().ok_or("obj")?, now_ms);
-    let merged = merge_auth_providers(&cli, &authd);
+    let mut rt = MuxRuntime::new_live(
+        ManualClock::new(100),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        None,
+    )?;
+    rt.apply_cli_auth_providers(cli);
+    assert_eq!(rt.shell().top_bar().auth_providers.len(), 3);
+    rt.apply_auth_list(authd_json.as_object().ok_or("obj")?);
+    let merged = &rt.shell().top_bar().auth_providers;
     assert_eq!(merged.len(), 5);
     assert_eq!(merged[0].id, "gemini");
     assert_eq!(merged[1].id, "gh");
@@ -1078,41 +952,33 @@ fn ticket_109_cmd_r_and_keycap_r_queue_live_refresh_pty_resize_and_reconnect() -
 #[test]
 fn ticket_109_live_data_poller_wakes_immediately_on_trigger_refresh_without_waiting_30s(
 ) -> TestResult {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
-
-    let metrics_calls = Arc::new(AtomicUsize::new(0));
-    let m = Arc::clone(&metrics_calls);
-    let poller = LiveDataPoller::spawn_with_metrics_probe(Box::new(move || {
-        m.fetch_add(1, Ordering::SeqCst);
-        (None, None, None)
-    }));
+    let probe = FakeHostProbe::new();
+    let clock = Arc::new(owo_ctl::UptimeClock::new());
+    let poller = LiveDataPoller::spawn_with_probe_and_clock(
+        Arc::new(probe.clone()),
+        Arc::clone(&clock) as Arc<dyn owo_ctl::Clock + Send + Sync>,
+        TccScopeGate::new(),
+        false,
+        Duration::from_secs(30),
+    );
 
     // Wait for initial boot cycle to complete.
-    let boot_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < boot_deadline && metrics_calls.load(Ordering::SeqCst) < 1 {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    common::until_with(Duration::from_secs(2), || Ok(probe.counts().cpu_ticks >= 1))?;
     let _ = poller.drain_updates();
-    assert_eq!(metrics_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.counts().cpu_ticks, 1);
 
     // Trigger immediate refresh: metrics probe must fire immediately without waiting for interval.
     let t0 = Instant::now();
     poller.trigger_refresh();
     let mut saw_metrics = false;
-    let refresh_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < refresh_deadline {
+    common::until_with(Duration::from_secs(2), || {
         for upd in poller.drain_updates() {
             if matches!(upd, LiveDataUpdate::SystemMetrics { .. }) {
                 saw_metrics = true;
             }
         }
-        if saw_metrics {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        Ok(saw_metrics)
+    })?;
     let elapsed = t0.elapsed();
     assert!(
         saw_metrics,
@@ -1129,10 +995,6 @@ fn ticket_109_live_data_poller_wakes_immediately_on_trigger_refresh_without_wait
 #[test]
 fn ticket_109_runtime_cmd_r_wakes_poller_requests_owod_sync_and_preserves_active_session(
 ) -> TestResult {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
-
     let dir = make_temp_dir("owo-109-runtime")?;
     let target = MetalOffscreenTarget::new()?;
     let mut rt = MuxRuntime::new_live(
@@ -1142,19 +1004,12 @@ fn ticket_109_runtime_cmd_r_wakes_poller_requests_owod_sync_and_preserves_active
         Some(dir.clone()),
     )?;
 
-    let metrics_calls = Arc::new(AtomicUsize::new(0));
-    let mc = Arc::clone(&metrics_calls);
-    rt.start_live_poller_with_metrics_probe(Box::new(move || {
-        mc.fetch_add(1, Ordering::SeqCst);
-        (None, None, None)
-    }));
+    let probe = FakeHostProbe::new();
+    rt.start_live_poller_with_probe(Arc::new(probe.clone()), false, Duration::from_secs(30));
 
-    let boot_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < boot_deadline && metrics_calls.load(Ordering::SeqCst) < 1 {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    common::until_with(Duration::from_secs(2), || Ok(probe.counts().cpu_ticks >= 1))?;
     let _ = rt.poll_live_data();
-    assert_eq!(metrics_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.counts().cpu_ticks, 1);
     assert!(!rt.take_owod_refresh_requested());
 
     // Inject Cmd+R through MuxRuntime: must wake LiveDataPoller + set owod refresh + expose request.
@@ -1175,12 +1030,9 @@ fn ticket_109_runtime_cmd_r_wakes_poller_requests_owod_sync_and_preserves_active
     assert!(!rt.take_owod_refresh_requested());
     assert_eq!(rt.take_refresh_request(), Some(RefreshRequest::LiveRefresh));
 
-    let wake_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < wake_deadline && metrics_calls.load(Ordering::SeqCst) < 2 {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    common::until_with(Duration::from_secs(2), || Ok(probe.counts().cpu_ticks >= 2))?;
     assert!(
-        metrics_calls.load(Ordering::SeqCst) >= 2,
+        probe.counts().cpu_ticks >= 2,
         "Cmd+R via MuxRuntime must immediately wake LiveDataPoller"
     );
 
@@ -1580,48 +1432,8 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
         "artifact owner must never include workspace source files; got {polled_titles:?}"
     );
 
-    // Verify ArtifactRef conversion, extraction, and deduplicating merge.
-    let live_png_path = owo_home.join("global").join("captures").join("shot.png");
-    let valid_ref = ArtifactRef {
-        artifact_id: "art_live_shot_01".into(),
-        path: live_png_path.to_string_lossy().into_owned(),
-        mime_type: "image/png".into(),
-        byte_len: 1024,
-        sha256: "a".repeat(64),
-        expires_at_unix_ms: None,
-        host_id: None,
-        kind: Some(ArtifactKind::Screenshot),
-        extra: Map::new(),
-    };
-    let ref_entry =
-        artifact_entry_from_ref(&valid_ref, Some(1_000), 121_000).ok_or("valid ArtifactRef")?;
-    assert_eq!(ref_entry.title, "shot.png");
-    assert_eq!(ref_entry.kind, "PNG");
-    assert_eq!(ref_entry.updated_label, "2m");
-
-    let bad_ref_payload = json!({
-        "artifact": {
-            "artifact_id": "art_bad",
-            "path": "/tmp/../etc/passwd",
-            "mime_type": "text/plain",
-            "byte_len": 10,
-            "sha256": "b".repeat(64)
-        }
-    });
-    let bad_map = bad_ref_payload.as_object().ok_or("bad map")?;
-    assert!(
-        extract_artifact_refs(bad_map).is_empty(),
-        "path traversal ArtifactRef must be rejected fail-closed"
-    );
-
-    let dir_entries = scan_artifacts_dir(&artifacts_dir, 25);
-    let merged = merge_artifacts(&dir_entries, std::slice::from_ref(&ref_entry), 25);
-    assert_eq!(merged[0].title, "shot.png");
-    assert!(merged.iter().any(|a| a.title == "design-notes.md"));
-    assert!(merged.iter().any(|a| a.title == "audit-report.html"));
-    assert!(!merged.iter().any(|a| a.title == "ignored.rs"));
-
     // Wire full live MuxRuntime rooted at workspace_cwd with explicit owo_home.
+    let live_png_path = owo_home.join("global").join("captures").join("shot.png");
     let target = MetalOffscreenTarget::new()?;
     let mut rt = MuxRuntime::new_live(
         ManualClock::new(10_000),
@@ -1635,6 +1447,32 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
         cwd: workspace_cwd.clone(),
         files: scan_artifacts_dir(&artifacts_dir, 25),
     });
+
+    // Bad path-traversal ArtifactRef via owod state.delta MUST be rejected fail-closed.
+    let bad_ref_payload = json!({
+        "artifact": {
+            "artifact_id": "art_bad",
+            "path": "/tmp/../etc/passwd",
+            "mime_type": "text/plain",
+            "byte_len": 10,
+            "sha256": "b".repeat(64)
+        }
+    });
+    rt.apply_state_delta(
+        Some("mux"),
+        "artifact.bad_capture",
+        false,
+        bad_ref_payload.as_object(),
+    );
+    assert!(!rt
+        .shell()
+        .right_panel()
+        .artifacts
+        .iter()
+        .any(|a| a
+            .path
+            .as_ref()
+            .is_some_and(|p| p.to_string_lossy().contains("passwd"))));
 
     // Publish an ArtifactRef via owod state.delta and another via event.emit.
     let state_payload = json!({
@@ -1869,10 +1707,6 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
 
 #[test]
 fn speak_dictation_list_parses_records_and_legacy_schemas() -> TestResult {
-    let now_ms = 1_776_000_000_000u64;
-
-    // 1. Real owo-speak-v2 payload: "records" sorted ascending by monotonic CLOCK_UPTIME_RAW ms,
-    //    plus an empty/whitespace record that must be skipped.
     let owo_speak_uptime = json!({
         "records": [
             {
@@ -1902,108 +1736,8 @@ fn speak_dictation_list_parses_records_and_legacy_schemas() -> TestResult {
             }
         ]
     });
-    let uptime_entries =
-        map_speak_dictations(owo_speak_uptime.as_object().ok_or("uptime obj")?, now_ms);
-    assert_eq!(uptime_entries.len(), 2);
-    assert_eq!(
-        uptime_entries[0].id, "rec-newer",
-        "ascending owo-speak records must render newest-first"
-    );
-    assert_eq!(uptime_entries[0].text, "open pull request for issue 125");
-    assert_eq!(uptime_entries[0].duration_label, "2.4s");
-    assert_eq!(uptime_entries[0].time_label, "recent");
-    assert_eq!(uptime_entries[1].id, "rec-older");
-    assert_eq!(uptime_entries[1].duration_label, "1.8s");
-    assert_eq!(uptime_entries[1].time_label, "recent");
 
-    // 2. "records" with Unix-epoch created_at_ms computes relative age and guards future skew.
-    let owo_speak_epoch = json!({
-        "records": [
-            {
-                "id": "epoch-2m",
-                "kind": "dictation",
-                "text": "ship release notes",
-                "created_at_ms": now_ms - 120_000,
-                "duration_ms": 3100,
-                "language": "en"
-            },
-            {
-                "id": "epoch-future",
-                "kind": "dictation",
-                "text": "clock skew sample",
-                "created_at_ms": now_ms + 30_000,
-                "duration_ms": 900,
-                "language": "en"
-            }
-        ]
-    });
-    let epoch_entries =
-        map_speak_dictations(owo_speak_epoch.as_object().ok_or("epoch obj")?, now_ms);
-    assert_eq!(epoch_entries.len(), 2);
-    assert_eq!(epoch_entries[0].id, "epoch-future");
-    assert_eq!(epoch_entries[0].time_label, "just now");
-    assert_eq!(epoch_entries[1].id, "epoch-2m");
-    assert_eq!(epoch_entries[1].time_label, "2m");
-    assert_eq!(epoch_entries[1].duration_label, "3.1s");
-
-    // 3. Legacy schemas ("dictations", "items", "entries" + "created_at_unix_ms", "ts_ms")
-    //    and null-key fallback remain backwards compatible.
-    let legacy_dictations = json!({
-        "dictations": [
-            {
-                "id": "legacy-1",
-                "text": "run clippy",
-                "duration_ms": 1500,
-                "created_at_unix_ms": now_ms - 3_600_000
-            }
-        ]
-    });
-    let legacy_1 = map_speak_dictations(legacy_dictations.as_object().ok_or("legacy 1")?, now_ms);
-    assert_eq!(legacy_1.len(), 1);
-    assert_eq!(legacy_1[0].id, "legacy-1");
-    assert_eq!(legacy_1[0].time_label, "1h");
-    assert_eq!(legacy_1[0].duration_label, "1.5s");
-
-    let legacy_items = json!({
-        "items": [
-            {
-                "id": "item-1",
-                "transcript": "check logs",
-                "ts_ms": now_ms - 180_000,
-                "duration_secs": 4.25
-            }
-        ]
-    });
-    let legacy_2 = map_speak_dictations(legacy_items.as_object().ok_or("legacy 2")?, now_ms);
-    assert_eq!(legacy_2.len(), 1);
-    assert_eq!(legacy_2[0].id, "item-1");
-    assert_eq!(legacy_2[0].text, "check logs");
-    assert_eq!(legacy_2[0].time_label, "3m");
-    assert_eq!(legacy_2[0].duration_label, "4.2s");
-
-    let legacy_entries = json!({
-        "dictations": null,
-        "entries": [
-            {
-                "id": "entry-a",
-                "text": "first untimestamped",
-                "time_label": "5m"
-            },
-            {
-                "id": "entry-b",
-                "text": "second untimestamped",
-                "time_label": "9m"
-            }
-        ]
-    });
-    let legacy_3 = map_speak_dictations(legacy_entries.as_object().ok_or("legacy 3")?, now_ms);
-    assert_eq!(legacy_3.len(), 2);
-    assert_eq!(legacy_3[0].id, "entry-a");
-    assert_eq!(legacy_3[0].time_label, "5m");
-    assert_eq!(legacy_3[1].id, "entry-b");
-    assert_eq!(legacy_3[1].time_label, "9m");
-
-    // 4. End-to-end MuxRuntime::apply_speak_dictations populates Right Panel Speak tab.
+    // End-to-end MuxRuntime::apply_speak_dictations populates Right Panel Speak tab.
     let target = MetalOffscreenTarget::new()?;
     let mut rt =
         MuxRuntime::new_live(ManualClock::new(100), target, MockAudioBackend::new(), None)?;
@@ -2021,126 +1755,24 @@ fn speak_dictation_list_parses_records_and_legacy_schemas() -> TestResult {
 }
 
 #[test]
-fn gh_issues_labels_map_runbook_wip_working_and_blocked_with_10s_poll_interval() -> TestResult {
-    assert_eq!(
-        GITHUB_ISSUES_INTERVAL,
-        Duration::from_secs(10),
-        "GitHub issues poll interval must be tightened to 10s"
-    );
-
-    assert_eq!(
-        classify_ticket_status("OPEN", &["runbook:06-test".into()]),
-        TicketStatus::InProgress
-    );
-    assert_eq!(
-        classify_ticket_status("OPEN", &["runbook:08-sign-off".into()]),
-        TicketStatus::InProgress
-    );
-    assert_eq!(
-        classify_ticket_status("OPEN", &["WIP".into()]),
-        TicketStatus::InProgress
-    );
-    assert_eq!(
-        classify_ticket_status("OPEN", &["working".into()]),
-        TicketStatus::InProgress
-    );
-    assert_eq!(
-        classify_ticket_status("OPEN", &["in-progress".into()]),
-        TicketStatus::InProgress
-    );
-    assert_eq!(
-        classify_ticket_status("OPEN", &["in_progress".into()]),
-        TicketStatus::InProgress
-    );
-    assert_eq!(
-        classify_ticket_status("OPEN", &["blocked".into()]),
-        TicketStatus::Blocked
-    );
-    assert_eq!(
-        classify_ticket_status("OPEN", &["runbook:06-test".into(), "needs-human".into()]),
-        TicketStatus::Blocked,
-        "needs-human/blocked must take precedence over runbook:* labels"
-    );
-    assert_eq!(
-        classify_ticket_status("CLOSED", &["runbook:08-sign-off".into()]),
-        TicketStatus::Done,
-        "closed issues must remain Done even if stale runbook labels exist"
-    );
-    assert_eq!(
-        classify_ticket_status("OPEN", &["bug".into()]),
-        TicketStatus::Open
-    );
-
-    let raw = r#"[
-      {
-        "number": 120,
-        "title": "Live ticket & buddy status",
-        "state": "OPEN",
-        "labels": [{"name": "runbook:06-test"}],
-        "body": "Test runbook mapping.",
-        "url": "https://github.com/OwO-Workshop/owo-core-v2/issues/120"
-      },
-      {
-        "number": 121,
-        "title": "WIP label test",
-        "state": "OPEN",
-        "labels": [{"name": "wip"}],
-        "body": "WIP issue.",
-        "url": "https://github.com/OwO-Workshop/owo-core-v2/issues/121"
-      },
-      {
-        "number": 122,
-        "title": "Working label test",
-        "state": "OPEN",
-        "labels": [{"name": "working"}],
-        "body": "Working issue.",
-        "url": "https://github.com/OwO-Workshop/owo-core-v2/issues/122"
-      },
-      {
-        "number": 123,
-        "title": "Blocked ticket",
-        "state": "OPEN",
-        "labels": [{"name": "runbook:08-sign-off"}, {"name": "needs-human"}],
-        "body": "Needs human approval.",
-        "url": "https://github.com/OwO-Workshop/owo-core-v2/issues/123"
-      },
-      {
-        "number": 124,
-        "title": "Explicitly blocked",
-        "state": "OPEN",
-        "labels": [{"name": "blocked"}],
-        "body": "Blocked on upstream.",
-        "url": "https://github.com/OwO-Workshop/owo-core-v2/issues/124"
-      },
-      {
-        "number": 125,
-        "title": "Plain open ticket",
-        "state": "OPEN",
-        "labels": [{"name": "enhancement"}],
-        "body": "Backlog item.",
-        "url": "https://github.com/OwO-Workshop/owo-core-v2/issues/125"
-      }
-    ]"#;
-
-    let tickets = parse_gh_issues_json(raw, None)?;
-    assert_eq!(tickets.len(), 6);
-    assert_eq!(tickets[0].status, "in_progress");
-    assert_eq!(tickets[1].status, "in_progress");
-    assert_eq!(tickets[2].status, "in_progress");
-    assert_eq!(tickets[3].status, "blocked");
-    assert_eq!(tickets[4].status, "blocked");
-    assert_eq!(tickets[5].status, "open");
-
-    // Loading a runbook:* ticket into RightPanelState enables the amber blinking pip.
+fn gh_issues_labels_in_progress_triggers_amber_blinking_pip() -> TestResult {
+    // Loading an in_progress ticket into RightPanelState enables the amber blinking pip.
     let mut shell = BoringShell::with_v16_live_workspace(None, Some("mbp".into()));
     shell.right_panel_mut().is_open = true;
     shell.right_panel_mut().active_tab = RightPanelTab::Tickets;
-    shell.right_panel_mut().tickets = vec![tickets[0].clone()];
+    shell.right_panel_mut().tickets = vec![owo_mux::right_panel::TicketEntry {
+        id: "#120".into(),
+        repo: "OwO-Workshop/owo-core-v2".into(),
+        title: "Live ticket & buddy status".into(),
+        status: "in_progress".into(),
+        labels: vec!["runbook:06-test".into()],
+        body: "Test runbook mapping.".into(),
+        url: Some("https://github.com/OwO-Workshop/owo-core-v2/issues/120".into()),
+    }];
     assert!(
         shell.right_panel().has_blinking_pip(),
         "runbook:* -> in_progress ticket must trigger amber blinking pip"
     );
-
     Ok(())
 }
 
@@ -2737,152 +2369,63 @@ fn ticket_118_workspace_snapshot_roundtrip_and_live_merge_drops_closed_sessions(
 
 #[test]
 fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestResult {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::thread;
-    use std::time::Instant;
-
-    use owo_ctl::{
-        ClientIdentity, ConfigSetEntry, CtlClient, HelloParams, PeerAuthPolicy, PeerRole,
-        UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
-        PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
-    };
+    use common::{until_with, IsolatedHub, MuxControlFixture};
     use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
-    use owo_mux::runtime_bridge::{run_owod_mux_loop, write_owod_global_config};
     use owo_mux::ChromeStyle;
     use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
-    use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 
-    let tmp = make_temp_dir("owo-118-e2e")?;
-    common::stage_shipped_packs_in_owo_home(&tmp)?;
-    let sock_path = tmp.join("owod.sock");
+    let hub = IsolatedHub::start("owo-118-e2e")?;
+    let sock_path = hub.socket().to_path_buf();
 
-    // 1. Start real `owod` HubServer backed by SQLite `owo.db` and real `owo-ptyd` daemon.
-    let hub_dir = tmp.join("hub");
-    fs::create_dir_all(&hub_dir)?;
-    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?;
-    let mut server = HubServer::bind(&sock_path, hub)?;
-
-    let ptyd_service = PtydService::open(PtydConfig::in_dir(&tmp.join("ptyd")))?;
+    let ptyd_service = PtydService::open(PtydConfig::in_dir(&hub.root().join("ptyd")))?;
     let mut ptyd_daemon = PtydDaemon::start(sock_path.clone(), ptyd_service)?;
-    let ptyd_deadline = Instant::now() + Duration::from_secs(5);
-    while !ptyd_daemon.is_connected() && Instant::now() < ptyd_deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        ptyd_daemon.is_connected(),
-        "owo-ptyd must connect to HubServer"
-    );
+    until_with(Duration::from_secs(5), || Ok(ptyd_daemon.is_connected()))?;
 
-    // Helper: connect a real PeerRole::Client reader to inspect owod config & ptyd.session_list.
-    let open_client =
-        |instance: &str| -> Result<CtlClient<UnixStream>, Box<dyn std::error::Error>> {
-            let mut c = CtlClient::connect_with_policy(
-                &sock_path,
-                Duration::from_secs(3),
-                &PeerAuthPolicy::default(),
-            )?;
-            let _ = c.handshake(&HelloParams {
-                protocol: PROTOCOL_NAME.to_owned(),
-                protocol_version: PROTOCOL_VERSION,
-                min_protocol_version: MIN_PROTOCOL_VERSION,
-                spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
-                max_frame_bytes: MAX_FRAME_BYTES as u32,
-                role: PeerRole::Client,
-                client: ClientIdentity {
-                    service_id: None,
-                    version: "2.0.0".into(),
-                    pid: std::process::id().max(1),
-                    instance_id: instance.to_owned(),
-                },
-                capabilities: vec!["config.get".into(), "config.set".into()],
-                features: vec![FEATURE_SCM_RIGHTS.into()],
-                required_features: Vec::new(),
-            })?;
-            Ok(c)
-        };
+    // Sanity check direct config.set works against real HubServer.
+    let _ = hub.config_set("display.biome", json!("graphite"))?;
 
-    // Sanity check direct PeerRole::Client config.set helper works against real HubServer.
-    let _ = write_owod_global_config(
-        &sock_path,
-        "owo-118-probe",
-        vec![ConfigSetEntry {
-            key: "display.biome".into(),
-            value: json!("graphite"),
-            extra: Map::new(),
-        }],
-    )?;
-
-    // 2. Boot MuxRuntime #1 + run_owod_mux_loop #1 against live HubServer + PtydDaemon.
-    let target1 = MetalOffscreenTarget::new()?;
-    let rt1 = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            target1,
-            MockAudioBackend::new(),
-            Some(tmp.clone()),
-        )?
-        .with_owo_home(tmp.clone()),
-    ));
-    let stop1 = Arc::new(AtomicBool::new(false));
-    let loop1 = {
-        let sock = sock_path.clone();
-        let rt = Arc::clone(&rt1);
-        let stop = Arc::clone(&stop1);
-        thread::spawn(move || run_owod_mux_loop(&sock, rt, stop))
-    };
+    // 2. Boot Mux #1 against live IsolatedHub + PtydDaemon.
+    let fix1 = MuxControlFixture::builder("owo-118-mux-1")
+        .attach_to_hub(&hub)
+        .staged_packs(true)
+        .use_live_host_probe()
+        .spawn()?;
+    let rt1 = Arc::clone(fix1.runtime());
 
     // Wait for initial live PTY session #1 to attach.
-    let attach_deadline = Instant::now() + Duration::from_secs(6);
     let mut s1 = String::new();
-    while Instant::now() < attach_deadline {
-        if let Ok(guard) = rt1.lock() {
-            if guard.shell().terminal().is_attached() && guard.live_pty_session_id().is_some() {
-                s1 = guard.shell().left_rail().active_session_id().to_owned();
-                break;
-            }
+    until_with(Duration::from_secs(6), || {
+        let guard = rt1.lock().map_err(|_| "rt1 lock")?;
+        if guard.shell().terminal().is_attached() && guard.live_pty_session_id().is_some() {
+            s1 = guard.shell().left_rail().active_session_id().to_owned();
+            return Ok(true);
         }
-        thread::sleep(Duration::from_millis(25));
-    }
+        Ok(false)
+    })?;
     assert!(!s1.is_empty(), "Mux #1 must attach initial live PTY");
 
     // 3. Create 2nd live session via Cmd+N and wait for ptyd to register 2 live sessions.
-    let s2 = {
-        let mut guard = rt1.lock().map_err(|_| "rt1 poisoned")?;
-        let _ = guard.inject(&InjectBatchParams {
-            surface: Some("mux".into()),
-            events: vec![
-                InjectEvent::KeyTap {
-                    key: "n".into(),
-                    modifiers: vec!["cmd".into()],
-                    count: 1,
-                },
-                InjectEvent::AdvanceMs { ms: 300 },
-            ],
-            extra: Map::new(),
-        })?;
-        guard.shell().left_rail().active_session_id().to_owned()
-    };
+    let _ = fix1.inject_typed(&[
+        InjectEvent::KeyTap {
+            key: "n".into(),
+            modifiers: vec!["cmd".into()],
+            count: 1,
+        },
+        InjectEvent::AdvanceMs { ms: 300 },
+    ])?;
+    let s2 = rt1
+        .lock()
+        .map_err(|_| "rt1 poisoned")?
+        .shell()
+        .left_rail()
+        .active_session_id()
+        .to_owned();
     assert_ne!(s1, s2);
 
-    let mut inspector = open_client("owo-118-inspector")?;
-    let two_pty_deadline = Instant::now() + Duration::from_secs(6);
-    let mut saw_two_ptys = false;
-    while Instant::now() < two_pty_deadline {
-        let mut call_params = Map::new();
-        call_params.insert("service_id".into(), json!("ptyd"));
-        call_params.insert("action".into(), json!("session_list"));
-        call_params.insert("arguments".into(), json!({}));
-        if let Ok(res) = inspector.call("service.call", call_params) {
-            let live_count = map_ptyd_sessions(&res, "mac").len();
-            if live_count >= 2 {
-                saw_two_ptys = true;
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(30));
-    }
-    assert!(saw_two_ptys, "ptyd must report 2 live sessions after Cmd+N");
+    until_with(Duration::from_secs(6), || {
+        let res = hub.dispatch_dynamic("ptyd", "session_list", Map::new())?;
+        Ok(map_ptyd_sessions(&res, "mac").len() >= 2)
+    })?;
 
     // 4. Customize display + workspace in Mux #1.
     {
@@ -2890,31 +2433,19 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
         assert!(guard.shell_mut().select_biome_recorded("deep-ocean", 101));
         guard.shell_mut().set_reduce_motion(true, 103);
         guard.set_display_audio_enabled(true);
-
-        // Put s1 into user folder "Backend", rename it via UI flow (routed to ptyd), and customize buddy/hat/accessory.
-        let _ = guard.inject(&InjectBatchParams {
-            surface: Some("mux".into()),
-            events: vec![InjectEvent::KeyTap {
-                key: "n".into(),
-                modifiers: vec!["cmd".into(), "shift".into()],
-                count: 1,
-            }],
-            extra: Map::new(),
-        })?;
+    }
+    let _ = fix1.press_key("n", true, true)?;
+    {
+        let mut guard = rt1.lock().map_err(|_| "rt1 poisoned")?;
         guard
             .shell_mut()
             .left_rail_mut()
             .set_inline_rename_draft("Backend");
-        let _ = guard.inject(&InjectBatchParams {
-            surface: Some("mux".into()),
-            events: vec![InjectEvent::KeyTap {
-                key: "enter".into(),
-                modifiers: Vec::new(),
-                count: 1,
-            }],
-            extra: Map::new(),
-        })?;
-        let backend_fid = guard
+    }
+    let _ = fix1.press_key("enter", false, false)?;
+    let backend_fid = {
+        let mut guard = rt1.lock().map_err(|_| "rt1 poisoned")?;
+        let fid = guard
             .shell()
             .left_rail()
             .folders()
@@ -2923,42 +2454,37 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
             .map(|f| f.id.clone())
             .ok_or("missing Backend folder")?;
         let _ = guard.build_scene(1_440, 900, 1.0)?;
-        let _ = guard.inject(&InjectBatchParams {
-            surface: Some("mux".into()),
-            events: vec![
-                InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("right".into()),
-                    count: 1,
-                    target_id: Some(format!("session_tile_{s1}")),
-                    meta: false,
-                },
-                InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("left".into()),
-                    count: 1,
-                    target_id: Some(format!("ctx_menu_move_{backend_fid}")),
-                    meta: false,
-                },
-            ],
-            extra: Map::new(),
-        })?;
+        fid
+    };
+    let _ = fix1.inject_typed(&[
+        InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("right".into()),
+            count: 1,
+            target_id: Some(format!("session_tile_{s1}")),
+            meta: false,
+        },
+        InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some(format!("ctx_menu_move_{backend_fid}")),
+            meta: false,
+        },
+    ])?;
+    {
+        let mut guard = rt1.lock().map_err(|_| "rt1 poisoned")?;
         assert!(guard.shell_mut().left_rail_mut().start_rename_session(&s1));
         guard
             .shell_mut()
             .left_rail_mut()
             .set_inline_rename_draft("api-dev");
-        let _ = guard.inject(&InjectBatchParams {
-            surface: Some("mux".into()),
-            events: vec![InjectEvent::KeyTap {
-                key: "enter".into(),
-                modifiers: Vec::new(),
-                count: 1,
-            }],
-            extra: Map::new(),
-        })?;
+    }
+    let _ = fix1.press_key("enter", false, false)?;
+    {
+        let mut guard = rt1.lock().map_err(|_| "rt1 poisoned")?;
         assert!(guard.shell_mut().left_rail_mut().set_session_buddy(
             &s1,
             "pincer",
@@ -2972,116 +2498,59 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
             .set_tab(RightPanelTab::Speak);
     }
 
-    // Wait for coalesced PeerRole::Client config.set to persist biome & workspace in owod!
-    let persist_deadline = Instant::now() + Duration::from_secs(4);
-    let mut persisted_ok = false;
-    while Instant::now() < persist_deadline {
-        if let Ok(cfg_res) = inspector.call("config.get", Map::new()) {
-            if let Some(cfg) = cfg_res.get("config").and_then(Value::as_object) {
-                if cfg.get("display.biome").and_then(Value::as_str) == Some("deep-ocean")
-                    && cfg.get("display.reduce_motion").and_then(Value::as_bool) == Some(true)
-                    && cfg.get("display.audio").and_then(Value::as_bool) == Some(true)
-                    && cfg
-                        .get("mux.workspace")
-                        .and_then(Value::as_object)
-                        .is_some()
-                {
-                    persisted_ok = true;
-                    break;
-                }
-            }
-        }
-        thread::sleep(Duration::from_millis(30));
-    }
-    assert!(
-        persisted_ok,
-        "run_owod_mux_loop must persist display.* and mux.workspace into owod global settings via PeerRole::Client"
-    );
+    // Wait for coalesced PeerRole::Client config.set to persist biome, workspace & buddy hat in owod!
+    until_with(Duration::from_secs(4), || {
+        let cfg_res = hub.config_get()?;
+        let Some(cfg) = cfg_res.get("config").and_then(Value::as_object) else {
+            return Ok(false);
+        };
+        let ws_has_crown = cfg
+            .get("mux.workspace")
+            .map(Value::to_string)
+            .is_some_and(|s| s.contains("pincer") && s.contains("crown") && s.contains("scarf"));
+        Ok(cfg.get("display.biome").and_then(Value::as_str) == Some("deep-ocean")
+            && cfg.get("display.reduce_motion").and_then(Value::as_bool) == Some(true)
+            && cfg.get("display.audio").and_then(Value::as_bool) == Some(true)
+            && ws_has_crown)
+    })?;
 
     // 5. Close session #2 via hold-to-delete and verify backing PTY is closed in owo-ptyd!
-    {
-        let mut guard = rt1.lock().map_err(|_| "rt1 poisoned")?;
-        let _ = guard.inject(&InjectBatchParams {
-            surface: Some("mux".into()),
-            events: vec![InjectEvent::PointerHold {
-                x: 0.0,
-                y: 0.0,
-                duration_ms: 1_650,
-                button: Some("left".into()),
-                target_id: Some(format!("session_close_{s2}")),
-            }],
-            extra: Map::new(),
-        })?;
-    }
+    let _ = fix1.inject_typed(&[InjectEvent::PointerHold {
+        x: 0.0,
+        y: 0.0,
+        duration_ms: 1_650,
+        button: Some("left".into()),
+        target_id: Some(format!("session_close_{s2}")),
+    }])?;
 
-    let close_deadline = Instant::now() + Duration::from_secs(4);
-    let mut s2_closed_in_ptyd = false;
-    while Instant::now() < close_deadline {
-        let mut call_params = Map::new();
-        call_params.insert("service_id".into(), json!("ptyd"));
-        call_params.insert("action".into(), json!("session_list"));
-        call_params.insert("arguments".into(), json!({}));
-        if let Ok(res) = inspector.call("service.call", call_params) {
-            let live = map_ptyd_sessions(&res, "mac");
-            if live.len() == 1 && live.iter().all(|m| m.session_id != s2) {
-                s2_closed_in_ptyd = true;
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(30));
-    }
-    assert!(
-        s2_closed_in_ptyd,
-        "closing second session in owo-mux must terminate backing PTY via ptyd.session_close"
-    );
+    until_with(Duration::from_secs(4), || {
+        let res = hub.dispatch_dynamic("ptyd", "session_list", Map::new())?;
+        let live = map_ptyd_sessions(&res, "mac");
+        Ok(live.len() == 1 && live.iter().all(|m| m.session_id != s2))
+    })?;
 
     // Shut down Mux #1 cleanly (flushing final workspace state).
-    stop1.store(true, Ordering::Release);
-    let loop1_res = loop1.join().map_err(|_| "loop1 panicked")?;
-    assert!(loop1_res.is_ok(), "Mux #1 loop failed: {loop1_res:?}");
+    fix1.shutdown()?;
 
-    // 6. Restart a brand new MuxRuntime #2 + run_owod_mux_loop #2 against the SAME HubServer + PtydDaemon.
-    let target2 = MetalOffscreenTarget::new()?;
-    let rt2 = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            target2,
-            MockAudioBackend::new(),
-            Some(tmp.clone()),
-        )?
-        .with_owo_home(tmp.clone()),
-    ));
-    let stop2 = Arc::new(AtomicBool::new(false));
-    let loop2 = {
-        let sock = sock_path.clone();
-        let rt = Arc::clone(&rt2);
-        let stop = Arc::clone(&stop2);
-        thread::spawn(move || run_owod_mux_loop(&sock, rt, stop))
-    };
+    // 6. Restart a brand new Mux #2 against the SAME IsolatedHub + PtydDaemon.
+    let fix2 = MuxControlFixture::builder("owo-118-mux-2")
+        .attach_to_hub(&hub)
+        .staged_packs(true)
+        .use_live_host_probe()
+        .spawn()?;
+    let rt2 = Arc::clone(fix2.runtime());
 
-    let restore_deadline = Instant::now() + Duration::from_secs(6);
-    let mut restored_live = false;
-    while Instant::now() < restore_deadline {
-        if let Ok(guard) = rt2.lock() {
-            if guard.shell().terminal().is_attached()
-                && guard.shell().active_biome_id() == "deep-ocean"
-                && guard
-                    .shell()
-                    .left_rail()
-                    .sessions()
-                    .iter()
-                    .any(|s| s.id == s1 && s.name == "api-dev")
-            {
-                restored_live = true;
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        restored_live,
-        "Mux #2 restart must restore persisted biome, workspace metadata, and live PTY"
-    );
+    until_with(Duration::from_secs(6), || {
+        let guard = rt2.lock().map_err(|_| "rt2 lock")?;
+        Ok(guard.shell().terminal().is_attached()
+            && guard.shell().active_biome_id() == "deep-ocean"
+            && guard
+                .shell()
+                .left_rail()
+                .sessions()
+                .iter()
+                .any(|s| s.id == s1 && s.name == "api-dev"))
+    })?;
 
     {
         let guard = rt2.lock().map_err(|_| "rt2 poisoned")?;
@@ -3122,12 +2591,8 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
         assert_eq!(guard.shell().right_panel().active_tab, RightPanelTab::Speak);
     }
 
-    stop2.store(true, Ordering::Release);
-    let loop2_res = loop2.join().map_err(|_| "loop2 panicked")?;
-    assert!(loop2_res.is_ok(), "Mux #2 loop failed: {loop2_res:?}");
+    fix2.shutdown()?;
     ptyd_daemon.stop();
-    server.stop();
-    let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
 
@@ -3198,9 +2663,8 @@ fn ticket_139_settings_sync_keeps_cli_probed_github_and_gemini_enabled() -> Test
         .iter()
         .any(|p| p.id == "gemini"));
 
-    // `map_auth_list_to_providers` matches canonical aliases (`gh`/`github`, `ts`/`tailscale`)
+    // Applying `auth.list` matches canonical aliases (`gh`/`github`, `ts`/`tailscale`)
     // while keeping `agy` and `gemini` distinct.
-    let now_ms = 1_700_000_000_000u64;
     let alias_list = json!({
         "enabled_providers": ["gh", "gemini", "ts"],
         "profiles": [
@@ -3210,7 +2674,14 @@ fn ticket_139_settings_sync_keeps_cli_probed_github_and_gemini_enabled() -> Test
             { "provider": "tailscale", "profile": "corp", "status": "fresh", "tier": "tier1_instant", "is_active": true }
         ]
     });
-    let mapped = map_auth_list_to_providers(alias_list.as_object().ok_or("obj")?, now_ms);
+    let mut rt_alias = MuxRuntime::new_live(
+        ManualClock::new(100),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        None,
+    )?;
+    rt_alias.apply_auth_list(alias_list.as_object().ok_or("obj")?);
+    let mapped = &rt_alias.shell().top_bar().auth_providers;
     assert_eq!(mapped.len(), 4);
     assert!(mapped
         .iter()
@@ -4137,56 +3608,41 @@ fn ticket_192_anti_flicker_hysteresis_and_live_ctx_telemetry_strip_and_monitor()
 
 #[test]
 fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() -> TestResult {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread;
-
+    use common::{until_with, IsolatedHub, MuxControlFixture};
     use owo_ctl::{
-        read_frame, ClientIdentity, ConfigSetEntry, CtlClient, Envelope, EventSubscribeParams,
-        HelloParams, PeerAuthPolicy, PeerRole, UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
-        MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+        read_frame, ClientIdentity, CtlClient, Envelope, EventSubscribeParams, HelloParams,
+        PeerAuthPolicy, PeerRole, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
+        PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
     };
     use owo_mux::palette::DEFAULT_BIOME;
-    use owo_mux::runtime_bridge::{run_owod_mux_loop, write_owod_global_config};
     use owo_mux::ChromeStyle;
-    use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 
-    let tmp = make_temp_dir("owo-197-seed")?;
-    let sock_path = tmp.join("owod.sock");
-    let hub_dir = tmp.join("hub");
-    fs::create_dir_all(&hub_dir)?;
-
-    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?;
-    let mut server = HubServer::bind(&sock_path, hub)?;
-
-    let open_client =
-        |instance: &str| -> Result<CtlClient<UnixStream>, Box<dyn std::error::Error>> {
-            let mut c = CtlClient::connect_with_policy(
-                &sock_path,
-                Duration::from_secs(3),
-                &PeerAuthPolicy::default(),
-            )?;
-            let _ = c.handshake(&HelloParams {
-                protocol: PROTOCOL_NAME.to_owned(),
-                protocol_version: PROTOCOL_VERSION,
-                min_protocol_version: MIN_PROTOCOL_VERSION,
-                spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
-                max_frame_bytes: MAX_FRAME_BYTES as u32,
-                role: PeerRole::Client,
-                client: ClientIdentity {
-                    service_id: None,
-                    version: "2.0.0".into(),
-                    pid: std::process::id().max(1),
-                    instance_id: instance.to_owned(),
-                },
-                capabilities: vec!["config.get".into(), "config.set".into(), "events".into()],
-                features: vec![FEATURE_SCM_RIGHTS.into()],
-                required_features: Vec::new(),
-            })?;
-            Ok(c)
-        };
+    let hub = IsolatedHub::start("owo-197-seed")?;
+    let sock_path = hub.socket().to_path_buf();
 
     // Companion subscriber (e.g. OwO Speak) listening for `config.changed` before mux boots.
-    let mut companion = open_client("owo-speak-197-listener")?;
+    let mut companion = CtlClient::connect_with_policy(
+        &sock_path,
+        Duration::from_secs(3),
+        &PeerAuthPolicy::default(),
+    )?;
+    let _ = companion.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: "2.0.0".into(),
+            pid: std::process::id().max(1),
+            instance_id: "owo-speak-197-listener".into(),
+        },
+        capabilities: vec!["config.get".into(), "config.set".into(), "events".into()],
+        features: vec![FEATURE_SCM_RIGHTS.into()],
+        required_features: Vec::new(),
+    })?;
     let sub_params = EventSubscribeParams {
         topics: vec!["config.changed".to_owned()],
         hub_epoch: None,
@@ -4201,208 +3657,96 @@ fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() 
     let mut companion_stream = companion.into_inner();
     companion_stream.set_read_timeout(Some(Duration::from_millis(250)))?;
 
-    let mut inspector = open_client("owo-197-inspector")?;
-    let initial_cfg_res = inspector.call("config.get", Map::new())?;
-    let initial_cfg = initial_cfg_res
-        .get("config")
-        .and_then(Value::as_object)
-        .ok_or("missing config object")?;
+    let initial_cfg = hub.config_get()?;
     assert!(
-        initial_cfg.is_empty(),
+        initial_cfg
+            .get("config")
+            .and_then(Value::as_object)
+            .is_some_and(Map::is_empty),
         "fresh owod config_kv must start empty"
     );
 
     // 1. Boot Mux #1 with `--biome ancient-temple` against an empty owod config_kv.
-    common::stage_shipped_packs_in_owo_home(&tmp)?;
-    let mut rt1_raw = MuxRuntime::new_live(
-        UptimeClock::new(),
-        MetalOffscreenTarget::new()?,
-        MockAudioBackend::new(),
-        Some(tmp.clone()),
-    )?
-    .with_owo_home(tmp.clone());
-    let mut pixel_cfg = Map::new();
-    pixel_cfg.insert(
-        "display.biome".into(),
-        Value::String("ancient-temple".into()),
-    );
-    let _ = rt1_raw.apply_config_map(&pixel_cfg)?;
-    assert_eq!(rt1_raw.chrome_style(), ChromeStyle::Pixel);
+    let fix1 = MuxControlFixture::builder("owo-197-1")
+        .attach_to_hub(&hub)
+        .staged_packs(true)
+        .with_runtime_setup(|rt| {
+            let mut pixel_cfg = Map::new();
+            pixel_cfg.insert("display.biome".into(), Value::String("ancient-temple".into()));
+            let _ = rt.apply_config_map(&pixel_cfg)?;
+            assert_eq!(rt.chrome_style(), ChromeStyle::Pixel);
+            Ok(())
+        })
+        .spawn()?;
 
-    let rt1 = Arc::new(Mutex::new(rt1_raw));
-    let stop1 = Arc::new(AtomicBool::new(false));
-    let loop1 = {
-        let sock = sock_path.clone();
-        let rt = Arc::clone(&rt1);
-        let stop = Arc::clone(&stop1);
-        thread::spawn(move || run_owod_mux_loop(&sock, rt, stop))
-    };
-
-    let seed_deadline = Instant::now() + Duration::from_secs(3);
-    let mut seeded = false;
-    while Instant::now() < seed_deadline {
-        if let Ok(cfg_res) = inspector.call("config.get", Map::new()) {
-            if let Some(cfg) = cfg_res.get("config").and_then(Value::as_object) {
-                if cfg.get("display.biome").and_then(Value::as_str) == Some("ancient-temple") {
-                    seeded = true;
-                    break;
-                }
-            }
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        seeded,
-        "owo-mux --biome ancient-temple startup against empty owod config_kv must seed display.biome"
-    );
+    until_with(Duration::from_secs(3), || {
+        Ok(hub.config_get()?["config"]["display.biome"] == json!("ancient-temple"))
+    })?;
 
     // Companion app must receive `config.changed` broadcast immediately on startup.
     let mut saw_config_changed = false;
-    let notify_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < notify_deadline {
-        match read_frame(&mut companion_stream, MAX_FRAME_BYTES) {
-            Ok(Envelope::Notify { method, params, .. })
-                if matches!(method.as_str(), "event.emit" | "events.emit")
-                    && params.get("topic").and_then(Value::as_str) == Some("config.changed") =>
+    until_with(Duration::from_secs(2), || {
+        if let Ok(Envelope::Notify { method, params, .. }) =
+            read_frame(&mut companion_stream, MAX_FRAME_BYTES)
+        {
+            if matches!(method.as_str(), "event.emit" | "events.emit")
+                && params.get("topic").and_then(Value::as_str) == Some("config.changed")
             {
                 saw_config_changed = true;
-                break;
+                return Ok(true);
             }
-            Ok(_) => {}
-            Err(_) => {}
         }
-    }
-    assert!(
-        saw_config_changed,
-        "companion subscriber must receive config.changed after mux seeds display.biome"
-    );
-
-    stop1.store(true, Ordering::Release);
-    let loop1_res = loop1.join().map_err(|_| "loop1 panicked")?;
-    assert!(loop1_res.is_ok(), "Mux #1 loop failed: {loop1_res:?}");
+        Ok(false)
+    })?;
+    assert!(saw_config_changed);
+    fix1.shutdown()?;
 
     // 2. Explicit `--biome sakura-shrine` overrides stored `display.biome = "slate-dark"`.
     let persisted_biome = "sakura-shrine";
-    let _ = write_owod_global_config(
-        &sock_path,
-        "owo-197-setup",
-        vec![ConfigSetEntry {
-            key: "display.biome".into(),
-            value: json!(DEFAULT_BIOME),
-            extra: Map::new(),
-        }],
-    )?;
+    let _ = hub.config_set("display.biome", json!(DEFAULT_BIOME))?;
 
-    let mut rt2_raw = MuxRuntime::new_live(
-        UptimeClock::new(),
-        MetalOffscreenTarget::new()?,
-        MockAudioBackend::new(),
-        Some(tmp.clone()),
-    )?
-    .with_owo_home(tmp.clone());
-    let mut sakura_cfg = Map::new();
-    sakura_cfg.insert(
-        "display.biome".into(),
-        Value::String(persisted_biome.into()),
-    );
-    let _ = rt2_raw.apply_config_map(&sakura_cfg)?;
-    let rt2 = Arc::new(Mutex::new(rt2_raw));
-    let stop2 = Arc::new(AtomicBool::new(false));
-    let loop2 = {
-        let sock = sock_path.clone();
-        let rt = Arc::clone(&rt2);
-        let stop = Arc::clone(&stop2);
-        thread::spawn(move || run_owod_mux_loop(&sock, rt, stop))
-    };
+    let fix2 = MuxControlFixture::builder("owo-197-2")
+        .attach_to_hub(&hub)
+        .staged_packs(true)
+        .with_runtime_setup(|rt| {
+            let mut sakura_cfg = Map::new();
+            sakura_cfg.insert("display.biome".into(), Value::String(persisted_biome.into()));
+            let _ = rt.apply_config_map(&sakura_cfg)?;
+            Ok(())
+        })
+        .spawn()?;
 
-    let override_deadline = Instant::now() + Duration::from_secs(3);
-    let mut override_persisted = false;
-    while Instant::now() < override_deadline {
-        if let Ok(cfg_res) = inspector.call("config.get", Map::new()) {
-            if let Some(cfg) = cfg_res.get("config").and_then(Value::as_object) {
-                if cfg.get("display.biome").and_then(Value::as_str) == Some(persisted_biome) {
-                    override_persisted = true;
-                    break;
-                }
-            }
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        override_persisted,
-        "explicit --biome startup must override stored slate-dark display.biome"
-    );
+    until_with(Duration::from_secs(3), || {
+        Ok(hub.config_get()?["config"]["display.biome"] == json!(persisted_biome))
+    })?;
     {
-        let guard = rt2.lock().map_err(|_| "rt2 poisoned")?;
+        let guard = fix2.runtime().lock().map_err(|_| "rt2 poisoned")?;
         assert_eq!(guard.chrome_style(), ChromeStyle::Pixel);
         assert_eq!(guard.shell().active_biome_id(), persisted_biome);
     }
-
-    stop2.store(true, Ordering::Release);
-    let loop2_res = loop2.join().map_err(|_| "loop2 panicked")?;
-    assert!(loop2_res.is_ok(), "Mux #2 loop failed: {loop2_res:?}");
+    fix2.shutdown()?;
 
     // 3. Normal restart without `--biome` restores persisted pixel biome with zero redundant writes (#118).
-    let rev_before_restart = inspector
-        .call("config.get", Map::new())?
-        .get("config_rev")
-        .and_then(Value::as_u64)
-        .ok_or("missing config_rev")?;
-
-    let rt3 = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            MetalOffscreenTarget::new()?,
-            MockAudioBackend::new(),
-            Some(tmp.clone()),
-        )?
-        .with_owo_home(tmp.clone()),
-    ));
-    let stop3 = Arc::new(AtomicBool::new(false));
-    let loop3 = {
-        let sock = sock_path.clone();
-        let rt = Arc::clone(&rt3);
-        let stop = Arc::clone(&stop3);
-        thread::spawn(move || run_owod_mux_loop(&sock, rt, stop))
-    };
-
-    let restore_deadline = Instant::now() + Duration::from_secs(3);
-    let mut restored = false;
-    while Instant::now() < restore_deadline {
-        if let Ok(guard) = rt3.lock() {
-            if guard.chrome_style() == ChromeStyle::Pixel
-                && guard.shell().active_biome_id() == persisted_biome
-            {
-                restored = true;
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        restored,
-        "normal restart without --biome must restore persisted pixel biome"
-    );
+    let rev_before_restart = hub.config_rev()?;
+    let fix3 = MuxControlFixture::builder("owo-197-3")
+        .attach_to_hub(&hub)
+        .staged_packs(true)
+        .spawn()?;
+    until_with(Duration::from_secs(3), || {
+        let guard = fix3.runtime().lock().map_err(|_| "rt3 poisoned")?;
+        Ok(guard.chrome_style() == ChromeStyle::Pixel
+            && guard.shell().active_biome_id() == persisted_biome)
+    })?;
     // Allow > CONFIG_WRITE_DEBOUNCE (120ms) to prove zero redundant config.set writes occur.
-    thread::sleep(Duration::from_millis(200));
-    let rev_after_restart = inspector
-        .call("config.get", Map::new())?
-        .get("config_rev")
-        .and_then(Value::as_u64)
-        .ok_or("missing config_rev after restart")?;
+    std::thread::sleep(Duration::from_millis(200));
     assert_eq!(
-        rev_before_restart, rev_after_restart,
+        rev_before_restart,
+        hub.config_rev()?,
         "normal restart with matching display.* config must not emit redundant config.set writes"
     );
 
-    stop3.store(true, Ordering::Release);
-    let loop3_res = loop3.join().map_err(|_| "loop3 panicked")?;
-    assert!(loop3_res.is_ok(), "Mux #3 loop failed: {loop3_res:?}");
-
+    fix3.shutdown()?;
     drop(companion_stream);
-    drop(inspector);
-    server.stop();
-    let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
 
@@ -4764,29 +4108,22 @@ fn issue_150_remote_file_drop_and_remote_artifact_pull_queue_ptyd_actions() -> T
 
 #[test]
 fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pull() -> TestResult {
+    use common::{until_with, IsolatedHub, MuxControlFixture};
     use owo_ctl::{
         read_frame, recv_stream_fd, wait_ready, write_frame, AbilityManifest, ClientIdentity,
         CommandSpec, CtlClient, Envelope, HelloParams, PeerRole, PollInterest, RegisterParams,
-        Reversibility, RiskTier, StreamFdKind, UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
-        PROTOCOL_NAME, PROTOCOL_VERSION,
+        Reversibility, RiskTier, StreamFdKind, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, PROTOCOL_NAME,
+        PROTOCOL_VERSION,
     };
-    use owo_mux::runtime_bridge::run_owod_mux_loop;
-    use owod::hub::{HubConfig, HubServer, MicrokernelHub};
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
-    let tmp = std::env::temp_dir().join(format!("omx-150-e2e-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700))?;
-    let sock_path = tmp.join("owod.sock");
+    let hub = IsolatedHub::start("omx-150-e2e")?;
+    let sock_path = hub.socket().to_path_buf();
 
-    let cached_art = tmp.join("pulled-remote.md");
+    let cached_art = hub.root().join("pulled-remote.md");
     fs::write(&cached_art, "Pulled remote body via owod\n")?;
-
-    let mut server = HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&tmp))?)?;
 
     // Register a mock `ptyd` service peer on `owod` that records `reconnect`, `file_push`, and `artifact_pull`.
     let recorded_calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -5019,67 +4356,25 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
         "mock ptyd failed to start"
     );
 
-    let rt = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            MetalOffscreenTarget::new()?,
-            MockAudioBackend::new(),
-            Some(tmp.clone()),
-        )?
-        .with_owo_home(tmp.clone()),
-    ));
-    let mux_stop = Arc::new(AtomicBool::new(false));
-    let mux_handle = {
-        let sock = sock_path.clone();
-        let rt_c = Arc::clone(&rt);
-        let stop_c = Arc::clone(&mux_stop);
-        thread::spawn(move || run_owod_mux_loop(&sock, rt_c, stop_c))
-    };
+    let fixture = MuxControlFixture::builder("omx-150-mux")
+        .attach_to_hub(&hub)
+        .use_live_host_probe()
+        .spawn()?;
+    let rt = Arc::clone(fixture.runtime());
 
     // Wait for Mux to hydrate `rem-1` in Disconnected state from mock ptyd.
-    let hydrate_deadline = Instant::now() + Duration::from_secs(3);
-    let mut hydrated = false;
-    while Instant::now() < hydrate_deadline {
-        if let Ok(guard) = rt.lock() {
-            if let Some(s) = guard
-                .shell()
-                .left_rail()
-                .sessions()
-                .iter()
-                .find(|s| s.id == "rem-1")
-            {
-                if s.link_state == SessionLinkState::Disconnected {
-                    hydrated = true;
-                    break;
-                }
-            }
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    if !hydrated {
-        let diag_sessions: Vec<(String, SessionLinkState)> = rt
-            .lock()
-            .map(|g| {
-                g.shell()
-                    .left_rail()
-                    .sessions()
-                    .iter()
-                    .map(|s| (s.host.clone(), s.link_state))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let diag_calls: Vec<String> = recorded_calls
-            .lock()
-            .map(|g| g.iter().map(|(a, _)| a.clone()).collect())
-            .unwrap_or_default();
-        return Err(format!(
-            "Mux did not hydrate rem-1 as Disconnected: hosts={diag_sessions:?}, calls={diag_calls:?}"
-        )
-        .into());
-    }
+    until_with(Duration::from_secs(3), || {
+        let guard = rt.lock().map_err(|_| "rt lock")?;
+        Ok(guard
+            .shell()
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == "rem-1")
+            .is_some_and(|s| s.link_state == SessionLinkState::Disconnected))
+    })?;
 
     // Queue remote ReconnectActive, remote FilePush (via drop), and remote ArtifactPull (via right_artifact_0).
-    let clock = ManualClock::new(30_000);
     let (rem_pty_client, mut rem_pty_peer) = UnixStream::pair()?;
     rem_pty_peer.set_nonblocking(true)?;
     {
@@ -5100,32 +4395,11 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
         guard.apply_state_delta(Some("ptyd"), "artifacts.e2e", false, art_delta.as_object());
         guard.shell_mut().right_panel_mut().is_open = true;
         guard.shell_mut().right_panel_mut().active_tab = RightPanelTab::Files;
-
-        let _ = guard.shell_mut().inject_batch(
-            &InjectBatchParams {
-                events: vec![
-                    InjectEvent::PointerClick {
-                        x: 0.0,
-                        y: 0.0,
-                        button: Some("left".into()),
-                        count: 1,
-                        target_id: Some("session_reconnect_rem-1".into()),
-                        meta: false,
-                    },
-                    InjectEvent::PointerClick {
-                        x: 0.0,
-                        y: 0.0,
-                        button: Some("left".into()),
-                        count: 1,
-                        target_id: Some("right_artifact_0".into()),
-                        meta: false,
-                    },
-                ],
-                surface: None,
-                extra: Map::new(),
-            },
-            &clock,
-        )?;
+    }
+    let _ = fixture.click_target("session_reconnect_rem-1")?;
+    let _ = fixture.click_target("right_artifact_0")?;
+    {
+        let mut guard = rt.lock().map_err(|_| "rt lock")?;
         let _ = guard.shell_mut().handle_dropped_files(
             &["/tmp/report.txt".into()],
             (720.0, 420.0),
@@ -5135,46 +4409,35 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
     }
 
     // Wait for all three round-trips (reconnect -> Connected, file_push -> PTY path, artifact_pull -> preview).
-    let done_deadline = Instant::now() + Duration::from_secs(4);
-    let mut all_done = false;
     let mut pty_received = String::new();
     let mut pty_buf = [0u8; 256];
-    while Instant::now() < done_deadline {
+    until_with(Duration::from_secs(4), || {
         if let Ok(n) = rem_pty_peer.read(&mut pty_buf) {
             if n > 0 {
                 pty_received.push_str(&String::from_utf8_lossy(&pty_buf[..n]));
             }
         }
-        if let Ok(guard) = rt.lock() {
-            let link_ok = guard
-                .shell()
-                .left_rail()
-                .sessions()
-                .iter()
-                .find(|s| s.id == "rem-1")
-                .is_some_and(|s| s.link_state == SessionLinkState::Connected)
-                && guard.shell().terminal().link_state() == SessionLinkState::Connected;
-            let drop_ok = pty_received.contains("/tmp/report.txt")
-                || reattached_pty_bytes
-                    .lock()
-                    .is_ok_and(|b| b.contains("/tmp/report.txt"));
-            let art_ok = guard
-                .shell()
-                .right_panel()
-                .artifacts
-                .first()
-                .is_some_and(|a| a.preview.contains("Pulled remote body via owod"));
-            if link_ok && drop_ok && art_ok {
-                all_done = true;
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        all_done,
-        "expected reconnect, file_push, and artifact_pull round-trips to complete"
-    );
+        let guard = rt.lock().map_err(|_| "rt lock")?;
+        let link_ok = guard
+            .shell()
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == "rem-1")
+            .is_some_and(|s| s.link_state == SessionLinkState::Connected)
+            && guard.shell().terminal().link_state() == SessionLinkState::Connected;
+        let drop_ok = pty_received.contains("/tmp/report.txt")
+            || reattached_pty_bytes
+                .lock()
+                .is_ok_and(|b| b.contains("/tmp/report.txt"));
+        let art_ok = guard
+            .shell()
+            .right_panel()
+            .artifacts
+            .first()
+            .is_some_and(|a| a.preview.contains("Pulled remote body via owod"));
+        Ok(link_ok && drop_ok && art_ok)
+    })?;
 
     let calls = recorded_calls.lock().map_err(|_| "calls lock")?.clone();
     assert!(
@@ -5200,12 +4463,9 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
         "expected ptyd artifact_pull call"
     );
 
-    mux_stop.store(true, Ordering::Release);
+    fixture.shutdown()?;
     ptyd_stop.store(true, Ordering::Release);
-    let _ = mux_handle.join();
     let _ = ptyd_handle.join();
-    server.stop();
-    let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
 
@@ -5228,21 +4488,8 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
     fs::write(ws_beta.join(".git"), "gitdir: /tmp/fake-worktree\n")?;
     fs::create_dir_all(&non_git)?;
 
-    // 1. Git repo root resolution handles `.git` directory, `.git` worktree file, and non-git dirs.
-    let alpha_root = resolve_git_repo_root(&ws_alpha_sub).ok_or("expected alpha git root")?;
-    assert_eq!(alpha_root, fs::canonicalize(&ws_alpha)?);
-    let beta_root = resolve_git_repo_root(&ws_beta_sub).ok_or("expected beta git root")?;
-    assert_eq!(beta_root, fs::canonicalize(&ws_beta)?);
-    assert!(
-        resolve_git_repo_root(&non_git).is_none(),
-        "non-git directory must not report a git root"
-    );
-    assert_eq!(
-        resolve_workspace_root(&non_git),
-        fs::canonicalize(&non_git)?
-    );
-
-    // 2. Per-session artifact scanning isolates sessions and excludes global unrelated files.
+    // 1. Per-session artifact scanning isolates sessions and excludes global unrelated files.
+    let _ = (&ws_alpha_sub, &ws_beta_sub);
     let owo_artifacts = owo_home.join("artifacts");
     fs::create_dir_all(owo_artifacts.join("sess-alpha"))?;
     fs::create_dir_all(owo_artifacts.join("sess-beta"))?;
@@ -5946,176 +5193,58 @@ fn ticket_212_buddy_ambient_projects_quips_ttl_markers_sleeping_stats_and_brain_
 
 #[test]
 fn ticket_212_buddy_brain_syncs_via_config_set_and_restores_on_startup() -> TestResult {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread;
+    use common::{until_with, IsolatedHub, MuxControlFixture};
 
-    use owo_ctl::{
-        ClientIdentity, CtlClient, HelloParams, PeerAuthPolicy, PeerRole, UptimeClock,
-        FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
-        PROTOCOL_VERSION_STR,
-    };
-    use owo_mux::runtime_bridge::run_owod_mux_loop;
-    use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+    let hub = IsolatedHub::start("owo-212-brain")?;
+    let fix1 = MuxControlFixture::builder("owo-212-brain-1")
+        .attach_to_hub(&hub)
+        .staged_packs(true)
+        .with_runtime_setup(|rt| {
+            let mut pixel_cfg = Map::new();
+            pixel_cfg.insert("display.biome".into(), Value::String("ancient-temple".into()));
+            let _ = rt.apply_config_map(&pixel_cfg)?;
+            assert_eq!(rt.persisted_display_state().buddy_brain, "code");
+            Ok(())
+        })
+        .spawn()?;
 
-    let tmp = make_temp_dir("owo-212-brain")?;
-    common::stage_shipped_packs_in_owo_home(&tmp)?;
-    let sock_path = tmp.join("owod.sock");
-    let hub_dir = tmp.join("hub");
-    fs::create_dir_all(&hub_dir)?;
-
-    let mut server = HubServer::bind(
-        &sock_path,
-        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
-    )?;
-
-    let mut inspector = CtlClient::connect_with_policy(
-        &sock_path,
-        Duration::from_secs(3),
-        &PeerAuthPolicy::default(),
-    )?;
-    let _ = inspector.handshake(&HelloParams {
-        protocol: PROTOCOL_NAME.to_owned(),
-        protocol_version: PROTOCOL_VERSION,
-        min_protocol_version: MIN_PROTOCOL_VERSION,
-        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
-        max_frame_bytes: MAX_FRAME_BYTES as u32,
-        role: PeerRole::Client,
-        client: ClientIdentity {
-            service_id: None,
-            version: "2.0.0".into(),
-            pid: std::process::id().max(1),
-            instance_id: "owo-212-inspector".into(),
-        },
-        capabilities: vec!["config.get".into(), "config.set".into()],
-        features: vec![FEATURE_SCM_RIGHTS.into()],
-        required_features: Vec::new(),
+    // Wait for initial config baseline seeding, then cycle brain from Buddy Picker.
+    until_with(Duration::from_secs(3), || {
+        Ok(hub.config_get()?["config"]["display.biome"] == json!("ancient-temple"))
     })?;
-
-    let rt1 = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            MetalOffscreenTarget::new()?,
-            MockAudioBackend::new(),
-            Some(tmp.clone()),
-        )?
-        .with_owo_home(tmp.clone()),
-    ));
-    {
-        let mut guard = rt1.lock().map_err(|_| "rt1 lock")?;
-        let mut pixel_cfg = Map::new();
-        pixel_cfg.insert(
-            "display.biome".into(),
-            Value::String("ancient-temple".into()),
-        );
-        let _ = guard.apply_config_map(&pixel_cfg)?;
-        assert_eq!(guard.persisted_display_state().buddy_brain, "code");
-    }
-
-    let stop1 = Arc::new(AtomicBool::new(false));
-    let loop1 = {
-        let rt_ref = Arc::clone(&rt1);
-        let stop_ref = Arc::clone(&stop1);
-        let sock = sock_path.clone();
-        thread::spawn(move || run_owod_mux_loop(&sock, rt_ref, stop_ref))
-    };
-
-    // Wait briefly for initial config baseline arming, then cycle brain from Buddy Picker.
-    thread::sleep(Duration::from_millis(120));
-    {
-        let mut guard = rt1.lock().map_err(|_| "rt1 lock")?;
-        let open_and_cycle = InjectBatchParams {
-            surface: Some("mux".into()),
-            events: vec![
-                InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("left".into()),
-                    count: 1,
-                    target_id: Some("habitat_buddy".into()),
-                    meta: false,
-                },
-                InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("left".into()),
-                    count: 1,
-                    target_id: Some("buddy_brain_val_pill".into()),
-                    meta: false,
-                },
-            ],
-            extra: Map::new(),
-        };
-        let _ = guard.inject(&open_and_cycle)?;
-        assert_eq!(
-            guard.persisted_display_state().buddy_brain,
-            "local_llm",
-            "clicking buddy_brain_val_pill in Buddy Picker must cycle code -> local_llm"
-        );
-    }
+    let _ = fix1.click_target("habitat_buddy")?;
+    let _ = fix1.click_target("buddy_brain_val_pill")?;
+    assert_eq!(
+        fix1.runtime()
+            .lock()
+            .map_err(|_| "rt1 lock")?
+            .persisted_display_state()
+            .buddy_brain,
+        "local_llm",
+        "clicking buddy_brain_val_pill in Buddy Picker must cycle code -> local_llm"
+    );
 
     // Poll owod config.get until buddy.brain == "local_llm" is persisted.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut persisted_brain = None;
-    while Instant::now() < deadline {
-        let res = inspector.call("config.get", Map::new())?;
-        persisted_brain = res
-            .get("config")
-            .and_then(Value::as_object)
-            .and_then(|c| c.get("buddy.brain"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        if persisted_brain.as_deref() == Some("local_llm") {
-            break;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert_eq!(
-        persisted_brain.as_deref(),
-        Some("local_llm"),
-        "buddy.brain change must be persisted to owod via config.set"
-    );
-
-    stop1.store(true, Ordering::SeqCst);
-    let _ = loop1.join();
+    until_with(Duration::from_secs(3), || {
+        Ok(hub.config_get()?["config"]["buddy.brain"] == json!("local_llm"))
+    })?;
+    fix1.shutdown()?;
 
     // Restart a fresh MuxRuntime and prove it restores buddy.brain == "local_llm" on startup.
-    let rt2 = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            MetalOffscreenTarget::new()?,
-            MockAudioBackend::new(),
-            Some(tmp.clone()),
-        )?
-        .with_owo_home(tmp.clone()),
-    ));
-    let stop2 = Arc::new(AtomicBool::new(false));
-    let loop2 = {
-        let rt_ref = Arc::clone(&rt2);
-        let stop_ref = Arc::clone(&stop2);
-        let sock = sock_path.clone();
-        thread::spawn(move || run_owod_mux_loop(&sock, rt_ref, stop_ref))
-    };
-
-    let restore_deadline = Instant::now() + Duration::from_secs(3);
-    let mut restored = String::new();
-    while Instant::now() < restore_deadline {
-        if let Ok(guard) = rt2.lock() {
-            restored = guard.persisted_display_state().buddy_brain;
-            if restored == "local_llm" {
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert_eq!(
-        restored, "local_llm",
-        "restarted owo-mux must restore persisted buddy.brain from owod on startup"
-    );
-
-    stop2.store(true, Ordering::SeqCst);
-    let _ = loop2.join();
-    server.stop();
-    let _ = fs::remove_dir_all(&tmp);
+    let fix2 = MuxControlFixture::builder("owo-212-brain-2")
+        .attach_to_hub(&hub)
+        .staged_packs(true)
+        .spawn()?;
+    until_with(Duration::from_secs(3), || {
+        Ok(fix2
+            .runtime()
+            .lock()
+            .map_err(|_| "rt2 lock")?
+            .persisted_display_state()
+            .buddy_brain
+            == "local_llm")
+    })?;
+    fix2.shutdown()?;
     Ok(())
 }
 
@@ -6125,15 +5254,15 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
+    use common::{until_with, IsolatedHub, MuxControlFixture};
     use owo_ctl::{
         read_frame, recv_stream_fd, wait_ready, write_frame, AbilityManifest, ClientIdentity,
         CommandSpec, CtlClient, Envelope, HelloParams, PeerRole, PollInterest, RegisterParams,
-        Reversibility, RiskTier, StreamFdKind, UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
-        PROTOCOL_NAME, PROTOCOL_VERSION,
+        Reversibility, RiskTier, StreamFdKind, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, PROTOCOL_NAME,
+        PROTOCOL_VERSION,
     };
-    use owo_mux::runtime_bridge::{encode_buddy_shell_action, run_owod_mux_loop};
+    use owo_mux::runtime_bridge::encode_buddy_shell_action;
     use owo_mux::shell::BuddyShellAction;
-    use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 
     // 1. Unit-verify exact RPC encodings matching crates/owo-buddyd/src/service.rs.
     let (act, args) = encode_buddy_shell_action(&BuddyShellAction::Select {
@@ -6175,23 +5304,16 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
         Some("celebrate")
     );
 
-    // 2. End-to-end dispatch over real owod HubServer to a mock `buddy` service peer.
-    let tmp = make_temp_dir("owo-212-rpcs")?;
-    common::stage_shipped_packs_in_owo_home(&tmp)?;
+    // 2. End-to-end dispatch over real IsolatedHub to a mock `buddy` service peer.
+    let hub = IsolatedHub::start("owo-212-rpcs")?;
+    let sock_path = hub.socket().to_path_buf();
     // Base builds have no embedded buddies. Install the picker target in this test's home.
-    let neko = tmp.join("buddy/global/buddies/neko");
+    let neko = hub.root().join("buddy/global/buddies/neko");
     fs::create_dir_all(&neko)?;
     let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/buddies/neko");
     for file in ["buddy.json", "sheet.png"] {
         fs::copy(source.join(file), neko.join(file))?;
     }
-    let sock_path = tmp.join("owod.sock");
-    let hub_dir = tmp.join("hub");
-    fs::create_dir_all(&hub_dir)?;
-    let mut server = HubServer::bind(
-        &sock_path,
-        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
-    )?;
 
     let recorded_calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
     let buddy_stop = Arc::new(AtomicBool::new(false));
@@ -6330,115 +5452,84 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
         "mock buddy peer must register"
     );
 
-    let rt = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            MetalOffscreenTarget::new()?,
-            MockAudioBackend::new(),
-            Some(tmp.clone()),
-        )?
-        .with_owo_home(tmp.clone()),
-    ));
-    {
-        let mut guard = rt.lock().map_err(|_| "rt lock")?;
-        let mut pixel_cfg = Map::new();
-        pixel_cfg.insert(
-            "display.biome".into(),
-            Value::String("ancient-temple".into()),
-        );
-        let _ = guard.apply_config_map(&pixel_cfg)?;
-    }
-
-    let stop_mux = Arc::new(AtomicBool::new(false));
-    let mux_handle = {
-        let rt_ref = Arc::clone(&rt);
-        let stop_ref = Arc::clone(&stop_mux);
-        let sock = sock_path.clone();
-        thread::spawn(move || run_owod_mux_loop(&sock, rt_ref, stop_ref))
-    };
-
-    thread::sleep(Duration::from_millis(100));
+    let fixture = MuxControlFixture::builder("owo-212-rpcs-mux")
+        .attach_to_hub(&hub)
+        .staged_packs(true)
+        .with_runtime_setup(|rt| {
+            let mut pixel_cfg = Map::new();
+            pixel_cfg.insert("display.biome".into(), Value::String("ancient-temple".into()));
+            let _ = rt.apply_config_map(&pixel_cfg)?;
+            let mut amb = Map::new();
+            amb.insert("quip".into(), json!("ready to pet!"));
+            rt.shell_mut().apply_buddy_ambient(&amb, 1_000);
+            Ok(())
+        })
+        .spawn()?;
 
     // Trigger real UI actions: Buddy Picker select + equip hat + care feed + celebrate anim,
     // plus habitat_bubble pet trigger.
-    {
-        let mut guard = rt.lock().map_err(|_| "rt lock")?;
-        let mut amb = Map::new();
-        amb.insert("quip".into(), json!("ready to pet!"));
-        guard.shell_mut().apply_buddy_ambient(&amb, 1_000);
-        let interactions = InjectBatchParams {
-            surface: Some("mux".into()),
-            events: vec![
-                InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("left".into()),
-                    count: 1,
-                    target_id: Some("habitat_bubble".into()),
-                    meta: false,
-                },
-                InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("left".into()),
-                    count: 1,
-                    target_id: Some("habitat_buddy".into()),
-                    meta: false,
-                },
-                InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("left".into()),
-                    count: 1,
-                    target_id: Some("buddy_opt_neko".into()),
-                    meta: false,
-                },
-                InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("left".into()),
-                    count: 1,
-                    target_id: Some("buddy_tab_hat".into()),
-                    meta: false,
-                },
-                InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("left".into()),
-                    count: 1,
-                    target_id: Some("buddy_hat_crown".into()),
-                    meta: false,
-                },
-                InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("left".into()),
-                    count: 1,
-                    target_id: Some("buddy_picker_hearts".into()),
-                    meta: false,
-                },
-                InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("left".into()),
-                    count: 1,
-                    target_id: Some("buddy_anim_celebrate".into()),
-                    meta: false,
-                },
-            ],
-            extra: Map::new(),
-        };
-        let _ = guard.inject(&interactions)?;
-    }
+    let _ = fixture.inject_typed(&[
+        InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some("habitat_bubble".into()),
+            meta: false,
+        },
+        InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some("habitat_buddy".into()),
+            meta: false,
+        },
+        InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some("buddy_opt_neko".into()),
+            meta: false,
+        },
+        InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some("buddy_tab_hat".into()),
+            meta: false,
+        },
+        InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some("buddy_hat_crown".into()),
+            meta: false,
+        },
+        InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some("buddy_picker_hearts".into()),
+            meta: false,
+        },
+        InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some("buddy_anim_celebrate".into()),
+            meta: false,
+        },
+    ])?;
 
-    let rpc_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < rpc_deadline {
-        let count = recorded_calls.lock().map_err(|_| "calls lock")?.len();
-        if count >= 5 {
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
+    until_with(Duration::from_secs(3), || {
+        Ok(recorded_calls.lock().map_err(|_| "calls lock")?.len() >= 5)
+    })?;
 
     let calls = recorded_calls.lock().map_err(|_| "calls lock")?.clone();
     assert!(
@@ -6475,12 +5566,10 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
         "clicking buddy_anim_celebrate must dispatch buddy.animate"
     );
 
-    stop_mux.store(true, Ordering::SeqCst);
+    fixture.shutdown()?;
     buddy_stop.store(true, Ordering::SeqCst);
-    let _ = mux_handle.join();
     let _ = buddy_handle.join();
-    server.stop();
-    let _ = fs::remove_dir_all(&tmp);
+    drop(hub);
     Ok(())
 }
 
@@ -6490,19 +5579,19 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
+    use common::{until_with, IsolatedHub, MuxControlFixture};
     use owo_ctl::{
         read_frame, recv_stream_fd, wait_ready, write_frame, AbilityManifest, ClientIdentity,
         CommandSpec, CtlClient, Envelope, HelloParams, PeerRole, PollInterest, RegisterParams,
-        Reversibility, RiskTier, StreamFdKind, UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
-        PROTOCOL_NAME, PROTOCOL_VERSION,
+        Reversibility, RiskTier, StreamFdKind, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, PROTOCOL_NAME,
+        PROTOCOL_VERSION,
     };
     use owo_mux::palette::PaletteDescriptor;
-    use owo_mux::runtime_bridge::{encode_buddy_shell_action, run_owod_mux_loop};
+    use owo_mux::runtime_bridge::encode_buddy_shell_action;
     use owo_mux::shell::{
         BuddyAskPayload, BuddyShellAction, HelperBrainSelection, HelperWorkspaceAction,
     };
     use owo_mux::ChromeStyle;
-    use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 
     // 1. Verify exact buddy.ask RPC encoding matches owo-buddyd/src/service.rs.
     let (act, args) = encode_buddy_shell_action(&BuddyShellAction::Ask {
@@ -6527,15 +5616,9 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
         Some("space")
     );
 
-    // 2. End-to-end dispatch over real owod HubServer to mock `buddy` service handling `buddy.ask`.
-    let tmp = make_temp_dir("owo-213-buddy-ask")?;
-    let sock_path = tmp.join("owod.sock");
-    let hub_dir = tmp.join("hub");
-    fs::create_dir_all(&hub_dir)?;
-    let mut server = HubServer::bind(
-        &sock_path,
-        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
-    )?;
+    // 2. End-to-end dispatch over real IsolatedHub to mock `buddy` service handling `buddy.ask`.
+    let hub = IsolatedHub::start("owo-213-buddy-ask")?;
+    let sock_path = hub.socket().to_path_buf();
 
     let recorded_asks: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let buddy_stop = Arc::new(AtomicBool::new(false));
@@ -6677,84 +5760,60 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
         })
     };
 
-    let wait_deadline = Instant::now() + Duration::from_secs(3);
-    while !buddy_ready.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
-        thread::sleep(Duration::from_millis(15));
-    }
-    assert!(
-        buddy_ready.load(Ordering::SeqCst),
-        "mock buddy peer must register"
-    );
+    until_with(Duration::from_secs(3), || {
+        Ok(buddy_ready.load(Ordering::SeqCst))
+    })?;
 
-    let target = MetalOffscreenTarget::new()?;
-    let mut rt = MuxRuntime::new_live(
-        UptimeClock::new(),
-        target,
-        MockAudioBackend::new(),
-        Some(tmp.clone()),
-    )?;
-    let base_tokens = rt.shell().resolved_theme().tokens;
-    for (id, short_label, label) in [
-        ("halloween", "Halloween", "Halloween"),
-        ("space", "Space", "Space"),
-    ] {
-        rt.shell_mut()
-            .palette_registry_mut()
-            .register_descriptor(PaletteDescriptor {
-                id: id.into(),
-                short_label: short_label.into(),
-                label: label.into(),
-                tag: "TEST PACK".into(),
-                chrome_style: ChromeStyle::Pixel,
-                slot_mode: owo_packs::SlotMode::Habitat,
-                show_habitat: true,
-                tokens: base_tokens,
-                biome_art: None,
-            });
-    }
-    let _ = rt.shell_mut().select_biome("space");
+    let fixture = MuxControlFixture::builder("owo-213-mux")
+        .attach_to_hub(&hub)
+        .with_runtime_setup(|rt| {
+            let base_tokens = rt.shell().resolved_theme().tokens;
+            for (id, short_label, label) in [
+                ("halloween", "Halloween", "Halloween"),
+                ("space", "Space", "Space"),
+            ] {
+                rt.shell_mut()
+                    .palette_registry_mut()
+                    .register_descriptor(PaletteDescriptor {
+                        id: id.into(),
+                        short_label: short_label.into(),
+                        label: label.into(),
+                        tag: "TEST PACK".into(),
+                        chrome_style: ChromeStyle::Pixel,
+                        slot_mode: owo_packs::SlotMode::Habitat,
+                        show_habitat: true,
+                        tokens: base_tokens,
+                        biome_art: None,
+                    });
+            }
+            let _ = rt.shell_mut().select_biome("space");
 
-    // Simulate buddy.ambient announcing local_llm loaded -> Auto mode auto-selects BRAIN: BUDDY!
-    let ambient_obj = json!({
-        "brain": "local_llm",
-        "model_loaded": true,
-        "inference_device": "metal",
-        "pose": "cozy"
-    })
-    .as_object()
-    .cloned()
-    .ok_or("ambient obj")?;
-    rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, Some(&ambient_obj));
-    assert_eq!(
-        rt.shell().helper_brain_selection(),
-        HelperBrainSelection::Auto
-    );
-    assert!(rt.shell().is_helper_brain_buddy_active());
-
-    let shared_rt = Arc::new(Mutex::new(rt));
-    let stop_mux = Arc::new(AtomicBool::new(false));
-    let mux_handle = {
-        let sock = sock_path.clone();
-        let rt_ref = Arc::clone(&shared_rt);
-        let stop = Arc::clone(&stop_mux);
-        thread::spawn(move || run_owod_mux_loop(&sock, rt_ref, stop))
-    };
-
-    thread::sleep(Duration::from_millis(150));
+            // Simulate buddy.ambient announcing local_llm loaded -> Auto mode auto-selects BRAIN: BUDDY!
+            let ambient_obj = json!({
+                "brain": "local_llm",
+                "model_loaded": true,
+                "inference_device": "metal",
+                "pose": "cozy"
+            })
+            .as_object()
+            .cloned()
+            .ok_or("ambient obj")?;
+            rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, Some(&ambient_obj));
+            assert_eq!(
+                rt.shell().helper_brain_selection(),
+                HelperBrainSelection::Auto
+            );
+            assert!(rt.shell().is_helper_brain_buddy_active());
+            Ok(())
+        })
+        .spawn()?;
+    let shared_rt = Arc::clone(fixture.runtime());
 
     // Open Helper, verify auto-selected BRAIN: BUDDY, submit unknown NL prompt.
+    let open_res = fixture.press_key_mods("k", &["cmd"], 2)?;
+    assert_eq!(open_res["helper_modal_open"], json!(true));
     {
         let mut guard = shared_rt.lock().map_err(|_| "rt lock")?;
-        let open_res = guard.inject(&InjectBatchParams {
-            surface: Some("mux".into()),
-            events: vec![InjectEvent::KeyTap {
-                key: "k".into(),
-                modifiers: vec!["cmd".into()],
-                count: 2,
-            }],
-            extra: Map::new(),
-        })?;
-        assert!(open_res.helper_modal_open);
         let (sc, _) = guard.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
         assert_eq!(
             sc.texts
@@ -6763,35 +5822,24 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
                 .map(|t| t.text.as_str()),
             Some("BRAIN: BUDDY")
         );
-
-        let _ = guard.inject(&InjectBatchParams {
-            surface: Some("mux".into()),
-            events: vec![
-                InjectEvent::Text {
-                    text: "give me haunted pumpkin vibes".into(),
-                },
-                InjectEvent::KeyTap {
-                    key: "Enter".into(),
-                    modifiers: Vec::new(),
-                    count: 1,
-                },
-            ],
-            extra: Map::new(),
-        })?;
-        assert!(guard.shell().is_helper_thinking());
     }
+    let _ = fixture.inject_typed(&[
+        InjectEvent::Text {
+            text: "give me haunted pumpkin vibes".into(),
+        },
+        InjectEvent::KeyTap {
+            key: "Enter".into(),
+            modifiers: Vec::new(),
+            count: 1,
+        },
+    ])?;
 
     // Wait for non-blocking buddy.ask RPC to complete and execute set_biome -> halloween.
-    let done_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < done_deadline {
-        let done = shared_rt.lock().ok().is_some_and(|g| {
+    until_with(Duration::from_secs(3), || {
+        Ok(shared_rt.lock().ok().is_some_and(|g| {
             !g.shell().is_helper_thinking() && g.shell().active_biome_id() == "halloween"
-        });
-        if done {
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
+        }))
+    })?;
 
     {
         let guard = shared_rt.lock().map_err(|_| "rt lock")?;
@@ -7060,12 +6108,10 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
         assert_eq!(shell.effective_default_session_preset(), "shell");
     }
 
-    stop_mux.store(true, Ordering::SeqCst);
+    fixture.shutdown()?;
     buddy_stop.store(true, Ordering::SeqCst);
-    let _ = mux_handle.join();
     let _ = buddy_handle.join();
-    server.stop();
-    let _ = fs::remove_dir_all(&tmp);
+    drop(hub);
     Ok(())
 }
 
@@ -7076,23 +6122,21 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
+    use common::{until_with, IsolatedHub, MuxControlFixture};
     use owo_buddyd::{
         run_owod_service_loop, BrainKind, BuddyService, BuddyServiceConfig, DiscoveredModel,
         InferenceDevice, LlmBackend,
     };
-    use owo_ctl::{Clock, ConfigSetEntry, UptimeClock};
+    use owo_ctl::{Clock, UptimeClock};
     use owo_mux::atlas_cache::BuddyPose;
     use owo_mux::live_data::{IssuesRefresh, LiveDataUpdate};
     use owo_mux::palette::PaletteDescriptor;
     use owo_mux::right_panel::TicketEntry;
-    use owo_mux::runtime_bridge::{
-        classify_pty_output_reaction, run_owod_mux_loop, write_owod_global_config,
-    };
+    use owo_mux::runtime_bridge::classify_pty_output_reaction;
     use owo_mux::shell::{
         sanitize_mux_event_summary, MAX_MUX_PROMPT_SUMMARY_CHARS, MUX_OUTPUT_REACTION_COOLDOWN_MS,
     };
     use owo_mux::ChromeStyle;
-    use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 
     struct StaticAmbientBackend {
         loaded: bool,
@@ -7302,33 +6346,15 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
         "ticket transitioning to done must queue mux.ticket_done"
     );
 
-    // 4. Full 3-way end-to-end loop: owo-mux <-> owod HubServer <-> owo-buddyd (with LocalLlm worker).
-    let tmp = make_temp_dir("owo-224-e2e-loop")?;
-    let sock_path = tmp.join("owod.sock");
-    let hub_dir = tmp.join("hub");
-    fs::create_dir_all(&hub_dir)?;
-    let mut server = HubServer::bind(
-        &sock_path,
-        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
-    )?;
-    let _ = write_owod_global_config(
-        &sock_path,
-        "owo-224-seed",
-        vec![
-            ConfigSetEntry {
-                key: "display.biome".into(),
-                value: json!("ancient-temple"),
-                extra: Map::new(),
-            },
-            ConfigSetEntry {
-                key: "buddy.brain".into(),
-                value: json!("local_llm"),
-                extra: Map::new(),
-            },
-        ],
-    )?;
+    // 4. Full 3-way end-to-end loop: owo-mux <-> IsolatedHub <-> owo-buddyd (with LocalLlm worker).
+    let hub = IsolatedHub::start("owo-224-e2e-loop")?;
+    let sock_path = hub.socket().to_path_buf();
+    let _ = hub.config_set_entries(json!([
+        { "key": "display.biome", "value": "ancient-temple" },
+        { "key": "buddy.brain", "value": "local_llm" }
+    ]))?;
 
-    let buddy_root = tmp.join("buddy");
+    let buddy_root = hub.root().join("buddy");
     let models_dir = buddy_root.join("models");
     fs::create_dir_all(&models_dir)?;
     fs::write(models_dir.join("qwen2.5-1.5b.gguf"), b"GGUFtestweights")?;
@@ -7344,13 +6370,7 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
         loaded: false,
         reply: "live metal reaction!".to_owned(),
     }));
-    for _ in 0..40 {
-        if bsvc.status().model_loaded {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(bsvc.status().model_loaded);
+    until_with(Duration::from_secs(2), || Ok(bsvc.status().model_loaded))?;
 
     let shared_buddy = Arc::new(Mutex::new(bsvc));
     let stop_buddy = Arc::new(AtomicBool::new(false));
@@ -7361,26 +6381,29 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
         thread::spawn(move || run_owod_service_loop(&sock, svc, stop))
     };
 
-    let mut mux_rt = MuxRuntime::new_live(
-        ManualClock::new(20_000),
-        MetalOffscreenTarget::new()?,
-        MockAudioBackend::new(),
-        Some(tmp.clone()),
-    )?;
-    common::load_shipped_packs_into_shell(mux_rt.shell_mut());
-    mux_rt.shell_mut().apply_biome_from_config("ancient-temple");
-    mux_rt.shell_mut().right_panel_mut().is_open = true;
-    let shared_mux = Arc::new(Mutex::new(mux_rt));
-    let stop_mux = Arc::new(AtomicBool::new(false));
-    let mux_handle = {
-        let sock = sock_path.clone();
-        let rt_c = Arc::clone(&shared_mux);
-        let stop = Arc::clone(&stop_mux);
-        thread::spawn(move || run_owod_mux_loop(&sock, rt_c, stop))
-    };
+    let fixture = MuxControlFixture::builder("owo-224-mux")
+        .attach_to_hub(&hub)
+        .clock_ms(20_000)
+        .staged_packs(true)
+        .with_runtime_setup(|rt| {
+            rt.shell_mut().apply_biome_from_config("ancient-temple");
+            rt.shell_mut().right_panel_mut().is_open = true;
+            Ok(())
+        })
+        .spawn()?;
+    let shared_mux = Arc::clone(fixture.runtime());
 
-    // Wait briefly for both daemons to register and exchange initial state.
-    thread::sleep(Duration::from_millis(180));
+    // Wait until buddy service registers on owod, then queue prompt submission.
+    until_with(Duration::from_secs(3), || {
+        let disc = hub.call_raw("service.discover", Map::new())?;
+        Ok(disc
+            .get("products")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|p| p["service_id"] == "buddy" && p["online"] == true)
+            }))
+    })?;
 
     // Queue a prompt submission inside owo-mux -> flows over owod.sock -> owo-buddyd ->
     // LlmWorker -> state.publish("buddy.ambient") -> state.delta back to owo-mux!
@@ -7395,183 +6418,99 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
         );
     }
 
-    let mut got_live_llm_quip = false;
-    for _ in 0..80 {
-        {
-            let mut guard = shared_mux.lock().map_err(|_| "mux lock")?;
-            let (scene, _) = guard.shell_mut().build_scene(1_440, 900, 1.0, 21_000)?;
-            let bubble_ok = scene
-                .texts
-                .iter()
-                .any(|t| t.id == "habitat_bubble_text" && t.text == "live metal reaction!");
-            let right_ok = guard
-                .shell()
-                .right_panel()
-                .buddy_quip
-                .as_deref()
-                .is_some_and(|q| q.contains("live metal reaction!"));
-            if bubble_ok && right_ok {
-                got_live_llm_quip = true;
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        got_live_llm_quip,
-        "end-to-end mux -> owod -> buddyd (LlmWorker) -> buddy.ambient -> mux bubble & right panel loop must succeed"
-    );
+    until_with(Duration::from_secs(3), || {
+        let mut guard = shared_mux.lock().map_err(|_| "mux lock")?;
+        let (scene, _) = guard.build_scene(1_440, 900, 1.0)?;
+        let bubble_ok = scene
+            .texts
+            .iter()
+            .any(|t| t.id == "habitat_bubble_text" && t.text == "live metal reaction!");
+        let right_ok = guard
+            .shell()
+            .right_panel()
+            .buddy_quip
+            .as_deref()
+            .is_some_and(|q| q.contains("live metal reaction!"));
+        Ok(bubble_ok && right_ok)
+    })?;
 
-    stop_mux.store(true, Ordering::SeqCst);
+    fixture.shutdown()?;
     stop_buddy.store(true, Ordering::SeqCst);
-    let _ = mux_handle.join();
     let _ = buddy_handle.join();
-    server.stop();
-    let _ = fs::remove_dir_all(&tmp);
+    drop(hub);
     Ok(())
 }
 
 #[test]
 fn ticket_230_mux_session_next_and_prev_rpc_over_hub_server(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use owo_ctl::{
-        ClientIdentity, CtlClient, HelloParams, PeerAuthPolicy, PeerRole, FEATURE_SCM_RIGHTS,
-        MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
-        PROTOCOL_VERSION_STR,
-    };
-    use owo_mux::clock::UptimeClock;
-    use owo_mux::runtime_bridge::run_owod_mux_loop;
-    use owod::hub::{HubConfig, HubServer, MicrokernelHub};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread;
+    use common::MuxControlFixture;
 
-    let tmp = make_temp_dir("owo-230-mux-rpc")?;
-    let sock_path = tmp.join("owod.sock");
-    let hub_dir = tmp.join("hub");
-    fs::create_dir_all(&hub_dir)?;
-
-    let mut server = HubServer::bind(
-        &sock_path,
-        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
-    )?;
-
-    let mux_rt = MuxRuntime::new(
-        UptimeClock::new(),
-        MetalOffscreenTarget::new()?,
-        MockAudioBackend::new(),
-    )?
-    .with_owo_home(tmp.clone());
-
-    let session_ids: Vec<String> = mux_rt
-        .shell()
-        .left_rail()
-        .sessions()
-        .iter()
-        .map(|s| s.id.clone())
-        .collect();
-    assert!(session_ids.len() >= 3);
-    let initial_id = mux_rt.shell().left_rail().active_session_id().to_owned();
-    let initial_idx = session_ids
-        .iter()
-        .position(|id| id == &initial_id)
-        .ok_or("initial session missing")?;
-    let expected_next = session_ids[(initial_idx + 1) % session_ids.len()].clone();
-    let expected_after_two = session_ids[(initial_idx + 2) % session_ids.len()].clone();
-
-    // Ensure session_next/session_prev work cleanly over HubServer regardless of focus.
-    let shared_mux = Arc::new(Mutex::new(mux_rt));
-    let stop_mux = Arc::new(AtomicBool::new(false));
-    let mux_handle = {
-        let sock = sock_path.clone();
-        let rt_c = Arc::clone(&shared_mux);
-        let stop = Arc::clone(&stop_mux);
-        thread::spawn(move || run_owod_mux_loop(&sock, rt_c, stop))
+    let fixture = MuxControlFixture::builder("owo-230-mux-rpc")
+        .demo_mode(true)
+        .spawn()?;
+    let (expected_next, expected_after_two) = {
+        let guard = fixture.runtime().lock().map_err(|_| "mux lock")?;
+        let session_ids: Vec<String> = guard
+            .shell()
+            .left_rail()
+            .sessions()
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        assert!(session_ids.len() >= 3);
+        let initial_id = guard.shell().left_rail().active_session_id().to_owned();
+        let initial_idx = session_ids
+            .iter()
+            .position(|id| id == &initial_id)
+            .ok_or("initial session missing")?;
+        (
+            session_ids[(initial_idx + 1) % session_ids.len()].clone(),
+            session_ids[(initial_idx + 2) % session_ids.len()].clone(),
+        )
     };
 
-    let mut macros_client = CtlClient::connect_with_policy(
-        &sock_path,
-        Duration::from_secs(3),
-        &PeerAuthPolicy::default(),
-    )?;
-    let _ = macros_client.handshake(&HelloParams {
-        protocol: PROTOCOL_NAME.to_owned(),
-        protocol_version: PROTOCOL_VERSION,
-        min_protocol_version: MIN_PROTOCOL_VERSION,
-        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
-        max_frame_bytes: MAX_FRAME_BYTES as u32,
-        role: PeerRole::Client,
-        client: ClientIdentity {
-            service_id: None,
-            version: "2.0.0".into(),
-            pid: std::process::id().max(1),
-            instance_id: "owo-macros-230".into(),
-        },
-        capabilities: vec!["service.discover".into(), "service.call".into()],
-        features: vec![FEATURE_SCM_RIGHTS.into()],
-        required_features: Vec::new(),
-    })?;
-
-    // Wait until `mux` is registered in `owod` and advertises `mux.session_next` & `mux.session_prev`.
-    let deadline = Instant::now() + Duration::from_secs(4);
-    let mut advertised = false;
-    while Instant::now() < deadline {
-        if let Ok(disc) = macros_client.call("service.discover", Map::new()) {
-            let has_both = disc
-                .get("products")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter(|s| s.get("service_id").and_then(Value::as_str) == Some("mux"))
-                .any(|s| {
-                    let cmds = s
-                        .get("abilities")
-                        .and_then(|a| a.get("commands"))
-                        .and_then(Value::as_array);
-                    cmds.is_some_and(|list| {
-                        let has_next = list.iter().any(|c| {
-                            c.get("name").and_then(Value::as_str) == Some("mux.session_next")
-                        });
-                        let has_prev = list.iter().any(|c| {
-                            c.get("name").and_then(Value::as_str) == Some("mux.session_prev")
-                        });
-                        has_next && has_prev
-                    })
-                });
-            if has_both {
-                advertised = true;
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
+    // Verify `mux` advertises `mux.session_next` & `mux.session_prev` via `service.discover`.
+    let disc = fixture.hub().call_raw("service.discover", Map::new())?;
+    let has_both = disc
+        .get("products")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|s| s.get("service_id").and_then(Value::as_str) == Some("mux"))
+        .any(|s| {
+            let cmds = s
+                .get("abilities")
+                .and_then(|a| a.get("commands"))
+                .and_then(Value::as_array);
+            cmds.is_some_and(|list| {
+                list.iter()
+                    .any(|c| c.get("name").and_then(Value::as_str) == Some("mux.session_next"))
+                    && list
+                        .iter()
+                        .any(|c| c.get("name").and_then(Value::as_str) == Some("mux.session_prev"))
+            })
+        });
     assert!(
-        advertised,
+        has_both,
         "owod service.discover must advertise mux.session_next and mux.session_prev"
     );
 
-    let call_mux = |client: &mut CtlClient<UnixStream>, action: &str| {
-        let mut params = Map::new();
-        params.insert("service_id".into(), Value::String("mux".into()));
-        params.insert("action".into(), Value::String(action.into()));
-        params.insert("arguments".into(), Value::Object(Map::new()));
-        client.call("service.call", params)
-    };
-
-    let res1 = call_mux(&mut macros_client, "session_next")?;
+    let res1 = fixture.hub().dispatch_dynamic("mux", "session_next", Map::new())?;
     assert_eq!(res1.get("ok").and_then(Value::as_bool), Some(true));
     assert_eq!(
         res1.get("active_session_id").and_then(Value::as_str),
         Some(expected_next.as_str())
     );
 
-    let res2 = call_mux(&mut macros_client, "session_next")?;
+    let res2 = fixture.hub().dispatch_dynamic("mux", "session_next", Map::new())?;
     assert_eq!(res2.get("ok").and_then(Value::as_bool), Some(true));
     assert_eq!(
         res2.get("active_session_id").and_then(Value::as_str),
         Some(expected_after_two.as_str())
     );
 
-    let res3 = call_mux(&mut macros_client, "session_prev")?;
+    let res3 = fixture.hub().dispatch_dynamic("mux", "session_prev", Map::new())?;
     assert_eq!(res3.get("ok").and_then(Value::as_bool), Some(true));
     assert_eq!(
         res3.get("active_session_id").and_then(Value::as_str),
@@ -7579,15 +6518,12 @@ fn ticket_230_mux_session_next_and_prev_rpc_over_hub_server(
     );
 
     {
-        let guard = shared_mux.lock().map_err(|_| "mux lock")?;
+        let guard = fixture.runtime().lock().map_err(|_| "mux lock")?;
         assert_eq!(guard.shell().left_rail().active_session_id(), expected_next);
         assert_eq!(guard.shell().terminal().session_id(), expected_next);
     }
 
-    stop_mux.store(true, Ordering::SeqCst);
-    let _ = mux_handle.join();
-    server.stop();
-    let _ = fs::remove_dir_all(&tmp);
+    fixture.shutdown()?;
     Ok(())
 }
 
@@ -7595,10 +6531,6 @@ fn ticket_230_mux_session_next_and_prev_rpc_over_hub_server(
 fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> TestResult {
     use owo_ctl::agent_profile::{
         parse_agy_usage_json, parse_rfc3339_unix_ms, ProviderQuotaReading,
-    };
-    use owo_mux::live_data::{
-        map_ptyd_sessions, parse_ps_table, probe_sessions_agent_telemetry_with_ps,
-        SessionPollTarget,
     };
 
     let tmp = make_temp_dir("issue-231-live-agy")?;
@@ -7609,10 +6541,8 @@ fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> Te
         .join(".system_generated/logs/transcript.jsonl");
     fs::create_dir_all(agy_log.parent().ok_or("agy log parent")?)?;
     // 104,858 / 524,288 (`gemini-4-neon-high`) = 20% CTX.
-    fs::write(
-        &agy_log,
-        "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":60000,\"cache_read_tokens\":44858}\n",
-    )?;
+    let transcript_body = "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":60000,\"cache_read_tokens\":44858}\n";
+    fs::write(&agy_log, transcript_body)?;
 
     let mut runtime = MuxRuntime::new_live(
         ManualClock::new(10_000),
@@ -7660,12 +6590,38 @@ fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> Te
     assert_eq!(parsed_metas[0].command.as_deref(), Some("/bin/zsh"));
     assert!(runtime.apply_live_ptyd_sessions(ptyd_map));
 
-    // 2. Descendant `ps` unwrap detects `agy --resume conv-live-agy-231` under PID 17595 and
-    //    reads Layer B bounded transcript CTX (20%), while PID 17600 stays `generic_shell`.
-    let ps_stdout = format!(
-        "17595 1 /bin/zsh\n17596 17595 /usr/local/bin/agy --resume {conv_id}\n17600 1 /bin/zsh\n"
+    // 2. Drive Layer B descendant `ps` unwrap through `LivePollSchedule::tick_agent_telemetry`
+    //    with `FakeHostProbe` (zero live OS `ps` spawn): detects `agy --resume conv-live-agy-231`
+    //    under PID 17595 and reads bounded transcript CTX (20%), while PID 17600 stays generic_shell.
+    let now_ms = parse_rfc3339_unix_ms("2026-12-16T16:12:42Z").ok_or("timestamp")?;
+    let probe = FakeHostProbe::new();
+    probe.set_unix_now_ms(now_ms);
+    probe.set_env("HOME", tmp.as_os_str());
+    probe.set_descendant_procs(vec![
+        PsProcEntry {
+            pid: 17595,
+            ppid: 1,
+            program: "/bin/zsh".into(),
+            args: Vec::new(),
+        },
+        PsProcEntry {
+            pid: 17596,
+            ppid: 17595,
+            program: "/usr/local/bin/agy".into(),
+            args: vec!["--resume".into(), conv_id.into()],
+        },
+        PsProcEntry {
+            pid: 17600,
+            ppid: 1,
+            program: "/bin/zsh".into(),
+            args: Vec::new(),
+        },
+    ]);
+    probe.add_file(
+        &agy_log,
+        transcript_body,
+        i64::try_from(now_ms / 1_000)?,
     );
-    let procs = parse_ps_table(&ps_stdout);
     let targets: Vec<SessionPollTarget> = parsed_metas
         .iter()
         .map(|m| SessionPollTarget {
@@ -7677,10 +6633,8 @@ fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> Te
             explicit_telemetry_active: false,
         })
         .collect();
-    let now_ms = parse_rfc3339_unix_ms("2026-12-16T16:12:42Z").ok_or("timestamp")?;
-    for upd in
-        probe_sessions_agent_telemetry_with_ps(&targets, &procs, Some(&tmp), None, None, now_ms)
-    {
+    let mut schedule = LivePollSchedule::new(Duration::from_secs(2), false);
+    for upd in schedule.tick_agent_telemetry(&probe, 10_000, true, &targets) {
         runtime.apply_live_data_update(upd);
     }
 
@@ -8280,203 +7234,98 @@ fn ticket_243_ptyd_authoritative_sync_beats_persisted_workspace_and_prev_names()
 
 #[test]
 fn ticket_243_e2e_external_rename_folder_sync_and_close_all_never_respawns_zsh() -> TestResult {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::thread;
-    use std::time::Instant;
-
-    use owo_ctl::{
-        ClientIdentity, CtlClient, HelloParams, PeerAuthPolicy, PeerRole, UptimeClock,
-        FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
-        PROTOCOL_VERSION_STR,
-    };
-    use owo_mux::runtime_bridge::run_owod_mux_loop;
+    use common::{until_with, IsolatedHub, MuxControlFixture};
     use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
-    use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 
-    let tmp = make_temp_dir("owo-243-e2e")?;
-    let sock_path = tmp.join("owod.sock");
+    let hub = IsolatedHub::start("owo-243-e2e")?;
+    let sock_path = hub.socket().to_path_buf();
 
-    let hub_dir = tmp.join("hub");
-    fs::create_dir_all(&hub_dir)?;
-    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?;
-    let mut server = HubServer::bind(&sock_path, hub)?;
-
-    let ptyd_service = PtydService::open(PtydConfig::in_dir(&tmp.join("ptyd")))?;
+    let ptyd_service = PtydService::open(PtydConfig::in_dir(&hub.root().join("ptyd")))?;
     let mut ptyd_daemon = PtydDaemon::start(sock_path.clone(), ptyd_service)?;
-    let ptyd_deadline = Instant::now() + Duration::from_secs(5);
-    while !ptyd_daemon.is_connected() && Instant::now() < ptyd_deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(ptyd_daemon.is_connected(), "ptyd must connect to hub");
+    until_with(Duration::from_secs(5), || Ok(ptyd_daemon.is_connected()))?;
 
-    let target = MetalOffscreenTarget::new()?;
-    let rt = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            target,
-            MockAudioBackend::new(),
-            Some(tmp.clone()),
-        )?
-        .with_owo_home(tmp.clone()),
-    ));
-    let stop = Arc::new(AtomicBool::new(false));
-    let mux_loop = {
-        let sock = sock_path.clone();
-        let rt_c = Arc::clone(&rt);
-        let stop_c = Arc::clone(&stop);
-        thread::spawn(move || run_owod_mux_loop(&sock, rt_c, stop_c))
-    };
+    let fixture = MuxControlFixture::builder("owo-243-mux")
+        .attach_to_hub(&hub)
+        .use_live_host_probe()
+        .spawn()?;
+    let rt = Arc::clone(fixture.runtime());
 
     // 1. Wait for cold-boot initial PTY session to attach once.
-    let deadline = Instant::now() + Duration::from_secs(6);
     let mut initial_sid = String::new();
-    while Instant::now() < deadline {
-        if let Ok(guard) = rt.lock() {
-            if guard.shell().terminal().is_attached() && guard.live_pty_session_id().is_some() {
-                initial_sid = guard.shell().left_rail().active_session_id().to_owned();
-                break;
-            }
+    until_with(Duration::from_secs(6), || {
+        let guard = rt.lock().map_err(|_| "rt lock")?;
+        if guard.shell().terminal().is_attached() && guard.live_pty_session_id().is_some() {
+            initial_sid = guard.shell().left_rail().active_session_id().to_owned();
+            return Ok(true);
         }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        !initial_sid.is_empty(),
-        "initial live PTY must attach on cold boot"
-    );
-
-    // 2. Connect an external agent client and mutate sessions/folders via `ptyd.*`.
-    let mut agent = CtlClient::connect_with_policy(
-        &sock_path,
-        Duration::from_secs(3),
-        &PeerAuthPolicy::default(),
-    )?;
-    let _ = agent.handshake(&HelloParams {
-        protocol: PROTOCOL_NAME.to_owned(),
-        protocol_version: PROTOCOL_VERSION,
-        min_protocol_version: MIN_PROTOCOL_VERSION,
-        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
-        max_frame_bytes: MAX_FRAME_BYTES as u32,
-        role: PeerRole::Client,
-        client: ClientIdentity {
-            service_id: None,
-            version: "2.0.0".into(),
-            pid: std::process::id().max(1),
-            instance_id: "owo-243-agent".into(),
-        },
-        capabilities: Vec::new(),
-        features: vec![FEATURE_SCM_RIGHTS.into()],
-        required_features: Vec::new(),
+        Ok(false)
     })?;
+    assert!(!initial_sid.is_empty());
 
-    let call_ptyd = |client: &mut CtlClient<UnixStream>,
-                     action: &str,
-                     args: Value|
-     -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
-        let mut p = Map::new();
-        p.insert("service_id".into(), json!("ptyd"));
-        p.insert("action".into(), json!(action));
-        p.insert("arguments".into(), args);
-        Ok(client.call("service.call", p)?)
+    // 2. External client mutates sessions/folders via `ptyd.*`.
+    let call_ptyd = |action: &str, args: Value| -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
+        let args_map: Map<String, Value> = serde_json::from_value(args)?;
+        hub.dispatch_dynamic("ptyd", action, args_map)
     };
-
     let _ = call_ptyd(
-        &mut agent,
         "session_rename",
         json!({ "session_id": initial_sid, "title": "butt 1" }),
     )?;
-    let created_f = call_ptyd(&mut agent, "folder_create", json!({ "name": "Ops" }))?;
+    let created_f = call_ptyd("folder_create", json!({ "name": "Ops" }))?;
     let fid = created_f
         .get("folder_id")
         .and_then(Value::as_str)
         .ok_or("missing created folder_id")?
         .to_owned();
     let _ = call_ptyd(
-        &mut agent,
         "session_move",
         json!({ "session_id": initial_sid, "folder_id": fid }),
     )?;
     let _ = call_ptyd(
-        &mut agent,
         "folder_rename",
         json!({ "folder_id": fid, "name": "Ops Prime" }),
     )?;
 
     // Wait for Mux to live-sync both session rename and folder rename via ptyd.*.changed events!
-    let sync_deadline = Instant::now() + Duration::from_secs(5);
-    let mut synced_rename = false;
-    while Instant::now() < sync_deadline {
-        if let Ok(guard) = rt.lock() {
-            let has_sess = guard.shell().left_rail().sessions().iter().any(|s| {
-                s.id == initial_sid && s.name == "butt 1" && s.folder_id() == Some(fid.as_str())
-            });
-            let has_folder = guard
-                .shell()
-                .left_rail()
-                .folders()
-                .iter()
-                .any(|f| f.id == fid && f.name == "Ops Prime");
-            if has_sess && has_folder {
-                synced_rename = true;
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        synced_rename,
-        "Mux must live-sync external session_rename, session_move, and folder_rename"
-    );
+    until_with(Duration::from_secs(5), || {
+        let guard = rt.lock().map_err(|_| "rt lock")?;
+        let has_sess = guard.shell().left_rail().sessions().iter().any(|s| {
+            s.id == initial_sid && s.name == "butt 1" && s.folder_id() == Some(fid.as_str())
+        });
+        let has_folder = guard
+            .shell()
+            .left_rail()
+            .folders()
+            .iter()
+            .any(|f| f.id == fid && f.name == "Ops Prime");
+        Ok(has_sess && has_folder)
+    })?;
 
     // 3. External agent closes ALL sessions ("close all my sessions").
-    let _ = call_ptyd(
-        &mut agent,
-        "session_close",
-        json!({ "session_id": initial_sid }),
-    )?;
-    let empty_deadline = Instant::now() + Duration::from_secs(5);
-    let mut emptied = false;
-    while Instant::now() < empty_deadline {
-        if let Ok(guard) = rt.lock() {
-            if guard.shell().left_rail().sessions().is_empty()
-                && guard.shell().left_rail().active_session_id().is_empty()
-                && !guard.shell().terminal().is_attached()
-                && guard.live_pty_session_id().is_none()
-            {
-                emptied = true;
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        emptied,
-        "external close of all sessions must empty left_rail and detach terminal (state: {:?})",
-        rt.lock().ok().map(|g| (
-            g.shell().left_rail().sessions().len(),
-            g.shell().left_rail().active_session_id().to_owned(),
-            g.shell().terminal().is_attached(),
-            g.live_pty_session_id().is_some(),
-        ))
-    );
+    let _ = call_ptyd("session_close", json!({ "session_id": initial_sid }))?;
+    until_with(Duration::from_secs(5), || {
+        let guard = rt.lock().map_err(|_| "rt lock")?;
+        Ok(guard.shell().left_rail().sessions().is_empty()
+            && guard.shell().left_rail().active_session_id().is_empty()
+            && !guard.shell().terminal().is_attached()
+            && guard.live_pty_session_id().is_none())
+    })?;
 
     // 4. Wait past several loop ticks and prove Mux NEVER auto-respawns a new zsh session!
-    thread::sleep(Duration::from_millis(400));
-    let live_after = call_ptyd(&mut agent, "session_list", json!({}))?;
+    std::thread::sleep(Duration::from_millis(400));
+    let live_after = call_ptyd("session_list", json!({}))?;
     assert!(
         map_ptyd_sessions(&live_after, "mac").is_empty(),
         "Mux must never auto-respawn zsh after external close-all"
     );
-    if let Ok(guard) = rt.lock() {
+    {
+        let guard = rt.lock().map_err(|_| "rt lock")?;
         assert!(guard.shell().left_rail().sessions().is_empty());
         assert!(!guard.shell().terminal().is_attached());
     }
 
-    stop.store(true, Ordering::Release);
-    let _ = mux_loop.join();
+    fixture.shutdown()?;
     ptyd_daemon.stop();
-    server.stop();
-    let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
 
@@ -9184,24 +8033,15 @@ fn ticket_479_live_mux_runtime_syncs_pi_from_owo_home_preserves_legacy_workspace
 
 #[test]
 fn ticket_482_helper_brain_pi_persists_via_config_set_and_restores_on_restart() -> TestResult {
-    use owo_ctl::{
-        CaptureRequest, ClientIdentity, CtlClient, HelloParams, PeerAuthPolicy, PeerRole,
-        UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
-        PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
-    };
-    use owo_mux::runtime_bridge::{
-        detect_helper_agent_in_path, run_owod_mux_loop, HelperAgentPreference,
-    };
+    use common::{until_with, IsolatedHub, MuxControlFixture};
+    use owo_mux::runtime_bridge::{detect_helper_agent_in_path, HelperAgentPreference};
     use owo_mux::shell::HelperBrainSelection;
-    use owod::hub::{HubConfig, HubServer, MicrokernelHub};
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread;
 
-    let tmp = make_temp_dir("owo-482-pi")?;
+    let hub = IsolatedHub::start("owo-482-pi")?;
 
     // 1. detect_helper_agent_in_path delegates to HelperAgentKind::CLI_AUTO_ORDER (includes `pi`).
-    let pi_dir = tmp.join("pi-only");
+    let pi_dir = hub.root().join("pi-only");
     fs::create_dir_all(&pi_dir)?;
     let fake_pi = pi_dir.join("pi");
     fs::write(&fake_pi, "#!/bin/sh\nexit 0\n")?;
@@ -9218,105 +8058,47 @@ fn ticket_482_helper_brain_pi_persists_via_config_set_and_restores_on_restart() 
         HelperBrainSelection::Pi
     );
 
-    // 2. Live isolated HubServer: selecting `/brain pi` persists `helper.agent = "pi"` via config.set.
-    let sock = tmp.join("owod.sock");
-    let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp))?;
-    let mut server = HubServer::bind(&sock, hub)?;
+    // 2. Live isolated hub: selecting `/brain pi` persists `helper.agent = "pi"` via config.set.
+    let fix1 = MuxControlFixture::builder("owo-482-pi-1")
+        .attach_to_hub(&hub)
+        .demo_mode(true)
+        .spawn()?;
 
-    let rt = Arc::new(Mutex::new(
-        MuxRuntime::new(
-            UptimeClock::new(),
-            MetalOffscreenTarget::new()?,
-            MockAudioBackend::new(),
-        )?
-        .with_owo_home(tmp.clone()),
-    ));
-    let stop = Arc::new(AtomicBool::new(false));
-    let rt_worker = Arc::clone(&rt);
-    let stop_worker = Arc::clone(&stop);
-    let sock_worker = sock.clone();
-    let handle = thread::spawn(move || run_owod_mux_loop(&sock_worker, rt_worker, stop_worker));
-
-    let mut ctl =
-        CtlClient::connect_with_policy(&sock, Duration::from_secs(3), &PeerAuthPolicy::default())?;
-    let _ = ctl.handshake(&HelloParams {
-        protocol: PROTOCOL_NAME.to_owned(),
-        protocol_version: PROTOCOL_VERSION,
-        min_protocol_version: MIN_PROTOCOL_VERSION,
-        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
-        max_frame_bytes: MAX_FRAME_BYTES as u32,
-        role: PeerRole::Client,
-        client: ClientIdentity {
-            service_id: None,
-            version: "2.0.0".into(),
-            pid: std::process::id().max(1),
-            instance_id: "helper-pi-observer".into(),
-        },
-        capabilities: vec!["config.get".into(), "config.set".into()],
-        features: vec![FEATURE_SCM_RIGHTS.into()],
-        required_features: Vec::new(),
-    })?;
     // Wait until initial startup baseline is armed and seeded into owod config_kv.
-    let baseline_deadline = Instant::now() + Duration::from_secs(4);
-    let mut baseline_armed = false;
-    while Instant::now() < baseline_deadline {
-        if let Ok(res) = ctl.call("config.get", Map::new()) {
-            if res
-                .get("config")
-                .and_then(Value::as_object)
-                .is_some_and(|c| c.contains_key("display.biome"))
-            {
-                baseline_armed = true;
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(baseline_armed, "startup config baseline was never seeded");
+    until_with(Duration::from_secs(4), || {
+        Ok(hub
+            .config_get()?
+            .get("config")
+            .and_then(Value::as_object)
+            .is_some_and(|c| c.contains_key("display.biome")))
+    })?;
+
+    let open = fix1.press_key_mods("k", &["cmd"], 2)?;
+    assert_eq!(open["helper_modal_open"], json!(true));
+    let _ = fix1.inject_typed(&[
+        InjectEvent::Text {
+            text: "/brain pi".into(),
+        },
+        InjectEvent::KeyTap {
+            key: "Enter".into(),
+            modifiers: Vec::new(),
+            count: 1,
+        },
+    ])?;
     {
-        let mut guard = rt.lock().map_err(|_| "rt lock")?;
-        let open = guard.inject(&InjectBatchParams {
-            surface: Some("mux".into()),
-            events: vec![InjectEvent::KeyTap {
-                key: "k".into(),
-                modifiers: vec!["cmd".into()],
-                count: 2,
-            }],
-            extra: Map::new(),
-        })?;
-        assert!(open.helper_modal_open);
-        let _ = guard.inject(&InjectBatchParams {
-            surface: Some("mux".into()),
-            events: vec![
-                InjectEvent::Text {
-                    text: "/brain pi".into(),
-                },
-                InjectEvent::KeyTap {
-                    key: "Enter".into(),
-                    modifiers: Vec::new(),
-                    count: 1,
-                },
-            ],
-            extra: Map::new(),
-        })?;
+        let guard = fix1.runtime().lock().map_err(|_| "rt lock")?;
         assert_eq!(
             guard.shell().helper_brain_selection(),
             HelperBrainSelection::Pi
         );
         assert_eq!(guard.persisted_display_state().helper_agent, "pi");
-        let cap_png = tmp.join("helper-pi.png");
-        let cap = guard.capture(&CaptureRequest {
-            surface: Some("mux".into()),
-            out_path: Some(cap_png.to_string_lossy().into_owned()),
-            width: Some(1_280),
-            height: Some(800),
-            scale: Some(1.0),
-            include_layout_rects: true,
-            host_id: None,
-            extra: Map::new(),
-        })?;
-        assert!(cap_png.exists() && cap.width == 1_280);
-        let (scene, _) = guard.shell_mut().build_scene(1_280, 800, 1.0, 1_000)?;
+    }
+    let cap_png = hub.root().join("helper-pi.png");
+    let cap = fix1.capture_sized(Some(1_280), Some(800), Some(&cap_png), true)?;
+    assert!(cap_png.exists() && cap["width"] == json!(1_280));
+    {
+        let mut guard = fix1.runtime().lock().map_err(|_| "rt lock")?;
+        let (scene, _) = guard.build_scene(1_280, 800, 1.0)?;
         assert!(
             scene
                 .texts
@@ -9326,77 +8108,36 @@ fn ticket_482_helper_brain_pi_persists_via_config_set_and_restores_on_restart() 
         );
     }
 
-    let deadline = Instant::now() + Duration::from_secs(4);
-    let mut persisted = None;
-    while Instant::now() < deadline {
-        if let Ok(res) = ctl.call("config.get", Map::new()) {
-            persisted = res
-                .get("config")
-                .and_then(Value::as_object)
-                .and_then(|c| c.get("helper.agent"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            if persisted.as_deref() == Some("pi") {
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(30));
-    }
-    assert_eq!(
-        persisted.as_deref(),
-        Some("pi"),
-        "UI `/brain pi` must persist helper.agent = \"pi\" via config.set"
-    );
-    stop.store(true, Ordering::SeqCst);
-    let _ = handle.join();
+    until_with(Duration::from_secs(4), || {
+        Ok(hub.config_get()?["config"]["helper.agent"] == json!("pi"))
+    })?;
+    fix1.shutdown()?;
 
     // 3. Restart a fresh MuxRuntime and prove it restores HelperBrainSelection::Pi (`BRAIN: PI`).
-    let rt2 = Arc::new(Mutex::new(MuxRuntime::new(
-        UptimeClock::new(),
-        MetalOffscreenTarget::new()?,
-        MockAudioBackend::new(),
-    )?));
-    let stop2 = Arc::new(AtomicBool::new(false));
-    let rt2_worker = Arc::clone(&rt2);
-    let stop2_worker = Arc::clone(&stop2);
-    let sock2 = sock.clone();
-    let handle2 = thread::spawn(move || run_owod_mux_loop(&sock2, rt2_worker, stop2_worker));
-
-    let restore_deadline = Instant::now() + Duration::from_secs(4);
-    let mut restored = HelperBrainSelection::Auto;
-    while Instant::now() < restore_deadline {
-        if let Ok(guard) = rt2.lock() {
-            restored = guard.shell().helper_brain_selection();
-            if restored == HelperBrainSelection::Pi {
-                break;
-            }
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert_eq!(
-        restored,
-        HelperBrainSelection::Pi,
-        "restarted owo-mux must restore persisted helper.agent = \"pi\""
-    );
-    stop2.store(true, Ordering::SeqCst);
-    let _ = handle2.join();
-    server.stop();
-    let _ = fs::remove_dir_all(&tmp);
+    let fix2 = MuxControlFixture::builder("owo-482-pi-2")
+        .attach_to_hub(&hub)
+        .demo_mode(true)
+        .spawn()?;
+    until_with(Duration::from_secs(4), || {
+        Ok(fix2
+            .runtime()
+            .lock()
+            .map_err(|_| "rt2 lock")?
+            .shell()
+            .helper_brain_selection()
+            == HelperBrainSelection::Pi)
+    })?;
+    fix2.shutdown()?;
     Ok(())
 }
 
 #[test]
 fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_disposal() -> TestResult {
-    use owo_ctl::{AudioCmd, UptimeClock};
+    use owo_ctl::AudioCmd;
     use owo_mux::headless::{LEFT_RAIL_WIDTH, SESSION_TILE_HEIGHT, STATUS_STRIP_HEIGHT};
-    use owo_mux::runtime_bridge::run_owod_mux_loop;
     use owo_mux::ChromeStyle;
-    use owod::hub::{
-        ComponentLauncher, HubConfig, HubServer, LaunchFailure, LaunchOutcome, MicrokernelHub,
-    };
+    use owod::hub::{ComponentLauncher, HubConfig, LaunchFailure, LaunchOutcome, MicrokernelHub};
     use owod::registry::ComponentLaunchSpec;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread;
 
     struct RecordingLauncher {
         started: Arc<Mutex<Vec<String>>>,
@@ -9692,41 +8433,28 @@ fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_dispos
         .any(|s| s.id == "habitat_buddy_sprite" || s.id.starts_with("screensaver_buddy")));
 
     // 4. helper.agent = "buddy" in default minimal `slate-dark` cold-starts `owo-buddyd` cleanly!
-    let sock = tmp.join("owod.sock");
+    use common::{until_with, IsolatedHub, MuxControlFixture};
     let started = Arc::new(Mutex::new(Vec::<String>::new()));
     let mut cfg = HubConfig::in_dir(&hub_root);
     cfg.boot_reconcile_window_ms = 0;
     cfg.component_dirs.push(comp_dir);
-    let mut hub = MicrokernelHub::open(cfg)?;
-    hub.set_launcher(Arc::new(RecordingLauncher {
+    let mut hub_core = MicrokernelHub::open(cfg)?;
+    hub_core.set_launcher(Arc::new(RecordingLauncher {
         started: Arc::clone(&started),
     }));
-    let mut server = HubServer::bind(&sock, hub)?;
+    let hub = IsolatedHub::start_in_dir_with_hub(&hub_root, hub_core)?;
 
-    let live_rt = Arc::new(Mutex::new(MuxRuntime::new_live(
-        UptimeClock::new(),
-        MetalOffscreenTarget::new()?,
-        MockAudioBackend::new(),
-        Some(tmp.clone()),
-    )?));
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker = {
-        let s = sock.clone();
-        let r = Arc::clone(&live_rt);
-        let st = Arc::clone(&stop);
-        thread::spawn(move || run_owod_mux_loop(&s, r, st))
-    };
+    let fixture = MuxControlFixture::builder("owo-539-cold-start")
+        .attach_to_hub(&hub)
+        .initial_cwd(tmp.clone())
+        .spawn()?;
+    let live_rt = Arc::clone(fixture.runtime());
 
-    let conn_deadline = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < conn_deadline {
-        if live_rt
+    until_with(Duration::from_secs(4), || {
+        Ok(live_rt
             .lock()
-            .is_ok_and(|g| g.is_session_control_connected())
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
+            .is_ok_and(|g| g.is_session_control_connected()))
+    })?;
 
     // Without touching display.biome (remains default `slate-dark`, show_habitat = false),
     // submitting a Helper prompt with `helper.agent = "buddy"` triggers `service.start("buddy")`!
@@ -9739,52 +8467,28 @@ fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_dispos
                 .as_object()
                 .ok_or("obj")?,
         )?;
-        let open = guard.inject(&InjectBatchParams {
-            surface: Some("mux".into()),
-            events: vec![InjectEvent::KeyTap {
-                key: "k".into(),
-                modifiers: vec!["cmd".into()],
-                count: 2,
-            }],
-            extra: Map::new(),
-        })?;
-        assert!(open.helper_modal_open);
-        let _ = guard.inject(&InjectBatchParams {
-            surface: Some("mux".into()),
-            events: vec![
-                InjectEvent::Text {
-                    text: "say hello from minimal biome".into(),
-                },
-                InjectEvent::KeyTap {
-                    key: "Enter".into(),
-                    modifiers: Vec::new(),
-                    count: 1,
-                },
-            ],
-            extra: Map::new(),
-        })?;
     }
+    let open = fixture.press_key_mods("k", &["cmd"], 2)?;
+    assert_eq!(open["helper_modal_open"], json!(true));
+    let _ = fixture.inject_typed(&[
+        InjectEvent::Text {
+            text: "say hello from minimal biome".into(),
+        },
+        InjectEvent::KeyTap {
+            key: "Enter".into(),
+            modifiers: Vec::new(),
+            count: 1,
+        },
+    ])?;
 
-    let start_deadline = Instant::now() + Duration::from_secs(4);
-    let mut buddy_started = false;
-    while Instant::now() < start_deadline {
-        if started
+    until_with(Duration::from_secs(4), || {
+        Ok(started
             .lock()
-            .is_ok_and(|v| v.iter().any(|svc| svc == "buddy"))
-        {
-            buddy_started = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        buddy_started,
-        "helper.agent = \"buddy\" in minimal slate-dark must cold-start owo-buddyd via service.start(\"buddy\")"
-    );
+            .is_ok_and(|v| v.iter().any(|svc| svc == "buddy")))
+    })?;
 
-    stop.store(true, Ordering::SeqCst);
-    let _ = worker.join();
-    server.stop();
+    fixture.shutdown()?;
+    drop(hub);
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }

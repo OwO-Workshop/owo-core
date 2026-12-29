@@ -10,20 +10,19 @@
 //!   Variant `#16` left-rail visual lock
 //! - Isolated `owod` + `owo-ptyd` + live `MuxRuntime` CLI + MCP + Mux parity.
 
+mod common;
+
 use std::fs;
-use std::io::{Cursor, Write};
+use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
-use owo_cli::mcp::McpServer;
-use owo_cli::rpc_client::{parse_service_call_arguments, RpcClient};
+use common::{invoke_cli_on_socket, invoke_mcp_on_socket, until_with, FixtureTempDir, IsolatedHub, MuxControlFixture};
 use owo_ctl::agent_profile::{OscProgramStatusKind, SessionTelemetry, TokenUsage};
-use owo_ctl::{CaptureRequest, InjectBatchParams, InjectEvent, UptimeClock};
+use owo_ctl::{CaptureRequest, InjectBatchParams, InjectEvent};
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::clock::ManualClock;
 use owo_mux::left_rail::{SessionItem, SessionKind, SessionLinkState, SessionStatus};
@@ -34,7 +33,7 @@ use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
     MetalOffscreenTarget, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, Z_POPOVER,
 };
-use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
+use owo_mux::runtime_bridge::MuxRuntime;
 use owo_mux::shell::{format_session_telemetry_tooltip_lines, BoringShell, SessionVtTelemetry};
 use owo_mux::terminal_vt::{FeedMode, GhosttyVt, VtEvent};
 use owo_mux::terminal_workspace::{
@@ -42,22 +41,14 @@ use owo_mux::terminal_workspace::{
 };
 use owo_mux::MonitorOverlay;
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Map};
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const LIMIT: Duration = Duration::from_secs(5);
 
-fn until(label: &str, mut ready: impl FnMut() -> TestResult<bool>) -> TestResult {
-    let deadline = Instant::now() + LIMIT;
-    while !ready()? {
-        if Instant::now() >= deadline {
-            return Err(format!("timed out waiting for: {label}").into());
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    Ok(())
+fn until(label: &str, ready: impl FnMut() -> TestResult<bool>) -> TestResult {
+    until_with(LIMIT, ready).map_err(|_| format!("timed out waiting for: {label}").into())
 }
 
 fn status_of<T: owo_mux::render_target::MuxRenderTarget>(
@@ -908,63 +899,18 @@ enum ParityEntry {
     Mcp,
 }
 
-fn invoke_ptyd_telemetry(entry: ParityEntry, socket: &Path, input: Value) -> TestResult<Value> {
-    match entry {
-        ParityEntry::Cli => {
-            let owo_cli::Route::ServiceCall {
-                service,
-                action,
-                args,
-            } = owo_cli::parse_route(&["ptyd", "session_telemetry", "--json", &input.to_string()])
-            else {
-                return Err("CLI no longer routes ptyd session_telemetry".into());
-            };
-            let args = parse_service_call_arguments(&service, &action, &args)?;
-            let mut cli = RpcClient::connect(socket, LIMIT)?;
-            Ok(Value::Object(
-                cli.dispatch_dynamic(&service, &action, args, None)?,
-            ))
-        }
-        ParityEntry::Mcp => {
-            let request = json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "owo_ptyd_session_telemetry",
-                    "arguments": input
-                }
-            });
-            let mut mcp = McpServer::new(RpcClient::connect(socket, LIMIT)?);
-            let mut bytes = Vec::new();
-            mcp.serve_stdio(Cursor::new(format!("{request}\n")), &mut bytes)?;
-            let lines = String::from_utf8(bytes)?;
-            let resp: Value = lines
-                .lines()
-                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                .find(|v| v["id"] == 1)
-                .ok_or("missing MCP response")?;
-            let text = resp["result"]["content"][0]["text"]
-                .as_str()
-                .ok_or("missing MCP content text")?;
-            Ok(serde_json::from_str(text)?)
-        }
-    }
-}
-
 #[test]
 fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
     for (label, entry) in [("cli", ParityEntry::Cli), ("mcp", ParityEntry::Mcp)] {
-        let root = std::env::temp_dir().join(format!("owo-480-t5-{label}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let socket = root.join("owod.sock");
+        let root_guard = FixtureTempDir::new(&format!("owo-480-t5-{label}"))?;
+        let root = root_guard.path().to_path_buf();
         let hub_dir = root.join("hub");
         let ptyd_dir = root.join("ptyd");
         fs::create_dir_all(&hub_dir)?;
         fs::create_dir_all(&ptyd_dir)?;
 
-        let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+        let hub = IsolatedHub::start_in_dir(&hub_dir)?;
+        let socket = hub.socket().to_path_buf();
         let mut ptyd = PtydDaemon::start(
             socket.clone(),
             PtydService::open(PtydConfig::in_dir(&ptyd_dir))?,
@@ -972,7 +918,7 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
         until("ptyd connected", || Ok(ptyd.is_connected()))?;
 
         // Create a real generic `/bin/sh` PTY session (`GenericShellProfile`).
-        let mut rpc = RpcClient::connect(&socket, LIMIT)?;
+        let mut rpc = hub.connect_client()?;
         let _ = rpc.dispatch_dynamic(
             "ptyd",
             "session_create",
@@ -985,23 +931,13 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
             None,
         )?;
 
-        // Start a live `MuxRuntime` connected to the isolated `owod.sock`!
-        let runtime = Arc::new(Mutex::new(
-            MuxRuntime::new_live(
-                UptimeClock::new(),
-                SceneRasterTarget::new()?,
-                MockAudioBackend::new(),
-                Some(root.clone()),
-            )?
-            .with_owo_home(root.clone()),
-        ));
-        let stop = Arc::new(AtomicBool::new(false));
-        let mux_thread = {
-            let sock = socket.clone();
-            let rt = Arc::clone(&runtime);
-            let stop_flag = Arc::clone(&stop);
-            thread::spawn(move || run_owod_mux_loop(&sock, rt, stop_flag))
-        };
+        // Start a live `MuxControlFixture` connected to the isolated `owod.sock`!
+        let fixture = MuxControlFixture::builder(format!("owo-480-t5-{label}-mux"))
+            .attach_to_hub(&hub)
+            .use_live_host_probe()
+            .initial_cwd(root.clone())
+            .spawn()?;
+        let runtime = Arc::clone(fixture.runtime());
 
         let outcome = (|| -> TestResult {
             // Wait for Mux to hydrate `t5-pi-mux` from `owo-ptyd`.
@@ -1016,23 +952,44 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
             })?;
 
             // Patch explicit telemetry via CLI or MCP (`ptyd.session_telemetry`).
-            let reply = invoke_ptyd_telemetry(
-                entry,
-                &socket,
-                json!({
-                    "session_id": "t5-pi-mux",
-                    "agent": "pi",
-                    "provider": "anthropic",
-                    "model": "claude-sonnet-4-6",
-                    "tokens": { "input": 1000, "output": 250, "context_used": 6100, "context_window": 10000 },
-                    "cost_usd": 0.19,
-                    "status": "blocked",
-                    "attention_kind": "question",
-                    "attention_message": "Deploy canary?",
-                    "progress": 61,
-                    "quota": { "provider": "anthropic", "five_h_pct": 24, "seven_d_pct": 14 }
-                }),
-            )?;
+            let reply = match entry {
+                ParityEntry::Cli => invoke_cli_on_socket(
+                    &socket,
+                    "ptyd",
+                    "session_telemetry",
+                    json!({
+                        "session_id": "t5-pi-mux",
+                        "agent": "pi",
+                        "provider": "anthropic",
+                        "model": "claude-sonnet-4-6",
+                        "tokens": { "input": 1000, "output": 250, "context_used": 6100, "context_window": 10000 },
+                        "cost_usd": 0.19,
+                        "status": "blocked",
+                        "attention_kind": "question",
+                        "attention_message": "Deploy canary?",
+                        "progress": 61,
+                        "quota": { "provider": "anthropic", "five_h_pct": 24, "seven_d_pct": 14 }
+                    }),
+                )?,
+                ParityEntry::Mcp => invoke_mcp_on_socket(
+                    &socket,
+                    "ptyd",
+                    "session_telemetry",
+                    json!({
+                        "session_id": "t5-pi-mux",
+                        "agent": "pi",
+                        "provider": "anthropic",
+                        "model": "claude-sonnet-4-6",
+                        "tokens": { "input": 1000, "output": 250, "context_used": 6100, "context_window": 10000 },
+                        "cost_usd": 0.19,
+                        "status": "blocked",
+                        "attention_kind": "question",
+                        "attention_message": "Deploy canary?",
+                        "progress": 61,
+                        "quota": { "provider": "anthropic", "five_h_pct": 24, "seven_d_pct": 14 }
+                    }),
+                )?,
+            };
             assert_eq!(reply["cleared"], json!(false), "{reply}");
 
             // Wait for live MuxRuntime to receive `state.delta` (`ptyd.telemetry` / `ptyd.usage`).
@@ -1056,22 +1013,16 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
                     quota: None,
                     live_cwd: None,
                 });
-                let _ = guard.inject(&InjectBatchParams {
-                    surface: Some("mux".into()),
-                    events: vec![InjectEvent::KeyTap {
-                        key: "m".into(),
-                        modifiers: vec!["cmd".into()],
-                        count: 1,
-                    }],
-                    extra: Map::new(),
-                })?;
+            }
+            let _ = fixture.open_monitor()?;
+            let _ = fixture.capture(Some(&root.join(format!("t5-{label}-live.png"))), true)?;
+            {
+                let mut guard = runtime.lock().map_err(|_| "runtime poisoned")?;
                 assert_eq!(guard.shell().monitor_wire().mode(), MonitorOverlay::Monitor);
-                let _ = capture_png(&mut guard, &root.join(format!("t5-{label}-live.png")))?;
-                let (scene, _) = guard.shell_mut().build_scene(
+                let (scene, _) = guard.build_scene(
                     DEFAULT_CAPTURE_WIDTH,
                     DEFAULT_CAPTURE_HEIGHT,
                     1.0,
-                    31_000,
                 )?;
                 let texts: String = scene
                     .texts
@@ -1103,11 +1054,20 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
             }
 
             // Clear via CLI or MCP (`clear: true`) and confirm live Mux Monitor clears cleanly.
-            let cleared = invoke_ptyd_telemetry(
-                entry,
-                &socket,
-                json!({ "session_id": "t5-pi-mux", "clear": true }),
-            )?;
+            let cleared = match entry {
+                ParityEntry::Cli => invoke_cli_on_socket(
+                    &socket,
+                    "ptyd",
+                    "session_telemetry",
+                    json!({ "session_id": "t5-pi-mux", "clear": true }),
+                )?,
+                ParityEntry::Mcp => invoke_mcp_on_socket(
+                    &socket,
+                    "ptyd",
+                    "session_telemetry",
+                    json!({ "session_id": "t5-pi-mux", "clear": true }),
+                )?,
+            };
             assert_eq!(cleared["cleared"], json!(true), "{cleared}");
 
             until("mux clear explicit telemetry", || {
@@ -1115,14 +1075,13 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
                 Ok(!guard.shell().has_explicit_session_telemetry("t5-pi-mux"))
             })?;
 
+            let _ = fixture.capture(Some(&root.join(format!("t5-{label}-cleared.png"))), true)?;
             {
                 let mut guard = runtime.lock().map_err(|_| "runtime poisoned")?;
-                let _ = capture_png(&mut guard, &root.join(format!("t5-{label}-cleared.png")))?;
-                let (scene, _) = guard.shell_mut().build_scene(
+                let (scene, _) = guard.build_scene(
                     DEFAULT_CAPTURE_WIDTH,
                     DEFAULT_CAPTURE_HEIGHT,
                     1.0,
-                    32_000,
                 )?;
                 assert!(!guard.shell().monitor_wire().snapshot().has_agent_telemetry);
                 assert!(
@@ -1134,10 +1093,9 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
             Ok(())
         })();
 
-        stop.store(true, Ordering::SeqCst);
-        let _ = mux_thread.join();
+        let shutdown_res = fixture.shutdown();
         ptyd.stop();
-        let _ = fs::remove_dir_all(&root);
+        shutdown_res?;
         outcome?;
     }
     Ok(())

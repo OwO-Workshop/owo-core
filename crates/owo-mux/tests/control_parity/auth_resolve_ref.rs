@@ -2,15 +2,15 @@
 //! `auth.switch` across `owo` CLI and `owo mcp` on an isolated `owod` hub + `owo-authd`
 //! backed by `MemoryKeychainBackend`. Verifies identical metadata-only traces, unchanged
 //! `StateTable` state via an independent `RpcClient` observer, rejected `auth.resolve_ref`
-//! parity, and zero raw credential bytes in CLI/MCP replies, `StateTable`, `authd.db`, and
-//! `owo-log.db`.
-use super::{invoke_frontend, Entry, Result, RpcClient, LIMIT};
+//! parity, real fixture-level fault rejection, and zero raw credential bytes in CLI/MCP replies,
+//! `StateTable`, `authd.db`, and `owo-log.db`.
+use super::{
+    assert_real_fault_rejected, invoke_frontend, Entry, FixtureTempDir, IsolatedHub, Result, LIMIT,
+};
 use owo_authd::{AuthConfig, AuthDaemon, AuthService, AuthStore, MemoryKeychainBackend};
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Value};
 use std::{
     fs,
-    os::unix::{fs::DirBuilderExt, net::UnixStream},
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -29,22 +29,16 @@ fn synthetic_anthropic_oauth_token() -> String {
     format!("{prefix}01-ConsumerOAuthParity0123456789")
 }
 
-fn read_host_state(observer: &mut RpcClient<UnixStream>) -> Result<Value> {
-    let params = serde_json::from_value(json!({
-        "service_id": "auth",
-        "key": "host.local"
-    }))?;
-    let res = observer.call_raw("state.get", params)?;
-    Ok(Value::Object(res)["entries"]
-        .get(0)
-        .cloned()
-        .unwrap_or(Value::Null))
+fn read_host_state(hub: &IsolatedHub) -> Result<Value> {
+    let res = hub.state_get("auth", "host.local")?;
+    Ok(res["entries"].get(0).cloned().unwrap_or(Value::Null))
 }
 
-fn exercise(root: &Path, entry: Entry) -> Result<Value> {
-    let socket = root.join("owod.sock");
+fn exercise(root: &Path, entry: Entry, inject_fault_switch: bool) -> Result<Value> {
     let hub_dir = root.join("hub");
-    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    fs::create_dir_all(&hub_dir)?;
+    let hub = IsolatedHub::start_in_dir(&hub_dir)?;
+    let socket = hub.socket().to_path_buf();
 
     let db_path = root.join("authd.db");
     let (store, _) = AuthStore::open(&db_path)?;
@@ -66,8 +60,6 @@ fn exercise(root: &Path, entry: Entry) -> Result<Value> {
     let oauth_secret = synthetic_anthropic_oauth_token();
 
     let result = (|| -> Result<Value> {
-        let mut observer = RpcClient::connect(&socket, LIMIT)?;
-
         // 1. Fail-closed sk-ant-oat* rejection via auth.login for anthropic.
         let oauth_reply = invoke_frontend(
             entry,
@@ -136,7 +128,7 @@ fn exercise(root: &Path, entry: Entry) -> Result<Value> {
         .ok_or("missing bedrock login reply")?;
 
         // 3. Read retained StateTable via independent observer BEFORE read-only auth.resolve_ref.
-        let state_before_ref = read_host_state(&mut observer)?;
+        let state_before_ref = read_host_state(&hub)?;
         let ref_before = invoke_frontend(
             entry,
             &socket,
@@ -179,7 +171,7 @@ fn exercise(root: &Path, entry: Entry) -> Result<Value> {
             .and_then(Value::as_str)
             .is_some_and(|e| e.to_lowercase().contains("not found"));
 
-        let state_after_ref = read_host_state(&mut observer)?;
+        let state_after_ref = read_host_state(&hub)?;
         assert_eq!(
             state_before_ref, state_after_ref,
             "read-only auth.resolve_ref mutated StateTable"
@@ -198,7 +190,22 @@ fn exercise(root: &Path, entry: Entry) -> Result<Value> {
             }),
         )?
         .ok_or("missing auth.switch reply")?;
-        let state_before_ref2 = read_host_state(&mut observer)?;
+        if inject_fault_switch {
+            // REAL fixture-level extraneous `auth.switch` back to `work` through `owod`:
+            // all pre-switch fields stay identical while `ref_after` and `profiles` diverge.
+            let _ = invoke_frontend(
+                entry,
+                &socket,
+                "auth",
+                "switch",
+                json!({
+                    "host_id": "local",
+                    "provider": "anthropic",
+                    "profile": "work"
+                }),
+            )?;
+        }
+        let state_before_ref2 = read_host_state(&hub)?;
         let ref_after = invoke_frontend(
             entry,
             &socket,
@@ -207,7 +214,7 @@ fn exercise(root: &Path, entry: Entry) -> Result<Value> {
             json!({"host_id": "local", "provider": "anthropic"}),
         )?
         .ok_or("missing resolve_ref after switch")?;
-        let state_after_ref2 = read_host_state(&mut observer)?;
+        let state_after_ref2 = read_host_state(&hub)?;
         assert_eq!(
             state_before_ref2, state_after_ref2,
             "read-only auth.resolve_ref mutated StateTable after switch"
@@ -273,11 +280,7 @@ fn exercise(root: &Path, entry: Entry) -> Result<Value> {
     auth.join().map_err(|_| "daemon panic")??;
 
     // Scan persisted authd.db and hub SQLite/log files on disk for zero raw secret bytes.
-    for path in [
-        db_path,
-        hub_dir.join("owo-log.db"),
-        hub_dir.join("owo.db"),
-    ] {
+    for path in [db_path, hub_dir.join("owo-log.db"), hub_dir.join("owo.db")] {
         if path.exists() {
             let bytes = fs::read(&path)?;
             for secret in [&work_secret, &backup_secret, &oauth_secret] {
@@ -339,24 +342,25 @@ pub(super) fn replay() -> Result {
     });
 
     for (entry, label) in [(Entry::Cli, "CLI"), (Entry::Mcp, "MCP")] {
-        let root = std::env::temp_dir().join(format!("rr-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let result = exercise(&root, entry);
-        let _ = fs::remove_dir_all(&root);
-        let trace = result?;
+        let root = FixtureTempDir::new(&format!("rr-{label}"))?;
+        let trace = exercise(root.path(), entry, false)?;
         println!(
             "{}",
             json!({"action":"auth.resolve_ref","entry":label,"trace":trace})
         );
         assert_eq!(trace, expected, "{label}");
-        let mut divergent = trace;
-        divergent["ref_after"]["profile"] = json!("work");
-        assert_ne!(divergent, expected);
     }
+    let fault_root = FixtureTempDir::new("rr-fault")?;
+    let fault = exercise(fault_root.path(), Entry::Mcp, true)?;
+    assert_real_fault_rejected(
+        &expected,
+        &fault,
+        &["ref_before", "ref_bedrock", "switch_applied", "readonly_state_unchanged"],
+        "auth.resolve_ref",
+    )?;
     println!(
         "{}",
-        json!({"action":"auth.resolve_ref","case":"Decoupled ModelApi + CloudAuth login/list/switch/resolve_ref + sk-ant-oat* & invalid-resolve_ref rejection + unchanged StateTable via CLI and MCP","status":"verified"})
+        json!({"action":"auth.resolve_ref","case":"Decoupled ModelApi + CloudAuth login/list/switch/resolve_ref + sk-ant-oat* & invalid-resolve_ref rejection + unchanged StateTable via CLI and MCP","duplicate_control":"detected","status":"verified"})
     );
     Ok(())
 }

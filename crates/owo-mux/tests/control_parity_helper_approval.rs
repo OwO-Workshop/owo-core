@@ -6,32 +6,24 @@
 //!   when a subprocess inside `pi`'s process group connects directly to `owod.sock` and tries to
 //!   call `ptyd.helper { op: "approve" }`.
 
-use owo_cli::mcp::McpServer;
-use owo_cli::rpc_client::{parse_service_call_arguments, RpcClient};
-use owo_ctl::{
-    CaptureRequest, ClientIdentity, CtlClient, ErrorCode, HelloParams, InjectBatchParams,
-    InjectEvent, PeerRole, MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION,
+mod common;
+
+use common::{
+    assert_parity_traces_match, assert_real_fault_rejected, invoke_cli_on_socket,
+    invoke_mcp_on_socket, until_with, FixtureTempDir, IsolatedHub, MuxControlFixture,
 };
-use owo_mux::{
-    audio_queue::MockAudioBackend,
-    clock::UptimeClock,
-    render_target::MetalOffscreenTarget,
-    runtime_bridge::{run_owod_mux_loop, MuxRuntime},
+use owo_ctl::{
+    ClientIdentity, CtlClient, ErrorCode, HelloParams, InjectEvent, PeerRole, MAX_FRAME_BYTES,
+    PROTOCOL_NAME, PROTOCOL_VERSION,
 };
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::{
     fs,
-    io::Cursor,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::Path,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
-    thread,
-    time::{Duration, Instant},
+    sync::Arc,
+    time::Duration,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -45,82 +37,27 @@ enum Surface {
     Mcp,
 }
 
-fn until(mut ready: impl FnMut() -> TestResult<bool>) -> TestResult {
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while !ready()? {
-        if Instant::now() >= deadline {
-            return Err("timed out waiting for isolated hub state".into());
-        }
-        thread::sleep(Duration::from_millis(15));
-    }
-    Ok(())
+fn until(ready: impl FnMut() -> TestResult<bool>) -> TestResult {
+    until_with(Duration::from_secs(8), ready)
 }
 
 fn invoke_ptyd_helper(surface: Surface, socket: &Path, input: Value) -> TestResult<Value> {
     match surface {
-        Surface::Cli => {
-            let owo_cli::Route::ServiceCall {
-                service,
-                action,
-                args,
-            } = owo_cli::parse_route(&["ptyd", "helper", "--json", &input.to_string()])
-            else {
-                return Err("CLI no longer routes ptyd helper".into());
-            };
-            let args = parse_service_call_arguments(&service, &action, &args)?;
-            let mut cli = RpcClient::connect(socket, RPC_LIMIT)?;
-            Ok(match cli.dispatch_dynamic(&service, &action, args, None) {
-                Ok(reply) => Value::Object(reply),
-                Err(e) => Value::String(e.format_three_part()),
-            })
-        }
-        Surface::Mcp => {
-            let request = json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "owo_ptyd_helper",
-                    "arguments": input
-                }
-            });
-            let mut mcp = McpServer::new(RpcClient::connect(socket, RPC_LIMIT)?);
-            let mut bytes = Vec::new();
-            mcp.serve_stdio(Cursor::new(format!("{request}\n")), &mut bytes)?;
-            let lines = String::from_utf8(bytes)?;
-            let replies = lines
-                .lines()
-                .map(serde_json::from_str::<Value>)
-                .collect::<Result<Vec<_>, _>>()?;
-            let responses: Vec<_> = replies.iter().filter(|r| r["id"] == 1).collect();
-            assert_eq!(responses.len(), 1);
-            let body = &responses[0]["result"];
-            let text = body["content"][0]["text"]
-                .as_str()
-                .ok_or("MCP response missing text")?;
-            Ok(if body["isError"].as_bool().ok_or("missing MCP isError")? {
-                Value::String(text.into())
-            } else {
-                serde_json::from_str(text)?
-            })
-        }
+        Surface::Cli => invoke_cli_on_socket(socket, "ptyd", "helper", input),
+        Surface::Mcp => invoke_mcp_on_socket(socket, "ptyd", "helper", input),
         Surface::MuxUi => Err("MuxUi drives via mux.inject, not direct helper RPC".into()),
     }
 }
 
-fn submit_text(text: &str) -> InjectBatchParams {
-    InjectBatchParams {
-        surface: Some("mux".into()),
-        events: vec![
-            InjectEvent::Text { text: text.into() },
-            InjectEvent::KeyTap {
-                key: "Enter".into(),
-                modifiers: Vec::new(),
-                count: 1,
-            },
-        ],
-        extra: Map::new(),
-    }
+fn submit_events(text: &str) -> Vec<InjectEvent> {
+    vec![
+        InjectEvent::Text { text: text.into() },
+        InjectEvent::KeyTap {
+            key: "Enter".into(),
+            modifiers: Vec::new(),
+            count: 1,
+        },
+    ]
 }
 
 fn write_approval_fake_pi(root: &Path, calls_file: &Path, resp_file: &Path) -> TestResult {
@@ -132,6 +69,15 @@ if [ "$1" != "--mode" ] || [ "$2" != "rpc" ] || [ "$3" != "--no-session" ]; then
 fi
 echo "run" >> "{calls}"
 IFS= read -r _prompt
+case "$_prompt" in
+  *"noop-dup"*)
+    printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"dup"}}]}}}}\n'
+    printf '{{"type":"agent_settled"}}\n'
+    IFS= read -r _stats
+    printf '{{"type":"response","command":"get_session_stats","success":true,"data":{{"tokens":{{"total":1}},"cost":0.0,"contextUsage":{{"percent":0.1}}}}}}\n'
+    exit 0
+    ;;
+esac
 printf '{{"type":"extension_ui_request","id":"p5-c","method":"confirm","title":"Approve Deploy","message":"Proceed with release?"}}\n'
 IFS= read -r r1
 printf '%s\n' "$r1" >> "{resp}"
@@ -157,13 +103,17 @@ printf '{{"type":"response","command":"get_session_stats","success":true,"data":
     Ok(())
 }
 
-fn exercise_surface(root: &Path, surface: Surface) -> TestResult<Value> {
-    let socket = root.join("owod.sock");
+fn exercise_surface(
+    root: &Path,
+    surface: Surface,
+    inject_duplicate_leaf: bool,
+) -> TestResult<Value> {
     let calls_file = root.join("calls.log");
     let resp_file = root.join("responses.jsonl");
     write_approval_fake_pi(root, &calls_file, &resp_file)?;
 
-    let mut server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+    let mut hub = IsolatedHub::start_in_dir(root)?;
+    let socket = hub.socket().to_path_buf();
     let data = root.join("ptyd");
     fs::create_dir(&data)?;
     let mut service = PtydService::open(PtydConfig::in_dir(&data))?;
@@ -171,7 +121,7 @@ fn exercise_surface(root: &Path, surface: Surface) -> TestResult<Value> {
     let mut daemon = PtydDaemon::start(socket.clone(), service)?;
     until(|| Ok(daemon.is_connected()))?;
 
-    let mut observer = RpcClient::connect(&socket, RPC_LIMIT)?;
+    let mut observer = hub.connect_client()?;
     observer.dispatch_dynamic(
         "ptyd",
         "session_create",
@@ -183,22 +133,17 @@ fn exercise_surface(root: &Path, surface: Surface) -> TestResult<Value> {
 
     let result = match surface {
         Surface::MuxUi => {
-            let mux = Arc::new(Mutex::new(
-                MuxRuntime::new_live(
-                    UptimeClock::new(),
-                    MetalOffscreenTarget::new()?,
-                    MockAudioBackend::new(),
-                    Some(root.to_owned()),
-                )?
-                .with_owo_home(root.to_owned()),
-            ));
-            let stop = Arc::new(AtomicBool::new(false));
-            let worker = {
-                let signal = stop.clone();
-                let path = socket.clone();
-                let runtime = mux.clone();
-                thread::spawn(move || run_owod_mux_loop(&path, runtime, signal))
-            };
+            let fixture = MuxControlFixture::builder("t5-482-ui")
+                .attach_to_hub(&hub)
+                .use_live_host_probe()
+                .initial_cwd(root.to_owned())
+                .with_runtime_setup(|rt| {
+                    rt.set_helper_agent_timeout(Duration::from_secs(8));
+                    rt.apply_config_map(&serde_json::from_value(json!({"helper.agent":"pi"}))?)?;
+                    Ok(())
+                })
+                .spawn()?;
+            let mux = Arc::clone(fixture.runtime());
             let run_res = (|| -> TestResult<Value> {
                 until(|| {
                     Ok(mux
@@ -208,24 +153,9 @@ fn exercise_surface(root: &Path, surface: Surface) -> TestResult<Value> {
                         .terminal()
                         .is_attached())
                 })?;
-                {
-                    let mut rt = mux.lock().map_err(|_| "mux lock")?;
-                    rt.set_helper_agent_timeout(Duration::from_secs(8));
-                    rt.apply_config_map(&serde_json::from_value(
-                        json!({"helper.agent":"pi"}),
-                    )?)?;
-                    let open = rt.inject(&InjectBatchParams {
-                        surface: Some("mux".into()),
-                        events: vec![InjectEvent::KeyTap {
-                            key: "k".into(),
-                            modifiers: vec!["cmd".into()],
-                            count: 2,
-                        }],
-                        extra: Map::new(),
-                    })?;
-                    assert!(open.helper_modal_open);
-                    let _ = rt.inject(&submit_text("deploy now"))?;
-                }
+                let open = fixture.press_key_mods("k", &["cmd"], 2)?;
+                assert_eq!(open["helper_modal_open"], true, "{open}");
+                let _ = fixture.inject_typed(&submit_events("deploy now"))?;
 
                 // Step 1: Wait for inline Confirm Micro-Approval Card, verify capture, press Enter.
                 until(|| {
@@ -236,26 +166,17 @@ fn exercise_surface(root: &Path, surface: Surface) -> TestResult<Value> {
                         .helper_pending_approval()
                         .is_some_and(|a| a.title == "Approve Deploy"))
                 })?;
+                let cap_png = root.join("approval-card.png");
+                let cap = fixture.capture_sized(Some(1_280), Some(800), Some(&cap_png), true)?;
+                assert!(cap_png.exists() && cap["width"] == json!(1_280));
+                let has_card_rect = cap
+                    .get("layout_rects")
+                    .and_then(Value::as_array)
+                    .is_some_and(|rects| rects.iter().any(|r| r["id"] == "helper_approval_card"));
+                assert!(has_card_rect, "mux.capture must expose helper_approval_card rect");
                 {
                     let mut rt = mux.lock().map_err(|_| "mux lock")?;
-                    let cap_png = root.join("approval-card.png");
-                    let cap = rt.capture(&CaptureRequest {
-                        surface: Some("mux".into()),
-                        out_path: Some(cap_png.to_string_lossy().into_owned()),
-                        width: Some(1_280),
-                        height: Some(800),
-                        scale: Some(1.0),
-                        include_layout_rects: true,
-                        host_id: None,
-                        extra: Map::new(),
-                    })?;
-                    assert!(cap_png.exists() && cap.width == 1_280);
-                    let has_card_rect = cap
-                        .layout_rects
-                        .as_ref()
-                        .is_some_and(|rects| rects.iter().any(|r| r.id == "helper_approval_card"));
-                    assert!(has_card_rect, "mux.capture must expose helper_approval_card rect");
-                    let (scene, _) = rt.shell_mut().build_scene(1_280, 800, 1.0, 1_000)?;
+                    let (scene, _) = rt.build_scene(1_280, 800, 1.0)?;
                     assert!(
                         scene
                             .texts
@@ -270,16 +191,8 @@ fn exercise_surface(root: &Path, surface: Surface) -> TestResult<Value> {
                             .any(|t| t.id == "helper_approval_title" && t.text == "Approve Deploy"),
                         "missing inline approval card title in captured scene"
                     );
-                    let _ = rt.inject(&InjectBatchParams {
-                        surface: Some("mux".into()),
-                        events: vec![InjectEvent::KeyTap {
-                            key: "Enter".into(),
-                            modifiers: Vec::new(),
-                            count: 1,
-                        }],
-                        extra: Map::new(),
-                    })?;
                 }
+                let _ = fixture.press_key("Enter", false, false)?;
 
                 // Step 2: Wait for Select card, press Down + Enter to pick "eu-west".
                 until(|| {
@@ -290,25 +203,18 @@ fn exercise_surface(root: &Path, surface: Surface) -> TestResult<Value> {
                         .helper_pending_approval()
                         .is_some_and(|a| a.title == "Pick Region"))
                 })?;
-                {
-                    let mut rt = mux.lock().map_err(|_| "mux lock")?;
-                    let _ = rt.inject(&InjectBatchParams {
-                        surface: Some("mux".into()),
-                        events: vec![
-                            InjectEvent::KeyTap {
-                                key: "Down".into(),
-                                modifiers: Vec::new(),
-                                count: 1,
-                            },
-                            InjectEvent::KeyTap {
-                                key: "Enter".into(),
-                                modifiers: Vec::new(),
-                                count: 1,
-                            },
-                        ],
-                        extra: Map::new(),
-                    })?;
-                }
+                let _ = fixture.inject_typed(&[
+                    InjectEvent::KeyTap {
+                        key: "Down".into(),
+                        modifiers: Vec::new(),
+                        count: 1,
+                    },
+                    InjectEvent::KeyTap {
+                        key: "Enter".into(),
+                        modifiers: Vec::new(),
+                        count: 1,
+                    },
+                ])?;
 
                 // Step 3: Wait for Input card, type "v2.4" + Enter.
                 until(|| {
@@ -319,10 +225,7 @@ fn exercise_surface(root: &Path, surface: Surface) -> TestResult<Value> {
                         .helper_pending_approval()
                         .is_some_and(|a| a.title == "Release Tag"))
                 })?;
-                {
-                    let mut rt = mux.lock().map_err(|_| "mux lock")?;
-                    let _ = rt.inject(&submit_text("v2.4"))?;
-                }
+                let _ = fixture.inject_typed(&submit_events("v2.4"))?;
 
                 let mut outcome = Value::Null;
                 until(|| {
@@ -350,8 +253,8 @@ fn exercise_surface(root: &Path, surface: Surface) -> TestResult<Value> {
                 assert!(rt.shell().helper_pending_approval().is_none());
                 Ok(outcome)
             })();
-            stop.store(true, Ordering::SeqCst);
-            worker.join().map_err(|_| "Mux worker panic")??;
+            let shutdown_res = fixture.shutdown();
+            shutdown_res?;
             run_res
         }
         Surface::Cli | Surface::Mcp => {
@@ -409,6 +312,22 @@ fn exercise_surface(root: &Path, surface: Surface) -> TestResult<Value> {
                 outcome = invoke_ptyd_helper(surface, &socket, json!({"op":"result","id":id}))?;
                 Ok(outcome["done"] == true)
             })?;
+            if inject_duplicate_leaf {
+                // REAL fixture-level duplicate `pi` launch through `owod`:
+                // final `state` and `responses` match identically while `executions` jumps 1 -> 2.
+                let dup = invoke_ptyd_helper(
+                    surface,
+                    &socket,
+                    json!({
+                        "op": "start",
+                        "turn": { "agent": "pi", "prompt": "noop-dup", "cwd": root, "timeout_ms": 8000 }
+                    }),
+                )?;
+                let dup_id = dup["id"].as_u64().ok_or("missing dup turn id")?;
+                until(|| {
+                    Ok(invoke_ptyd_helper(surface, &socket, json!({"op":"result","id":dup_id}))?["done"] == true)
+                })?;
+            }
             Ok(outcome)
         }
     }?;
@@ -419,11 +338,11 @@ fn exercise_surface(root: &Path, surface: Surface) -> TestResult<Value> {
         .collect::<Result<_, _>>()?;
     let executions = fs::read_to_string(&calls_file)?.lines().count();
     daemon.stop();
-    server.stop();
+    hub.stop();
 
     assert_eq!(result["reply"], json!("approved deploy eu-west v2.4"));
     assert_eq!(result["usage"]["tokens"], json!(33));
-    assert_eq!(executions, 1);
+    assert_eq!(executions, if inject_duplicate_leaf { 2 } else { 1 });
     assert_eq!(
         responses,
         vec![
@@ -441,17 +360,10 @@ fn exercise_surface(root: &Path, surface: Surface) -> TestResult<Value> {
 
 #[test]
 fn ticket_482_tier5_helper_pi_approval_parity_mux_cli_mcp() -> TestResult {
-    let mut baseline: Option<Value> = None;
+    let mut traces = Vec::new();
     for surface in [Surface::MuxUi, Surface::Cli, Surface::Mcp] {
-        let root = std::env::temp_dir().join(format!(
-            "t5-482-{}-{surface:?}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let res = exercise_surface(&root, surface);
-        let _ = fs::remove_dir_all(&root);
-        let trace = res?;
+        let root = FixtureTempDir::new(&format!("t5-482-{surface:?}"))?;
+        let trace = exercise_surface(root.path(), surface, false)?;
         println!(
             "{}",
             json!({
@@ -461,24 +373,24 @@ fn ticket_482_tier5_helper_pi_approval_parity_mux_cli_mcp() -> TestResult {
                 "trace": trace
             })
         );
-        if let Some(expected) = &baseline {
-            assert_eq!(&trace, expected, "surface {surface:?} diverged from baseline");
-        } else {
-            baseline = Some(trace.clone());
-        }
-        // Negative comparator check: synthetic extra approval write must diverge.
-        let mut divergent = trace;
-        divergent["executions"] = json!(2);
-        assert_ne!(Some(divergent), baseline);
+        traces.push(trace);
     }
+    assert_parity_traces_match(&traces, "ptyd.helper#482")?;
+    let fault_root = FixtureTempDir::new("t5-482-fault")?;
+    let fault = exercise_surface(fault_root.path(), Surface::Mcp, true)?;
+    assert_real_fault_rejected(
+        &traces[0],
+        &fault,
+        &["state", "responses"],
+        "ptyd.helper#482",
+    )?;
     Ok(())
 }
 
 #[test]
 fn ticket_482_live_owod_self_approval_pty_ancestry_denied_and_replay_conflict() -> TestResult {
-    let root = std::env::temp_dir().join(format!("t5-482a-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::DirBuilder::new().mode(0o700).create(&root)?;
+    let root_guard = FixtureTempDir::new("t5-482a")?;
+    let root = root_guard.path().to_path_buf();
     let socket = root.join("owod.sock");
     let self_out = root.join("self_attempt.txt");
     let resp_log = root.join("responses.jsonl");
@@ -587,7 +499,7 @@ printf '{{"type":"agent_settled"}}\n'
     )?;
     fs::set_permissions(&fake_pi, fs::Permissions::from_mode(0o700))?;
 
-    let mut server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&root))?)?;
+    let mut hub = IsolatedHub::start_in_dir(&root)?;
     let data = root.join("ptyd");
     fs::create_dir(&data)?;
     let mut service = PtydService::open(PtydConfig::in_dir(&data))?;
@@ -725,7 +637,6 @@ printf '{{"type":"agent_settled"}}\n'
     );
 
     daemon.stop();
-    server.stop();
-    let _ = fs::remove_dir_all(&root);
+    hub.stop();
     Ok(())
 }

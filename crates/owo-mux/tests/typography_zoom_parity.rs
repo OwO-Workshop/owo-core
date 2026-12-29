@@ -5,29 +5,19 @@
 
 #![cfg(target_os = "macos")]
 
-use std::fs;
-use std::io::Cursor;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+mod common;
 
-use owo_cli::execute_config_cmd;
-use owo_cli::mcp::McpServer;
-use owo_cli::rpc_client::RpcClient;
+use std::time::Duration;
+
+use common::{
+    assert_parity_traces_match, assert_real_fault_rejected, until_with, MuxControlFixture,
+};
 use owo_ctl::{InjectBatchParams, InjectEvent};
-use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::clock::ManualClock;
-use owo_mux::raster::SceneRasterTarget;
-use owo_mux::runtime_bridge::{MuxRuntime, run_owod_mux_loop};
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-const CONTROL_LIMIT: Duration = Duration::from_secs(4);
 const TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,15 +27,8 @@ enum ParityEntry {
     Mcp,
 }
 
-fn until<F: FnMut() -> TestResult<bool>>(mut predicate: F) -> TestResult {
-    let deadline = Instant::now() + TIMEOUT;
-    while Instant::now() < deadline {
-        if predicate()? {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(15));
-    }
-    Err("timed out waiting for typography Control parity convergence".into())
+fn until<F: FnMut() -> TestResult<bool>>(predicate: F) -> TestResult {
+    until_with(TIMEOUT, predicate)
 }
 
 fn batch(events: Vec<InjectEvent>) -> InjectBatchParams {
@@ -56,145 +39,107 @@ fn batch(events: Vec<InjectEvent>) -> InjectBatchParams {
     }
 }
 
-fn run_font_size_parity_trace(entry: ParityEntry, root: &Path) -> TestResult<Value> {
-    let socket = root.join("owod.sock");
-    let hub = MicrokernelHub::open(HubConfig::in_dir(root))?;
-    let _server = HubServer::bind(&socket, hub)?;
-
-    let clock = ManualClock::new(50_000);
-    let mut app = MuxRuntime::new(
-        clock,
-        SceneRasterTarget::new()?,
-        MockAudioBackend::default(),
-    )?;
-    let host_wakes = Arc::new(AtomicUsize::new(0));
-    let wakes_cb = Arc::clone(&host_wakes);
-    app.set_host_wake_callback(Arc::new(move || {
-        wakes_cb.fetch_add(1, Ordering::SeqCst);
-    }));
-    // Sync initial 1440x900 grid so we can verify cols/rows shrink cleanly when zooming in.
-    app.shell_mut().sync_terminal_grid_for_viewport(1_440, 900);
-    let initial_cols = app.shell().terminal().with_vt(|vt| vt.cols());
-    let initial_rows = app.shell().terminal().with_vt(|vt| vt.rows());
-    assert!((app.terminal_font_size() - 13.0).abs() < 1e-6);
-
-    let rt = Arc::new(Mutex::new(app));
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker = {
-        let runtime = Arc::clone(&rt);
-        let path = socket.clone();
-        let shutdown = Arc::clone(&stop);
-        thread::spawn(move || run_owod_mux_loop(&path, runtime, shutdown))
+fn run_font_size_parity_trace(
+    entry: ParityEntry,
+    inject_duplicate_leaf: bool,
+) -> TestResult<Value> {
+    let fixture = MuxControlFixture::builder(format!("tz-sz-{entry:?}"))
+        .clock_ms(50_000)
+        .demo_mode(true)
+        .with_runtime_setup(|app| {
+            app.shell_mut().sync_terminal_grid_for_viewport(1_440, 900);
+            assert!((app.terminal_font_size() - 13.0).abs() < 1e-6);
+            Ok(())
+        })
+        .spawn()?;
+    let (initial_cols, initial_rows) = {
+        let g = fixture.runtime().lock().map_err(|_| "Mux lock")?;
+        (
+            g.shell().terminal().with_vt(|vt| vt.cols()),
+            g.shell().terminal().with_vt(|vt| vt.rows()),
+        )
     };
+    let wakes_before = fixture.host_wake_count();
 
-    let result = (|| -> TestResult<Value> {
-        let mut observer = RpcClient::connect(&socket, CONTROL_LIMIT)?;
-        until(|| {
-            Ok(observer
-                .dispatch_dynamic("mux", "status", Map::new(), None)
-                .is_ok())
-        })?;
-        let wakes_before = host_wakes.load(Ordering::SeqCst);
-
-        // Target: zoom from 13.0pt -> 15.0pt (+2 steps via Cmd+= twice, or direct CLI/MCP config.set).
-        match entry {
-            ParityEntry::Ui => {
-                let mut guard = rt.lock().map_err(|_| "Mux lock")?;
-                let _ = guard.inject_in_viewport(
-                    &batch(vec![
-                        InjectEvent::KeyTap {
-                            key: "=".into(),
-                            modifiers: vec!["cmd".into()],
-                            count: 1,
-                        },
-                        InjectEvent::KeyTap {
-                            key: "+".into(),
-                            modifiers: vec!["cmd".into(), "shift".into()],
-                            count: 1,
-                        },
-                    ]),
-                    1_440,
-                    900,
-                )?;
-            }
-            ParityEntry::Cli => {
-                let mut cli = RpcClient::connect(&socket, CONTROL_LIMIT)?;
-                let mut out = Vec::new();
-                execute_config_cmd(&mut cli, "set", &["mux.font_size=15".to_owned()], &mut out)?;
-            }
-            ParityEntry::Mcp => {
-                let request = json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "owo_config_set",
-                        "arguments": {
-                            "entries": [{"key": "mux.font_size", "value": 15.0}]
-                        }
-                    }
-                });
-                let mut mcp = McpServer::new(RpcClient::connect(&socket, CONTROL_LIMIT)?);
-                let mut bytes = Vec::new();
-                mcp.serve_stdio(Cursor::new(format!("{request}\n")), &mut bytes)?;
-                let lines = String::from_utf8(bytes)?;
-                let replies = lines
-                    .lines()
-                    .map(serde_json::from_str::<Value>)
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                let response = replies
-                    .iter()
-                    .find(|r| r["id"] == 1)
-                    .ok_or("missing MCP owo_config_set response")?;
-                assert!(
-                    response.get("error").is_none(),
-                    "MCP owo_config_set failed: {response}"
-                );
-            }
+    // Target: zoom from 13.0pt -> 15.0pt (+2 steps via Cmd+= twice, or direct CLI/MCP config.set).
+    match entry {
+        ParityEntry::Ui => {
+            fixture.inject_typed(&[
+                InjectEvent::KeyTap {
+                    key: "=".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "+".into(),
+                    modifiers: vec!["cmd".into(), "shift".into()],
+                    count: 1,
+                },
+            ])?;
         }
-
-        until(|| {
-            let cfg = observer.call_raw("config.get", Map::new())?;
-            let persisted_size = cfg["config"]["mux.font_size"].as_f64();
-            let guard = rt.lock().map_err(|_| "Mux lock")?;
-            let live_size = guard.terminal_font_size();
-            let cols_shrunk = guard.shell().terminal().with_vt(|vt| vt.cols()) < initial_cols;
-            let rows_shrunk = guard.shell().terminal().with_vt(|vt| vt.rows()) < initial_rows;
-            Ok(persisted_size.is_some_and(|v| (v - 15.0).abs() < 1e-6)
-                && (live_size - 15.0).abs() < 1e-6
-                && cols_shrunk
-                && rows_shrunk)
-        })?;
-
-        if !matches!(entry, ParityEntry::Ui) {
+        ParityEntry::Cli => {
+            let _ = fixture.hub().invoke_cli_config_set("mux.font_size", "15")?;
+        }
+        ParityEntry::Mcp => {
+            let response = fixture
+                .hub()
+                .invoke_mcp_config_set("mux.font_size", json!(15.0))?;
             assert!(
-                host_wakes.load(Ordering::SeqCst) > wakes_before,
-                "remote {entry:?} mux.font_size write must wake parked AppKit host"
+                response.get("error").is_none(),
+                "MCP owo_config_set failed: {response}"
             );
         }
+    }
 
-        // Verify idempotent duplicate CLI write costs zero extra config_rev (including UI -> CLI whole-number parity).
-        if matches!(entry, ParityEntry::Ui | ParityEntry::Cli) {
-            let rev_before = observer.call_raw("config.get", Map::new())?["config_rev"]
-                .as_u64()
-                .unwrap_or(0);
-            let mut cli = RpcClient::connect(&socket, CONTROL_LIMIT)?;
-            let mut out = Vec::new();
-            execute_config_cmd(&mut cli, "set", &["mux.font_size=15".to_owned()], &mut out)?;
-            let rev_after = observer.call_raw("config.get", Map::new())?["config_rev"]
-                .as_u64()
-                .unwrap_or(0);
-            assert_eq!(
-                rev_after, rev_before,
-                "idempotent duplicate mux.font_size write after {entry:?} must cost zero extra config revisions"
-            );
-        }
+    until(|| {
+        let cfg = fixture.hub().config_get()?;
+        let persisted_size = cfg["config"]["mux.font_size"].as_f64();
+        let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
+        let live_size = guard.terminal_font_size();
+        let cols_shrunk = guard.shell().terminal().with_vt(|vt| vt.cols()) < initial_cols;
+        let rows_shrunk = guard.shell().terminal().with_vt(|vt| vt.rows()) < initial_rows;
+        Ok(persisted_size.is_some_and(|v| (v - 15.0).abs() < 1e-6)
+            && (live_size - 15.0).abs() < 1e-6
+            && cols_shrunk
+            && rows_shrunk)
+    })?;
 
-        let cfg = observer.call_raw("config.get", Map::new())?;
-        let rpc_status = observer.dispatch_dynamic("mux", "status", Map::new(), None)?;
-        let guard = rt.lock().map_err(|_| "Mux lock")?;
+    if !matches!(entry, ParityEntry::Ui) {
+        assert!(
+            fixture.host_wake_count() > wakes_before,
+            "remote {entry:?} mux.font_size write must wake parked AppKit host"
+        );
+    }
+
+    // Verify idempotent duplicate CLI write costs zero extra config_rev (including UI -> CLI whole-number parity).
+    if matches!(entry, ParityEntry::Ui | ParityEntry::Cli) {
+        let rev_before = fixture.hub().config_rev()?;
+        let _ = fixture.hub().invoke_cli_config_set("mux.font_size", "15")?;
+        let rev_after = fixture.hub().config_rev()?;
+        assert_eq!(
+            rev_after, rev_before,
+            "idempotent duplicate mux.font_size write after {entry:?} must cost zero extra config revisions"
+        );
+    }
+
+    if inject_duplicate_leaf {
+        // REAL fixture-level duplicate config bounce through `owod`: final font_size/cols/rows
+        // match identically while real `config_rev` increments by 2.
+        let _ = fixture
+            .hub()
+            .inject_real_config_bounce("mux.font_size", json!(14.0), json!(15.0))?;
+        until(|| {
+            let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
+            Ok((guard.terminal_font_size() - 15.0).abs() < 1e-6)
+        })?;
+    }
+
+    let cfg = fixture.hub().config_get()?;
+    let rpc_status = fixture.status()?;
+    let trace = {
+        let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
         let metrics = guard.shell().terminal_cell_metrics();
-        Ok(json!({
+        json!({
             "persisted_size": cfg["config"]["mux.font_size"].as_f64(),
             "live_size": guard.terminal_font_size(),
             "status_size": rpc_status["font_size"].as_f64(),
@@ -204,230 +149,157 @@ fn run_font_size_parity_trace(entry: ParityEntry, root: &Path) -> TestResult<Val
             "rows": guard.shell().terminal().with_vt(|vt| vt.rows()),
             "cell_width": metrics.cell_width,
             "line_height": metrics.line_height,
-        }))
-    })();
-
-    stop.store(true, Ordering::Release);
-    worker.join().map_err(|_| "Mux worker join failed")??;
-    result
+            "config_rev": cfg["config_rev"].as_u64().unwrap_or(0),
+        })
+    };
+    fixture.shutdown()?;
+    Ok(trace)
 }
 
-fn run_font_family_parity_trace(entry: ParityEntry, root: &Path) -> TestResult<Value> {
-    let socket = root.join("owod.sock");
-    let hub = MicrokernelHub::open(HubConfig::in_dir(root))?;
-    let _server = HubServer::bind(&socket, hub)?;
+fn run_font_family_parity_trace(
+    entry: ParityEntry,
+    inject_duplicate_leaf: bool,
+) -> TestResult<Value> {
+    let fixture = MuxControlFixture::builder(format!("tz-fm-{entry:?}"))
+        .clock_ms(60_000)
+        .demo_mode(true)
+        .with_runtime_setup(|app| {
+            app.shell_mut().sync_terminal_grid_for_viewport(1_440, 900);
+            assert_eq!(app.terminal_font_family(), "0xProto");
+            Ok(())
+        })
+        .spawn()?;
+    let wakes_before = fixture.host_wake_count();
 
-    let clock = ManualClock::new(60_000);
-    let mut app = MuxRuntime::new(
-        clock,
-        SceneRasterTarget::new()?,
-        MockAudioBackend::default(),
-    )?;
-    let host_wakes = Arc::new(AtomicUsize::new(0));
-    let wakes_cb = Arc::clone(&host_wakes);
-    app.set_host_wake_callback(Arc::new(move || {
-        wakes_cb.fetch_add(1, Ordering::SeqCst);
-    }));
-    app.shell_mut().sync_terminal_grid_for_viewport(1_440, 900);
-    assert_eq!(app.terminal_font_family(), "0xProto");
-
-    let rt = Arc::new(Mutex::new(app));
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker = {
-        let runtime = Arc::clone(&rt);
-        let path = socket.clone();
-        let shutdown = Arc::clone(&stop);
-        thread::spawn(move || run_owod_mux_loop(&path, runtime, shutdown))
-    };
-
-    let result = (|| -> TestResult<Value> {
-        let mut observer = RpcClient::connect(&socket, CONTROL_LIMIT)?;
-        until(|| {
-            Ok(observer
-                .dispatch_dynamic("mux", "status", Map::new(), None)
-                .is_ok())
-        })?;
-        let wakes_before = host_wakes.load(Ordering::SeqCst);
-
-        match entry {
-            ParityEntry::Ui => {
-                let mut guard = rt.lock().map_err(|_| "Mux lock")?;
-                // Open Settings UI, search mux.font_family, begin inline edit, type "Menlo", commit Enter.
-                let _ = guard.inject_in_viewport(
-                    &batch(vec![InjectEvent::KeyTap {
-                        key: ",".into(),
-                        modifiers: vec!["cmd".into()],
-                        count: 1,
-                    }]),
-                    1_440,
-                    900,
-                )?;
-                guard
-                    .shell_mut()
-                    .settings_mut()
-                    .set_search_query("mux.font_family");
-                let _ = guard.inject_in_viewport(
-                    &batch(vec![InjectEvent::PointerClick {
-                        x: 0.0,
-                        y: 0.0,
-                        button: Some("left".into()),
-                        count: 1,
-                        target_id: Some("settings_edit_mux.font_family".into()),
-                        meta: false,
-                    }]),
-                    1_440,
-                    900,
-                )?;
-                // Clear existing "0xProto" draft and type "Menlo" + Enter through real settings edit flow.
-                for _ in 0..16 {
-                    let _ = guard.inject_in_viewport(
-                        &batch(vec![InjectEvent::KeyTap {
-                            key: "Backspace".into(),
-                            modifiers: Vec::new(),
-                            count: 1,
-                        }]),
-                        1_440,
-                        900,
-                    )?;
-                }
-                let _ = guard.inject_in_viewport(
-                    &batch(vec![
-                        InjectEvent::Text {
-                            text: "Menlo".into(),
-                        },
-                        InjectEvent::KeyTap {
-                            key: "Enter".into(),
-                            modifiers: Vec::new(),
-                            count: 1,
-                        },
-                    ]),
-                    1_440,
-                    900,
-                )?;
-            }
-            ParityEntry::Cli => {
-                let mut cli = RpcClient::connect(&socket, CONTROL_LIMIT)?;
-                let mut out = Vec::new();
-                execute_config_cmd(
-                    &mut cli,
-                    "set",
-                    &["mux.font_family=Menlo".to_owned()],
-                    &mut out,
-                )?;
-            }
-            ParityEntry::Mcp => {
-                let request = json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "owo_config_set",
-                        "arguments": {
-                            "entries": [{"key": "mux.font_family", "value": "Menlo"}]
-                        }
-                    }
-                });
-                let mut mcp = McpServer::new(RpcClient::connect(&socket, CONTROL_LIMIT)?);
-                let mut bytes = Vec::new();
-                mcp.serve_stdio(Cursor::new(format!("{request}\n")), &mut bytes)?;
-                let lines = String::from_utf8(bytes)?;
-                let replies = lines
-                    .lines()
-                    .map(serde_json::from_str::<Value>)
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                let response = replies
-                    .iter()
-                    .find(|r| r["id"] == 1)
-                    .ok_or("missing MCP owo_config_set response")?;
-                assert!(
-                    response.get("error").is_none(),
-                    "MCP owo_config_set failed: {response}"
-                );
-            }
+    match entry {
+        ParityEntry::Ui => {
+            // Open Settings UI, search mux.font_family, begin inline edit, type "Menlo", commit Enter.
+            fixture.open_settings()?;
+            fixture.type_text("mux.font_family")?;
+            fixture.click_target("settings_edit_mux.font_family")?;
+            let mut events: Vec<InjectEvent> = (0..16)
+                .map(|_| InjectEvent::KeyTap {
+                    key: "Backspace".into(),
+                    modifiers: Vec::new(),
+                    count: 1,
+                })
+                .collect();
+            events.push(InjectEvent::Text {
+                text: "Menlo".into(),
+            });
+            events.push(InjectEvent::KeyTap {
+                key: "Enter".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            });
+            fixture.inject_typed(&events)?;
         }
-
-        until(|| {
-            let cfg = observer.call_raw("config.get", Map::new())?;
-            let persisted = cfg["config"]["mux.font_family"] == json!("Menlo");
-            let guard = rt.lock().map_err(|_| "Mux lock")?;
-            Ok(persisted && guard.terminal_font_family() == "Menlo")
-        })?;
-
-        if !matches!(entry, ParityEntry::Ui) {
+        ParityEntry::Cli => {
+            let _ = fixture
+                .hub()
+                .invoke_cli_config_set("mux.font_family", "Menlo")?;
+        }
+        ParityEntry::Mcp => {
+            let response = fixture
+                .hub()
+                .invoke_mcp_config_set("mux.font_family", json!("Menlo"))?;
             assert!(
-                host_wakes.load(Ordering::SeqCst) > wakes_before,
-                "remote {entry:?} mux.font_family write must wake parked AppKit host"
+                response.get("error").is_none(),
+                "MCP owo_config_set failed: {response}"
             );
         }
+    }
 
-        let cfg = observer.call_raw("config.get", Map::new())?;
-        let rpc_status = observer.dispatch_dynamic("mux", "status", Map::new(), None)?;
-        let guard = rt.lock().map_err(|_| "Mux lock")?;
-        Ok(json!({
+    until(|| {
+        let cfg = fixture.hub().config_get()?;
+        let persisted = cfg["config"]["mux.font_family"] == json!("Menlo");
+        let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
+        Ok(persisted && guard.terminal_font_family() == "Menlo")
+    })?;
+
+    if !matches!(entry, ParityEntry::Ui) {
+        assert!(
+            fixture.host_wake_count() > wakes_before,
+            "remote {entry:?} mux.font_family write must wake parked AppKit host"
+        );
+    }
+
+    if inject_duplicate_leaf {
+        // REAL fixture-level duplicate config bounce through `owod`: final family/cols/rows match
+        // identically while real `config_rev` increments by 2.
+        let _ = fixture
+            .hub()
+            .inject_real_config_bounce("mux.font_family", json!("0xProto"), json!("Menlo"))?;
+        until(|| {
+            let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
+            Ok(guard.terminal_font_family() == "Menlo")
+        })?;
+    }
+
+    let cfg = fixture.hub().config_get()?;
+    let rpc_status = fixture.status()?;
+    let trace = {
+        let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
+        json!({
             "persisted_family": cfg["config"]["mux.font_family"],
             "live_family": guard.terminal_font_family(),
             "status_family": rpc_status["font_family"],
             "cols": guard.shell().terminal().with_vt(|vt| vt.cols()),
             "rows": guard.shell().terminal().with_vt(|vt| vt.rows()),
-        }))
-    })();
-
-    stop.store(true, Ordering::Release);
-    worker.join().map_err(|_| "Mux worker join failed")??;
-    result
+            "config_rev": cfg["config_rev"].as_u64().unwrap_or(0),
+        })
+    };
+    fixture.shutdown()?;
+    Ok(trace)
 }
 
 #[test]
 fn typography_and_zoom_tier5_control_parity_across_ui_cli_and_mcp() -> TestResult {
     let mut size_traces = Vec::new();
-    for (idx, entry) in [ParityEntry::Ui, ParityEntry::Cli, ParityEntry::Mcp]
-        .into_iter()
-        .enumerate()
-    {
-        let root = std::env::temp_dir().join(format!("tz-sz-{}-{idx}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let res = run_font_size_parity_trace(entry, &root);
-        let _ = fs::remove_dir_all(&root);
-        let trace = res?;
+    for entry in [ParityEntry::Ui, ParityEntry::Cli, ParityEntry::Mcp] {
+        let trace = run_font_size_parity_trace(entry, false)?;
         println!("mux.font_size {entry:?} {trace}");
         size_traces.push(trace);
     }
-    assert!(
-        size_traces.windows(2).all(|w| w[0] == w[1]),
-        "mux.font_size traces diverged across UI/CLI/MCP: {size_traces:?}"
-    );
-    let mut mutated_size = size_traces.clone();
-    mutated_size[0]["live_size"] = json!(13.0);
-    assert!(
-        !mutated_size.windows(2).all(|w| w[0] == w[1]),
-        "parity comparator must detect synthetic font_size divergence"
-    );
+    assert_parity_traces_match(&size_traces, "mux.font_size")?;
+    // Real fixture-level duplicate config bounce: final size/metrics/cols/rows match identically
+    // while real `config_rev` advances by 2 and comparator rejects it.
+    let fault_size = run_font_size_parity_trace(ParityEntry::Cli, true)?;
+    assert_real_fault_rejected(
+        &size_traces[0],
+        &fault_size,
+        &[
+            "persisted_size",
+            "live_size",
+            "status_size",
+            "cols",
+            "rows",
+            "cell_width",
+            "line_height",
+        ],
+        "mux.font_size",
+    )?;
 
     let mut family_traces = Vec::new();
-    for (idx, entry) in [ParityEntry::Ui, ParityEntry::Cli, ParityEntry::Mcp]
-        .into_iter()
-        .enumerate()
-    {
-        let root = std::env::temp_dir().join(format!("tz-fm-{}-{idx}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let res = run_font_family_parity_trace(entry, &root);
-        let _ = fs::remove_dir_all(&root);
-        let trace = res?;
+    for entry in [ParityEntry::Ui, ParityEntry::Cli, ParityEntry::Mcp] {
+        let trace = run_font_family_parity_trace(entry, false)?;
         println!("mux.font_family {entry:?} {trace}");
         family_traces.push(trace);
     }
-    assert!(
-        family_traces.windows(2).all(|w| w[0] == w[1]),
-        "mux.font_family traces diverged across UI/CLI/MCP: {family_traces:?}"
-    );
-    let mut mutated_fam = family_traces.clone();
-    mutated_fam[0]["live_family"] = json!("0xProto");
-    assert!(
-        !mutated_fam.windows(2).all(|w| w[0] == w[1]),
-        "parity comparator must detect synthetic font_family divergence"
-    );
+    assert_parity_traces_match(&family_traces, "mux.font_family")?;
+    let fault_fam = run_font_family_parity_trace(ParityEntry::Cli, true)?;
+    assert_real_fault_rejected(
+        &family_traces[0],
+        &fault_fam,
+        &[
+            "persisted_family",
+            "live_family",
+            "status_family",
+            "cols",
+            "rows",
+        ],
+        "mux.font_family",
+    )?;
 
     println!(
         "{}",

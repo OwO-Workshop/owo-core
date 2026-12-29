@@ -1,41 +1,17 @@
 //! Real PTY owner with a counted external viewer. No desktop applications are launched.
-use super::{invoke_frontend, until, Entry, Result, RpcClient, LIMIT};
-use owo_ctl::{InjectBatchParams, InjectEvent};
-use owo_mux::{
-    audio_queue::MockAudioBackend,
-    clock::UptimeClock,
-    render_target::MetalOffscreenTarget,
-    runtime_bridge::{run_owod_mux_loop, MuxRuntime},
+use super::{
+    assert_parity_traces_match, assert_real_fault_rejected, invoke_frontend, until, Entry,
+    FixtureTempDir, IsolatedHub, MuxControlFixture, Result, RpcClient,
 };
 use owo_ptyd::{CommandOutput, CommandRunner, MultiBoxError, PtydConfig, PtydDaemon, PtydService};
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-
-type Runtime = MuxRuntime<MetalOffscreenTarget, UptimeClock, MockAudioBackend>;
-type Shared = Arc<Mutex<Runtime>>;
-
-fn click(id: &str) -> InjectBatchParams {
-    InjectBatchParams {
-        surface: Some("mux".into()),
-        events: vec![InjectEvent::PointerClick {
-            x: 0.,
-            y: 0.,
-            button: Some("left".into()),
-            count: 1,
-            target_id: Some(id.to_owned()),
-                meta: false,
-        }],
-        extra: Map::new(),
-    }
-}
 
 fn state(observer: &mut RpcClient<UnixStream>) -> Result<Value> {
     let params = serde_json::from_value(json!({"service_id":"ptyd","key":"overview"}))?;
@@ -76,8 +52,9 @@ impl CommandRunner for Viewer {
     }
 }
 
-fn rows(mux: &Shared) -> Result<Vec<owo_ctl::artifacts::ArtifactEntry>> {
-    Ok(mux
+fn rows(fixture: &MuxControlFixture) -> Result<Vec<owo_ctl::artifacts::ArtifactEntry>> {
+    Ok(fixture
+        .runtime()
         .lock()
         .map_err(|_| "Mux lock")?
         .shell()
@@ -85,8 +62,13 @@ fn rows(mux: &Shared) -> Result<Vec<owo_ctl::artifacts::ArtifactEntry>> {
         .artifacts
         .clone())
 }
-fn exercise(entry: Entry, root: &Path, open: bool) -> Result<Value> {
-    let socket = root.join("owod.sock");
+
+fn exercise(
+    entry: Entry,
+    root: &Path,
+    open: bool,
+    inject_duplicate_leaf: bool,
+) -> Result<Value> {
     let data = root.join("ptyd");
     let files = data.join("artifacts/local-1");
     let sibling_session = data.join("artifacts/local-2");
@@ -111,7 +93,9 @@ fn exercise(entry: Entry, root: &Path, open: bool) -> Result<Value> {
         let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_100 - index as u64);
         fs::File::open(files.join(name))?.set_modified(modified)?;
     }
-    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+
+    let hub = IsolatedHub::start_in_dir(root)?;
+    let socket = hub.socket().to_path_buf();
     let viewer = Arc::new(Viewer::default());
     let mut config = PtydConfig::in_dir(&data);
     config.command_runner = viewer.clone();
@@ -119,7 +103,8 @@ fn exercise(entry: Entry, root: &Path, open: bool) -> Result<Value> {
     let cwd = root;
     let mut daemon = PtydDaemon::start(socket.clone(), service)?;
     until(|| Ok(daemon.is_connected()))?;
-    let mut observer = RpcClient::connect(&socket, LIMIT)?;
+
+    let mut observer = hub.connect_client()?;
     observer.dispatch_dynamic(
         "ptyd",
         "session_create",
@@ -129,26 +114,14 @@ fn exercise(entry: Entry, root: &Path, open: bool) -> Result<Value> {
         None,
     )?;
     until(|| Ok(state(&mut observer)? == json!([1, 1])))?;
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let mut rt = MuxRuntime::new_live(
-        UptimeClock::new(),
-        MetalOffscreenTarget::new()?,
-        MockAudioBackend::new(),
-        Some(cwd.to_owned()),
-    )?
-    .with_owo_home(root.to_owned());
-    let wakes_cb = wakes.clone();
-    rt.set_host_wake_callback(Arc::new(move || {
-        wakes_cb.fetch_add(1, Ordering::SeqCst);
-    }));
-    let mux = Arc::new(Mutex::new(rt));
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker = {
-        let signal = stop.clone();
-        let sock = socket.clone();
-        let runtime = mux.clone();
-        thread::spawn(move || run_owod_mux_loop(&sock, runtime, signal))
-    };
+
+    let fixture = MuxControlFixture::builder(format!("art-{open}-{entry:?}"))
+        .attach_to_hub(&hub)
+        .use_live_host_probe()
+        .initial_cwd(cwd.to_owned())
+        .spawn()?;
+    let mux = Arc::clone(fixture.runtime());
+
     let result = (|| -> Result<Value> {
         until(|| {
             Ok(mux
@@ -166,16 +139,12 @@ fn exercise(entry: Entry, root: &Path, open: bool) -> Result<Value> {
                 || text == format!("unknown or disabled MCP tool 'owo_ptyd_{verb}'")
         };
         let human = matches!(entry, Entry::Simulator);
-        let hit = |id: &str| -> Result {
-            mux.lock().map_err(|_| "Mux lock")?.inject(&click(id))?;
-            Ok(())
-        };
         if human {
-            let wakes_before = wakes.load(Ordering::SeqCst);
-            hit("right_tab_files")?;
-            until(|| Ok(rows(&mux)?.len() == 6))?;
+            let wakes_before = fixture.host_wake_count();
+            let _ = fixture.click_target("right_tab_files")?;
+            until(|| Ok(rows(&fixture)?.len() == 6))?;
             assert!(
-                wakes.load(Ordering::SeqCst) > wakes_before,
+                fixture.host_wake_count() > wakes_before,
                 "ArtifactList reply must wake the host loop"
             );
         }
@@ -184,7 +153,7 @@ fn exercise(entry: Entry, root: &Path, open: bool) -> Result<Value> {
                 .ok_or_else(|| "missing reply".into())
         };
         let entries: Vec<owo_ctl::artifacts::ArtifactEntry> = if human {
-            rows(&mux)?
+            rows(&fixture)?
         } else {
             let reply = front("artifact_list", json!({"session_id":"local-1"}))?;
             assert_eq!(reply["session_id"], "local-1", "{reply}");
@@ -219,21 +188,32 @@ fn exercise(entry: Entry, root: &Path, open: bool) -> Result<Value> {
                 ("offline.png", "UNAVAILABLE"),
             ] {
                 if name == "offline.png" {
+                    if inject_duplicate_leaf {
+                        // REAL fixture-level duplicate `ptyd.artifact_open` on `report.html`
+                        // before ptyd stops: outcomes/names stay identical while viewer opens bump 1 -> 2.
+                        let _ = invoke_frontend(
+                            Entry::Cli,
+                            &socket,
+                            "ptyd",
+                            "artifact_open",
+                            json!({"path": files.join("report.html")}),
+                        )?;
+                    }
                     daemon.stop();
                     thread::sleep(Duration::from_millis(100));
                 }
                 let path = files.join(name);
                 if human {
-                    let idx = rows(&mux)?
+                    let idx = rows(&fixture)?
                         .iter()
                         .position(|e| e.title == name)
                         .ok_or("row missing")?;
-                    hit(&format!("right_artifact_{idx}"))?;
+                    let _ = fixture.click_target(&format!("right_artifact_{idx}"))?;
                     if expected == "opened" {
                         until(|| Ok(viewer.opened.load(Ordering::SeqCst) == 1))?;
                     } else {
                         until(|| {
-                            Ok(rows(&mux)?
+                            Ok(rows(&fixture)?
                                 .iter()
                                 .any(|e| e.title == name && e.preview.contains(expected)))
                         })?;
@@ -265,13 +245,24 @@ fn exercise(entry: Entry, root: &Path, open: bool) -> Result<Value> {
                 mux.lock().map_err(|_| "mux lock")?.shell_mut().right_panel_mut().is_open = false;
                 thread::sleep(Duration::from_millis(40));
                 mux.lock().map_err(|_| "mux lock")?.shell_mut().right_panel_mut().is_open = true;
-                until(|| Ok(rows(&mux)?.first().is_some_and(|e| e.title == "fresh.txt")))?;
+                until(|| Ok(rows(&fixture)?.first().is_some_and(|e| e.title == "fresh.txt")))?;
             } else {
                 let reply = front("artifact_list", json!({"session_id":"local-1"}))?;
                 assert_eq!(reply["files"][0]["title"], "fresh.txt");
             }
             outcomes.push("fresh.txt");
             assert_eq!(state(&mut observer)?, before);
+            if inject_duplicate_leaf {
+                // REAL fixture-level extraneous `ptyd.artifact_open` during read-only list:
+                // outcomes/names stay identical while viewer opens bump 0 -> 1.
+                let _ = invoke_frontend(
+                    Entry::Cli,
+                    &socket,
+                    "ptyd",
+                    "artifact_open",
+                    json!({"path": files.join("report.html")}),
+                )?;
+            }
             daemon.stop();
             thread::sleep(Duration::from_millis(100));
             if human {
@@ -297,56 +288,50 @@ fn exercise(entry: Entry, root: &Path, open: bool) -> Result<Value> {
             }
             outcomes.push("UNAVAILABLE");
         }
-        thread::sleep(Duration::from_millis(220));
         let attempts = viewer.attempts.load(Ordering::SeqCst);
         let opened = viewer.opened.load(Ordering::SeqCst);
-        assert_eq!(attempts, if open { 2 } else { 0 });
-        assert_eq!(opened, usize::from(open));
+        let extra = usize::from(inject_duplicate_leaf);
+        assert_eq!(attempts, (if open { 2 } else { 0 }) + extra);
+        assert_eq!(opened, usize::from(open) + extra);
         Ok(
             json!({"session":before,"names":names,"outcomes":outcomes,"attempts":attempts,"opened":opened}),
         )
     })();
-    stop.store(true, Ordering::SeqCst);
-    worker
-        .join()
-        .map_err(|_| "Mux worker panic")?
-        .map_err(|err| err.to_string())?;
+
+    let shutdown_res = fixture.shutdown();
     daemon.stop();
+    shutdown_res?;
     result
 }
+
 fn replay(open: bool) -> Result {
     let action = if open {
         "ptyd.artifact_open"
     } else {
         "ptyd.artifact_list"
     };
-    let mut baseline = None;
+    let mut traces = Vec::new();
     for (entry, label) in [
         (Entry::Simulator, "Mux"),
         (Entry::Cli, "CLI"),
         (Entry::Mcp, "MCP"),
     ] {
-        let root = std::env::temp_dir().join(format!("a{}-{label}-{open}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let result = exercise(entry, &root, open);
-        fs::remove_dir_all(&root)?;
-        let trace = result?;
+        let root = FixtureTempDir::new(&format!("a-{label}-{open}"))?;
+        let trace = exercise(entry, root.path(), open, false)?;
         println!("{}", json!({"action":action,"entry":label,"trace":trace}));
-        if let Some(expected) = &baseline {
-            assert_eq!(expected, &trace);
-        } else {
-            baseline = Some(trace.clone());
-        }
-        let mut divergent = trace;
-        divergent["opened"] = json!(2);
-        assert_ne!(Some(divergent), baseline);
+        traces.push(trace);
     }
+    assert_parity_traces_match(&traces, action)?;
+    let fault_root = FixtureTempDir::new(&format!("a-fault-{open}"))?;
+    let fault = exercise(Entry::Mcp, fault_root.path(), open, true)?;
+    assert_real_fault_rejected(&traces[0], &fault, &["session", "names", "outcomes"], action)?;
     println!(
         "{}",
-        json!({"action":action,"case":if open{"preview, external launch, removal, viewer timeout and offline owner"}else{"session files"},"status":"verified"})
+        json!({"action":action,"case":if open{"preview, external launch, removal, viewer timeout and offline owner"}else{"session files"},"duplicate_control":"detected","status":"verified"})
     );
     Ok(())
 }
+
 pub(super) fn list() -> Result {
     replay(false)
 }
@@ -354,8 +339,7 @@ pub(super) fn open() -> Result {
     replay(true)
 }
 
-fn exercise_set_cwd(entry: Entry, root: &Path) -> Result<Value> {
-    let socket = root.join("owod.sock");
+fn exercise_set_cwd(entry: Entry, root: &Path, inject_fault_cwd: bool) -> Result<Value> {
     let data = root.join("ptyd");
     let dir_a = root.join("repo-a");
     let dir_b = root.join("repo-b");
@@ -364,12 +348,13 @@ fn exercise_set_cwd(entry: Entry, root: &Path) -> Result<Value> {
     fs::create_dir_all(dir_b.join(".owo/artifacts"))?;
     fs::write(dir_b.join(".owo/artifacts/repo-b.md"), "# Repo B artifact")?;
 
-    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+    let hub = IsolatedHub::start_in_dir(root)?;
+    let socket = hub.socket().to_path_buf();
     let service = PtydService::open(PtydConfig::in_dir(&data))?;
     let mut daemon = PtydDaemon::start(socket.clone(), service)?;
     until(|| Ok(daemon.is_connected()))?;
 
-    let mut observer = RpcClient::connect(&socket, LIMIT)?;
+    let mut observer = hub.connect_client()?;
     observer.dispatch_dynamic(
         "ptyd",
         "session_create",
@@ -383,26 +368,12 @@ fn exercise_set_cwd(entry: Entry, root: &Path) -> Result<Value> {
     )?;
     until(|| Ok(state(&mut observer)? == json!([1, 1])))?;
 
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let mut rt = MuxRuntime::new_live(
-        UptimeClock::new(),
-        MetalOffscreenTarget::new()?,
-        MockAudioBackend::new(),
-        Some(dir_a.clone()),
-    )?
-    .with_owo_home(root.to_owned());
-    let wakes_cb = wakes.clone();
-    rt.set_host_wake_callback(Arc::new(move || {
-        wakes_cb.fetch_add(1, Ordering::SeqCst);
-    }));
-    let mux = Arc::new(Mutex::new(rt));
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker = {
-        let signal = stop.clone();
-        let sock = socket.clone();
-        let runtime = mux.clone();
-        thread::spawn(move || run_owod_mux_loop(&sock, runtime, signal))
-    };
+    let fixture = MuxControlFixture::builder(format!("scwd-{entry:?}"))
+        .attach_to_hub(&hub)
+        .use_live_host_probe()
+        .initial_cwd(dir_a.clone())
+        .spawn()?;
+    let mux = Arc::clone(fixture.runtime());
 
     let result = (|| -> Result<Value> {
         until(|| {
@@ -420,7 +391,7 @@ fn exercise_set_cwd(entry: Entry, root: &Path) -> Result<Value> {
                 .ok_or_else(|| "missing reply".into())
         };
         let invalid_rejected = if human {
-            let wakes_before = wakes.load(Ordering::SeqCst);
+            let wakes_before = fixture.host_wake_count();
             let osc7 = format!("\x1b]7;file://localhost{dir_b_str}\x07\n");
             observer.dispatch_dynamic(
                 "ptyd",
@@ -432,14 +403,14 @@ fn exercise_set_cwd(entry: Entry, root: &Path) -> Result<Value> {
                 let list = observer.dispatch_dynamic("ptyd", "session_list", Map::new(), None)?;
                 Ok(list["sessions"][0]["session"]["cwd"].as_str() == Some(dir_b_str.as_str()))
             })?;
-            mux.lock().map_err(|_| "mux lock")?.inject(&click("right_tab_files"))?;
+            let _ = fixture.click_target("right_tab_files")?;
             until(|| {
-                Ok(rows(&mux)?
+                Ok(rows(&fixture)?
                     .iter()
                     .any(|item| item.title == "repo-b.md"))
             })?;
             assert!(
-                wakes.load(Ordering::SeqCst) > wakes_before,
+                fixture.host_wake_count() > wakes_before,
                 "OSC 7 CWD sync and ArtifactList reply must wake host loop"
             );
             // Invalid OSC 7 relative path is ignored and leaves ptyd session cwd unchanged.
@@ -467,6 +438,18 @@ fn exercise_set_cwd(entry: Entry, root: &Path) -> Result<Value> {
         };
         assert!(invalid_rejected, "invalid relative cwd must fail closed");
 
+        if inject_fault_cwd {
+            // REAL fixture-level extraneous `ptyd.session_set_cwd` reverting back to dir_a:
+            // `invalid_rejected` stays identical while `cwd_matches` and `has_repo_b` diverge.
+            let _ = invoke_frontend(
+                Entry::Cli,
+                &socket,
+                "ptyd",
+                "session_set_cwd",
+                json!({"session_id": "local-1", "cwd": dir_a}),
+            )?;
+        }
+
         let list = observer.dispatch_dynamic("ptyd", "session_list", Map::new(), None)?;
         let observed_cwd = list["sessions"][0]["session"]["cwd"]
             .as_str()
@@ -481,7 +464,12 @@ fn exercise_set_cwd(entry: Entry, root: &Path) -> Result<Value> {
         let has_repo_b = arts["files"]
             .as_array()
             .is_some_and(|arr| arr.iter().any(|item| item["title"] == "repo-b.md"));
-        assert!(has_repo_b, "artifact_list must see repo-b.md after cwd update: {arts:?}");
+        if !inject_fault_cwd {
+            assert!(
+                has_repo_b,
+                "artifact_list must see repo-b.md after cwd update: {arts:?}"
+            );
+        }
 
         Ok(json!({
             "cwd_matches": observed_cwd == dir_b_str,
@@ -490,63 +478,57 @@ fn exercise_set_cwd(entry: Entry, root: &Path) -> Result<Value> {
         }))
     })();
 
-    stop.store(true, Ordering::SeqCst);
-    worker
-        .join()
-        .map_err(|_| "Mux worker panic")?
-        .map_err(|err| err.to_string())?;
+    let shutdown_res = fixture.shutdown();
     daemon.stop();
+    shutdown_res?;
     result
 }
 
 pub(super) fn set_cwd() -> Result {
-    let mut baseline = None;
+    let mut traces = Vec::new();
     for (entry, label) in [
         (Entry::Simulator, "Mux"),
         (Entry::Cli, "CLI"),
         (Entry::Mcp, "MCP"),
     ] {
-        let root = std::env::temp_dir().join(format!("scwd-{}-{label}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let result = exercise_set_cwd(entry, &root);
-        let _ = fs::remove_dir_all(&root);
-        let trace = result?;
+        let root = FixtureTempDir::new(&format!("scwd-{label}"))?;
+        let trace = exercise_set_cwd(entry, root.path(), false)?;
         println!(
             "{}",
             json!({"action":"ptyd.session_set_cwd","entry":label,"trace":trace})
         );
-        if let Some(expected) = &baseline {
-            assert_eq!(expected, &trace);
-        } else {
-            baseline = Some(trace.clone());
-        }
-        let mut divergent = trace;
-        divergent["has_repo_b"] = json!(false);
-        assert_ne!(Some(divergent), baseline);
+        traces.push(trace);
     }
+    assert_parity_traces_match(&traces, "ptyd.session_set_cwd")?;
+    let fault_root = FixtureTempDir::new("scwd-fault")?;
+    let fault = exercise_set_cwd(Entry::Mcp, fault_root.path(), true)?;
+    assert_real_fault_rejected(
+        &traces[0],
+        &fault,
+        &["invalid_rejected"],
+        "ptyd.session_set_cwd",
+    )?;
     println!(
         "{}",
-        json!({"action":"ptyd.session_set_cwd","case":"OSC 7 local CWD sync updates ptyd.db, spawn_configs, and artifact_list","status":"verified"})
+        json!({"action":"ptyd.session_set_cwd","case":"OSC 7 local CWD sync updates ptyd.db, spawn_configs, and artifact_list","duplicate_control":"detected","status":"verified"})
     );
     Ok(())
 }
 
 pub(super) fn artifact_list_retries_after_ptyd_reconnect() -> Result {
-    let root = std::env::temp_dir().join(format!("art-retry-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::DirBuilder::new().mode(0o700).create(&root)?;
-    let socket = root.join("owod.sock");
+    let hub = IsolatedHub::start("art-retry")?;
+    let root = hub.root().to_path_buf();
+    let socket = hub.socket().to_path_buf();
     let data = root.join("ptyd");
     let files = data.join("artifacts/local-1");
     fs::create_dir_all(&files)?;
     fs::write(files.join("recovered.md"), "after reconnect")?;
 
-    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&root))?)?;
-    let mut daemon = PtydDaemon::start(socket.clone(), PtydService::open(PtydConfig::in_dir(&data))?)?;
+    let mut daemon =
+        PtydDaemon::start(socket.clone(), PtydService::open(PtydConfig::in_dir(&data))?)?;
     until(|| Ok(daemon.is_connected()))?;
 
-    let mut observer = RpcClient::connect(&socket, LIMIT)?;
+    let mut observer = hub.connect_client()?;
     observer.dispatch_dynamic(
         "ptyd",
         "session_create",
@@ -560,22 +542,12 @@ pub(super) fn artifact_list_retries_after_ptyd_reconnect() -> Result {
     )?;
     until(|| Ok(state(&mut observer)? == json!([1, 1])))?;
 
-    let mux = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            MetalOffscreenTarget::new()?,
-            MockAudioBackend::new(),
-            Some(root.clone()),
-        )?
-        .with_owo_home(root.clone()),
-    ));
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker = {
-        let signal = stop.clone();
-        let sock = socket.clone();
-        let runtime = mux.clone();
-        thread::spawn(move || run_owod_mux_loop(&sock, runtime, signal))
-    };
+    let fixture = MuxControlFixture::builder("art-retry-mux")
+        .attach_to_hub(&hub)
+        .use_live_host_probe()
+        .initial_cwd(root)
+        .spawn()?;
+    let mux = Arc::clone(fixture.runtime());
 
     let result = (|| -> Result {
         until(|| {
@@ -589,7 +561,7 @@ pub(super) fn artifact_list_retries_after_ptyd_reconnect() -> Result {
         // Stop ptyd BEFORE opening Files tab so initial artifact_list fails.
         daemon.stop();
         thread::sleep(Duration::from_millis(120));
-        mux.lock().map_err(|_| "mux lock")?.inject(&click("right_tab_files"))?;
+        let _ = fixture.click_target("right_tab_files")?;
         until(|| {
             Ok(mux
                 .lock()
@@ -616,12 +588,8 @@ pub(super) fn artifact_list_retries_after_ptyd_reconnect() -> Result {
         Ok(())
     })();
 
-    stop.store(true, Ordering::SeqCst);
-    worker
-        .join()
-        .map_err(|_| "Mux worker panic")?
-        .map_err(|err| err.to_string())?;
+    let shutdown_res = fixture.shutdown();
     daemon.stop();
-    let _ = fs::remove_dir_all(&root);
+    shutdown_res?;
     result
 }

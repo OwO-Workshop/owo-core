@@ -4,7 +4,6 @@
 //! with zero legacy scraping.
 
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,10 +20,12 @@ use owo_ptyd::{
     PtydConfig, PtydDaemon, PtydService, STATE_KEY_OVERVIEW, STATE_KEY_TELEMETRY, STATE_KEY_USAGE,
 };
 use owo_stats::{HostMetrics, MetricsSampler, StatsConfig, StatsDaemon, StatsError};
-use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
 
-use super::{invoke_frontend, until, Entry, Result, LIMIT};
+use super::{
+    assert_parity_traces_match, assert_real_fault_rejected, invoke_frontend, until, Entry,
+    IsolatedHub, Result, LIMIT,
+};
 
 #[derive(Clone, Copy, Debug)]
 enum TelemetryEntry {
@@ -91,17 +92,21 @@ fn strip_volatile_timestamps(val: &mut Value) {
     }
 }
 
-fn read_state(observer: &mut RpcClient<UnixStream>, service_id: &str, key: &str) -> Result<Value> {
+fn read_state_entry(observer: &mut RpcClient<UnixStream>, service_id: &str, key: &str) -> Result<Value> {
     let params = serde_json::from_value(json!({ "service_id": service_id, "key": key }))?;
     let res = observer.call_raw("state.get", params)?;
-    Ok(Value::Object(res)["entries"][0]["payload"].clone())
+    Ok(Value::Object(res)["entries"][0].clone())
 }
 
-fn exercise(entry: TelemetryEntry, root: &Path) -> Result<Value> {
-    let socket = root.join("owod.sock");
-    let data = root.join("ptyd");
+fn read_state(observer: &mut RpcClient<UnixStream>, service_id: &str, key: &str) -> Result<Value> {
+    Ok(read_state_entry(observer, service_id, key)?["payload"].clone())
+}
+
+fn exercise(entry: TelemetryEntry, inject_duplicate_leaf: bool) -> Result<Value> {
+    let hub = IsolatedHub::start(&format!("t5-telemetry-{}", entry.label().replace('.', "_")))?;
+    let socket = hub.socket().to_path_buf();
+    let data = hub.root().join("ptyd");
     fs::create_dir(&data)?;
-    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
     let mut daemon = PtydDaemon::start(
         socket.clone(),
         PtydService::open(PtydConfig::in_dir(&data))?,
@@ -109,7 +114,7 @@ fn exercise(entry: TelemetryEntry, root: &Path) -> Result<Value> {
     until(|| Ok(daemon.is_connected()))?;
 
     let result = (|| -> Result<Value> {
-        let mut observer = RpcClient::connect(&socket, LIMIT)?;
+        let mut observer = hub.connect_client()?;
         let _ = observer.dispatch_dynamic(
             "ptyd",
             "session_create",
@@ -194,6 +199,34 @@ fn exercise(entry: TelemetryEntry, root: &Path) -> Result<Value> {
             let usage = read_state(&mut observer, "ptyd", STATE_KEY_USAGE)?;
             Ok(usage["clear"] == json!(true) && usage["ctx_pct"].is_null())
         })?;
+        let seq_after_clear = hub.state_seq()?;
+
+        if inject_duplicate_leaf {
+            // REAL fixture-level duplicate patch+clear bounce through `owod`: final cleared state
+            // matches identically while `owod` StateTable `state_seq` advances.
+            let _ = invoke_telemetry(
+                entry,
+                &socket,
+                json!({ "session_id": "t5-sess", "ctx_pct": 77 }),
+            )?;
+            until(|| {
+                let usage = read_state(&mut observer, "ptyd", STATE_KEY_USAGE)?;
+                Ok(usage["ctx_pct"] == json!(77))
+            })?;
+            let _ = invoke_telemetry(
+                entry,
+                &socket,
+                json!({ "session_id": "t5-sess", "clear": true }),
+            )?;
+            until(|| {
+                let usage = read_state(&mut observer, "ptyd", STATE_KEY_USAGE)?;
+                Ok(usage["clear"] == json!(true)
+                    && usage["ctx_pct"].is_null()
+                    && hub.state_seq()? > seq_after_clear)
+            })?;
+        }
+
+        let state_seq = hub.state_seq()?;
         let mut telemetry_after_clear = read_state(&mut observer, "ptyd", STATE_KEY_TELEMETRY)?;
         let mut usage_after_clear = read_state(&mut observer, "ptyd", STATE_KEY_USAGE)?;
 
@@ -216,6 +249,7 @@ fn exercise(entry: TelemetryEntry, root: &Path) -> Result<Value> {
             "cleared": cleared,
             "telemetry_after_clear": telemetry_after_clear,
             "usage_after_clear": usage_after_clear,
+            "state_seq": state_seq,
         }))
     })();
 
@@ -224,35 +258,29 @@ fn exercise(entry: TelemetryEntry, root: &Path) -> Result<Value> {
 }
 
 pub(super) fn replay() -> Result {
-    let mut baseline: Option<Value> = None;
+    let mut traces = Vec::new();
     for entry in [
         TelemetryEntry::DirectServiceCall,
         TelemetryEntry::Cli,
         TelemetryEntry::Mcp,
     ] {
-        let root = std::env::temp_dir().join(format!(
-            "t5-telemetry-{}-{}",
-            std::process::id(),
-            entry.label().replace('.', "_")
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let result = exercise(entry, &root);
-        let _ = fs::remove_dir_all(&root);
-        let trace = result?;
+        let trace = exercise(entry, false)?;
         println!(
             "{}",
             json!({"action": "ptyd.session_telemetry", "entry": entry.label(), "trace": trace})
         );
-        if let Some(expected) = &baseline {
-            assert_eq!(expected, &trace);
-        } else {
-            baseline = Some(trace.clone());
-        }
-        let mut divergent = trace;
-        divergent["usage"]["ctx_pct"] = json!(99);
-        assert_ne!(Some(divergent), baseline);
+        traces.push(trace);
     }
+    assert_parity_traces_match(&traces, "ptyd.session_telemetry")?;
+    // Real fixture-level duplicate patch+clear bounce: final cleared telemetry & usage payloads
+    // match identically while StateTable `usage_rev` advances and comparator rejects it.
+    let fault = exercise(TelemetryEntry::Mcp, true)?;
+    assert_real_fault_rejected(
+        &traces[0],
+        &fault,
+        &["telemetry_after_clear", "usage_after_clear"],
+        "ptyd.session_telemetry",
+    )?;
     println!(
         "{}",
         json!({
@@ -281,14 +309,11 @@ impl MetricsSampler for FixedSampler {
 }
 
 pub(super) fn ptyd_session_telemetry_feeds_owo_stats_snapshot_without_legacy_scraping() -> Result {
-    let root = std::env::temp_dir().join(format!("t2-telemetry-stats-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::DirBuilder::new().mode(0o700).create(&root)?;
-    let socket = root.join("owod.sock");
-    let ptyd_dir = root.join("ptyd");
+    let hub = IsolatedHub::start("t2-telemetry-stats")?;
+    let socket = hub.socket().to_path_buf();
+    let ptyd_dir = hub.root().join("ptyd");
     fs::create_dir(&ptyd_dir)?;
 
-    let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&root))?)?;
     let mut ptyd = PtydDaemon::start(
         socket.clone(),
         PtydService::open(PtydConfig::in_dir(&ptyd_dir))?,
@@ -301,7 +326,7 @@ pub(super) fn ptyd_session_telemetry_feeds_owo_stats_snapshot_without_legacy_scr
         Arc::clone(&clock),
         Box::new(VirtualPadTransport::new("t2-pad")),
         Box::new(VirtualTerminalTransport::new("t2-term")),
-        Some(root.clone()),
+        Some(hub.root().to_path_buf()),
         DEFAULT_PSRAM_BUDGET_BYTES,
         false,
         60_000,
@@ -436,7 +461,6 @@ pub(super) fn ptyd_session_telemetry_feeds_owo_stats_snapshot_without_legacy_scr
     hw_stop.store(true, Ordering::SeqCst);
     let hw_join = hw_thread.join();
     ptyd.stop();
-    let _ = fs::remove_dir_all(&root);
     outcome?;
     stats_join.map_err(|_| "stats thread panicked")??;
     hw_join.map_err(|_| "hw broker thread panicked")??;
