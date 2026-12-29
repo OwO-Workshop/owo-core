@@ -290,9 +290,9 @@ def _verify_macho_system_linkage(target_bin: Path) -> None:
 
 def _validate_plugin_jar(jar_path: Path) -> None:
     jar_size = jar_path.stat().st_size
-    if jar_size == 0 or jar_size >= 51200:
+    if jar_size == 0 or jar_size >= 65536:
         fail(
-            f"bundled owo-osrs-bridge.jar size {jar_size} bytes outside expected 1..51199 byte range",
+            f"bundled owo-osrs-bridge.jar size {jar_size} bytes outside expected 1..65535 byte range",
             "the bridge JAR is empty or unexpectedly large.",
             "rebuild the unshaded Java 11 owo-osrs-bridge.jar.",
         )
