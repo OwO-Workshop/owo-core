@@ -308,16 +308,26 @@ impl Rgb565Framebuffer {
         }
     }
 
-    /// Converts the RGB565 framebuffer into RGBA8 (`width * height * 4` bytes), applying
-    /// brightness modulation and burn-in pixel offset.
-    #[must_use]
-    pub fn to_rgba8(&self) -> Vec<u8> {
+    /// Converts the RGB565 framebuffer into RGBA8 (`width * height * 4` bytes) in place inside
+    /// `rgba`, applying brightness modulation and burn-in pixel offset without re-allocating.
+    pub fn write_rgba8_into(&self, rgba: &mut Vec<u8>) {
         let w = self.width as usize;
         let h = self.height as usize;
-        let mut rgba = vec![0u8; w.saturating_mul(h).saturating_mul(4)];
+        let byte_len = w.saturating_mul(h).saturating_mul(4);
         let (dx, dy) = self.burn_in_offset;
         let br = u16::from(self.brightness);
 
+        if dx == 0 && dy == 0 && br == 255 {
+            rgba.resize(byte_len, 0);
+            let (chunks, _) = rgba.as_chunks_mut::<4>();
+            for (&px, dst) in self.pixels.iter().zip(chunks) {
+                *dst = rgb565_to_rgba8(px);
+            }
+            return;
+        }
+
+        rgba.clear();
+        rgba.resize(byte_len, 0);
         for y in 0..h {
             let src_y = (y as i32) - i32::from(dy);
             if src_y < 0 || src_y >= h as i32 {
@@ -345,6 +355,18 @@ impl Rgb565Framebuffer {
                 rgba[dst..dst + 4].copy_from_slice(&c);
             }
         }
+    }
+
+    /// Converts the RGB565 framebuffer into RGBA8 (`width * height * 4` bytes), applying
+    /// brightness modulation and burn-in pixel offset.
+    #[must_use]
+    pub fn to_rgba8(&self) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(
+            (self.width as usize)
+                .saturating_mul(self.height as usize)
+                .saturating_mul(4),
+        );
+        self.write_rgba8_into(&mut rgba);
         rgba
     }
 

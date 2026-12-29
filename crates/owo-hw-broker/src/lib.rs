@@ -1,11 +1,12 @@
 //! `owo-hw-broker` (`service_id = "hw"`): Zone B1, zero-network, buddy-blind and
 //! biome-blind hardware broker with independent `OwO Pad` (`VID 0x1209`) and
 //! `OwO Terminal` (`VID 0x303A`) USB actors, a 4-tier priority surface lease stack with
-//! 0-RTT shadow-buffer resume and `EVFILT_PROC` cleanup, and 3 interchangeable adapters
-//! (Real USB, Headless Virtual `hw.inject`/`hw.capture`, and Live Simulator `owo hw sim`).
+//! 0-RTT shadow-buffer resume and `EVFILT_PROC` cleanup, and a unified `DisplayFrameStream`
+//! 2-adapter seam (`owod` `stream.open` `shm` + `OWOR` in production, in-memory slot in unit tests).
 
 pub mod broker;
 pub mod cobs;
+pub mod display_stream;
 pub mod error;
 pub mod framebuffer;
 pub mod hash;
@@ -16,12 +17,17 @@ pub mod usb;
 pub use broker::{
     build_ability_manifest, run_headless_self_capture, run_owod_service_loop,
     run_owod_service_loop_with_stop, run_owod_service_loop_with_wake, run_sim_attach_client_loop,
-    ActionDispatchOutcome, AdapterMode, AssetUploadParams, DrawOutcome, DrawRequestParams,
-    HwBroker, HwBrokerConfig, HwStatusResult, InjectOutcome, LeaseReleaseParams, LedOutcome,
-    LedRequestParams, PermissionActionTaken, PermissionItem, PermissionsState,
-    RequestPermissionMode, RequestPermissionOutcome, RequestPermissionParams, SimRequestParams,
-    SimStatusResult, ToneOutcome, ToneRequestParams, ToneSnapshot, EVENT_TOPIC_INPUT_KEY,
-    HW_SERVICE_ID, PERMISSION_WATCH_TTL_MS, STATE_KEY_DISPLAY_ACTIVE, STATE_KEY_PERMISSIONS,
+    run_sim_attach_client_loop_with_wake, ActionDispatchOutcome, AdapterMode, AssetUploadParams,
+    DrawOutcome, DrawRequestParams, HwBroker, HwBrokerConfig, HwStatusResult, InjectOutcome,
+    LeaseReleaseParams, LedOutcome, LedRequestParams, PermissionActionTaken, PermissionItem,
+    PermissionsState, RequestPermissionMode, RequestPermissionOutcome, RequestPermissionParams,
+    SimRequestParams, SimStatusResult, ToneOutcome, ToneRequestParams, ToneSnapshot,
+    EVENT_TOPIC_INPUT_KEY, HW_SERVICE_ID, PERMISSION_WATCH_TTL_MS, STATE_KEY_DISPLAY_ACTIVE,
+    STATE_KEY_PERMISSIONS,
+};
+pub use display_stream::{
+    DisplayFrame, DisplayFrameSink, DisplayFrameSource, InMemoryDisplayFrameStream,
+    DISPLAY_STREAM_PURPOSE,
 };
 pub use cobs::{
     cobs_decode, cobs_encode, cobs_encoded_len, compute_asset_blake3, decode_audio_set_mute_cobs,

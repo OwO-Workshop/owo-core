@@ -5,25 +5,25 @@
 //! never emits `hw.input.*` events.
 
 use std::collections::{HashSet, VecDeque};
-use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
-    drain_wake_fd, write_frame, AbilityManifest, BackoffConfig, CaptureRequest, CaptureResult,
-    ClientIdentity, Clock, CommandSpec, CtlClient, CtlError, DaemonHost, DrawCmd, Envelope,
-    ErrorCode, EventEmitParams, EventReactor, EventSpec, FdPoller, FdPollerWaker, HelloParams,
-    HostEvent, InjectBatchParams, InjectEvent, PeerAuthPolicy, PeerRole, PollEvent, PollInterest,
-    ProductDaemonRunner, RegisterParams, RiskTier, RunnerExit, ServiceCallParams, SessionExit,
-    StatePublishParams, SummaryState, SurfaceSpec, SyncCursor, UptimeClock, WakePipe,
-    FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_STR,
+    drain_stream_fd, drain_wake_fd, recv_stream_fd, write_frame, AbilityManifest, BackoffConfig,
+    CaptureRequest, CaptureResult, ClientIdentity, Clock, CommandSpec, CtlError, DaemonHost,
+    DrawCmd, Envelope, ErrorCode, EventEmitParams, EventReactor, EventSpec, EventSubscribeParams,
+    FdPollerWaker, HelloParams, HostEvent, HostStep, InjectBatchParams, InjectEvent,
+    PeerAuthPolicy, PeerRole, PendingStreamOpen, PollEvent, ProductDaemonRunner, RegisterParams,
+    RiskTier, RunnerExit, ServiceCallParams, SessionExit, StatePublishParams, StateWatchParams,
+    StepAction, StreamCloseParams, StreamFdKind, StreamOpenNotify, StreamOpenParams,
+    StreamOpenResult, StreamTransport, SummaryState, SurfaceSpec, SyncCursor, UptimeClock,
+    FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, METHOD_STREAM_CLOSE,
+    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -33,13 +33,18 @@ use crate::cobs::{
     encode_draw_batch_cobs, AssetUploadOutcome, PsramAssetCache, TonePacket,
     DEFAULT_PSRAM_BUDGET_BYTES, DEFAULT_TONE_DUTY, DEFAULT_TONE_VOLUME,
 };
+use crate::display_stream::{
+    DisplayFrameSink, DisplayFrameSource, DisplayFrameStreamHub, ShmDisplayFrameSink,
+    ShmDisplayFrameSource, DISPLAY_FRAME_PAYLOAD_BYTES, DISPLAY_STREAM_PURPOSE,
+    EVENT_TOPIC_DISPLAY_FRAME,
+};
 use crate::error::HwError;
 use crate::framebuffer::{resolve_owo_home, Rgb565Framebuffer, DISPLAY_HEIGHT, DISPLAY_WIDTH};
 use crate::lease::{
     DisplayActiveState, LeaseAcquireParams, LeaseOwnerIdentity, LeaseTransition, SurfaceLease,
     SurfaceLeaseStack,
 };
-use crate::sim_window::{render_standby_hud_rgba, SimWindowBridge, SimWindowLayout};
+use crate::sim_window::{standby_hud_rgba, SimWindowBridge, SimWindowLayout};
 use crate::usb::{
     AlwaysGrantedPermissionBackend, HidOpenError, LedCommand, LedMode, LedSlotState, PadActor,
     PadKey, PadKeyEvent, PadTransport, PermissionBackend, PermissionStatus, RealUsbPadTransport,
@@ -78,8 +83,6 @@ pub enum AdapterMode {
     RealUsb,
     /// Adapter 2: Headless Virtual (`--virtual-pad --virtual-terminal` + `hw.inject`/`hw.capture`).
     HeadlessVirtual,
-    /// Adapter 3: In-process virtual hardware fixture for simulator tests.
-    SimWindow,
 }
 
 impl AdapterMode {
@@ -88,7 +91,6 @@ impl AdapterMode {
         match self {
             Self::RealUsb => "real_usb",
             Self::HeadlessVirtual => "headless_virtual",
-            Self::SimWindow => "sim_window",
         }
     }
 }
@@ -98,7 +100,6 @@ impl AdapterMode {
 pub struct HwBrokerConfig {
     pub virtual_pad: bool,
     pub virtual_terminal: bool,
-    pub sim_window: bool,
     pub owo_home: Option<PathBuf>,
     pub socket_path: Option<PathBuf>,
     pub psram_budget_bytes: usize,
@@ -110,7 +111,6 @@ impl Default for HwBrokerConfig {
         Self {
             virtual_pad: false,
             virtual_terminal: false,
-            sim_window: false,
             owo_home: None,
             socket_path: None,
             psram_budget_bytes: DEFAULT_PSRAM_BUDGET_BYTES,
@@ -125,7 +125,6 @@ impl HwBrokerConfig {
         Self {
             virtual_pad: true,
             virtual_terminal: true,
-            sim_window: false,
             owo_home: Some(owo_home),
             socket_path: None,
             psram_budget_bytes: DEFAULT_PSRAM_BUDGET_BYTES,
@@ -135,9 +134,7 @@ impl HwBrokerConfig {
 
     #[must_use]
     pub const fn adapter_mode(&self) -> AdapterMode {
-        if self.sim_window {
-            AdapterMode::SimWindow
-        } else if self.virtual_pad || self.virtual_terminal {
+        if self.virtual_pad || self.virtual_terminal {
             AdapterMode::HeadlessVirtual
         } else {
             AdapterMode::RealUsb
@@ -568,12 +565,20 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 true,
             ),
         ],
-        events: vec![EventSpec {
-            topic: EVENT_TOPIC_INPUT_KEY.to_owned(),
-            description: "Hardware pad raw key press or release edge.".to_owned(),
-            payload_schema: Some(empty_obj()),
-            extra: Map::new(),
-        }],
+        events: vec![
+            EventSpec {
+                topic: EVENT_TOPIC_INPUT_KEY.to_owned(),
+                description: "Hardware pad raw key press or release edge.".to_owned(),
+                payload_schema: Some(empty_obj()),
+                extra: Map::new(),
+            },
+            EventSpec {
+                topic: EVENT_TOPIC_DISPLAY_FRAME.to_owned(),
+                description: "Display frame doorbell emitted strictly when DisplayFrameStream viewers are attached.".to_owned(),
+                payload_schema: Some(empty_obj()),
+                extra: Map::new(),
+            },
+        ],
         surfaces: vec![SurfaceSpec {
             surface: HW_SERVICE_ID.to_owned(),
             path: None,
@@ -593,7 +598,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
 /// - independent `OwO Pad` (`VID 0x1209`) and `OwO Terminal` (`VID 0x303A`) actors,
 /// - 4-tier priority surface lease stack with zero-copy 0-RTT shadow resume and `EVFILT_PROC`,
 /// - BLAKE3 PSRAM asset cache,
-/// - headless `hw.inject` / `hw.capture` and live `SimWindowBridge` frame synchronization.
+/// - headless `hw.inject` / `hw.capture` and `DisplayFrameStream` (`stream.open` `shm`) frame fan-out.
 pub struct HwBroker {
     adapter_mode: AdapterMode,
     virtual_pad: bool,
@@ -608,15 +613,18 @@ pub struct HwBroker {
     owo_home: Option<PathBuf>,
     socket_path: Option<PathBuf>,
     capture_seq: u64,
+    status_rpc_count: u64,
+    capture_rpc_count: u64,
     last_tone: Option<ToneSnapshot>,
-    sim_bridge: Option<Arc<SimWindowBridge>>,
+    display_streams: DisplayFrameStreamHub,
+    pending_frame_doorbell: Option<(u64, bool)>,
     launched_sim_child: Option<Child>,
     permissions_backend: Arc<dyn PermissionBackend>,
     input_monitoring_status: PermissionStatus,
     input_monitoring_requires_restart: bool,
     input_monitoring_checked_at_unix_ms: u64,
     permission_watch: Option<(u64, u64)>,
-    last_session_wakeups: u64,
+    session_wakeups: Arc<AtomicU64>,
     terminal_asset_digests: HashSet<String>,
     pending_asset_sync: VecDeque<String>,
     last_wire_audio_muted: bool,
@@ -641,16 +649,13 @@ impl HwBroker {
         let adapter_mode = config.adapter_mode();
         let now_ms = clock.now_ms();
 
-        let permissions_backend: Arc<dyn PermissionBackend> =
-            if config.sim_window || config.virtual_pad {
-                Arc::new(AlwaysGrantedPermissionBackend)
-            } else {
-                Arc::new(SystemPermissionBackend)
-            };
+        let permissions_backend: Arc<dyn PermissionBackend> = if config.virtual_pad {
+            Arc::new(AlwaysGrantedPermissionBackend)
+        } else {
+            Arc::new(SystemPermissionBackend)
+        };
 
-        let pad_transport: Box<dyn PadTransport> = if config.sim_window {
-            Box::new(VirtualPadTransport::new("sim-window-pad"))
-        } else if config.virtual_pad {
+        let pad_transport: Box<dyn PadTransport> = if config.virtual_pad {
             Box::new(VirtualPadTransport::new("virtual-pad"))
         } else {
             Box::new(RealUsbPadTransport::with_permissions(Arc::clone(
@@ -658,9 +663,7 @@ impl HwBroker {
             )))
         };
 
-        let term_transport: Box<dyn TerminalTransport> = if config.sim_window {
-            Box::new(VirtualTerminalTransport::new("sim-window-terminal"))
-        } else if config.virtual_terminal {
+        let term_transport: Box<dyn TerminalTransport> = if config.virtual_terminal {
             Box::new(VirtualTerminalTransport::new("virtual-terminal"))
         } else {
             Box::new(RealUsbTerminalTransport::new())
@@ -677,14 +680,14 @@ impl HwBroker {
             config.live_os_proc_watch,
             now_ms,
         )?;
-        broker.virtual_pad = config.virtual_pad || config.sim_window;
-        broker.virtual_terminal = config.virtual_terminal || config.sim_window;
+        broker.virtual_pad = config.virtual_pad;
+        broker.virtual_terminal = config.virtual_terminal;
         broker.socket_path = config.socket_path;
         Ok(broker)
     }
 
     /// Constructs an [`HwBroker`] with explicit [`PadTransport`] and [`TerminalTransport`]
-    /// implementations (defaulting virtual/sim adapters to [`AlwaysGrantedPermissionBackend`] so
+    /// implementations (defaulting virtual adapters to [`AlwaysGrantedPermissionBackend`] so
     /// headless tests never touch macOS TCC).
     // Why: constructor takes explicit pad and terminal transports plus clock, budget, and watch flags.
     #[allow(clippy::too_many_arguments)]
@@ -734,8 +737,7 @@ impl HwBroker {
         let virtual_pad = adapter_mode != AdapterMode::RealUsb && pad_transport.is_connected();
         let terminal_connected_at_init = term_transport.is_connected();
         let virtual_terminal = adapter_mode != AdapterMode::RealUsb && terminal_connected_at_init;
-        let initial_awake = adapter_mode == AdapterMode::SimWindow
-            || (adapter_mode == AdapterMode::RealUsb && term_transport.is_connected());
+        let initial_awake = adapter_mode == AdapterMode::RealUsb && term_transport.is_connected();
         let mut leases = SurfaceLeaseStack::new(live_os_proc_watch)?;
         leases.set_display_awake(initial_awake);
 
@@ -762,15 +764,18 @@ impl HwBroker {
             owo_home,
             socket_path: None,
             capture_seq: 0,
+            status_rpc_count: 0,
+            capture_rpc_count: 0,
             last_tone: None,
-            sim_bridge: None,
+            display_streams: DisplayFrameStreamHub::default(),
+            pending_frame_doorbell: None,
             launched_sim_child: None,
             permissions_backend,
             input_monitoring_status: initial_access,
             input_monitoring_requires_restart,
             input_monitoring_checked_at_unix_ms: unix_now_ms(),
             permission_watch: None,
-            last_session_wakeups: 0,
+            session_wakeups: Arc::new(AtomicU64::new(0)),
             terminal_asset_digests: HashSet::new(),
             pending_asset_sync: VecDeque::new(),
             last_wire_audio_muted: false,
@@ -779,14 +784,58 @@ impl HwBroker {
         })
     }
 
-    /// Attaches a [`SimWindowBridge`] so every visible frame updates the live macOS simulator
-    /// window and every `K1`/`K2`/`K3` button press feeds the pad actor.
-    pub fn attach_sim_bridge(&mut self, bridge: Arc<SimWindowBridge>) {
-        self.leases.set_display_awake(true);
-        if self.leases.active_tier().is_some() {
-            bridge.publish_rgba_frame(self.leases.live_framebuffer().to_rgba8());
+    /// Attaches a [`DisplayFrameSink`] (`stream.open` `shm` or in-memory test adapter) and writes
+    /// the current frame immediately. Read-only with respect to `display_awake` (`CHARTER.md` §3).
+    pub fn attach_display_stream(
+        &mut self,
+        stream_id: u32,
+        sink: Box<dyn DisplayFrameSink>,
+    ) -> Result<(), HwError> {
+        let (frame_seq, standby_hud) = self.current_display_frame_meta();
+        if standby_hud {
+            let hud = standby_hud_rgba();
+            self.display_streams
+                .attach(stream_id, sink, frame_seq, &hud, true)?;
+        } else {
+            let live = self.leases.live_framebuffer().to_rgba8();
+            self.display_streams
+                .attach(stream_id, sink, frame_seq, &live, false)?;
         }
-        self.sim_bridge = Some(bridge);
+        self.pending_frame_doorbell = Some((frame_seq, standby_hud));
+        Ok(())
+    }
+
+    /// Detaches one `DisplayFrameStream` viewer by `stream_id`.
+    pub fn detach_display_stream(&mut self, stream_id: u32) -> bool {
+        self.display_streams.detach(stream_id)
+    }
+
+    /// Clears all attached `DisplayFrameStream` viewers (called when the hub session closes).
+    pub(crate) fn clear_display_streams(&mut self) {
+        self.display_streams.clear();
+        self.pending_frame_doorbell = None;
+    }
+
+    /// Number of currently attached `DisplayFrameStream` viewers.
+    #[must_use]
+    pub fn display_stream_count(&self) -> usize {
+        self.display_streams.len()
+    }
+
+    /// Total `hw.status` RPC calls dispatched through [`Self::dispatch_action`].
+    #[must_use]
+    pub const fn status_rpc_count(&self) -> u64 {
+        self.status_rpc_count
+    }
+
+    /// Total `hw.capture` RPC calls dispatched through [`Self::dispatch_action`].
+    #[must_use]
+    pub const fn capture_rpc_count(&self) -> u64 {
+        self.capture_rpc_count
+    }
+
+    fn take_frame_doorbell(&mut self) -> Option<(u64, bool)> {
+        self.pending_frame_doorbell.take()
     }
 
     /// Current effective monotonic milliseconds (`CLOCK_UPTIME_RAW` + deterministic `advance_ms`).
@@ -825,7 +874,8 @@ impl HwBroker {
     #[must_use]
     pub fn display_active_state(&self) -> DisplayActiveState {
         let mut state = self.leases.display_active_state();
-        state.terminal_connected = self.terminal.is_connected() || self.sim_bridge.is_some();
+        state.terminal_connected =
+            self.terminal.is_connected() || !self.display_streams.is_empty();
         state
     }
 
@@ -1034,10 +1084,16 @@ impl HwBroker {
         self.pad.set_hotplug_waker(waker);
     }
 
-    /// Returns the number of reactor wait returns observed in the most recent live session.
+    /// Returns the number of reactor wait returns observed in the live or most recent session.
     #[must_use]
-    pub const fn last_session_wakeups(&self) -> u64 {
-        self.last_session_wakeups
+    pub fn last_session_wakeups(&self) -> u64 {
+        self.session_wakeups.load(Ordering::Acquire)
+    }
+
+    /// Returns the live atomic reactor wakeup counter handle for zero-idle observability tests.
+    #[must_use]
+    pub fn session_wakeups_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.session_wakeups)
     }
 
     /// Computes the exact next timer deadline for [`EventReactor::wait`], returning `None`
@@ -1054,13 +1110,6 @@ impl HwBroker {
             });
         };
 
-        if self
-            .sim_bridge
-            .as_ref()
-            .is_some_and(|bridge| bridge.has_pending_keys())
-        {
-            clamp_min(1);
-        }
         // Only physical connected Pad hardware needs periodic HID polling / heartbeat ticks;
         // if disconnected without OS HID hotplug notifications, fall back to bounded probe.
         if self.adapter_mode == AdapterMode::RealUsb && self.pad.is_connected() {
@@ -1183,19 +1232,10 @@ impl HwBroker {
             state_dirty = true;
         }
 
-        // 5. Unconditional Pad heartbeat (sets firmware fallback flag on disconnect) + sim clicks.
+        // 5. Unconditional Pad heartbeat (sets firmware fallback flag on disconnect).
         if let Err(err) = self.pad.tick_heartbeat(now) {
             if !matches!(err, HwError::DeviceOffline(_)) {
                 return Err(err);
-            }
-        }
-        if let Some(ref bridge) = self.sim_bridge {
-            for action in bridge.drain_key_actions() {
-                if let Err(err) = self.pad.inject_key(action.key, action.pressed) {
-                    if !matches!(err, HwError::DeviceOffline(_)) {
-                        return Err(err);
-                    }
-                }
             }
         }
         let key_events = self.pad.poll_events(now)?;
@@ -1228,7 +1268,6 @@ impl HwBroker {
         let _ = self.sweep_expired_and_apply(now)?;
         let (lease, tr) = self.leases.acquire(params, now)?;
         let _ = self.apply_lease_transition(&tr, now)?;
-        self.sync_sim_window_frame();
         Ok((lease, tr))
     }
 
@@ -1426,8 +1465,8 @@ impl HwBroker {
         self.last_draw_mono_ms = now;
 
         let terminal_outcome = if visible {
+            self.sync_display_streams();
             let outcome = self.terminal.submit_encoded_packets(encoded_packets, now)?;
-            self.sync_sim_window_frame();
             Some(outcome)
         } else {
             None
@@ -1559,14 +1598,16 @@ impl HwBroker {
     }
 
     /// Returns live simulator status & geometry (`owo hw sim`). When `launch == true` and no
-    /// window or launched child is active, spawns `owo-hw-broker --sim-window --sim-attach`
-    /// (reaping any exited child so zero zombies or conflicting `hw` registrations occur).
+    /// live `DisplayFrameStream` viewer or launched child is active, spawns
+    /// `owo-hw-broker --sim-window --sim-attach` (reaping any exited child so zero zombies or
+    /// conflicting `hw` registrations occur).
     pub fn sim_status_or_launch(&mut self, launch: bool) -> Result<SimStatusResult, HwError> {
         self.reap_launched_sim_child();
+        let has_viewer = !self.display_streams.is_empty();
         let mut launched = false;
         let mut launched_pid = self.launched_sim_child.as_ref().map(Child::id);
 
-        if launch && self.sim_bridge.is_none() && self.launched_sim_child.is_none() {
+        if launch && !has_viewer && self.launched_sim_child.is_none() {
             let exe = std::env::current_exe().map_err(HwError::Io)?;
             let mut cmd = std::process::Command::new(exe);
             cmd.arg("--sim-window").arg("--sim-attach");
@@ -1584,7 +1625,7 @@ impl HwBroker {
 
         Ok(SimStatusResult {
             adapter_mode: self.adapter_mode.as_str().to_owned(),
-            sim_window_active: self.sim_bridge.is_some() || self.launched_sim_child.is_some(),
+            sim_window_active: has_viewer || self.launched_sim_child.is_some(),
             launched,
             launched_pid,
             virtual_pad: self.virtual_pad,
@@ -1603,6 +1644,7 @@ impl HwBroker {
         let _metric = owo_ctl::metrics::span("hw", "hw.action").with_field("action", action);
         match action {
             "status" => {
+                self.status_rpc_count = self.status_rpc_count.saturating_add(1);
                 let res = to_json_map(&self.status())?;
                 Ok(ActionDispatchOutcome {
                     result: res,
@@ -1715,6 +1757,7 @@ impl HwBroker {
                 })
             }
             "capture" => {
+                self.capture_rpc_count = self.capture_rpc_count.saturating_add(1);
                 let req: CaptureRequest = from_json_map(arguments, "hw.capture")?;
                 let cap = self.capture(&req)?;
                 let res = to_json_map(&cap)?;
@@ -1785,6 +1828,7 @@ impl HwBroker {
             self.sync_audio_mute_wire(now_mono_ms)?;
             return Ok(false);
         }
+        self.sync_display_streams();
         if !tr.resume_cmds.is_empty() {
             self.sync_terminal_assets(now_mono_ms)?;
             for cmd in &tr.resume_cmds {
@@ -1797,7 +1841,6 @@ impl HwBroker {
                 .submit_draw_cmds(&tr.resume_cmds, now_mono_ms)?;
         }
         self.sync_audio_mute_wire(now_mono_ms)?;
-        self.sync_sim_window_frame();
         Ok(true)
     }
 
@@ -1921,14 +1964,27 @@ impl HwBroker {
         Ok(())
     }
 
-    fn sync_sim_window_frame(&self) {
-        if let Some(ref bridge) = self.sim_bridge {
-            let rgba = if self.leases.active_tier().is_some() {
-                self.leases.live_framebuffer().to_rgba8()
-            } else {
-                render_standby_hud_rgba()
-            };
-            bridge.publish_rgba_frame(rgba);
+    fn current_display_frame_meta(&self) -> (u64, bool) {
+        (self.leases.frame_seq(), self.leases.active_tier().is_none())
+    }
+
+    fn sync_display_streams(&mut self) {
+        if self.display_streams.is_empty() {
+            return;
+        }
+        let (frame_seq, standby_hud) = self.current_display_frame_meta();
+        let hud = standby_hud.then(standby_hud_rgba);
+        let leases = &self.leases;
+        let published = self.display_streams.publish_if_changed(
+            frame_seq,
+            standby_hud,
+            hud.as_deref(),
+            |buf| {
+                leases.live_framebuffer().write_rgba8_into(buf);
+            },
+        );
+        if published {
+            self.pending_frame_doorbell = Some((frame_seq, standby_hud));
         }
     }
 
@@ -2201,8 +2257,8 @@ fn connect_hw_session(
     let hello = HelloParams::product(
         HW_SERVICE_ID,
         env!("CARGO_PKG_VERSION"),
-        &["commands", "events.emit", "state.publish"],
-        &[FEATURE_RPC_CANCEL],
+        &["commands", "events.emit", "state.publish", "streams"],
+        &[FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS],
     );
     let reg = RegisterParams {
         service_id: HW_SERVICE_ID.to_owned(),
@@ -2213,6 +2269,7 @@ fn connect_hw_session(
             "commands".into(),
             "events.emit".into(),
             "state.publish".into(),
+            "streams".into(),
         ],
         abilities: build_ability_manifest(),
         extra: Map::new(),
@@ -2225,7 +2282,6 @@ fn connect_hw_session(
         &reg,
         SyncCursor::new(),
     )?;
-    host.set_drain_unexpected_stream_fds(true);
 
     let mut published = PublishedHwState::default();
     // Publish initial `hw.display_active` and `hw:permissions` immediately after
@@ -2295,12 +2351,14 @@ fn serve_hw_session(
         reactor.register_read(wfd, TOK_WAKE)?;
     }
 
-    let proc_kq_fd = {
+    let (proc_kq_fd, session_wakeups) = {
         let mut guard = broker
             .lock()
             .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
         guard.set_hotplug_waker(Some(reactor.waker()));
-        guard.proc_watcher_kq_fd()
+        let wakeups = guard.session_wakeups_handle();
+        wakeups.store(0, Ordering::Release);
+        (guard.proc_watcher_kq_fd(), wakeups)
     };
     if let Some(kq_fd) = proc_kq_fd {
         reactor.register_read(kq_fd, TOK_PROC_KQ)?;
@@ -2312,12 +2370,15 @@ fn serve_hw_session(
         active_wake_fd: Option<RawFd>,
         proc_kq_fd: Option<RawFd>,
         broker: &'a Arc<Mutex<HwBroker>>,
+        session_wakeups: Arc<AtomicU64>,
     }
     impl Drop for SessionReactorGuard<'_> {
         fn drop(&mut self) {
+            self.session_wakeups
+                .store(self.reactor.wakeups(), Ordering::Release);
             if let Ok(mut guard) = self.broker.lock() {
                 guard.set_hotplug_waker(None);
-                guard.last_session_wakeups = self.reactor.wakeups();
+                guard.clear_display_streams();
             }
             let _ = self.reactor.deregister(self.stream_fd);
             if let Some(wfd) = self.active_wake_fd {
@@ -2334,6 +2395,7 @@ fn serve_hw_session(
         active_wake_fd: wake_fd,
         proc_kq_fd,
         broker,
+        session_wakeups,
     };
 
     let mut events: Vec<PollEvent> = Vec::with_capacity(8);
@@ -2341,13 +2403,14 @@ fn serve_hw_session(
         if shutdown.load(Ordering::Acquire) {
             return Ok(SessionExit::Shutdown);
         }
-        let (pad_events, current_display, current_perms, wake_timeout) = {
+        let (pad_events, frame_doorbell, current_display, current_perms, wake_timeout) = {
             let mut guard = broker
                 .lock()
                 .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
             let (_, evs) = guard.tick(Duration::ZERO)?;
             (
                 evs,
+                guard.take_frame_doorbell(),
                 guard.display_active_state(),
                 guard.permissions_state(),
                 guard.next_wake_timeout(),
@@ -2355,11 +2418,12 @@ fn serve_hw_session(
         };
 
         let max_frame_bytes = host.max_frame_bytes();
-        published.publish_if_changed(
-            host.stream_mut(),
+        flush_hw_state_and_doorbell(
+            host,
+            published,
             &current_display,
             &current_perms,
-            max_frame_bytes,
+            frame_doorbell,
         )?;
         for ev in pad_events {
             emit_pad_key_notify(host.stream_mut(), &ev, max_frame_bytes)?;
@@ -2379,6 +2443,9 @@ fn serve_hw_session(
                 .reactor
                 .wait(&mut events, effective_timeout)
                 .map_err(HwError::Ctl)?;
+            reactor_guard
+                .session_wakeups
+                .store(reactor_guard.reactor.wakeups(), Ordering::Release);
 
             let mut stream_readable = false;
             let mut stream_hangup = false;
@@ -2419,7 +2486,34 @@ fn serve_hw_session(
 
         match host_ev {
             HostEvent::Exit(exit) => return Ok(exit),
-            HostEvent::Notify { .. } | HostEvent::StreamOpen(_) => {}
+            HostEvent::StreamOpen(PendingStreamOpen { notify, fd, .. }) => {
+                attach_received_display_stream(host, published, broker, &notify, fd)?;
+            }
+            HostEvent::Notify { method, params, .. } => {
+                if method == "stream.open" {
+                    handle_incoming_stream_open(host, published, &params, broker)?;
+                } else if method == METHOD_STREAM_CLOSE {
+                    if let Some(stream_id) = params
+                        .get("stream_id")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                    {
+                        let (post_display, post_perms) = {
+                            let mut guard = broker
+                                .lock()
+                                .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
+                            let _ = guard.detach_display_stream(stream_id);
+                            (guard.display_active_state(), guard.permissions_state())
+                        };
+                        published.publish_if_changed(
+                            host.stream_mut(),
+                            &post_display,
+                            &post_perms,
+                            max_frame_bytes,
+                        )?;
+                    }
+                }
+            }
             HostEvent::Response(Envelope::ResOk { id, .. }) => {
                 published.note_perm_report_reply(id, true);
             }
@@ -2453,20 +2547,26 @@ fn serve_hw_session(
                         }
                     };
 
-                    let (dispatch_res, post_display, post_perms) = {
+                    let (dispatch_res, frame_doorbell, post_display, post_perms) = {
                         let mut guard = broker
                             .lock()
                             .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
                         let res = guard.dispatch_action(&action, &arguments);
-                        (res, guard.display_active_state(), guard.permissions_state())
+                        (
+                            res,
+                            guard.take_frame_doorbell(),
+                            guard.display_active_state(),
+                            guard.permissions_state(),
+                        )
                     };
 
                     // Always publish state deltas — even if an action errored after sweeping an expired lease!
-                    published.publish_if_changed(
-                        host.stream_mut(),
+                    flush_hw_state_and_doorbell(
+                        host,
+                        published,
                         &post_display,
                         &post_perms,
-                        max_frame_bytes,
+                        frame_doorbell,
                     )?;
 
                     match dispatch_res {
@@ -2494,31 +2594,218 @@ fn serve_hw_session(
     }
 }
 
+fn flush_hw_state_and_doorbell(
+    host: &mut DaemonHost<std::os::unix::net::UnixStream>,
+    published: &mut PublishedHwState,
+    display: &DisplayActiveState,
+    permissions: &PermissionsState,
+    frame_doorbell: Option<(u64, bool)>,
+) -> Result<(), HwError> {
+    let max_frame_bytes = host.max_frame_bytes();
+    published.publish_if_changed(host.stream_mut(), display, permissions, max_frame_bytes)?;
+    if let Some((frame_seq, standby_hud)) = frame_doorbell {
+        emit_display_frame_notify(host, frame_seq, standby_hud)?;
+    }
+    Ok(())
+}
+
+fn attach_received_display_stream(
+    host: &mut DaemonHost<std::os::unix::net::UnixStream>,
+    published: &mut PublishedHwState,
+    broker: &Arc<Mutex<HwBroker>>,
+    notify: &StreamOpenNotify,
+    fd: OwnedFd,
+) -> Result<(), HwError> {
+    let is_shm_kind = notify.fd_kind == Some(StreamFdKind::Shm)
+        || (notify.fd_kind.is_none() && notify.transport == Some(StreamTransport::Shm));
+    let transport_ok = notify
+        .transport
+        .as_ref()
+        .is_none_or(|t| matches!(t, StreamTransport::Shm | StreamTransport::Fd));
+    if !is_shm_kind || !transport_ok || notify.purpose != DISPLAY_STREAM_PURPOSE {
+        drop(fd);
+        send_stream_close(
+            host,
+            notify.stream_id,
+            "unsupported display stream kind or purpose",
+        )?;
+        return Ok(());
+    }
+    let sink = match ShmDisplayFrameSink::from_fd(&fd) {
+        Ok(s) => s,
+        Err(_) => {
+            drop(fd);
+            send_stream_close(host, notify.stream_id, "invalid or undersized display shm")?;
+            return Ok(());
+        }
+    };
+    drop(fd);
+
+    let (attach_res, frame_doorbell, post_display, post_perms) = {
+        let mut guard = broker
+            .lock()
+            .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
+        let res = guard.attach_display_stream(notify.stream_id, Box::new(sink));
+        let doorbell = if res.is_ok() {
+            guard.take_frame_doorbell()
+        } else {
+            None
+        };
+        (
+            res,
+            doorbell,
+            guard.display_active_state(),
+            guard.permissions_state(),
+        )
+    };
+    if let Err(err) = attach_res {
+        let reason = match err {
+            HwError::Conflict(_) => "display viewer limit or stream_id conflict",
+            _ => "display stream attach rejected",
+        };
+        send_stream_close(host, notify.stream_id, reason)?;
+        return Ok(());
+    }
+    flush_hw_state_and_doorbell(host, published, &post_display, &post_perms, frame_doorbell)
+}
+
+fn handle_incoming_stream_open(
+    host: &mut DaemonHost<std::os::unix::net::UnixStream>,
+    published: &mut PublishedHwState,
+    params: &Map<String, Value>,
+    broker: &Arc<Mutex<HwBroker>>,
+) -> Result<(), HwError> {
+    let raw_stream_id = params
+        .get("stream_id")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let transport_str = params.get("transport").and_then(Value::as_str);
+    let fd_kind_str = params.get("fd_kind").and_then(Value::as_str);
+
+    if transport_str == Some("inband") && fd_kind_str.is_none() {
+        if raw_stream_id >= 1 {
+            send_stream_close(host, raw_stream_id, "inband display stream not supported")?;
+        }
+        return Ok(());
+    }
+
+    let expected_kind = match fd_kind_str {
+        Some("shm") => StreamFdKind::Shm,
+        Some("socket") => StreamFdKind::Socket,
+        Some("blob") => StreamFdKind::Blob,
+        None if transport_str == Some("shm") => StreamFdKind::Shm,
+        None if transport_str == Some("fd") => StreamFdKind::Socket,
+        _ => {
+            if raw_stream_id >= 1 {
+                send_stream_close(host, raw_stream_id, "malformed stream.open notify")?;
+            }
+            return Ok(());
+        }
+    };
+
+    let stream_fd = host.stream().as_raw_fd();
+    // Non-SHM handoffs (`socket` / `blob`): drain via `owo_ctl::drain_stream_fd` so any framing
+    // desync (`InvalidFrame` / short tag / bad FD kind) fails closed and triggers reconnect.
+    if expected_kind != StreamFdKind::Shm {
+        let drained_sid = drain_stream_fd(stream_fd, expected_kind)?;
+        if raw_stream_id >= 1 && drained_sid != raw_stream_id {
+            let _ = send_stream_close(host, raw_stream_id, "stream.open tag mismatch");
+            return Err(HwError::Ctl(CtlError::InvalidFrame(format!(
+                "non-shm stream.open tag {drained_sid} does not match stream_id {raw_stream_id}"
+            ))));
+        }
+        if drained_sid >= 1 {
+            send_stream_close(host, drained_sid, "unsupported display stream kind")?;
+        }
+        return Ok(());
+    }
+
+    // Drain the 4-byte stream_id tag + 1 SCM_RIGHTS FD fail-closed before inspecting params.
+    let mut tag = [0u8; 4];
+    let (n, fd) = match recv_stream_fd(stream_fd, &mut tag, StreamFdKind::Shm) {
+        Ok(pair) => pair,
+        Err(err) => {
+            if !err.is_peer_closed() && raw_stream_id >= 1 {
+                let _ = send_stream_close(host, raw_stream_id, "invalid scm_rights handoff");
+            }
+            return Err(HwError::Ctl(err));
+        }
+    };
+    if n != 4 {
+        drop(fd);
+        if raw_stream_id >= 1 {
+            let _ = send_stream_close(host, raw_stream_id, "truncated stream.open tag");
+        }
+        return Err(HwError::Ctl(CtlError::InvalidFrame(format!(
+            "truncated stream.open SCM_RIGHTS tag ({n} B; expected 4 B)"
+        ))));
+    }
+    let received_tag = u32::from_be_bytes(tag);
+
+    let notify: StreamOpenNotify =
+        match serde_json::from_value::<StreamOpenNotify>(Value::Object(params.clone())) {
+            Ok(parsed) if parsed.validate().is_ok() => parsed,
+            _ => {
+                drop(fd);
+                let close_id = if raw_stream_id >= 1 {
+                    raw_stream_id
+                } else {
+                    received_tag
+                };
+                if close_id >= 1 {
+                    send_stream_close(host, close_id, "invalid stream.open params")?;
+                }
+                return Ok(());
+            }
+        };
+    if received_tag != notify.stream_id {
+        drop(fd);
+        let _ = send_stream_close(host, notify.stream_id, "stream.open tag mismatch");
+        return Err(HwError::Ctl(CtlError::InvalidFrame(format!(
+            "stream.open SCM_RIGHTS tag {received_tag} does not match stream_id {}",
+            notify.stream_id
+        ))));
+    }
+
+    attach_received_display_stream(host, published, broker, &notify, fd)
+}
+
 /// Runs a client-attached simulator worker (`--sim-attach`) against an already-running `hw`
-/// service over `owod.sock`: forwards `K1`/`K2`/`K3` key edges via `service.call("hw", "inject")`,
-/// polls `hw.status` / `hw.capture` to sync live `600x450` frames into `bridge`, answers `Ping`
-/// with `Pong`, handles `hub.draining`, and survives transient RPC errors without closing the UI.
+/// service over `owod.sock` using the zero-copy `DisplayFrameStream` (`stream.open` `shm` +
+/// `OWOR`) and reactive `DaemonHost::run_reactor` wakeups (`0` `/tmp/*.png` files, `0`
+/// `hw.status`/`hw.capture` polls).
 pub fn run_sim_attach_client_loop(
     socket_path: &Path,
     bridge: Arc<SimWindowBridge>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), HwError> {
-    // Drop queued input on every disconnect, including handshake failure and clean EOF.
-    struct Connection<'a>(&'a SimWindowBridge);
-    impl Drop for Connection<'_> {
+    let _ = run_sim_attach_client_loop_with_wake(socket_path, bridge, &shutdown, None, None)?;
+    Ok(())
+}
+
+/// Same as [`run_sim_attach_client_loop`], accepting an optional async-signal-safe [`owo_ctl::WakePipe`]
+/// read descriptor for true `0 Hz` indefinite `kqueue` waits and an optional live reactor wakeup
+/// counter for zero-idle verification.
+pub fn run_sim_attach_client_loop_with_wake(
+    socket_path: &Path,
+    bridge: Arc<SimWindowBridge>,
+    shutdown: &AtomicBool,
+    wake_fd: Option<RawFd>,
+    wakeup_counter: Option<&AtomicU64>,
+) -> Result<SessionExit, HwError> {
+    // Drop queued input, clear held keys, and detach worker waker on every exit path.
+    struct ConnectionGuard<'a>(&'a SimWindowBridge);
+    impl Drop for ConnectionGuard<'_> {
         fn drop(&mut self) {
+            self.0.set_worker_waker(None);
             self.0.set_available(false);
-            self.0.set_key_wake_fd(-1);
         }
     }
-    let _connection = Connection(&bridge);
-    let mut client = CtlClient::connect_with_policy(
-        socket_path,
-        Duration::from_secs(5),
-        &PeerAuthPolicy::default(),
-    )?;
+    let _connection = ConnectionGuard(&bridge);
+
     let pid = std::process::id().max(1);
-    let _ = client.handshake(&HelloParams {
+    let hello = HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
         protocol_version: PROTOCOL_VERSION,
         min_protocol_version: MIN_PROTOCOL_VERSION,
@@ -2531,316 +2818,399 @@ pub fn run_sim_attach_client_loop(
             pid,
             instance_id: format!("owo-hw-sim-attach-{pid}"),
         },
-        capabilities: vec!["commands".into()],
-        features: vec![FEATURE_RPC_CANCEL.into()],
+        capabilities: vec!["commands".into(), "streams".into()],
+        features: vec![FEATURE_RPC_CANCEL.into(), FEATURE_SCM_RIGHTS.into()],
         required_features: Vec::new(),
-    })?;
-
-    let max_frame_bytes = client.max_frame_bytes();
-    let mut next_req_id = client.next_request_id();
-    let mut stream = client.into_inner();
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-
-    static SIM_ATTACH_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = SIM_ATTACH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let capture_tmp = TempFileCleanup(PathBuf::from(format!(
-        "/tmp/owo-hw-sim-attach-{pid}-{seq}.png"
-    )));
-    let capture_tmp_str = capture_tmp.0.to_string_lossy().into_owned();
-
-    let mut last_synced_frame_seq: Option<u64> = None;
-    let mut last_had_active_lease = false;
-
-    let key_wake = WakePipe::new().map_err(HwError::Ctl)?;
-    bridge.set_key_wake_fd(key_wake.raw_write_fd());
-    // `AtomicBool` has no wait primitive. Sample `shutdown` off the reactor so idle
-    // sim-attach stays 0 Hz, then wake the key pipe within 50 ms of a stop flag.
-    let watch_done = Arc::new(AtomicBool::new(false));
-    let watch_handle = {
-        let shutdown = Arc::clone(&shutdown);
-        let watch_done = Arc::clone(&watch_done);
-        let wake_fd = key_wake.raw_write_fd();
-        thread::Builder::new()
-            .name("owo-hw-sim-stop".to_owned())
-            .spawn(move || {
-                while !watch_done.load(Ordering::Acquire) {
-                    if shutdown.load(Ordering::Acquire) {
-                        owo_ctl::wake_raw_fd(wake_fd);
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-            })
-            .map_err(HwError::Io)?
     };
-    struct StopWatch {
-        done: Arc<AtomicBool>,
-        handle: Option<thread::JoinHandle<()>>,
-    }
-    impl Drop for StopWatch {
-        fn drop(&mut self) {
-            self.done.store(true, Ordering::Release);
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-    let _stop_watch = StopWatch {
-        done: watch_done,
-        handle: Some(watch_handle),
+    let mut host = DaemonHost::connect(
+        socket_path,
+        Duration::from_secs(5),
+        &PeerAuthPolicy::default(),
+        &hello,
+        SyncCursor::new(),
+    )?;
+    host.set_drain_unexpected_stream_fds(true);
+
+    // Subscribe to push doorbells and `hw.display_active` lifecycle deltas BEFORE opening SHM
+    // so neither initial frame publication nor service arrival/departure can be missed.
+    let sub_params = EventSubscribeParams {
+        topics: vec![EVENT_TOPIC_DISPLAY_FRAME.to_owned()],
+        hub_epoch: None,
+        since_seq: None,
+        extra: Map::new(),
     };
-    let mut poller = FdPoller::new().map_err(HwError::Ctl)?;
-    poller
-        .register(stream.as_raw_fd(), 1, PollInterest::Readable)
-        .map_err(HwError::Ctl)?;
-    poller
-        .register(key_wake.read_fd(), 2, PollInterest::Readable)
-        .map_err(HwError::Ctl)?;
-    let mut poll_events = Vec::new();
+    if let Err(err) = host.call("events.subscribe", to_json_map(&sub_params)?) {
+        if let Some(exit) = session_exit_from_ctl_err(&err, &bridge) {
+            return Ok(exit);
+        }
+        return Err(HwError::Ctl(err));
+    }
 
-    let mut pending_sync = true;
-    while !shutdown.load(Ordering::Acquire) && !bridge.is_shutdown() {
-        // 1. Park on the hub socket and key wake pipe until a frame, hangup, or key edge arrives.
-        let mut woke = pending_sync || bridge.has_pending_keys();
-        if !woke {
-            poll_events.clear();
-            poller.wait(&mut poll_events, None).map_err(HwError::Ctl)?;
-            for event in &poll_events {
-                if event.hangup && event.token == 1 {
-                    return Ok(());
-                }
-                if event.readable && event.token == 1 {
-                    woke = true;
-                    match owo_ctl::read_frame(&mut stream, max_frame_bytes) {
-                        Ok(Envelope::Ping { ts_ms }) => {
-                            write_frame(&mut stream, &Envelope::Pong { ts_ms }, max_frame_bytes)?;
-                        }
-                        Ok(Envelope::Notify { ref method, .. }) if method == "hub.draining" => {
-                            return Ok(());
-                        }
-                        Ok(_) => {}
-                        Err(err) if err.is_peer_closed() => return Ok(()),
-                        Err(err) => return Err(HwError::Ctl(err)),
+    let watch_params = StateWatchParams {
+        service_id: Some(HW_SERVICE_ID.to_owned()),
+        key: Some(STATE_KEY_DISPLAY_ACTIVE.to_owned()),
+        host_id: None,
+        hub_epoch: None,
+        since_seq: None,
+    };
+    if let Err(err) = host.call("state.watch", to_json_map(&watch_params)?) {
+        if let Some(exit) = session_exit_from_ctl_err(&err, &bridge) {
+            return Ok(exit);
+        }
+        return Err(HwError::Ctl(err));
+    }
+
+    if let Some(counter) = wakeup_counter {
+        counter.store(0, Ordering::Release);
+    }
+
+    let mut active_stream: Option<(u32, ShmDisplayFrameSource)> =
+        match try_open_display_stream(&mut host, &bridge)? {
+            StreamAttachOutcome::Attached(pair) => Some(pair),
+            StreamAttachOutcome::Offline => {
+                bridge.set_available(false);
+                None
+            }
+            StreamAttachOutcome::Exit(exit) => return Ok(exit),
+        };
+
+    let mut inflight_inject_id: Option<u64> = None;
+    let mut parked_for_wait = false;
+    let wait_timeout = if wake_fd.is_some() {
+        None
+    } else {
+        Some(Duration::from_millis(25))
+    };
+
+    let reactor_res = host.run_reactor::<HwError, _, _>(
+        shutdown,
+        wake_fd,
+        |waker| bridge.set_worker_waker(Some(waker)),
+        |host, step| match step {
+            HostStep::Tick => {
+                if parked_for_wait {
+                    parked_for_wait = false;
+                    if let Some(counter) = wakeup_counter {
+                        counter.fetch_add(1, Ordering::AcqRel);
                     }
                 }
-                if event.readable && event.token == 2 {
-                    woke = true;
-                    drain_wake_fd(key_wake.read_fd());
+                if bridge.is_shutdown() {
+                    return Ok(StepAction::Exit(SessionExit::Shutdown));
                 }
-            }
-        }
-
-        // 2. Forward pending K1/K2/K3 press/release edges without crashing on transient RPC errors.
-        let actions = bridge.drain_key_actions();
-        if !actions.is_empty() {
-            woke = true;
-            let events: Vec<InjectEvent> = actions
-                .into_iter()
-                .map(|a| InjectEvent::HardwareKey {
-                    key_id: a.key.as_str().to_owned(),
-                    pressed: a.pressed,
-                })
-                .collect();
-            let batch = InjectBatchParams {
-                surface: Some(HW_SERVICE_ID.to_owned()),
-                events,
-                extra: Map::new(),
-            };
-            match sim_attach_hw_call(
-                &mut stream,
-                &mut next_req_id,
-                max_frame_bytes,
-                "inject",
-                to_json_map(&batch)?,
-            ) {
-                Ok(SimAttachCall::Ok(_)) => {}
-                Ok(SimAttachCall::Draining) => return Ok(()),
-                Ok(SimAttachCall::RemoteError(err)) => {
-                    eprintln!(
-                        "owo-hw-broker sim-attach hw.inject transient error ({:?}): {}",
-                        err.code, err.message
-                    );
-                }
-                Err(err) => return Err(err),
-            }
-        }
-
-        // 3. Sync `hw.capture` after a hub event, local key edge, or the initial attach.
-        if woke {
-            pending_sync = false;
-            let status_map = match sim_attach_hw_call(
-                &mut stream,
-                &mut next_req_id,
-                max_frame_bytes,
-                "status",
-                Map::new(),
-            ) {
-                Ok(SimAttachCall::Ok(map)) => map,
-                Ok(SimAttachCall::Draining) => return Ok(()),
-                Ok(SimAttachCall::RemoteError(err)) => {
-                    if bridge.is_available() {
-                        eprintln!("owo-hw-broker hw unavailable: {}", err.message);
-                        bridge.set_available(false);
+                if active_stream.is_some() && inflight_inject_id.is_none() {
+                    let actions = bridge.drain_key_actions();
+                    if !actions.is_empty() {
+                        let inject_events: Vec<InjectEvent> = actions
+                            .into_iter()
+                            .map(|a| InjectEvent::HardwareKey {
+                                key_id: a.key.as_str().to_owned(),
+                                pressed: a.pressed,
+                            })
+                            .collect();
+                        let batch = InjectBatchParams {
+                            surface: Some(HW_SERVICE_ID.to_owned()),
+                            events: inject_events,
+                            extra: Map::new(),
+                        };
+                        let call = ServiceCallParams {
+                            service_id: HW_SERVICE_ID.to_owned(),
+                            action: "inject".to_owned(),
+                            arguments: to_json_map(&batch)?,
+                            timeout_ms: Some(2_000),
+                            call_stack: Vec::new(),
+                            deadline_unix_ms: None,
+                            idempotency_key: None,
+                            target_host: None,
+                            approval_token: None,
+                        };
+                        match host.send_request("service.call", to_json_map(&call)?) {
+                            Ok(req_id) => inflight_inject_id = Some(req_id),
+                            Err(err) if err.is_peer_closed() => {
+                                return Ok(StepAction::Exit(SessionExit::Disconnected));
+                            }
+                            Err(err) => return Err(HwError::Ctl(err)),
+                        }
                     }
-                    continue;
                 }
-                Err(err) => return Err(err),
-            };
-
-            bridge.set_available(true);
-            let display_obj = status_obj_field(&status_map, "display_active");
-            let frame_seq = display_obj
-                .and_then(|d| d.get("frame_seq"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let has_active_lease = display_obj
-                .and_then(|d| d.get("active_tier"))
-                .is_some_and(|v| !v.is_null());
-
-            if has_active_lease {
-                if last_synced_frame_seq != Some(frame_seq) {
-                    let cap_req = CaptureRequest {
-                        surface: Some(HW_SERVICE_ID.to_owned()),
-                        out_path: Some(capture_tmp_str.clone()),
-                        width: Some(DISPLAY_WIDTH),
-                        height: Some(DISPLAY_HEIGHT),
-                        scale: Some(1.0),
-                        include_layout_rects: false,
-                        host_id: None,
-                        extra: Map::new(),
-                    };
-                    match sim_attach_hw_call(
-                        &mut stream,
-                        &mut next_req_id,
-                        max_frame_bytes,
-                        "capture",
-                        to_json_map(&cap_req)?,
+                if !host.has_pending() {
+                    parked_for_wait = true;
+                }
+                Ok(StepAction::Wait(wait_timeout))
+            }
+            HostStep::Event(ev) => match ev {
+                HostEvent::Exit(exit) => {
+                    if matches!(exit, SessionExit::Shutdown) {
+                        bridge.request_shutdown();
+                    }
+                    Ok(StepAction::Exit(exit))
+                }
+                HostEvent::StreamOpen(PendingStreamOpen { fd, .. }) => {
+                    drop(fd);
+                    Ok(StepAction::Continue)
+                }
+                HostEvent::Request { id, method, .. } => {
+                    match host.reply_err(
+                        id,
+                        owo_ctl::ErrorObject::new(
+                            ErrorCode::MethodNotFound,
+                            format!("sim-attach client does not serve '{method}'"),
+                        ),
                     ) {
-                        Ok(SimAttachCall::Ok(cap_map)) => {
-                            let png_path = cap_map
-                                .get("png_path")
-                                .and_then(Value::as_str)
-                                .unwrap_or(&capture_tmp_str);
-                            match fs::read(png_path)
-                                .map_err(HwError::Io)
-                                .and_then(|bytes| decode_rgba_png(&bytes))
-                            {
-                                Ok((w, h, rgba)) if w == DISPLAY_WIDTH && h == DISPLAY_HEIGHT => {
-                                    bridge.publish_rgba_frame(rgba);
-                                    last_synced_frame_seq = Some(frame_seq);
-                                    last_had_active_lease = true;
+                        Ok(()) => Ok(StepAction::Continue),
+                        Err(err) if err.is_peer_closed() => {
+                            Ok(StepAction::Exit(SessionExit::Disconnected))
+                        }
+                        Err(err) => Err(HwError::Ctl(err)),
+                    }
+                }
+                HostEvent::Response(Envelope::ResOk { id, .. }) => {
+                    if inflight_inject_id == Some(id) {
+                        inflight_inject_id = None;
+                    }
+                    Ok(StepAction::Continue)
+                }
+                HostEvent::Response(Envelope::ResErr { id, error }) => {
+                    if inflight_inject_id == Some(id) {
+                        inflight_inject_id = None;
+                        eprintln!(
+                            "owo-hw-broker sim-attach hw.inject transient error ({:?}): {}",
+                            error.code, error.message
+                        );
+                        if error.code == ErrorCode::Unavailable {
+                            if let Some((sid, _)) = active_stream.take() {
+                                if let Err(err) = send_stream_close(host, sid, "hw_unavailable") {
+                                    if matches!(&err, HwError::Ctl(c) if c.is_peer_closed()) {
+                                        return Ok(StepAction::Exit(SessionExit::Disconnected));
+                                    }
+                                    return Err(err);
                                 }
-                                Ok((w, h, _)) => {
-                                    eprintln!(
-                                        "owo-hw-broker sim-attach unexpected capture dimensions {w}x{h}"
-                                    );
-                                }
+                            }
+                            bridge.set_available(false);
+                        }
+                    }
+                    Ok(StepAction::Continue)
+                }
+                HostEvent::Response(_) => Ok(StepAction::Continue),
+                HostEvent::Notify { method, params, .. } => {
+                    let is_frame_wake = method == "event.lagged"
+                        || ((method == "event.emit" || method == "events.emit")
+                            && params.get("topic").and_then(Value::as_str)
+                                == Some(EVENT_TOPIC_DISPLAY_FRAME));
+                    if is_frame_wake {
+                        if let Some((_, ref mut source)) = active_stream {
+                            match source.read_latest() {
+                                Ok(Some(frame)) => bridge.publish_rgba_arc(frame.rgba),
+                                Ok(None) => {}
                                 Err(err) => {
-                                    eprintln!(
-                                        "owo-hw-broker sim-attach capture decode error: {err}"
-                                    );
+                                    eprintln!("owo-hw-broker sim-attach SHM read error: {err}");
                                 }
                             }
                         }
-                        Ok(SimAttachCall::Draining) => return Ok(()),
-                        Ok(SimAttachCall::RemoteError(err)) => {
-                            eprintln!(
-                                "owo-hw-broker sim-attach hw.capture transient error ({:?}): {}",
-                                err.code, err.message
-                            );
+                    } else if method == "state.delta"
+                        && params.get("service_id").and_then(Value::as_str) == Some(HW_SERVICE_ID)
+                        && params.get("key").and_then(Value::as_str)
+                            == Some(STATE_KEY_DISPLAY_ACTIVE)
+                    {
+                        let removed = params
+                            .get("removed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if removed {
+                            if let Some((sid, _)) = active_stream.take() {
+                                if let Err(err) = send_stream_close(host, sid, "hw_offline") {
+                                    if matches!(&err, HwError::Ctl(c) if c.is_peer_closed()) {
+                                        return Ok(StepAction::Exit(SessionExit::Disconnected));
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                            inflight_inject_id = None;
+                            bridge.set_available(false);
+                        } else if active_stream.is_none() {
+                            match try_open_display_stream(host, &bridge)? {
+                                StreamAttachOutcome::Attached(pair) => {
+                                    active_stream = Some(pair);
+                                }
+                                StreamAttachOutcome::Offline => {
+                                    bridge.set_available(false);
+                                }
+                                StreamAttachOutcome::Exit(exit) => {
+                                    return Ok(StepAction::Exit(exit));
+                                }
+                            }
                         }
-                        Err(err) => return Err(err),
+                    } else if method == METHOD_STREAM_CLOSE {
+                        let closed_id = params
+                            .get("stream_id")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok());
+                        if closed_id.is_some()
+                            && active_stream
+                                .as_ref()
+                                .is_some_and(|(sid, _)| Some(*sid) == closed_id)
+                        {
+                            active_stream = None;
+                            inflight_inject_id = None;
+                            bridge.set_available(false);
+                        }
                     }
+                    Ok(StepAction::Continue)
                 }
-            } else if last_had_active_lease {
-                bridge.publish_rgba_frame(render_standby_hud_rgba());
-                last_synced_frame_seq = None;
-                last_had_active_lease = false;
+            },
+        },
+    );
+
+    if let Some((sid, _)) = active_stream.take() {
+        let _ = send_stream_close(&mut host, sid, "sim_attach_exit");
+    }
+    match reactor_res {
+        Ok(outcome) => {
+            if matches!(outcome.exit, SessionExit::Shutdown) {
+                bridge.request_shutdown();
             }
+            Ok(outcome.exit)
+        }
+        Err(HwError::Ctl(err)) if err.is_peer_closed() => Ok(SessionExit::Disconnected),
+        Err(err) => Err(err),
+    }
+}
+
+enum StreamAttachOutcome {
+    Attached((u32, ShmDisplayFrameSource)),
+    Offline,
+    Exit(SessionExit),
+}
+
+fn session_exit_from_ctl_err(err: &CtlError, bridge: &SimWindowBridge) -> Option<SessionExit> {
+    if err.is_peer_closed() {
+        return Some(SessionExit::Disconnected);
+    }
+    if let CtlError::Stream {
+        code: ErrorCode::Unavailable,
+        message,
+    } = err
+    {
+        if message.contains("lifecycle.quit") {
+            bridge.request_shutdown();
+            return Some(SessionExit::Shutdown);
+        }
+        if message.contains("draining") {
+            return Some(SessionExit::Draining {
+                reconnect_after_ms: 250,
+            });
         }
     }
+    None
+}
+
+fn try_open_display_stream(
+    host: &mut DaemonHost<std::os::unix::net::UnixStream>,
+    bridge: &SimWindowBridge,
+) -> Result<StreamAttachOutcome, HwError> {
+    let open_params = StreamOpenParams {
+        service_id: HW_SERVICE_ID.to_owned(),
+        purpose: DISPLAY_STREAM_PURPOSE.to_owned(),
+        transports: vec![StreamTransport::Shm],
+        fd_kind: Some(StreamFdKind::Shm),
+        max_bytes: Some(DISPLAY_FRAME_PAYLOAD_BYTES as u64),
+        host_id: None,
+        extra: Map::new(),
+    };
+    let res_map = match host.call("stream.open", to_json_map(&open_params)?) {
+        Ok(map) => map,
+        Err(CtlError::Remote(err))
+            if matches!(
+                err.code,
+                ErrorCode::Unavailable | ErrorCode::ResourceExhausted
+            ) =>
+        {
+            return Ok(StreamAttachOutcome::Offline);
+        }
+        Err(err) => {
+            if let Some(exit) = session_exit_from_ctl_err(&err, bridge) {
+                return Ok(StreamAttachOutcome::Exit(exit));
+            }
+            return Err(HwError::Ctl(err));
+        }
+    };
+
+    let res: StreamOpenResult = from_json_map(&res_map, "stream.open result")?;
+    res.validate()?;
+    let shm_negotiated = res.transport == StreamTransport::Shm
+        || (res.transport == StreamTransport::Fd && res.fd_kind == Some(StreamFdKind::Shm));
+    if !shm_negotiated {
+        let _ = send_stream_close(host, res.stream_id, "unexpected_non_shm_transport");
+        return Err(HwError::Ctl(CtlError::InvalidFrame(format!(
+            "sim-attach stream.open expected shm transport, got {:?}",
+            res.transport
+        ))));
+    }
+    let stream_fd = host
+        .raw_fd()
+        .ok_or_else(|| HwError::Ctl(CtlError::InvalidFrame("missing sim-attach fd".into())))?;
+    let mut tag = [0u8; 4];
+    let (n, fd) = recv_stream_fd(stream_fd, &mut tag, StreamFdKind::Shm)?;
+    if n != 4 || u32::from_be_bytes(tag) != res.stream_id {
+        drop(fd);
+        let _ = send_stream_close(host, res.stream_id, "stream_tag_mismatch");
+        return Err(HwError::Ctl(CtlError::InvalidFrame(
+            "sim-attach stream.open SCM_RIGHTS tag mismatch".into(),
+        )));
+    }
+    let mut source = match ShmDisplayFrameSource::from_fd(&fd) {
+        Ok(src) => src,
+        Err(err) => {
+            drop(fd);
+            let _ = send_stream_close(host, res.stream_id, "invalid_display_shm");
+            return Err(err);
+        }
+    };
+    drop(fd);
+
+    bridge.set_available(true);
+    if let Ok(Some(frame)) = source.read_latest() {
+        bridge.publish_rgba_arc(frame.rgba);
+    }
+    Ok(StreamAttachOutcome::Attached((res.stream_id, source)))
+}
+
+fn send_stream_close<S: io::Read + io::Write>(
+    host: &mut DaemonHost<S>,
+    stream_id: u32,
+    reason: &str,
+) -> Result<(), HwError> {
+    if stream_id == 0 {
+        return Ok(());
+    }
+    let params = StreamCloseParams {
+        stream_id,
+        reason: Some(reason.to_owned()),
+        origin_host: None,
+        hop_count: None,
+    };
+    host.send_notify(METHOD_STREAM_CLOSE, params.to_json_map()?)?;
     Ok(())
 }
 
-struct TempFileCleanup(PathBuf);
-impl Drop for TempFileCleanup {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-enum SimAttachCall {
-    Ok(Map<String, Value>),
-    RemoteError(owo_ctl::ErrorObject),
-    Draining,
-}
-
-fn sim_attach_hw_call<S: io::Read + io::Write>(
-    stream: &mut S,
-    next_req_id: &mut u64,
-    max_frame_bytes: usize,
-    action: &str,
-    arguments: Map<String, Value>,
-) -> Result<SimAttachCall, HwError> {
-    const MAX_INTERLEAVED_ENVELOPES: usize = 512;
-    let call = ServiceCallParams {
-        service_id: HW_SERVICE_ID.to_owned(),
-        action: action.to_owned(),
-        arguments,
-        timeout_ms: Some(2_000),
-        call_stack: Vec::new(),
-        deadline_unix_ms: None,
-        idempotency_key: None,
-        target_host: None,
-        approval_token: None,
+fn emit_display_frame_notify<S: io::Read + io::Write>(
+    host: &mut DaemonHost<S>,
+    frame_seq: u64,
+    standby_hud: bool,
+) -> Result<(), HwError> {
+    let mut payload = Map::new();
+    payload.insert("frame_seq".into(), Value::from(frame_seq));
+    payload.insert("standby_hud".into(), Value::Bool(standby_hud));
+    let emit = EventEmitParams {
+        topic: EVENT_TOPIC_DISPLAY_FRAME.to_owned(),
+        source_service: HW_SERVICE_ID.to_owned(),
+        payload,
+        hub_epoch: None,
+        seq: None,
+        origin_host: None,
+        hop_count: None,
     };
-    let req_id = *next_req_id;
-    *next_req_id = next_req_id.saturating_add(2);
-    let env = Envelope::Req {
-        id: req_id,
-        method: "service.call".to_owned(),
-        params: to_json_map(&call)?,
-    };
-    write_frame(stream, &env, max_frame_bytes)?;
-
-    for _ in 0..=MAX_INTERLEAVED_ENVELOPES {
-        match owo_ctl::read_frame(stream, max_frame_bytes) {
-            Ok(Envelope::ResOk { id, result }) if id == req_id => {
-                return Ok(SimAttachCall::Ok(result));
-            }
-            Ok(Envelope::ResErr { id, error }) if id == req_id => {
-                return Ok(SimAttachCall::RemoteError(error));
-            }
-            Ok(Envelope::Ping { ts_ms }) => {
-                write_frame(stream, &Envelope::Pong { ts_ms }, max_frame_bytes)?;
-            }
-            Ok(Envelope::Notify { ref method, .. }) if method == "hub.draining" => {
-                return Ok(SimAttachCall::Draining);
-            }
-            Ok(Envelope::Notify { .. } | Envelope::Pong { .. }) => {}
-            Ok(other) => {
-                return Err(HwError::Ctl(CtlError::InvalidFrame(format!(
-                    "unexpected envelope in sim-attach awaiting id {req_id}: {other:?}"
-                ))));
-            }
-            Err(err) if err.is_peer_closed() => return Ok(SimAttachCall::Draining),
-            Err(err) => return Err(HwError::Ctl(err)),
-        }
-    }
-    Err(HwError::Ctl(CtlError::InvalidFrame(format!(
-        "exceeded {MAX_INTERLEAVED_ENVELOPES} interleaved frames in sim-attach"
-    ))))
-}
-
-fn status_obj_field<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a Map<String, Value>> {
-    map.get(key).and_then(Value::as_object)
-}
-
-fn decode_rgba_png(png: &[u8]) -> Result<(u32, u32, Vec<u8>), HwError> {
-    let decoded =
-        owo_packs::decode_png_rgba(png).map_err(|err| HwError::PngEncoding(err.to_string()))?;
-    Ok((decoded.width, decoded.height, decoded.rgba))
+    host.send_notify("events.emit", to_json_map(&emit)?)?;
+    Ok(())
 }
 
 fn unix_now_ms() -> u64 {
@@ -2926,7 +3296,6 @@ pub fn run_headless_self_capture(
     let cfg = HwBrokerConfig {
         virtual_pad: true,
         virtual_terminal: true,
-        sim_window: false,
         owo_home,
         socket_path: None,
         psram_budget_bytes: DEFAULT_PSRAM_BUDGET_BYTES,
@@ -3099,24 +3468,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decode_rgba_png_round_trips_and_rejects_corrupt_input() -> Result<(), HwError> {
-        let mut rgba = vec![0u8; 4 * 3 * 4];
-        for (idx, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            px[0] = (idx as u8).wrapping_mul(17);
-            px[1] = (idx as u8).wrapping_mul(31);
-            px[2] = (idx as u8).wrapping_mul(53);
-            px[3] = 255;
-        }
-        let png = crate::hash::encode_rgba_png(4, 3, &rgba)?;
-        let (w, h, decoded) = decode_rgba_png(&png)?;
-        assert_eq!((w, h), (4, 3));
-        assert_eq!(decoded, rgba);
-
-        assert!(decode_rgba_png(b"not-a-png").is_err());
-        Ok(())
-    }
-
-    #[test]
     fn permissions_state_mirrors_canonical_items_and_compat_permissions() -> Result<(), HwError> {
         let clock = Arc::new(owo_ctl::UptimeClock);
         let broker = HwBroker::with_transports(
@@ -3146,6 +3497,103 @@ mod tests {
             json["permissions"][0]["requires_restart"]
         );
         assert!(json["permissions"][0].get("checked_at_unix_ms").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn in_memory_display_stream_tracks_lease_draw_release_expiry_and_dedup() -> Result<(), HwError>
+    {
+        use crate::display_stream::{DisplayFrameSource, InMemoryDisplayFrameStream};
+
+        let clock = Arc::new(UptimeClock);
+        let mut broker = HwBroker::with_transports(
+            AdapterMode::HeadlessVirtual,
+            clock,
+            Box::new(VirtualPadTransport::new("mem-pad")),
+            Box::new(VirtualTerminalTransport::new("mem-term")),
+            None,
+            DEFAULT_PSRAM_BUDGET_BYTES,
+            false,
+            1_000,
+        )?;
+        let _ = broker.advance_ms(USB_SETTLE_DELAY_MS + 10);
+
+        let mut stream = InMemoryDisplayFrameStream::new();
+        broker.attach_display_stream(1, stream.sink())?;
+        let init_frame = stream
+            .read_latest()?
+            .ok_or_else(|| HwError::InvalidParams("expected initial standby frame".into()))?;
+        assert!(init_frame.standby_hud);
+        assert_eq!(stream.wakeups(), 1);
+
+        // Idle ticks publish 0 duplicate frames.
+        let _ = broker.tick(Duration::ZERO)?;
+        assert_eq!(stream.wakeups(), 1);
+        assert_eq!(stream.read_latest()?, None);
+
+        // 1. Lease acquire -> draw -> verify exact RGBA8 pixel -> lease release returns standby HUD.
+        let (l1, _) = broker.lease_acquire(&LeaseAcquireParams {
+            tier: 0,
+            owner_id: "mem-owner".into(),
+            owner_pid: 4242,
+            pidversion: 1,
+            ttl_ms: 10_000,
+            audio_policy: crate::lease::AudioPolicy::Allow,
+        })?;
+        let cyan = crate::hash::rgb8_to_rgb565(0, 200, 220);
+        let _ = broker.draw(&DrawRequestParams {
+            lease_id: l1.lease_id.clone(),
+            commands: vec![DrawCmd::Clear { color_rgb565: cyan }, DrawCmd::Present],
+        })?;
+        let drawn = stream
+            .read_latest()?
+            .ok_or_else(|| HwError::InvalidParams("expected drawn frame".into()))?;
+        assert!(!drawn.standby_hud);
+        assert_eq!(&drawn.rgba[0..4], &crate::hash::rgb565_to_rgba8(cyan));
+
+        let _ = broker.lease_release(&LeaseReleaseParams {
+            lease_id: l1.lease_id,
+            owner_id: "mem-owner".into(),
+        })?;
+        let released = stream
+            .read_latest()?
+            .ok_or_else(|| HwError::InvalidParams("expected standby frame on release".into()))?;
+        assert!(released.standby_hud);
+        assert_eq!(released.rgba.as_ref(), standby_hud_rgba().as_ref());
+
+        // 2. Short-TTL lease expires via `tick()` -> standby HUD returns automatically.
+        let (l2, _) = broker.lease_acquire(&LeaseAcquireParams {
+            tier: 1,
+            owner_id: "exp-owner".into(),
+            owner_pid: 4243,
+            pidversion: 1,
+            ttl_ms: 500,
+            audio_policy: crate::lease::AudioPolicy::Allow,
+        })?;
+        let magenta = crate::hash::rgb8_to_rgb565(220, 40, 180);
+        let _ = broker.draw(&DrawRequestParams {
+            lease_id: l2.lease_id,
+            commands: vec![DrawCmd::Clear { color_rgb565: magenta }, DrawCmd::Present],
+        })?;
+        let drawn2 = stream
+            .read_latest()?
+            .ok_or_else(|| HwError::InvalidParams("expected drawn2 frame".into()))?;
+        assert!(!drawn2.standby_hud);
+        assert_eq!(&drawn2.rgba[0..4], &crate::hash::rgb565_to_rgba8(magenta));
+
+        let _ = broker.advance_ms(600);
+        let (dirty, _) = broker.tick(Duration::ZERO)?;
+        assert!(dirty);
+        let expired = stream
+            .read_latest()?
+            .ok_or_else(|| HwError::InvalidParams("expected standby frame on TTL expiry".into()))?;
+        assert!(expired.standby_hud);
+        assert_eq!(expired.rgba.as_ref(), standby_hud_rgba().as_ref());
+
+        // Subsequent idle ticks emit zero duplicate writes.
+        let wakes_after_expiry = stream.wakeups();
+        let _ = broker.tick(Duration::ZERO)?;
+        assert_eq!(stream.wakeups(), wakes_after_expiry);
         Ok(())
     }
 }

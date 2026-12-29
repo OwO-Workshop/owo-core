@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -8,9 +8,10 @@ use owo_ctl::{
     resolve_socket_path, BackoffConfig, ProductDaemonRunner, SessionExit, SignalWake, UptimeClock,
 };
 use owo_hw_broker::{
-    run_headless_self_capture, run_owod_service_loop_with_wake, run_sim_attach_client_loop,
-    run_sim_window, HwBroker, HwBrokerConfig, HwError, SimWindowBridge, DEFAULT_PSRAM_BUDGET_BYTES,
-    USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL,
+    run_headless_self_capture, run_owod_service_loop_with_wake,
+    run_sim_attach_client_loop_with_wake, run_sim_window, HwBroker, HwBrokerConfig, HwError,
+    SimWindowBridge, DEFAULT_PSRAM_BUDGET_BYTES, USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD,
+    USB_VID_OWO_TERMINAL,
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -152,11 +153,10 @@ fn main() -> ExitCode {
     let stop_flag = signal_wake.stop_flag();
 
     if opts.sim_window {
-        let shutdown = Arc::new(AtomicBool::new(false));
         let bridge = Arc::new(SimWindowBridge::new_client());
-        let worker_shutdown = Arc::clone(&shutdown);
         let worker_bridge = Arc::clone(&bridge);
         let worker_sock = socket_path.clone();
+        let signal_wake_fd = signal_wake.read_fd();
 
         let worker = match thread::Builder::new()
             .name("owo-hw-owod".to_owned())
@@ -167,25 +167,25 @@ fn main() -> ExitCode {
                 )
                 .with_socket_path(&worker_sock);
                 let _ = runner.run(
-                    &worker_shutdown,
+                    stop_flag,
                     || Ok(()),
                     |()| {
                         if worker_bridge.is_shutdown() || stop_flag.load(Ordering::Acquire) {
                             return SessionExit::Shutdown;
                         }
-                        match run_sim_attach_client_loop(
+                        match run_sim_attach_client_loop_with_wake(
                             &worker_sock,
                             Arc::clone(&worker_bridge),
-                            Arc::clone(&worker_shutdown),
+                            stop_flag,
+                            Some(signal_wake_fd),
+                            None,
                         ) {
-                            Ok(()) => {
-                                if worker_bridge.is_shutdown()
-                                    || worker_shutdown.load(Ordering::Acquire)
-                                    || stop_flag.load(Ordering::Acquire)
+                            Ok(exit) => {
+                                if worker_bridge.is_shutdown() || stop_flag.load(Ordering::Acquire)
                                 {
                                     SessionExit::Shutdown
                                 } else {
-                                    SessionExit::Disconnected
+                                    exit
                                 }
                             }
                             Err(HwError::Ctl(err)) => {
@@ -203,6 +203,9 @@ fn main() -> ExitCode {
                         }
                     },
                 );
+                // Always wake and stop `[NSApp run]` on the main thread when the worker exits
+                // (e.g., SIGTERM/SIGINT during reconnect backoff or SecurityHalted).
+                worker_bridge.request_shutdown();
             }) {
             Ok(h) => h,
             Err(err) => {
@@ -212,7 +215,7 @@ fn main() -> ExitCode {
         };
 
         let ui_res = run_sim_window(Arc::clone(&bridge));
-        shutdown.store(true, Ordering::Release);
+        signal_wake.request_stop();
         bridge.request_shutdown();
         let _ = worker.join();
         return match ui_res {
@@ -227,7 +230,6 @@ fn main() -> ExitCode {
     let cfg = HwBrokerConfig {
         virtual_pad: opts.virtual_pad,
         virtual_terminal: opts.virtual_terminal,
-        sim_window: false,
         owo_home: opts.owo_home,
         socket_path: Some(socket_path.clone()),
         psram_budget_bytes: DEFAULT_PSRAM_BUDGET_BYTES,
