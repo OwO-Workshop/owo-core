@@ -1378,6 +1378,7 @@ name = "owo-ctl"
 version = "2.0.0"
 dependencies = [
  "libc",
+ "owo-ctl",
  "serde",
  "serde_json",
  "tokio",
@@ -1441,6 +1442,7 @@ name = "owo-packs"
 version = "2.0.0"
 dependencies = [
  "libc",
+ "owo-ctl",
  "serde",
  "serde_json",
 ]

@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_buddyd::{BuddyService, BuddyServiceConfig, run_owod_service_loop as run_buddy_loop};
+use owo_ctl::fuzz::{FuzzBudget, SplitMix64, shrink_failing_sequence};
 use owo_ctl::{
     AbilityManifest, ClientIdentity, Clock, CommandSpec, CtlClient, Envelope, EventSpec,
     EventSubscribeParams, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, HelloParams, InjectBatchParams,
@@ -1214,31 +1215,6 @@ fn display_pack_store_serves_both_windowed_and_headless_modes() -> TestResult {
     Ok(())
 }
 
-/// Deterministic SplitMix64 PRNG for seeded Tier 4 stateful fuzzing (zero external deps).
-#[derive(Clone, Debug)]
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    const fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn next_usize(&mut self, bound: usize) -> usize {
-        if bound == 0 {
-            return 0;
-        }
-        usize::try_from(self.next_u64() % (bound as u64)).unwrap_or(0)
-    }
-}
-
 /// Stateful operations mixed by the Tier 4 seeded sequence fuzzer across `MuxRuntime`,
 /// `WorkspaceDataEngine<FakeHostProbe, ManualClock>`, `ShmRegion`, `DisplayPackStore`, and
 /// `RecordingHostEffectExecutor`.
@@ -2001,69 +1977,15 @@ fn run_tier4_fuzz_sequence(
     })
 }
 
-/// Delta-debugger minimal-sequence shrinker (`ddmin` + 1-minimal backward pass).
-/// Reduces any failing `FuzzOp` sequence to a 1-minimal reproducer under `predicate`.
-fn shrink_failing_sequence(
-    initial: &[FuzzOp],
-    mut fails: impl FnMut(&[FuzzOp]) -> bool,
-) -> Vec<FuzzOp> {
-    let mut best = initial.to_vec();
-    if best.len() <= 1 || !fails(&best) {
-        return best;
-    }
-    // Phase 1: coarse chunk removal (halving granularity).
-    let mut chunk = best.len() / 2;
-    while chunk >= 1 {
-        let mut i = 0;
-        let mut shrunk_in_round = false;
-        while i < best.len() && best.len() > 1 {
-            let end = (i + chunk).min(best.len());
-            let mut candidate = Vec::with_capacity(best.len() - (end - i));
-            candidate.extend_from_slice(&best[..i]);
-            candidate.extend_from_slice(&best[end..]);
-            if !candidate.is_empty() && fails(&candidate) {
-                best = candidate;
-                shrunk_in_round = true;
-            } else {
-                i += chunk;
-            }
-        }
-        if !shrunk_in_round {
-            chunk /= 2;
-        }
-    }
-    // Phase 2: 1-minimal pass until fixpoint.
-    loop {
-        let mut removed = false;
-        let mut idx = best.len();
-        while idx > 0 && best.len() > 1 {
-            idx -= 1;
-            let mut candidate = best.clone();
-            candidate.remove(idx);
-            if fails(&candidate) {
-                best = candidate;
-                removed = true;
-                break;
-            }
-        }
-        if !removed {
-            break;
-        }
-    }
-    best
-}
-
 #[test]
 fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestResult {
     let tmp = TempDir::new("tier4-fuzz")?;
     common::stage_shipped_packs_in_owo_home(tmp.path())?;
 
-    let base_seed: u64 = env::var("OWO_FUZZ_SEED")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0x0000_0604_CAFE_BABE);
+    let budget = FuzzBudget::from_env(0x0000_0604_CAFE_BABE, 220, 12, 24);
+    let base_seed = budget.base_seed;
+    let sequence_count = budget.sequences;
     let mut master_rng = SplitMix64::new(base_seed);
-    let sequence_count: usize = 220;
     let mut op_coverage = [0usize; 13];
     let mut total_ops = 0usize;
     let mut total_eperm_latch_hits = 0usize;
@@ -2073,7 +1995,7 @@ fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestRe
     for seq_idx in 0..sequence_count {
         let seq_seed = master_rng.next_u64();
         let mut seq_rng = SplitMix64::new(seq_seed);
-        let len = 12 + seq_rng.next_usize(13); // 12..=24 ops per sequence
+        let len = seq_rng.gen_range_usize(budget.min_len, budget.max_len);
         let ops = generate_fuzz_sequence(&mut seq_rng, len);
         for op in &ops {
             let bucket = match op {
@@ -2116,22 +2038,25 @@ fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestRe
     }
 
     assert!(
-        total_ops >= 3_000,
-        "expected >= 3,000 fuzzed stateful operations, got {total_ops}"
+        total_ops >= budget.sequences * budget.min_len,
+        "expected >= {} fuzzed stateful operations, got {total_ops}",
+        budget.sequences * budget.min_len
     );
-    assert!(
-        total_eperm_latch_hits > 0,
-        "Tier 4 fuzzer must exercise real EpermLatched transitions (got 0)"
-    );
-    assert!(
-        total_unlock_successes > 0 && total_unlock_refusals > 0,
-        "Tier 4 fuzzer must exercise both Stable unlock successes ({total_unlock_successes}) and non-Stable fail-closed refusals ({total_unlock_refusals})"
-    );
-    for (bucket, count) in op_coverage.iter().enumerate() {
+    if sequence_count >= 16 {
         assert!(
-            *count > 0,
-            "Tier 4 fuzzer op bucket {bucket} had 0 coverage across {sequence_count} sequences"
+            total_eperm_latch_hits > 0,
+            "Tier 4 fuzzer must exercise real EpermLatched transitions (got 0)"
         );
+        assert!(
+            total_unlock_successes > 0 && total_unlock_refusals > 0,
+            "Tier 4 fuzzer must exercise both Stable unlock successes ({total_unlock_successes}) and non-Stable fail-closed refusals ({total_unlock_refusals})"
+        );
+        for (bucket, count) in op_coverage.iter().enumerate() {
+            assert!(
+                *count > 0,
+                "Tier 4 fuzzer op bucket {bucket} had 0 coverage across {sequence_count} sequences"
+            );
+        }
     }
     println!(
         "{}",

@@ -23,6 +23,7 @@ serde_json.workspace = true
 
 [dev-dependencies]
 owo-authd = { path = "../owo-authd" }
+owo-ctl = { workspace = true, features = ["sim"] }
 owod = { path = "../owod" }
 
 [lints]

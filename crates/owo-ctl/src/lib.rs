@@ -11,6 +11,8 @@ pub mod clock;
 pub mod codec;
 pub mod contracts;
 pub mod error;
+#[cfg(any(test, feature = "sim"))]
+pub mod fuzz;
 pub mod hash;
 pub mod helper;
 pub mod host;
