@@ -5,17 +5,13 @@
 //!   `layout_rects`).
 //! - [`InputInjector`]: coordinate / semantic `target_id` resolution helper shared by `BoringShell`.
 
-use std::ffi::{c_int, c_long, c_uint, c_ulong, c_void, CString};
-use std::fs::{self, DirBuilder, File};
-use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::{Component, Path, PathBuf};
+use std::ffi::{c_int, c_long, c_uint, c_ulong, c_void};
+use std::path::{Path, PathBuf};
 
 use owo_ctl::{
-    validate_artifact_path, ArtifactKind, ArtifactRef, CaptureRequest, CaptureResult, Clock,
-    CtlError, LayoutRect,
+    ArtifactKind, ArtifactRef, CAPTURE_MAX_PNG_DIM, CaptureError, CaptureRequest, CaptureResult,
+    Clock, CtlError, LayoutRect, stage_validate_and_promote_png, strip_trailing_slashes,
+    validate_capture_out_path,
 };
 
 use crate::metal_renderer::MetalSceneRenderer;
@@ -563,103 +559,15 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
     Ok(png)
 }
 
-/// Strips trailing `/` bytes (preserving `"/"`) so POSIX `lstat`/`O_NOFOLLOW` never dereferences
-/// a trailing-slash directory symlink.
-fn strip_trailing_slashes(path: &Path) -> PathBuf {
-    let bytes = path.as_os_str().as_bytes();
-    let mut end = bytes.len();
-    while end > 1 && bytes[end - 1] == b'/' {
-        end -= 1;
-    }
-    PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end]))
-}
-
-/// Rejects `.`/`..` segments and any symlink along `path`, permitting only macOS top-level
-/// `/tmp` and `/var` system links when they appear strictly as non-terminal ancestors.
-fn validate_no_symlinks_in_path(path: &Path) -> Result<(), RenderError> {
-    if !path.is_absolute() {
-        return Err(RenderError::PathRejected(format!(
-            "path '{}' must be absolute",
-            path.display()
-        )));
-    }
-    let mut current = PathBuf::new();
-    let components: Vec<Component<'_>> = path.components().collect();
-    for (idx, comp) in components.iter().enumerate() {
-        match comp {
-            Component::RootDir => current.push("/"),
-            Component::Normal(seg) => {
-                current.push(seg);
-                let is_terminal = idx + 1 == components.len();
-                match fs::symlink_metadata(&current) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        let is_macos_root_syslink = cfg!(target_os = "macos")
-                            && !is_terminal
-                            && idx == 1
-                            && matches!(seg.as_bytes(), b"tmp" | b"var");
-                        if !is_macos_root_syslink {
-                            return Err(RenderError::PathRejected(format!(
-                                "path component '{}' must not be a symlink",
-                                current.display()
-                            )));
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(RenderError::Io(err)),
-                }
-            }
-            Component::CurDir | Component::ParentDir => {
-                return Err(RenderError::PathRejected(format!(
-                    "path '{}' must not contain '.' or '..' segments",
-                    path.display()
-                )));
-            }
-            Component::Prefix(_) => {
-                return Err(RenderError::PathRejected(format!(
-                    "unsupported path prefix in '{}'",
-                    path.display()
-                )));
-            }
+fn map_capture_err(err: CaptureError) -> RenderError {
+    match err {
+        CaptureError::InvalidPath(msg) | CaptureError::PermissionDenied(msg) => {
+            RenderError::PathRejected(msg)
         }
+        CaptureError::InvalidPng(msg) => RenderError::PngEncoding(msg),
+        CaptureError::NotFound(msg) => RenderError::PathRejected(msg),
+        CaptureError::Io(io_err) => RenderError::Io(io_err),
     }
-    Ok(())
-}
-
-/// Opens an existing directory with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
-/// so subsequent `fstat`/`fchmod`/`openat`/`renameat` operations are pinned against TOCTOU.
-fn open_dir_nofollow(path: &Path) -> Result<OwnedFd, RenderError> {
-    let clean = strip_trailing_slashes(path);
-    let c_path = CString::new(clean.as_os_str().as_bytes())
-        .map_err(|_| RenderError::PathRejected("directory path contains NUL byte".into()))?;
-    // SAFETY: `c_path` is a valid NUL-terminated path; `open` flags require no mode arg.
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR) {
-            return Err(RenderError::PathRejected(format!(
-                "directory '{}' is a symlink or not a directory",
-                clean.display()
-            )));
-        }
-        return Err(RenderError::Io(err));
-    }
-    // SAFETY: `fd >= 0` is a newly opened descriptor owned solely by this `OwnedFd`.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-fn fstat_fd(fd: &OwnedFd) -> Result<libc::stat, RenderError> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `fd` is open and `st` is writable.
-    if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) } != 0 {
-        return Err(RenderError::Io(io::Error::last_os_error()));
-    }
-    Ok(st)
 }
 
 /// Resolves the `$OWO_HOME` root directory (`explicit` > `OWO_HOME` env > `$HOME/.owo`).
@@ -700,181 +608,27 @@ fn default_home_owo() -> Result<PathBuf, RenderError> {
     Ok(home_path.join(".owo"))
 }
 
-/// Creates or opens `path` without following symlinks, verifies owner UID == `geteuid()`,
-/// and enforces mode `0700` via `fchmod` on the pinned directory FD (zero TOCTOU).
-fn ensure_private_dir(path: &Path) -> Result<(), RenderError> {
-    let clean = strip_trailing_slashes(path);
-    validate_no_symlinks_in_path(&clean)?;
-
-    match DirBuilder::new().recursive(true).mode(0o700).create(&clean) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(err) => return Err(RenderError::Io(err)),
-    }
-
-    let dir_fd = open_dir_nofollow(&clean)?;
-    let st = fstat_fd(&dir_fd)?;
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-        return Err(RenderError::PathRejected(format!(
-            "path '{}' is not a directory",
-            clean.display()
-        )));
-    }
-    // SAFETY: `geteuid` is always safe and infallible.
-    let euid = unsafe { libc::geteuid() };
-    if st.st_uid != euid {
-        return Err(RenderError::PathRejected(format!(
-            "directory '{}' is owned by uid {}, expected {euid}",
-            clean.display(),
-            st.st_uid
-        )));
-    }
-    if (st.st_mode & 0o777) != 0o700 {
-        // SAFETY: `dir_fd` is a pinned directory FD opened with `O_NOFOLLOW`.
-        if unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
-            return Err(RenderError::Io(io::Error::last_os_error()));
-        }
-    }
-    Ok(())
-}
-
 /// Ensures `<owo_home>/global/captures/` exists with `0700` permissions and zero symlinks.
 pub fn ensure_captures_dir(owo_home: &Path) -> Result<PathBuf, RenderError> {
-    let root = strip_trailing_slashes(owo_home);
-    ensure_private_dir(&root)?;
-    let global_dir = root.join("global");
-    ensure_private_dir(&global_dir)?;
-    let captures_dir = global_dir.join("captures");
-    ensure_private_dir(&captures_dir)?;
-    Ok(captures_dir)
+    owo_ctl::ensure_captures_dir(owo_home).map_err(map_capture_err)
 }
 
-/// Validates an explicit capture output path and returns `(parent_dir, file_name_cstr, utf8_path)`.
-fn validate_capture_destination(dest: &Path) -> Result<(PathBuf, CString, String), RenderError> {
+/// Writes `bytes` atomically to `dest` with mode `0600` using the shared `owo-ctl` capture
+/// staging/validation/promotion policy (`CHARTER.md` §9).
+pub fn write_atomic_0600(dest: &Path, bytes: &[u8], _temp_seq: u64) -> Result<(), RenderError> {
     let dest_str = dest
         .to_str()
         .ok_or_else(|| RenderError::PathRejected("capture path must be valid UTF-8".into()))?;
-    validate_artifact_path(dest_str)?;
-    if dest_str.split('/').any(|seg| seg == ".") {
-        return Err(RenderError::PathRejected(format!(
-            "capture path '{dest_str}' must not contain '.' segments"
-        )));
-    }
-    validate_no_symlinks_in_path(dest)?;
-
-    let parent = dest.parent().ok_or_else(|| {
-        RenderError::PathRejected("capture path must have a parent directory".into())
-    })?;
-    let file_name = dest
-        .file_name()
-        .ok_or_else(|| RenderError::PathRejected("capture path must include a file name".into()))?;
-    let file_cstr = CString::new(file_name.as_bytes())
-        .map_err(|_| RenderError::PathRejected("capture file name contains NUL byte".into()))?;
-
-    // Verify parent exists and is not a symlink (via pinned FD check).
-    let _parent_fd = open_dir_nofollow(parent)?;
-    Ok((parent.to_path_buf(), file_cstr, dest_str.to_owned()))
-}
-
-fn check_dest_not_symlink_or_dir(dir_fd: &OwnedFd, dest_name: &CString) -> Result<(), RenderError> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `dir_fd` is open and `dest_name` is a valid NUL-terminated basename.
-    let rc = unsafe {
-        libc::fstatat(
-            dir_fd.as_raw_fd(),
-            dest_name.as_ptr(),
-            &raw mut st,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if rc == 0 {
-        let kind = st.st_mode & libc::S_IFMT;
-        if kind == libc::S_IFLNK {
-            return Err(RenderError::PathRejected(
-                "capture destination must not be a symlink".into(),
-            ));
-        }
-        if kind == libc::S_IFDIR {
-            return Err(RenderError::PathRejected(
-                "capture destination must not be a directory".into(),
-            ));
-        }
-        return Ok(());
-    }
-    let err = io::Error::last_os_error();
-    if err.kind() == io::ErrorKind::NotFound {
-        return Ok(());
-    }
-    Err(RenderError::Io(err))
-}
-
-/// Writes `bytes` atomically to `dest` with mode `0600` using a dirfd-pinned `openat`
-/// (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`) -> `fchmod(0600)` -> `fsync` -> `renameat`,
-/// rejecting ancestor/target symlinks and `.`/`..` segments fail-closed.
-pub fn write_atomic_0600(dest: &Path, bytes: &[u8], temp_seq: u64) -> Result<(), RenderError> {
-    let (parent, dest_cstr, _) = validate_capture_destination(dest)?;
-    let dir_fd = open_dir_nofollow(&parent)?;
-    check_dest_not_symlink_or_dir(&dir_fd, &dest_cstr)?;
-
-    let pid = std::process::id();
-    let mut attempt = 0u32;
-    let (tmp_cstr, mut file) = loop {
-        let tmp_name = format!(".owo-capture-{pid}-{temp_seq}-{attempt}.tmp");
-        let tmp_cstr = CString::new(tmp_name)
-            .map_err(|_| RenderError::PathRejected("invalid temp file name".into()))?;
-        // SAFETY: Creates a fresh exclusive `0600` temp file inside pinned `dir_fd`.
-        let fd = unsafe {
-            libc::openat(
-                dir_fd.as_raw_fd(),
-                tmp_cstr.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if fd >= 0 {
-            // SAFETY: `fd >= 0` is a newly created descriptor owned exclusively by `File`.
-            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-            break (tmp_cstr, File::from(owned));
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::AlreadyExists && attempt < 16 {
-            attempt += 1;
-            continue;
-        }
-        return Err(RenderError::Io(err));
-    };
-
-    let commit_res = (|| -> Result<(), RenderError> {
-        file.write_all(bytes)?;
-        // Clamp mode to 0600 directly on the open FD regardless of process umask.
-        // SAFETY: `file` holds a valid open FD.
-        if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
-            return Err(RenderError::Io(io::Error::last_os_error()));
-        }
-        file.sync_all()?;
-        drop(file);
-
-        check_dest_not_symlink_or_dir(&dir_fd, &dest_cstr)?;
-        // SAFETY: Atomic rename strictly inside pinned `dir_fd`.
-        if unsafe {
-            libc::renameat(
-                dir_fd.as_raw_fd(),
-                tmp_cstr.as_ptr(),
-                dir_fd.as_raw_fd(),
-                dest_cstr.as_ptr(),
-            )
-        } != 0
-        {
-            return Err(RenderError::Io(io::Error::last_os_error()));
-        }
-        Ok(())
-    })();
-
-    if commit_res.is_err() {
-        // SAFETY: Best-effort cleanup of the exclusive temp file inside pinned `dir_fd`.
-        let _ = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0) };
-    }
-    commit_res
+    let owo_home = resolve_owo_home(None)?;
+    let _ = stage_validate_and_promote_png(
+        &owo_home,
+        "mux",
+        bytes,
+        Some(dest_str),
+        CAPTURE_MAX_PNG_DIM,
+    )
+    .map_err(map_capture_err)?;
+    Ok(())
 }
 
 fn validate_mux_surface(surface: Option<&str>) -> Result<(), RenderError> {
@@ -1016,8 +770,12 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
     ) -> Result<CaptureResult, RenderError> {
         req.validate()?;
         validate_mux_surface(req.surface.as_deref())?;
-        let dest_path = self.resolve_and_validate_capture_dest(req)?;
-        self.render_and_write_capture(req, scene, layout_rects, &dest_path)
+        // Validate explicit external `--out` BEFORE GPU rendering or staging so unsafe paths fail fast.
+        if let Some(ref explicit) = req.out_path {
+            let _ = validate_capture_out_path(explicit).map_err(map_capture_err)?;
+        }
+        let owo_home = resolve_owo_home(self.owo_home.as_deref())?;
+        self.render_and_write_capture(req, scene, layout_rects, &owo_home)
     }
 
     /// Renders `scene` through the host's [`MuxRenderTarget`] and encodes RGBA8 PNG bytes in memory.
@@ -1026,32 +784,12 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
         encode_rgba_png(frame.width, frame.height, &frame.rgba_pixels)
     }
 
-    fn resolve_and_validate_capture_dest(
-        &mut self,
-        req: &CaptureRequest,
-    ) -> Result<PathBuf, RenderError> {
-        match req.out_path {
-            Some(ref explicit) => {
-                let path = PathBuf::from(explicit);
-                // Validate destination BEFORE GPU rendering so rejected paths fail fast.
-                let _ = validate_capture_destination(&path)?;
-                Ok(path)
-            }
-            None => {
-                let root = resolve_owo_home(self.owo_home.as_deref())?;
-                let captures_dir = ensure_captures_dir(&root)?;
-                let next_seq = self.capture_seq.saturating_add(1);
-                Ok(captures_dir.join(format!("mux-{}-{next_seq}.png", self.clock.now_ms())))
-            }
-        }
-    }
-
     fn render_and_write_capture(
         &mut self,
         req: &CaptureRequest,
         scene: &RenderScene,
         canonical_rects: &[LayoutRect],
-        dest_path: &Path,
+        owo_home: &Path,
     ) -> Result<CaptureResult, RenderError> {
         let frame = self.target.render_frame(scene)?;
         let png_bytes = encode_rgba_png(frame.width, frame.height, &frame.rgba_pixels)?;
@@ -1060,13 +798,14 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
         self.capture_seq = self.capture_seq.saturating_add(1);
         let seq = self.capture_seq;
 
-        let png_path = dest_path
-            .to_str()
-            .ok_or_else(|| RenderError::PathRejected("capture path must be valid UTF-8".into()))?
-            .to_owned();
-        let artifact = ArtifactRef {
+        // Pre-validate DTO metadata BEFORE staging/writing so invalid fields never touch disk.
+        let provisional_path = req
+            .out_path
+            .clone()
+            .unwrap_or_else(|| format!("/owo-provisional/mux-{}-{seq}.png", self.clock.now_ms()));
+        let mut artifact = ArtifactRef {
             artifact_id: format!("mux-capture-{}-{seq}", scene.frame_time_ms),
-            path: png_path.clone(),
+            path: provisional_path.clone(),
             mime_type: "image/png".to_owned(),
             byte_len: u64::try_from(png_bytes.len()).unwrap_or(u64::MAX),
             sha256: digest.clone(),
@@ -1081,8 +820,8 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
             "renderer".to_owned(),
             serde_json::Value::String(self.target.backend_name().to_owned()),
         );
-        let result = CaptureResult {
-            png_path,
+        let mut result = CaptureResult {
+            png_path: provisional_path,
             width: frame.width,
             height: frame.height,
             scale: frame.scale,
@@ -1095,12 +834,30 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
             } else {
                 None
             },
-            artifact: Some(artifact),
+            artifact: Some(artifact.clone()),
             extra,
         };
-        // Validate DTO BEFORE writing to disk so invalid metadata never leaves an orphan PNG.
         result.validate()?;
-        write_atomic_0600(dest_path, &png_bytes, seq)?;
+
+        let (final_path, validated) = stage_validate_and_promote_png(
+            owo_home,
+            "mux",
+            &png_bytes,
+            req.out_path.as_deref(),
+            CAPTURE_MAX_PNG_DIM,
+        )
+        .map_err(map_capture_err)?;
+
+        let png_path = final_path
+            .to_str()
+            .ok_or_else(|| RenderError::PathRejected("capture path must be valid UTF-8".into()))?
+            .to_owned();
+        artifact.path = png_path.clone();
+        artifact.sha256 = validated.sha256.clone();
+        result.png_path = png_path;
+        result.sha256 = validated.sha256;
+        result.artifact = Some(artifact);
+        result.validate()?;
         Ok(result)
     }
 }

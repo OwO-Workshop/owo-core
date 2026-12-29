@@ -1590,6 +1590,10 @@ public final class MacrosStudioWindowHost {
         controller != nil
     }
 
+    public var isWindowVisible: Bool {
+        controller?.isVisible ?? pendingOpen
+    }
+
     public func attach(store: MacrosStudioStore, activatePendingOpen: Bool = true) {
         if let existing = self.store, existing !== store {
             controller?.close()

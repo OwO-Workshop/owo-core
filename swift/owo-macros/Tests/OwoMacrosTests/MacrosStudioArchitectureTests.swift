@@ -32,6 +32,9 @@ final class FakeMacrosStudioBackend: MacrosStudioBackend {
     var resetWootingCount = 0
     var permissionCalls: [PermissionCall] = []
     var relaunchCalls = 0
+    var openPanelCalls: [MacrosPanelTab?] = []
+    var closePanelCalls = 0
+    var quitCalls = 0
     var settingCalls: [SettingCall] = []
     var copiedStrings: [String] = []
     var openedSettingsPermissions: [MacroPermissionId] = []
@@ -44,6 +47,9 @@ final class FakeMacrosStudioBackend: MacrosStudioBackend {
     var resetWootingError: Error?
     var relaunchResult: Bool = true
     var relaunchError: Error?
+    var panelOpenError: Error?
+    var panelCloseError: Error?
+    var quitError: Error?
     var copyToClipboardResult: Bool = true
     var autoMutateSnapshotOnUpsert: Bool = true
     var autoMutateSnapshotOnDelete: Bool = true
@@ -151,6 +157,24 @@ final class FakeMacrosStudioBackend: MacrosStudioBackend {
         relaunchCalls += 1
         if let relaunchError { throw relaunchError }
         return relaunchResult
+    }
+
+    func openPanel(tab: MacrosPanelTab?) async throws -> Bool {
+        openPanelCalls.append(tab)
+        if let panelOpenError { throw panelOpenError }
+        return true
+    }
+
+    func closePanel() async throws -> Bool {
+        closePanelCalls += 1
+        if let panelCloseError { throw panelCloseError }
+        return true
+    }
+
+    func quit() async throws -> Bool {
+        quitCalls += 1
+        if let quitError { throw quitError }
+        return true
     }
 
     func updateSetting(

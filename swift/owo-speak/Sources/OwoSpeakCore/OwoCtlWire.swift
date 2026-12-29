@@ -160,13 +160,17 @@ public extension JSONValue {
 }
 
 public extension AbilityManifest {
-    /// Validates `AbilityManifest` via `OwoCtlSwift` and enforces the `"\(serviceID)."` command namespace prefix.
+    /// Validates `AbilityManifest` via `OwoCtlSwift` and enforces the `"\(serviceID)."` command namespace prefix
+    /// (allowing canonical `lifecycle.*` and `update.*` control-plane verbs).
     func validate(forServiceID serviceID: String) throws {
         try validate()
         let requiredPrefix = "\(serviceID)."
-        for cmd in commands where !cmd.name.hasPrefix(requiredPrefix) {
+        for cmd in commands where !cmd.name.hasPrefix(requiredPrefix)
+            && !cmd.name.hasPrefix("lifecycle.")
+            && !cmd.name.hasPrefix("update.")
+        {
             throw OwoCtlError.invalidParams(
-                "command '\(cmd.name)' must start with '\(requiredPrefix)' for service '\(serviceID)'"
+                "command '\(cmd.name)' must start with '\(requiredPrefix)', 'lifecycle.', or 'update.' for service '\(serviceID)'"
             )
         }
     }

@@ -32,8 +32,6 @@ hw.sleep
 hw.status
 hw.tone
 hw.wake
-mux.capture
-mux.inject
 mux.session_next
 mux.session_prev
 mux.status

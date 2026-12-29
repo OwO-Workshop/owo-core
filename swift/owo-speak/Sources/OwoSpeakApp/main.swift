@@ -480,20 +480,28 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             stack.signalWake()
         }
 
-        var quitHandler: (@MainActor () -> Void)?
+        let surfaceController = SpeakSurfaceController(
+            actions: actions,
+            isStudioVisible: { [weak studioHost] in
+                studioHost?.isVisible ?? false
+            },
+            onError: { action, error in
+                logStderr("Error: owo-speak menu action '\(action)' failed: \(error)")
+            }
+        )
         let statusItemController = SpeakStatusItemController(
             skin: stack.skinRegistry.currentSkin,
             onUIEvent: { event in
                 coordinator.handle(event)
             },
             onToggleStudioWindow: {
-                studioHost.toggle()
+                surfaceController.handleToggleStudio()
             },
             onOpenStudioWindow: {
-                studioHost.open()
+                surfaceController.handleOpenStudio()
             },
             onQuit: {
-                quitHandler?()
+                surfaceController.handleQuit()
             }
         )
 
@@ -577,6 +585,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             dispatcher.onCameraOverlayChanged = nil
             dispatcher.permissions = nil
             coordinator.permissions = nil
+            stack.onQuit = nil
             NotificationCenter.default.removeObserver(recheck)
             DistributedNotificationCenter.default().removeObserver(axObserver)
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
@@ -608,7 +617,9 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 }
             }
         }
-        quitHandler = stopApp
+        stack.onQuit = SpeakDetachedDispatch.bridgeToMainActor {
+            stopApp()
+        }
 
         signal(SIGINT, SIG_IGN)
         signal(SIGTERM, SIG_IGN)

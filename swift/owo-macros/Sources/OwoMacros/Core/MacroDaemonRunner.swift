@@ -1488,7 +1488,11 @@ public enum MacroDaemonRunner {
                 switch hostEvent {
                 case .ping:
                     continue
-                case .exit:
+                case .exit(let reason):
+                    if reason == "lifecycle.quit" {
+                        daemonSession.hostAdapter.quit()
+                        return 0
+                    }
                     if reconnectOnDisconnect || startedInStandalone {
                         demoteToStandalone(closing: client, error: nil)
                         continue
@@ -1622,6 +1626,10 @@ public enum MacroDaemonRunner {
                             try drainRuntimeOutbound(permissionRuntime, logError: logError)
                         }
                         try client.sendEnvelope(.resOk(id: id, result: ok.payload))
+                        if ok.action == "quit" || ok.action == "lifecycle.quit" {
+                            daemonSession.hostAdapter.quit()
+                            return 0
+                        }
                     case .failure(let err):
                         let errorObj: ErrorObject
                         if let ctlErr = err as? OwoCtlError {

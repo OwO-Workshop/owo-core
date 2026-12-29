@@ -1119,6 +1119,7 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     clock: Arc<C>,
     shell: BoringShell,
     effect_outbox: Arc<Mutex<MuxOutbox>>,
+    host_effect_executor: Option<Arc<Mutex<dyn crate::mux_controller::HostEffectExecutor + Send>>>,
     bridge: WiredHabitatSlotBridge,
     last_synced_skin_key: Option<SyncedSkinKey>,
     #[cfg(test)]
@@ -1529,6 +1530,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             clock: shared_clock,
             shell,
             effect_outbox,
+            host_effect_executor: None,
             bridge,
             last_synced_skin_key: None,
             #[cfg(test)]
@@ -2271,6 +2273,23 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// Drains host-side effects for AppKit / headless adapters.
     pub fn collect_host_effects(&mut self) -> crate::mux_controller::MuxEffects {
         crate::mux_controller::MuxController::collect_host_effects_from(self)
+    }
+
+    /// Attaches a shared [`crate::mux_controller::HostEffectExecutor`] used by headless
+    /// `mux.inject` RPC dispatch to drain host effects immediately through the single-entry seam.
+    pub fn set_host_effect_executor(
+        &mut self,
+        executor: Option<Arc<Mutex<dyn crate::mux_controller::HostEffectExecutor + Send>>>,
+    ) {
+        self.host_effect_executor = executor;
+    }
+
+    /// Clones the attached headless host-effect executor, if configured.
+    #[must_use]
+    pub fn host_effect_executor(
+        &self,
+    ) -> Option<Arc<Mutex<dyn crate::mux_controller::HostEffectExecutor + Send>>> {
+        self.host_effect_executor.as_ref().map(Arc::clone)
     }
 
     /// Drains control-plane effects for the `owod` wire adapter.
@@ -14726,8 +14745,24 @@ fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     format!("invalid mux.inject params: {e}"),
                 )
             })?;
-            let outcome = crate::mux_controller::MuxController::apply_inject(&mut guard, &batch)
-                .map_err(render_err_to_wire)?;
+            let outcome = if let Some(executor_arc) = guard.host_effect_executor() {
+                if let Ok(mut exec) = executor_arc.lock() {
+                    crate::mux_controller::MuxController::apply_inject_with_executor(
+                        &mut guard,
+                        &batch,
+                        &mut *exec,
+                    )
+                    .map_err(render_err_to_wire)?
+                } else {
+                    return Err((
+                        ErrorCode::InternalError,
+                        "mux host effect executor lock poisoned".to_owned(),
+                    ));
+                }
+            } else {
+                crate::mux_controller::MuxController::apply_inject(&mut guard, &batch)
+                    .map_err(render_err_to_wire)?
+            };
             let mut out = Map::new();
             out.insert(
                 "dispatched_count".into(),

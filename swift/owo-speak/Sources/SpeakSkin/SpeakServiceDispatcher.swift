@@ -221,6 +221,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     }
 
     private var _onPanelClose: (@Sendable () -> Void)?
+    private var _onQuitRequested: (@Sendable () -> Void)?
     private var _lastPanelTab: SpeakPanelTab = .dictations
     private let configMutationLock = NSLock()
     private var _didAttemptStaleSkinHeal = false
@@ -294,6 +295,11 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     public var onPanelClose: (@Sendable () -> Void)? {
         get { callbackLock.withLock { _onPanelClose } }
         set { callbackLock.withLock { _onPanelClose = newValue } }
+    }
+
+    public var onQuitRequested: (@Sendable () -> Void)? {
+        get { callbackLock.withLock { _onQuitRequested } }
+        set { callbackLock.withLock { _onQuitRequested = newValue } }
     }
 
     public var onCameraOverlayChanged: (@Sendable (Bool) -> Void)? {
@@ -857,6 +863,16 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             let callback = callbackLock.withLock { _onPanelClose }
             callback?()
             return ["open": .bool(false)]
+
+        case "speak.quit", "lifecycle.quit":
+            guard arguments.isEmpty else {
+                throw OwoCtlError.invalidParams("lifecycle.quit accepts no arguments")
+            }
+            if isStandalone {
+                let callback = callbackLock.withLock { _onQuitRequested }
+                callback?()
+            }
+            return ["quitting": .bool(true)]
 
         case "speak.camera_status", "camera.status":
             return try currentCameraStatusPayload()

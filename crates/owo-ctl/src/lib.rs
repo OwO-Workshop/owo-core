@@ -5,6 +5,7 @@ pub mod agent_profile;
 pub mod agent_registry;
 pub mod artifacts;
 pub mod auth_ref;
+pub mod capture;
 pub mod client;
 pub mod clock;
 pub mod codec;
@@ -96,6 +97,15 @@ pub const RESERVED_HEALTH_SLOTS: usize = 4;
 pub use auth_ref::{
     AuthRefError, FORBIDDEN_INJECTED_ENV_VARS, ResolvedAuthRef, validate_injected_env_var_name,
     validate_resolved_profile_slug,
+};
+pub use capture::{
+    CAPTURE_MAX_PNG_BYTES, CAPTURE_MAX_PNG_DIM, CAPTURE_PNG_MAGIC, CaptureError,
+    CapturesDirHealth, StagedCaptureGuard, ValidatedPng, allocate_staged_capture_path,
+    ensure_captures_dir, inspect_captures_dir, open_capture_dir_nofollow, promote_staged_png,
+    promote_via_dirfd_temp_rename, read_and_validate_png_file_with_max_dim,
+    remove_regular_file_best_effort, stage_validate_and_promote_png, strip_trailing_slashes,
+    validate_capture_out_path, validate_capture_path_syntax, validate_no_symlinks_in_capture_path,
+    validate_png_bytes, validate_png_bytes_with_max_dim,
 };
 pub use client::{CtlClient, DaemonSession, PeerReverifyFn, SyncCursor, SyncStep};
 pub use clock::{Clock, UptimeClock};

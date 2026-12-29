@@ -149,6 +149,9 @@ public protocol MacrosStudioBackend: AnyObject {
         mode: MacroPermissionRequestMode
     ) async throws -> MacrosPermissionActionResult
     func relaunchApp() async throws -> Bool
+    func openPanel(tab: MacrosPanelTab?) async throws -> Bool
+    func closePanel() async throws -> Bool
+    func quit() async throws -> Bool
     func updateSetting(
         key: String,
         value: JSONValue,
@@ -347,6 +350,25 @@ public final class MacrosStudioControlBackend: MacrosStudioBackend {
     public func relaunchApp() async throws -> Bool {
         let payload = try await invokeServiceAction("relaunch", arguments: [:])
         return payload["relaunching"]?.boolValue ?? false
+    }
+
+    public func openPanel(tab: MacrosPanelTab?) async throws -> Bool {
+        var args: [String: JSONValue] = [:]
+        if let tab {
+            args["tab"] = .string(tab.rawValue)
+        }
+        let payload = try await invokeServiceAction("panel_open", arguments: args)
+        return payload["opened"]?.boolValue ?? false
+    }
+
+    public func closePanel() async throws -> Bool {
+        let payload = try await invokeServiceAction("panel_close", arguments: [:])
+        return payload["closed"]?.boolValue ?? false
+    }
+
+    public func quit() async throws -> Bool {
+        let payload = try await invokeServiceAction("quit", arguments: [:])
+        return payload["quitting"]?.boolValue ?? false
     }
 
     public func updateSetting(

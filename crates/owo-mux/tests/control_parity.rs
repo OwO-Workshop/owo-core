@@ -1,6 +1,8 @@
 //! Tier 5. Production entry points through isolated Control fixtures.
 #[path = "control_parity/clipboard.rs"]
 mod clipboard;
+#[path = "control_parity/external_capture_590.rs"]
+mod external_capture_590;
 #[path = "control_parity/session_switch.rs"]
 mod session_switch;
 #[path = "control_parity/mixed_surfaces.rs"]
@@ -420,6 +422,8 @@ const CASES: &[Case] = &[
     ("ptyd.artifact_list", artifacts::list),
     ("ptyd.artifact_open", artifacts::open),
     ("mux.open_link", links::replay),
+    ("mux.capture", external_capture_590::capture),
+    ("mux.inject", external_capture_590::inject),
     ("mux.selection", clipboard::selection),
     ("mux.paste", clipboard::paste),
     ("mux.prompt_jump", osc133::prompt_jump),

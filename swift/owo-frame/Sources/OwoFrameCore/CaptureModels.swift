@@ -172,31 +172,63 @@ public enum FrameCaptureMath {
     }
 }
 
-/// Secure `0700` directory + atomic `0600` `O_NOFOLLOW` file storage for screenshot captures via `OwoKit.SafeFileStore`.
+/// Secure `0700` staging, PNG validation, and atomic `0600` promotion for screenshot captures
+/// via shared `OwoKit.CaptureStagingStore` (`CHARTER.md` §9).
 public enum FrameCaptureStorage {
     /// Resolves `~/.owo/global/captures` via `$OWO_HOME/global/captures` -> `$HOME/.owo/global/captures`.
     public static func defaultCaptureDirectory(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> URL {
-        let owoHome: URL
-        if let raw = environment["OWO_HOME"], !raw.isEmpty {
-            owoHome = URL(fileURLWithPath: raw, isDirectory: true)
-        } else if let home = environment["HOME"], !home.isEmpty {
-            owoHome = URL(fileURLWithPath: home, isDirectory: true)
-                .appendingPathComponent(".owo", isDirectory: true)
-        } else {
-            owoHome = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".owo", isDirectory: true)
-        }
-        return owoHome
-            .appendingPathComponent("global", isDirectory: true)
-            .appendingPathComponent("captures", isDirectory: true)
+        CaptureStagingStore.defaultCapturesRoot(environment: environment)
     }
 
     /// Generates a unique collision-free capture filename.
     public static func makeFilename(target: ScreenshotTarget, unixMs: UInt64) -> String {
         let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
         return "frame-\(target.rawValue)-\(unixMs)-\(suffix).png"
+    }
+
+    /// Validates a caller-supplied `--out` path fail-closed without touching disk.
+    public static func validateOutPath(_ rawPath: String) throws -> URL {
+        do {
+            return try CaptureStagingStore.validateOutPath(rawPath)
+        } catch let error as OwoCtlError {
+            throw FrameError.invalidArguments(error.description)
+        } catch {
+            throw FrameError.invalidArguments(String(describing: error))
+        }
+    }
+
+    /// Stages PNG bytes inside `directory` (`0700`/`0600`), validates PNG + SHA-256, and
+    /// atomically promotes `0600` to `requestedOutPath` when supplied (cleaning up staging files).
+    public static func stageValidateAndPromote(
+        data: Data,
+        directory: URL,
+        filename: String,
+        requestedOutPath: String? = nil
+    ) throws -> URL {
+        guard !filename.isEmpty, !filename.contains("/"), filename != ".", filename != ".." else {
+            throw FrameError.invalidArguments("Invalid capture filename '\(filename)'")
+        }
+        do {
+            let outcome = try CaptureStagingStore.stageValidateAndPromote(
+                pngData: data,
+                capturesRoot: directory,
+                prefix: "frame",
+                requestedOutPath: requestedOutPath,
+                defaultFilename: filename
+            )
+            return outcome.url
+        } catch let error as OwoCtlError {
+            switch error {
+            case .invalidPath, .symlinkRefused, .insecurePermissions, .invalidParams:
+                throw FrameError.invalidArguments(error.description)
+            default:
+                throw FrameError.captureFailed(error.description)
+            }
+        } catch {
+            throw FrameError.captureFailed(String(describing: error))
+        }
     }
 
     /// Ensures `directory` exists with `0700` permissions (refusing symlinks) and writes `data`
@@ -206,18 +238,11 @@ public enum FrameCaptureStorage {
         directory: URL,
         filename: String
     ) throws -> URL {
-        guard !filename.isEmpty, !filename.contains("/"), filename != ".", filename != ".." else {
-            throw FrameError.invalidArguments("Invalid capture filename '\(filename)'")
-        }
-
-        let finalURL = directory.appendingPathComponent(filename, isDirectory: false)
-        do {
-            try SafeFileStore.atomicWrite0600(data: data, to: finalURL, ensureSecureParent: true)
-        } catch let error as OwoCtlError {
-            throw FrameError.captureFailed(error.description)
-        } catch {
-            throw FrameError.captureFailed(String(describing: error))
-        }
-        return finalURL
+        try stageValidateAndPromote(
+            data: data,
+            directory: directory,
+            filename: filename,
+            requestedOutPath: nil
+        )
     }
 }
