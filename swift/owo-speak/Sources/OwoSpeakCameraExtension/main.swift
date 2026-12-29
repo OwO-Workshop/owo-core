@@ -2,131 +2,31 @@
 @preconcurrency import CoreMediaIO
 import CoreVideo
 import Foundation
+import SpeakCameraContract
 
-private enum CMIOConstants {
-    static let providerName = "OwO Speak Camera"
-    static let providerManufacturer = "OwO Workshop"
-    static let deviceName = "OwO Speak Camera"
-    static let deviceModel = "OwO Speak Virtual Camera"
-    static let deviceUID = "dev.owo-workshop.owo-speak.camera-device"
-    static let deviceUUID = UUID(uuid: (0x9A, 0x1F, 0x3D, 0x20, 0x6B, 0x4E, 0x4C, 0x12, 0x9A, 0x50, 0x0E, 0x05, 0xEA, 0x40, 0x00, 0x01))
-    static let sourceStreamUUID = UUID(uuid: (0x9A, 0x1F, 0x3D, 0x20, 0x6B, 0x4E, 0x4C, 0x12, 0x9A, 0x50, 0x0E, 0x05, 0xEA, 0x40, 0x00, 0x02))
-    static let sinkStreamUUID = UUID(uuid: (0x9A, 0x1F, 0x3D, 0x20, 0x6B, 0x4E, 0x4C, 0x12, 0x9A, 0x50, 0x0E, 0x05, 0xEA, 0x40, 0x00, 0x03))
-
-    static let width: Int32 = 1280
-    static let height: Int32 = 720
-    static let frameRate: Int32 = 30
-    static let fallbackHoldoffNs: UInt64 = 1_000_000_000
-    static let maxOverlayStateBytes = 512
-
-    static let subscriberCountProp = CMIOExtensionProperty(rawValue: "4cc_owoc_glob_0000")
-    static let overlayStateProp = CMIOExtensionProperty(rawValue: "4cc_owos_glob_0000")
-    static let defaultOverlayStateJSON =
-        "{\"biome\":\"minimal\",\"elapsed_sec\":0,\"enabled\":false,\"meeting\":false,\"palette\":\"slate-dark\",\"recording\":false,\"reduce_motion\":false,\"skin\":\"native-minimal\"}"
-
-    static let allowedKeys: Set<String> = ["enabled", "recording", "meeting", "skin", "biome", "palette", "elapsed_sec", "reduce_motion"]
-    static let allowedSkins: Set<String> = ["native-minimal", "pixel-biome"]
-    // BEGIN GENERATED BIOME CATALOG (scripts/gen_biome_catalog.py)
-    static let allowedBiomes: Set<String> = [
-        "minimal", "slate-dark", "graphite", "paper-light", "nord-clean", "high-contrast",
-        "ancient-temple", "christmas", "cozy-studio", "cyber-arcade", "deep-ocean",
-        "enchanted-forest", "fourth-of-july", "halloween", "sakura-shrine", "space",
-    ]
-    static let allowedPalettes: Set<String> = [
-        "minimal", "slate-dark", "graphite", "paper-light", "nord-clean", "high-contrast", "custom",
-    ]
-    // END GENERATED BIOME CATALOG
-}
-
-private enum OverlayStateValidator {
-    static func validateJSON(_ raw: String) throws -> String {
-        let data = Data(raw.utf8)
-        guard !data.isEmpty, data.count <= CMIOConstants.maxOverlayStateBytes else {
-            throw err("overlay state JSON must be 1...\(CMIOConstants.maxOverlayStateBytes) UTF-8 bytes")
-        }
-        guard let parsed = try? JSONSerialization.jsonObject(with: data, options: []),
-              let dict = parsed as? [String: Any],
-              dict.count == CMIOConstants.allowedKeys.count,
-              Set(dict.keys) == CMIOConstants.allowedKeys
-        else {
-            throw err("overlay state JSON must match exact allowlisted schema")
-        }
-        for key in ["enabled", "recording", "meeting", "reduce_motion"] where !isBool(dict[key]) {
-            throw err("field '\(key)' must be a boolean")
-        }
-        guard let elapsed = dict["elapsed_sec"] as? NSNumber,
-              !isBool(elapsed),
-              elapsed.int64Value >= 0,
-              elapsed.int64Value <= Int64(UInt32.max),
-              elapsed.doubleValue == Double(elapsed.int64Value),
-              let skin = dict["skin"] as? String, CMIOConstants.allowedSkins.contains(skin),
-              let biome = dict["biome"] as? String, isAllowedBiomeSlug(biome),
-              let palette = dict["palette"] as? String, isAllowedPaletteSlug(palette)
-        else {
-            throw err("unsupported overlay state field value")
-        }
-        #if NATIVE_MINIMAL_ONLY
-        let biomeIsMinimal = CMIOConstants.allowedPalettes.contains(biome) && biome != "custom"
-        let paletteIsScheme = CMIOConstants.allowedPalettes.contains(palette) && palette != "minimal"
-        if skin != "native-minimal" || !biomeIsMinimal || !paletteIsScheme {
-            var clampedDict = dict
-            let safePalette = paletteIsScheme ? palette : "slate-dark"
-            clampedDict["skin"] = "native-minimal"
-            clampedDict["palette"] = safePalette
-            if !biomeIsMinimal {
-                clampedDict["biome"] = "minimal"
-            }
-            guard let clampedData = try? JSONSerialization.data(withJSONObject: clampedDict, options: [.sortedKeys]),
-                  clampedData.count <= CMIOConstants.maxOverlayStateBytes,
-                  let clampedStr = String(data: clampedData, encoding: .utf8)
-            else {
-                throw err("failed to clamp overlay state JSON")
-            }
-            return clampedStr
-        }
-        #endif
-        return raw
-    }
-
-    private static func isAllowedBiomeSlug(_ slug: String) -> Bool {
-        CMIOConstants.allowedBiomes.contains(slug) || isValidCustomPackSlug(slug)
-    }
-
-    private static func isAllowedPaletteSlug(_ slug: String) -> Bool {
-        CMIOConstants.allowedPalettes.contains(slug) || isValidCustomPackSlug(slug)
-    }
-
-    private static func isValidCustomPackSlug(_ raw: String) -> Bool {
-        let bytes = Array(raw.utf8)
-        guard bytes.count >= 2 && bytes.count <= 32 else { return false }
-        let first = bytes[0]
-        guard (first >= 97 && first <= 122) || (first >= 48 && first <= 57) else { return false }
-        return bytes.allSatisfy {
-            ($0 >= 97 && $0 <= 122) || ($0 >= 48 && $0 <= 57) || $0 == 45 || $0 == 95
-        }
-    }
-
-    private static func isBool(_ value: Any?) -> Bool {
-        guard let num = value as? NSNumber else { return false }
-        return CFGetTypeID(num) == CFBooleanGetTypeID()
-    }
-
-    private static func err(_ message: String) -> NSError {
-        NSError(domain: "dev.owo-workshop.owo-speak.camera-extension", code: Int(kCMIOHardwareBadPropertySizeError), userInfo: [NSLocalizedDescriptionKey: message])
-    }
+private enum CMIOProperties {
+    static let subscriberCount = CMIOExtensionProperty(rawValue: CameraBridgeConstants.subscriberCountPropertyRawValue)
+    static let overlayState = CMIOExtensionProperty(rawValue: CameraBridgeConstants.overlayStatePropertyRawValue)
 }
 
 private func makeVideoFormat() -> CMVideoFormatDescription? {
     var desc: CMVideoFormatDescription?
-    let st = CMVideoFormatDescriptionCreate(allocator: kCFAllocatorDefault, codecType: kCVPixelFormatType_32BGRA, width: CMIOConstants.width, height: CMIOConstants.height, extensions: nil, formatDescriptionOut: &desc)
+    let st = CMVideoFormatDescriptionCreate(
+        allocator: kCFAllocatorDefault,
+        codecType: kCVPixelFormatType_32BGRA,
+        width: CameraBridgeConstants.width,
+        height: CameraBridgeConstants.height,
+        extensions: nil,
+        formatDescriptionOut: &desc
+    )
     return st == noErr ? desc : nil
 }
 
 private func makeFallbackPool() -> CVPixelBufferPool? {
     let poolAttrs: [CFString: Any] = [kCVPixelBufferPoolMinimumBufferCountKey: 2]
     let pixelAttrs: [CFString: Any] = [
-        kCVPixelBufferWidthKey: Int(CMIOConstants.width),
-        kCVPixelBufferHeightKey: Int(CMIOConstants.height),
+        kCVPixelBufferWidthKey: Int(CameraBridgeConstants.width),
+        kCVPixelBufferHeightKey: Int(CameraBridgeConstants.height),
         kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
         kCVPixelBufferIOSurfacePropertiesKey: [String: Any](),
     ]
@@ -162,7 +62,7 @@ private final class SourceStreamSource: NSObject, CMIOExtensionStreamSource, @un
     init(format: CMIOExtensionStreamFormat, queue: DispatchQueue, deviceSource: DeviceSource) {
         self.streamFormat = format; self.queue = queue; self.deviceSource = deviceSource
         super.init()
-        self.stream = CMIOExtensionStream(localizedName: "OwO Speak Camera Source", streamID: CMIOConstants.sourceStreamUUID, direction: .source, clockType: .hostTime, source: self)
+        self.stream = CMIOExtensionStream(localizedName: "OwO Speak Camera Source", streamID: CameraBridgeConstants.sourceStreamUUID, direction: .source, clockType: .hostTime, source: self)
     }
 
     var formats: [CMIOExtensionStreamFormat] { [streamFormat] }
@@ -171,7 +71,7 @@ private final class SourceStreamSource: NSObject, CMIOExtensionStreamSource, @un
     func streamProperties(forProperties properties: Set<CMIOExtensionProperty>) throws -> CMIOExtensionStreamProperties {
         let props = CMIOExtensionStreamProperties(dictionary: [:])
         if properties.contains(.streamActiveFormatIndex) { props.activeFormatIndex = 0 }
-        if properties.contains(.streamFrameDuration) { props.frameDuration = CMTime(value: 1, timescale: CMIOConstants.frameRate) }
+        if properties.contains(.streamFrameDuration) { props.frameDuration = CMTime(value: 1, timescale: CameraBridgeConstants.frameRate) }
         return props
     }
 
@@ -201,7 +101,7 @@ private final class SinkStreamSource: NSObject, CMIOExtensionStreamSource, @unch
     init(format: CMIOExtensionStreamFormat, queue: DispatchQueue, deviceSource: DeviceSource) {
         self.streamFormat = format; self.queue = queue; self.deviceSource = deviceSource
         super.init()
-        self.stream = CMIOExtensionStream(localizedName: "OwO Speak Camera Sink", streamID: CMIOConstants.sinkStreamUUID, direction: .sink, clockType: .hostTime, source: self)
+        self.stream = CMIOExtensionStream(localizedName: "OwO Speak Camera Sink", streamID: CameraBridgeConstants.sinkStreamUUID, direction: .sink, clockType: .hostTime, source: self)
     }
 
     var formats: [CMIOExtensionStreamFormat] { [streamFormat] }
@@ -212,7 +112,7 @@ private final class SinkStreamSource: NSObject, CMIOExtensionStreamSource, @unch
     func streamProperties(forProperties properties: Set<CMIOExtensionProperty>) throws -> CMIOExtensionStreamProperties {
         let props = CMIOExtensionStreamProperties(dictionary: [:])
         if properties.contains(.streamActiveFormatIndex) { props.activeFormatIndex = 0 }
-        if properties.contains(.streamFrameDuration) { props.frameDuration = CMTime(value: 1, timescale: CMIOConstants.frameRate) }
+        if properties.contains(.streamFrameDuration) { props.frameDuration = CMTime(value: 1, timescale: CameraBridgeConstants.frameRate) }
         if properties.contains(.streamSinkBufferQueueSize) { props.sinkBufferQueueSize = 1 }
         if properties.contains(.streamSinkBuffersRequiredForStartup) { props.sinkBuffersRequiredForStartup = 1 }
         return props
@@ -257,7 +157,7 @@ private final class DeviceSource: NSObject, CMIOExtensionDeviceSource, @unchecke
     private var sourceStreamSource: SourceStreamSource?
     private var sinkStreamSource: SinkStreamSource?
     private var subscriberCount = 0
-    private var overlayStateJSON = CMIOConstants.defaultOverlayStateJSON
+    private var overlayStateJSON = CameraBridgeConstants.defaultOverlayStateJSON
     private var lastSinkFrameNs: UInt64 = 0
     private var fallbackTimer: DispatchSourceTimer?
 
@@ -267,9 +167,9 @@ private final class DeviceSource: NSObject, CMIOExtensionDeviceSource, @unchecke
         self.fallbackPool = makeFallbackPool()
         super.init()
 
-        let device = CMIOExtensionDevice(localizedName: localizedName, deviceID: CMIOConstants.deviceUUID, legacyDeviceID: CMIOConstants.deviceUID, source: self)
+        let device = CMIOExtensionDevice(localizedName: localizedName, deviceID: CameraBridgeConstants.deviceUUID, legacyDeviceID: CameraBridgeConstants.virtualDeviceUID, source: self)
         self.device = device
-        let dur = CMTime(value: 1, timescale: CMIOConstants.frameRate)
+        let dur = CMTime(value: 1, timescale: CameraBridgeConstants.frameRate)
         let fmt = CMIOExtensionStreamFormat(formatDescription: formatDesc, maxFrameDuration: dur, minFrameDuration: dur, validFrameDurations: nil)
         let src = SourceStreamSource(format: fmt, queue: queue, deviceSource: self)
         let snk = SinkStreamSource(format: fmt, queue: queue, deviceSource: self)
@@ -284,40 +184,51 @@ private final class DeviceSource: NSObject, CMIOExtensionDeviceSource, @unchecke
     }
 
     var availableProperties: Set<CMIOExtensionProperty> {
-        [.deviceTransportType, .deviceModel, CMIOConstants.subscriberCountProp, CMIOConstants.overlayStateProp]
+        [.deviceTransportType, .deviceModel, CMIOProperties.subscriberCount, CMIOProperties.overlayState]
     }
 
     func deviceProperties(forProperties properties: Set<CMIOExtensionProperty>) throws -> CMIOExtensionDeviceProperties {
         let props = CMIOExtensionDeviceProperties(dictionary: [:])
         if properties.contains(.deviceTransportType) { props.transportType = 0x76697274 } // 'virt'
-        if properties.contains(.deviceModel) { props.model = CMIOConstants.deviceModel }
+        if properties.contains(.deviceModel) { props.model = CameraBridgeConstants.deviceModel }
         queue.sync {
-            if properties.contains(CMIOConstants.subscriberCountProp) {
+            if properties.contains(CMIOProperties.subscriberCount) {
                 props.setPropertyState(
                     CMIOExtensionPropertyState(value: NSNumber(value: subscriberCount), attributes: CMIOExtensionPropertyAttributes<NSNumber>.readOnlyPropertyAttribute),
-                    forProperty: CMIOConstants.subscriberCountProp
+                    forProperty: CMIOProperties.subscriberCount
                 )
             }
-            if properties.contains(CMIOConstants.overlayStateProp) {
-                props.setPropertyState(CMIOExtensionPropertyState(value: overlayStateJSON as NSString), forProperty: CMIOConstants.overlayStateProp)
+            if properties.contains(CMIOProperties.overlayState) {
+                props.setPropertyState(CMIOExtensionPropertyState(value: overlayStateJSON as NSString), forProperty: CMIOProperties.overlayState)
             }
         }
         return props
     }
 
     func setDeviceProperties(_ deviceProperties: CMIOExtensionDeviceProperties) throws {
-        guard let prop = deviceProperties.propertiesDictionary[CMIOConstants.overlayStateProp] else { return }
+        guard let prop = deviceProperties.propertiesDictionary[CMIOProperties.overlayState] else { return }
         let raw: String
         if let str = prop.value as? String {
             raw = str
         } else if let data = prop.value as? Data, let str = String(data: data, encoding: .utf8) {
             raw = str
         } else {
-            throw NSError(domain: "dev.owo-workshop.owo-speak.camera-extension", code: Int(kCMIOHardwareBadPropertySizeError), userInfo: [NSLocalizedDescriptionKey: "overlay state requires UTF-8 string or data"])
+            throw NSError(domain: CameraBridgeConstants.extensionBundleIdentifier, code: Int(kCMIOHardwareBadPropertySizeError), userInfo: [NSLocalizedDescriptionKey: "overlay state requires UTF-8 string or data"])
         }
-        let validated = try OverlayStateValidator.validateJSON(raw)
+        let validated: String
+        do {
+            // Sandboxed system extension cannot scan $OWO_HOME/packs/biomes/; custom pack slugs pass
+            // syntax validation outside NATIVE_MINIMAL_ONLY and fail-closed clamp to canonical schemes under -DNATIVE_MINIMAL_ONLY.
+            validated = try CameraOverlayValidator.validateJSON(raw, catalog: .shared, allowUnregisteredSlugs: true)
+        } catch {
+            throw NSError(
+                domain: CameraBridgeConstants.extensionBundleIdentifier,
+                code: Int(kCMIOHardwareBadPropertySizeError),
+                userInfo: [NSLocalizedDescriptionKey: "\(error)"]
+            )
+        }
         queue.sync { overlayStateJSON = validated }
-        device?.notifyPropertiesChanged([CMIOConstants.overlayStateProp: CMIOExtensionPropertyState(value: validated as NSString)])
+        device?.notifyPropertiesChanged([CMIOProperties.overlayState: CMIOExtensionPropertyState(value: validated as NSString)])
     }
 
     func updateSubscriberCount(_ count: Int) {
@@ -338,7 +249,7 @@ private final class DeviceSource: NSObject, CMIOExtensionDeviceSource, @unchecke
             fallbackTimer = nil
         }
         device?.notifyPropertiesChanged([
-            CMIOConstants.subscriberCountProp: CMIOExtensionPropertyState(value: NSNumber(value: clamped), attributes: CMIOExtensionPropertyAttributes<NSNumber>.readOnlyPropertyAttribute),
+            CMIOProperties.subscriberCount: CMIOExtensionPropertyState(value: NSNumber(value: clamped), attributes: CMIOExtensionPropertyAttributes<NSNumber>.readOnlyPropertyAttribute),
         ])
     }
 
@@ -351,7 +262,7 @@ private final class DeviceSource: NSObject, CMIOExtensionDeviceSource, @unchecke
     private func emitFallbackIfHostIdle() {
         guard subscriberCount > 0, let sourceStream = sourceStreamSource?.stream, let pool = fallbackPool else { return }
         let nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        if lastSinkFrameNs > 0, nowNs >= lastSinkFrameNs, (nowNs - lastSinkFrameNs) < CMIOConstants.fallbackHoldoffNs { return }
+        if lastSinkFrameNs > 0, nowNs >= lastSinkFrameNs, (nowNs - lastSinkFrameNs) < CameraBridgeConstants.fallbackHoldoffNs { return }
         if let (sample, hostNs) = makeFallbackSample(pool: pool, format: formatDesc) {
             sourceStream.send(sample, discontinuity: [], hostTimeInNanoseconds: hostNs)
         }
@@ -363,7 +274,7 @@ private final class ProviderSource: NSObject, CMIOExtensionProviderSource, @unch
     private let deviceSource: DeviceSource?
 
     init(clientQueue: DispatchQueue?) {
-        self.deviceSource = DeviceSource(localizedName: CMIOConstants.deviceName)
+        self.deviceSource = DeviceSource(localizedName: CameraBridgeConstants.virtualDeviceName)
         super.init()
         let provider = CMIOExtensionProvider(source: self, clientQueue: clientQueue)
         self.provider = provider
@@ -382,8 +293,8 @@ private final class ProviderSource: NSObject, CMIOExtensionProviderSource, @unch
 
     func providerProperties(forProperties properties: Set<CMIOExtensionProperty>) throws -> CMIOExtensionProviderProperties {
         let props = CMIOExtensionProviderProperties(dictionary: [:])
-        if properties.contains(.providerName) { props.name = CMIOConstants.providerName }
-        if properties.contains(.providerManufacturer) { props.manufacturer = CMIOConstants.providerManufacturer }
+        if properties.contains(.providerName) { props.name = CameraBridgeConstants.providerName }
+        if properties.contains(.providerManufacturer) { props.manufacturer = CameraBridgeConstants.providerManufacturer }
         return props
     }
 

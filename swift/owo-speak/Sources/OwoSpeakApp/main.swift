@@ -5,6 +5,7 @@ import OwoCtlSwift
 import OwoKit
 import OwoSpeakCore
 import OwoSpeakXPC
+import SpeakCameraContract
 import SpeakSkin
 
 private func buildDaemonStack(_ opts: SpeakCLIOptions) throws -> SpeakDaemonStack {
@@ -285,6 +286,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         let liveAdapter = LiveMacTccOsAdapter()
         let cameraBridge = HostCameraBridge(
             skinGuard: skinRegistry.skinGuard,
+            nativeMinimalOnlyProvider: skinRegistry.makeNativeMinimalOnlyProvider(),
             cameraAuthorized: { liveAdapter.cameraStatus() == .granted },
             onWarning: logStderr
         )
@@ -293,21 +295,9 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 cameraBridge.startObserving()
             }
         }
-        let pushCameraOverlayState: @Sendable () -> Void = { [weak controller, weak dispatcher, weak cameraBridge] in
-            guard let controller, let dispatcher, let cameraBridge else { return }
-            let cfg = dispatcher.latestConfig
-            let appearance = skinRegistry.overlayAppearanceSnapshot()
-            let state = CameraOverlayState.from(
-                speakState: controller.currentState,
-                activeMeeting: controller.currentMeeting,
-                enabled: cfg.cameraOverlay,
-                skin: appearance.skinID.rawValue,
-                biome: appearance.displayBiome,
-                palette: appearance.palette.rawValue,
-                reduceMotion: appearance.reduceMotion,
-                nativeMinimalOnly: appearance.isNativeMinimalOnlyEnforced
-            )
-            cameraBridge.updateOverlayState(state)
+        let pushCameraOverlayState: @Sendable () -> Void = { [weak dispatcher, weak cameraBridge] in
+            guard let dispatcher, let cameraBridge else { return }
+            cameraBridge.updateOverlayState(dispatcher.currentCameraOverlayState())
         }
         pushCameraOverlayState()
 

@@ -6,6 +6,7 @@ import Foundation
 import OwoCtlSwift
 import OwoKit
 import OwoSpeakCore
+import SpeakCameraContract
 import SpeakSkin
 import XCTest
 
@@ -575,15 +576,13 @@ final class CameraOverlayCompositorTests: XCTestCase {
         XCTAssertEqual(statusBefore["palette"]?.stringValue, "nord-clean")
         let expectedSkin = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? "native-minimal" : "pixel-biome"
         XCTAssertEqual(statusBefore["skin"]?.stringValue, expectedSkin)
-        XCTAssertEqual(controller.currentCameraOverlayState().biome, expectedBiome)
 
-        // Switching to a clean minimal pack ("paper-light") emits "paper-light" in speak.camera_status and controller overlay state (never "ancient-temple").
+        // Switching to a clean minimal pack ("paper-light") emits "paper-light" in speak.camera_status (never "ancient-temple").
         _ = try dispatcher.applyGlobalDisplayBiome("paper-light")
         let minimalCamStatus = try dispatcher.dispatchRequest(method: "speak.camera_status", params: [:])
         XCTAssertEqual(minimalCamStatus["skin"]?.stringValue, "native-minimal")
         XCTAssertEqual(minimalCamStatus["biome"]?.stringValue, "paper-light")
         XCTAssertEqual(minimalCamStatus["palette"]?.stringValue, "paper-light")
-        XCTAssertEqual(controller.currentCameraOverlayState().biome, "paper-light")
 
         // Restore prior biome before continuing test.
         if !SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
@@ -664,6 +663,332 @@ final class CameraOverlayCompositorTests: XCTestCase {
         XCTAssertTrue(texts.contains("Not Installed"))
         XCTAssertTrue(texts.contains("Camera"))
         XCTAssertFalse(texts.contains(where: { $0.localizedCaseInsensitiveContains("owo speak") || $0.localizedCaseInsensitiveContains("buddy") }))
+    }
+
+    func testTicket612UnifiedLiveNativeMinimalOnlyEnforcementAcrossDispatcherBridgeCompositorAndValidator() throws {
+        // 1. Canonical NATIVE_MINIMAL_ONLY clamping clamps both skin AND pixel biome -> active minimal palette.
+        let unclamped = CameraOverlayState(
+            enabled: true,
+            recording: true,
+            meeting: true,
+            skin: "pixel-biome",
+            biome: "cyber-arcade",
+            palette: "nord-clean",
+            elapsedSec: 12,
+            reduceMotion: false
+        )
+        let clamped = unclamped.clamped(nativeMinimalOnly: true)
+        XCTAssertEqual(clamped.skin, "native-minimal")
+        XCTAssertEqual(clamped.biome, "nord-clean", "pixel biome must clamp to active minimal palette")
+        XCTAssertEqual(clamped.palette, "nord-clean")
+
+        // 2. Display-blind OwoSpeakCore rejects speak.camera_status (owned exclusively by SpeakServiceDispatcher).
+        let tmp = try makeTempDir("owo-612-live-clamp")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let vault = try SpeakVault(rootDirectory: tmp.appendingPathComponent("vault"), encrypt: false, keyStore: InMemoryKeyStore())
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let hardMute = HardMuteCoordinator(broker: StubSkinOverlayBroker(), clock: clock, config: try OverlayLeaseConfig())
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: hardMute,
+            audioSource: FixtureAudioCaptureSource(),
+            asrEngine: StubSkinASREngine(),
+            clock: clock
+        )
+        XCTAssertThrowsError(try controller.handleServiceCall(command: "speak.camera_status", arguments: [:]))
+
+        // 3. Runtime speak.native_minimal_only = true via config hot-clamps EVERY layer identically
+        //    (SpeakSkinRegistry -> SpeakServiceDispatcher -> CameraBridgeController -> CameraOverlayCompositor -> CameraOverlayValidator).
+        let initialConfig = SpeakRuntimeConfig(
+            displayBiome: "cyber-arcade",
+            displayPalette: "nord-clean",
+            nativeMinimalOnly: false,
+            cameraOverlay: true
+        )
+        let skinGuard = SpeakSkinGuard(runtimeNativeMinimalOnly: false, environment: [:])
+        let registry = SpeakSkinRegistry(
+            initialBiome: initialConfig.displayBiome,
+            initialPalette: initialConfig.displayPalette,
+            skinGuard: skinGuard
+        )
+        let coordinator = SpeakInteractionCoordinator(controller: controller)
+        let injector = SpeakInputInjector(coordinator: coordinator, skinRegistry: registry)
+        let dispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: registry,
+            injector: injector,
+            capturesRoot: tmp.appendingPathComponent("captures"),
+            lkgConfigURL: tmp.appendingPathComponent("lkg-config.json"),
+            initialConfig: initialConfig
+        )
+
+        // Wire compositor + bridgeController using the exact live provider HostCameraBridge receives.
+        let compositor = CameraOverlayCompositor(
+            skinGuard: registry.skinGuard,
+            nativeMinimalOnlyProvider: registry.makeNativeMinimalOnlyProvider()
+        )
+        final class RecordingSink: CameraCMIOSinkBackend, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _pushed: [String] = []
+            var pushed: [String] { lock.withLock { _pushed } }
+            func startSinkStream() throws {}
+            func stopSinkStream() {}
+            func enqueue(pixelBuffer: CVPixelBuffer, presentationTimeNs: UInt64) throws { _ = (pixelBuffer, presentationTimeNs) }
+            func pushOverlayStateJSON(_ json: String) throws { lock.withLock { _pushed.append(json) } }
+        }
+        final class RecordingCapture: CameraCaptureBackend, @unchecked Sendable {
+            func startCapture(excludingDeviceUID: String, onFrame: @escaping @Sendable (CVPixelBuffer, UInt64) -> Void) throws {
+                _ = (excludingDeviceUID, onFrame)
+            }
+            func stopCapture() {}
+        }
+        let sink = RecordingSink()
+        let bridge = CameraBridgeController(
+            captureBackend: RecordingCapture(),
+            sinkBackend: sink,
+            compositor: compositor
+        )
+        bridge.updateSubscriberCount(1)
+
+        // Start a meeting so active overlay renders REC pill (and pixel biome would render ARCADE tag if unclamped).
+        _ = try controller.startMeeting(title: "Parity Sync")
+        clock.advance(byMs: 5_000)
+        try controller.tick()
+
+        // Toggle speak.native_minimal_only = true at runtime (NO compile flag, NO env var, NO CLI flag!).
+        _ = try dispatcher.applyLocalUserSetting(key: "speak.native_minimal_only", value: .bool(true))
+        XCTAssertTrue(registry.isNativeMinimalOnlyEnforced)
+        XCTAssertTrue(compositor.isNativeMinimalOnlyEnforced)
+
+        // Layer A: SpeakSkinRegistry.overlayAppearanceSnapshot()
+        let appearance = registry.overlayAppearanceSnapshot()
+        XCTAssertEqual(appearance.skinID, .nativeMinimal)
+        XCTAssertEqual(appearance.displayBiome, "nord-clean")
+        XCTAssertEqual(appearance.palette, "nord-clean")
+        XCTAssertTrue(appearance.isNativeMinimalOnlyEnforced)
+
+        // Layer B: SpeakServiceDispatcher speak.camera_status
+        let camStatus = try dispatcher.dispatchRequest(method: "speak.camera_status", params: [:])
+        XCTAssertEqual(camStatus["skin"]?.stringValue, "native-minimal")
+        XCTAssertEqual(camStatus["biome"]?.stringValue, "nord-clean")
+        XCTAssertEqual(camStatus["palette"]?.stringValue, "nord-clean")
+        XCTAssertEqual(camStatus["native_minimal_only"]?.boolValue, true)
+
+        // Layer C: Push an UNCLAMPED pixel state into CameraBridgeController while runtime config enforces minimal-only.
+        let attemptedPixelPush = CameraOverlayState(
+            enabled: true,
+            recording: true,
+            meeting: true,
+            skin: "pixel-biome",
+            biome: "cyber-arcade",
+            palette: "nord-clean",
+            elapsedSec: 5,
+            reduceMotion: false
+        )
+        bridge.updateOverlayState(attemptedPixelPush)
+        XCTAssertEqual(bridge.currentOverlayState.skin, "native-minimal")
+        XCTAssertEqual(bridge.currentOverlayState.biome, "nord-clean")
+        XCTAssertEqual(bridge.currentOverlayState.palette, "nord-clean")
+
+        // Layer D: Exact compiled OwoSpeakCameraExtension validator agrees bit-for-bit on pushed 'owos' JSON.
+        let pushedJSON = try XCTUnwrap(sink.pushed.last)
+        let extValidatedJSON = try CameraOverlayValidator.validateJSON(
+            pushedJSON,
+            catalog: .shared,
+            allowUnregisteredSlugs: true
+        )
+        XCTAssertEqual(extValidatedJSON, pushedJSON)
+        let decodedPushed = try CameraOverlayState.decodeValidated(from: Data(extValidatedJSON.utf8), catalog: .shared)
+        XCTAssertEqual(decodedPushed.skin, "native-minimal")
+        XCTAssertEqual(decodedPushed.biome, "nord-clean")
+        XCTAssertEqual(decodedPushed.palette, "nord-clean")
+
+        // Layer E: CameraOverlayCompositor renders ONLY the minimal REC pill (identical to minimal nord-clean, zero ARCADE chrome).
+        let clampedImg = try XCTUnwrap(compositor.renderOverlayCGImage(state: attemptedPixelPush, width: 640, height: 360))
+        let minimalRefCompositor = CameraOverlayCompositor(skinGuard: SpeakSkinGuard(runtimeNativeMinimalOnly: false, environment: [:]))
+        let refState = CameraOverlayState(
+            enabled: true,
+            recording: true,
+            meeting: true,
+            skin: "native-minimal",
+            biome: "nord-clean",
+            palette: "nord-clean",
+            elapsedSec: 5,
+            reduceMotion: false
+        )
+        let refImg = try XCTUnwrap(minimalRefCompositor.renderOverlayCGImage(state: refState, width: 640, height: 360))
+        let (clampedRGBA, _, _) = try rgbaBytes(from: clampedImg)
+        let (refRGBA, _, _) = try rgbaBytes(from: refImg)
+        XCTAssertEqual(sha256Hex(clampedRGBA), sha256Hex(refRGBA), "runtime speak.native_minimal_only=true must render exact minimal nord-clean overlay")
+    }
+
+    @MainActor
+    func testColorSchemeClampingParityAndLiveToggleCacheInvalidation() throws {
+        let tmp = try makeTempDir("owo-cam-toggle")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let vaultRoot = tmp.appendingPathComponent("vault", isDirectory: true)
+        let lkgURL = vaultRoot.appendingPathComponent("lkg-config.json", isDirectory: false)
+        let vault = try SpeakVault(rootDirectory: vaultRoot, encrypt: false, keyStore: InMemoryKeyStore())
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let hardMute = HardMuteCoordinator(broker: StubSkinOverlayBroker(), clock: clock, config: try OverlayLeaseConfig())
+        let audio = FixtureAudioCaptureSource()
+        let controller = SpeakController(vault: vault, hardMute: hardMute, audioSource: audio, asrEngine: StubSkinASREngine(), clock: clock)
+
+        // #596 config: display.biome=cyber-arcade + display.color_scheme=nord-clean (NO legacy display.palette!).
+        let initialConfig = SpeakRuntimeConfig.parse(fromConfigResult: [
+            "config": .object([
+                "display.biome": .string("cyber-arcade"),
+                "display.color_scheme": .string("nord-clean"),
+                "speak.camera_overlay": .bool(true),
+            ]),
+        ])
+        XCTAssertEqual(initialConfig.displayColorScheme, "nord-clean")
+        XCTAssertEqual(initialConfig.displayPalette, "nord-clean")
+
+        let registry = SpeakSkinRegistry(
+            skinGuard: SpeakSkinGuard(runtimeNativeMinimalOnly: false, environment: [:])
+        )
+        _ = registry.applyConfig(initialConfig)
+
+        let compositor = CameraOverlayCompositor(
+            skinGuard: registry.skinGuard,
+            nativeMinimalOnlyProvider: registry.makeNativeMinimalOnlyProvider()
+        )
+        let coordinator = SpeakInteractionCoordinator(controller: controller)
+        let injector = SpeakInputInjector(coordinator: coordinator, skinRegistry: registry)
+        let dispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: registry,
+            injector: injector,
+            capturesRoot: tmp.appendingPathComponent("captures"),
+            lkgConfigURL: lkgURL,
+            initialConfig: initialConfig
+        )
+
+        final class RecordingSink: CameraCMIOSinkBackend, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _pushed: [String] = []
+            var pushed: [String] { lock.withLock { _pushed } }
+            func startSinkStream() throws {}
+            func stopSinkStream() {}
+            func enqueue(pixelBuffer: CVPixelBuffer, presentationTimeNs: UInt64) throws { _ = (pixelBuffer, presentationTimeNs) }
+            func pushOverlayStateJSON(_ json: String) throws { lock.withLock { _pushed.append(json) } }
+        }
+        final class NoopCapture: CameraCaptureBackend, @unchecked Sendable {
+            func startCapture(excludingDeviceUID: String, onFrame: @escaping @Sendable (CVPixelBuffer, UInt64) -> Void) throws {
+                _ = (excludingDeviceUID, onFrame)
+            }
+            func stopCapture() {}
+        }
+        let sink = RecordingSink()
+        let bridge = CameraBridgeController(captureBackend: NoopCapture(), sinkBackend: sink, compositor: compositor)
+        bridge.updateSubscriberCount(1)
+
+        let pixelState = CameraOverlayState(
+            enabled: true,
+            recording: true,
+            meeting: true,
+            skin: "pixel-biome",
+            biome: "cyber-arcade",
+            palette: "nord-clean",
+            elapsedSec: 5,
+            reduceMotion: false
+        )
+
+        // 1. Before toggle (false): composite populates CIImage cache with pixel overlay (unless compile-time enforced).
+        let bufBefore = try makeTestPixelBuffer(width: 640, height: 360)
+        compositor.composite(onto: bufBefore, state: pixelState)
+        let bytesBefore = try snapshotPixelBufferBytes(bufBefore)
+
+        // 2. Toggle speak.native_minimal_only = true live (must invalidate/bypass CIImage cache immediately!).
+        _ = try dispatcher.applyLocalUserSetting(key: "speak.native_minimal_only", value: .bool(true))
+        XCTAssertTrue(registry.isNativeMinimalOnlyEnforced)
+        XCTAssertEqual(registry.currentSkin.id, .nativeMinimal)
+
+        // Dispatcher RPCs (speak.camera_status & speak.skin_set) agree on "nord-clean" (not stale "slate-dark").
+        let camStatus = try dispatcher.dispatchRequest(method: "speak.camera_status", params: [:])
+        XCTAssertEqual(camStatus["skin"]?.stringValue, "native-minimal")
+        XCTAssertEqual(camStatus["biome"]?.stringValue, "nord-clean")
+        XCTAssertEqual(camStatus["palette"]?.stringValue, "nord-clean")
+        XCTAssertEqual(camStatus["native_minimal_only"]?.boolValue, true)
+
+        let skinSetAttempt = try dispatcher.dispatchRequest(method: "speak.skin_set", params: ["skin": .string("cyber-arcade")])
+        XCTAssertEqual(skinSetAttempt["skin"]?.stringValue, "native-minimal")
+        XCTAssertEqual(skinSetAttempt["display_biome"]?.stringValue, "nord-clean")
+        XCTAssertEqual(skinSetAttempt["display_color_scheme"]?.stringValue, "nord-clean")
+
+        // Bridge pushes clamped JSON matching CameraOverlayValidator.
+        bridge.updateOverlayState(pixelState)
+        let pushedJSON = try XCTUnwrap(sink.pushed.last)
+        XCTAssertEqual(
+            try CameraOverlayValidator.validateJSON(pushedJSON, catalog: .shared, allowUnregisteredSlugs: true),
+            pushedJSON
+        )
+
+        // SpeakOffscreenRenderer settings Theme row renders "Nord Clean" when clamped under nativeMinimalOnly=true.
+        let studioSnapshot = SpeakStudioCaptureSnapshot(
+            selectedTab: .settings,
+            config: dispatcher.latestConfig,
+            isNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced
+        )
+        let settingsPrimitives = SpeakOffscreenRenderer.renderStudioPanelPrimitives(
+            skin: registry.currentSkin,
+            layout: SpeakStudioLayout(),
+            snapshot: studioSnapshot
+        )
+        let renderedTexts = settingsPrimitives.compactMap { prim -> String? in
+            if case .text(_, _, _, _, let content, _, _, _, _, _) = prim { return content }
+            return nil
+        }
+        XCTAssertTrue(renderedTexts.contains("Nord Clean"), "Offscreen Settings Theme row must clamp to 'Nord Clean', got \(renderedTexts)")
+
+        // Composite onto fresh pixel buffer with SAME pixelState -> MUST render minimal nord-clean, NOT cached pixel frame!
+        let bufClamped = try makeTestPixelBuffer(width: 640, height: 360)
+        compositor.composite(onto: bufClamped, state: pixelState)
+        let bytesClamped = try snapshotPixelBufferBytes(bufClamped)
+
+        let minimalRefCompositor = CameraOverlayCompositor(skinGuard: SpeakSkinGuard(runtimeNativeMinimalOnly: false, environment: [:]))
+        let minimalRefState = CameraOverlayState(
+            enabled: true,
+            recording: true,
+            meeting: true,
+            skin: "native-minimal",
+            biome: "nord-clean",
+            palette: "nord-clean",
+            elapsedSec: 5,
+            reduceMotion: false
+        )
+        let bufMinimalRef = try makeTestPixelBuffer(width: 640, height: 360)
+        minimalRefCompositor.composite(onto: bufMinimalRef, state: minimalRefState)
+        let bytesMinimalRef = try snapshotPixelBufferBytes(bufMinimalRef)
+        XCTAssertEqual(bytesClamped, bytesMinimalRef, "toggling speak.native_minimal_only=true must invalidate pixel cache and render minimal nord-clean")
+
+        // 3. Toggle speak.native_minimal_only back to false -> restores pixel biome skin & compositor output!
+        _ = try dispatcher.applyLocalUserSetting(key: "speak.native_minimal_only", value: .bool(false))
+        if !SpeakDisplayPolicy.isCompileTimeNativeMinimalOnly {
+            XCTAssertFalse(registry.isNativeMinimalOnlyEnforced)
+            XCTAssertEqual(registry.currentSkin.id, .pixelBiome, "toggling speak.native_minimal_only true -> false must restore pixel skin")
+            XCTAssertEqual(registry.currentDisplayBiome, "cyber-arcade")
+
+            let bufRestored = try makeTestPixelBuffer(width: 640, height: 360)
+            compositor.composite(onto: bufRestored, state: pixelState)
+            let bytesRestored = try snapshotPixelBufferBytes(bufRestored)
+            XCTAssertEqual(bytesRestored, bytesBefore, "toggling speak.native_minimal_only true -> false must restore pixel overlay output")
+            XCTAssertNotEqual(bytesRestored, bytesMinimalRef)
+        }
+
+        // 4. isPassthrough agrees with composite() on uppercase skin casing.
+        let uppercaseMinimalIdle = CameraOverlayState(
+            enabled: true,
+            recording: false,
+            meeting: false,
+            skin: "NATIVE-MINIMAL",
+            biome: "nord-clean",
+            palette: "nord-clean",
+            elapsedSec: 0,
+            reduceMotion: false
+        )
+        XCTAssertTrue(minimalRefCompositor.isPassthrough(state: uppercaseMinimalIdle))
     }
 }
 

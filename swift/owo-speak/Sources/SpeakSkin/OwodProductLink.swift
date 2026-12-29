@@ -823,15 +823,44 @@ public final class OwodProductLink: @unchecked Sendable {
 
         let skinGuard = SpeakSkinGuard(runtimeNativeMinimalOnly: options.nativeMinimalOnly, environment: environment)
         let explicitOverride = options.skinWasExplicit ? options.skin : nil
+        let initialCatalog = BiomeCatalog.load(environment: environment)
+        let effectiveInitialConfig: SpeakRuntimeConfig
+        if options.biome != nil || options.palette != nil {
+            effectiveInitialConfig = SpeakRuntimeConfig(
+                skinOverride: runtimeConfig.skinOverride,
+                displayBiome: options.biome ?? runtimeConfig.displayBiome,
+                displayColorScheme: options.palette ?? (options.biome == nil ? runtimeConfig.displayColorScheme : nil),
+                displayCustomPalette: options.biome == nil && options.palette == nil ? runtimeConfig.displayCustomPalette : nil,
+                displayPalette: options.palette ?? runtimeConfig.displayPalette,
+                reduceMotion: runtimeConfig.reduceMotion,
+                encrypt: runtimeConfig.encrypt,
+                computeUnits: runtimeConfig.computeUnits,
+                overlayTTLMs: runtimeConfig.overlayTTLMs,
+                nativeMinimalOnly: runtimeConfig.nativeMinimalOnly,
+                panelPosition: runtimeConfig.panelPosition,
+                autoPaste: runtimeConfig.autoPaste,
+                language: runtimeConfig.language,
+                cameraOverlay: runtimeConfig.cameraOverlay,
+                normalizeContractions: runtimeConfig.normalizeContractions,
+                filterDisfluencies: runtimeConfig.filterDisfluencies,
+                standaloneDirtyKeys: runtimeConfig.standaloneDirtyKeys,
+                catalog: initialCatalog
+            )
+        } else {
+            effectiveInitialConfig = runtimeConfig
+        }
         let skinRegistry = SpeakSkinRegistry(
             initialSkin: explicitOverride,
-            initialBiome: options.biome ?? runtimeConfig.displayBiome,
-            initialPalette: options.palette ?? runtimeConfig.displayPalette,
-            reduceMotion: runtimeConfig.reduceMotion,
+            initialBiome: effectiveInitialConfig.displayBiome,
+            initialPalette: effectiveInitialConfig.displayPalette,
+            reduceMotion: effectiveInitialConfig.reduceMotion,
             skinGuard: skinGuard
         )
-        _ = skinRegistry.setConfigNativeMinimalOnly(runtimeConfig.nativeMinimalOnly)
-        controller.setActiveSkinID(skinRegistry.currentSkin.id.rawValue)
+        _ = skinRegistry.applyConfig(
+            effectiveInitialConfig,
+            explicitSkinOverride: explicitOverride,
+            catalog: initialCatalog
+        )
 
         let coordinator = SpeakInteractionCoordinator(controller: controller)
         let injector = SpeakInputInjector(

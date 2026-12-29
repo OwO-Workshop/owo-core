@@ -71,7 +71,7 @@ The dictation, meeting and snippet lists return a page that fits the 256 KiB Con
 - **`CameraOverlayCompositor`**: Metal-accelerated per-biome overlays (Biome #1 color schemes and all 10 pixel biomes) composited onto live video frames.
 - **Sandboxed `OwO Speak Camera` system extension**: Sink→Source `CMIOExtension` (`dev.owo-workshop.owo-speak.camera-extension.systemextension`).
 - **Demand-gated capture (`'owoc'`)**: Host webcam capture activates only while an external video app subscribes to `OwO Speak Camera` — **zero webcam LED when idle**.
-- **Minimal extension entitlements**: The `.systemextension` runs strictly under App Sandbox + App Groups only, with zero network, microphone, or camera entitlements inside the extension.
+- **Minimal extension entitlements & shared contract**: The `.systemextension` runs strictly under App Sandbox only (zero network, microphone, camera, or App Groups entitlements) and shares the compiled `SpeakCameraContract` library with `SpeakSkin` and `OwoSpeakApp`.
 
 ### Local Vault & `owod` Control Plane
 - **Isolated local vault**: Stored under `~/.owo/products/speak/` (`0700` directories, `0600` files) for dictations, meetings, and snippets.
@@ -82,7 +82,7 @@ The dictation, meeting and snippet lists return a page that fits the 256 KiB Con
 ## Verification
 
 ```bash
-# Full default suite (all 14 BiomePacks)
+# Full default suite (Biome #1 + 10 pixel BiomePacks)
 swift test -Xswiftc -warnings-as-errors
 
 # Clean minimal-only compile flag (clamps pixel biomes to native-minimal)

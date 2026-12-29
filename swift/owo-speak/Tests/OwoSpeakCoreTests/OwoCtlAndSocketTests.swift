@@ -617,13 +617,12 @@ final class OwoCtlAndSocketTests: XCTestCase {
         defer { session.close() }
         _ = try session.handshake(.speakDefault())
 
-        let cfg = try session.fetchConfig(file: "config")
-        XCTAssertEqual(cfg.skin, "pixel-biome")
+        let rawCfg = try session.fetchRawConfig(file: "config")
+        let cfg = SpeakCoreConfig.parse(fromConfigResult: rawCfg)
         XCTAssertTrue(cfg.encrypt)
         XCTAssertEqual(cfg.computeUnits, "cpuAndGPU")
         XCTAssertEqual(cfg.computeMode, .cpuAndGPU)
         XCTAssertEqual(cfg.overlayTTLMs, 15_000)
-        XCTAssertTrue(cfg.nativeMinimalOnly)
 
         let subRes = try session.subscribeEvents(EventSubscribeParams(topics: ["config.changed"]))
         XCTAssertEqual(subRes.subscribed, ["config.changed"])
@@ -634,280 +633,30 @@ final class OwoCtlAndSocketTests: XCTestCase {
         }
 
         let lkgURL = tmpDir.appendingPathComponent("speak-lkg/lkg-config.json")
-        XCTAssertNil(try SpeakRuntimeConfig.loadLKG(from: lkgURL))
-        try SpeakRuntimeConfig.saveLKG(cfg, to: lkgURL)
+        XCTAssertNil(try SpeakCoreConfig.loadLKG(from: lkgURL))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try SpeakVault.atomicWrite0600(data: try encoder.encode(cfg), to: lkgURL, ensureSecureParent: true)
 
         var st = Darwin.stat()
         XCTAssertEqual(Darwin.lstat(lkgURL.path, &st), 0)
         XCTAssertEqual(st.st_mode & 0o777, 0o600)
-        XCTAssertEqual(try SpeakRuntimeConfig.loadLKG(from: lkgURL), cfg)
+        XCTAssertEqual(try SpeakCoreConfig.loadLKG(from: lkgURL), cfg)
 
         XCTAssertEqual(Darwin.chmod(lkgURL.path, 0o644), 0)
-        XCTAssertThrowsError(try SpeakRuntimeConfig.loadLKG(from: lkgURL))
+        XCTAssertThrowsError(try SpeakCoreConfig.loadLKG(from: lkgURL)) { err in
+            guard case OwoCtlError.insecurePermissions = err else {
+                return XCTFail("expected OwoCtlError.insecurePermissions for 0644 LKG, got \(err)")
+            }
+        }
 
         let linkLKG = tmpDir.appendingPathComponent("speak-lkg/link-lkg.json")
         try FileManager.default.createSymbolicLink(atPath: linkLKG.path, withDestinationPath: lkgURL.path)
-        XCTAssertThrowsError(try SpeakRuntimeConfig.loadLKG(from: linkLKG)) { err in
+        XCTAssertThrowsError(try SpeakCoreConfig.loadLKG(from: linkLKG)) { err in
             guard case OwoeVaultError.symlinkRefused = err else {
                 return XCTFail("expected symlinkRefused for symlinked LKG, got \(err)")
             }
         }
-    }
-
-    func testSetGlobalConfigEntriesAllowlistsDisplayBiomeAndRejectsDisplayModeAndPalette() throws {
-        let daemonUID = Darwin.geteuid()
-        let daemonToken = try AuditToken(words: [0, daemonUID, Darwin.getegid(), 0, 0, 4242, 0, 9])
-        let daemonPeer = VerifiedPeer(
-            euid: daemonUID,
-            egid: Darwin.getegid(),
-            pid: 4242,
-            pidversion: 9,
-            auditToken: daemonToken
-        )
-
-        let transport = InMemoryCtlTransport(queuedFrames: [
-            try WireCodec.encodeEnvelope(.resOk(id: 1, result: ["ok": .bool(true)])),
-            try WireCodec.encodeEnvelope(.resOk(id: 3, result: ["ok": .bool(true)])),
-        ])
-        let session = OwoSpeakCtlSession(transport: transport, peer: daemonPeer)
-
-        // Allowlisted: display.biome and speak.* succeed.
-        let biomeRes = try session.setGlobalConfigEntries([
-            SpeakConfigEntry(key: "display.biome", value: .string("nord-clean")),
-        ])
-        XCTAssertEqual(biomeRes["ok"]?.boolValue, true)
-
-        let speakRes = try session.setGlobalConfigEntries([
-            SpeakConfigEntry(key: "speak.skin", value: .string("auto")),
-        ])
-        XCTAssertEqual(speakRes["ok"]?.boolValue, true)
-
-        // Fail-closed: display.mode, display.palette, and unrelated global keys are rejected with invalidParams.
-        for forbiddenKey in ["display.mode", "display.palette", "mux.theme", "core.log_level"] {
-            XCTAssertThrowsError(try session.setGlobalConfigEntries([
-                SpeakConfigEntry(key: forbiddenKey, value: .string("fun")),
-            ])) { err in
-                guard case OwoCtlError.invalidParams(let msg) = err else {
-                    XCTFail("expected OwoCtlError.invalidParams for '\(forbiddenKey)', got \(err)")
-                    return
-                }
-                XCTAssertTrue(msg.contains(forbiddenKey))
-            }
-        }
-        XCTAssertEqual(transport.writtenFrames.count, 2, "rejected keys must never hit the wire")
-    }
-
-    func testSpeakRuntimeConfigDisplaySyncEffectiveSkinAndBackwardCompatLKG() throws {
-        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-            .appendingPathComponent("owo-cfg-display-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-
-        // 0. Default display.biome is Biome #1 ("minimal") with color_scheme "slate-dark" -> native-minimal.
-        XCTAssertEqual(SpeakRuntimeConfig.defaultDisplayBiome, "minimal")
-        XCTAssertEqual(SpeakRuntimeConfig.defaultDisplayColorScheme, "slate-dark")
-        XCTAssertEqual(SpeakRuntimeConfig.defaultConfig.displayBiome, "minimal")
-        XCTAssertEqual(SpeakRuntimeConfig.defaultConfig.displayColorScheme, "slate-dark")
-        XCTAssertEqual(SpeakRuntimeConfig.defaultConfig.skin, "native-minimal")
-        XCTAssertEqual(SpeakRuntimeConfig.canonicalMinimalBiomes, ["minimal"])
-        XCTAssertEqual(SpeakRuntimeConfig.canonicalColorSchemes.count, 5)
-        XCTAssertEqual(SpeakRuntimeConfig.supportedMinimalBiomes.count, 6)
-        XCTAssertEqual(SpeakRuntimeConfig.supportedPixelBiomes.count, 10)
-        XCTAssertEqual(SpeakRuntimeConfig.supportedBiomes.count, 16)
-        XCTAssertTrue(SpeakRuntimeConfig.supportedMinimalBiomes.contains("minimal"))
-        XCTAssertTrue(SpeakRuntimeConfig.supportedMinimalBiomes.contains("high-contrast"))
-        for slug in SpeakRuntimeConfig.supportedMinimalBiomes {
-            let cfg = SpeakRuntimeConfig(displayBiome: slug)
-            XCTAssertEqual(cfg.displayBiome, slug)
-            XCTAssertEqual(cfg.displayPalette, slug == "minimal" ? "slate-dark" : slug)
-            XCTAssertEqual(cfg.skin, "native-minimal", "minimal pack '\(slug)' must map to native-minimal")
-        }
-        for slug in SpeakRuntimeConfig.supportedPixelBiomes {
-            let cfg = SpeakRuntimeConfig(displayBiome: slug)
-            XCTAssertEqual(cfg.displayBiome, slug)
-            XCTAssertEqual(cfg.skin, "pixel-biome", "pixel biome '\(slug)' must map to pixel-biome")
-        }
-
-        // 1. Flat display.biome drives effective skin directly without display.mode.
-        let funCfg = SpeakRuntimeConfig.parse(fromConfigResult: [
-            "config": .object([
-                "display.biome": .string("sakura-shrine"),
-                "display.palette": .string("nord-clean"),
-                "display.reduce_motion": .bool(true),
-            ]),
-        ])
-        XCTAssertEqual(funCfg.displayBiome, "sakura-shrine")
-        XCTAssertEqual(funCfg.displayPalette, "nord-clean")
-        XCTAssertTrue(funCfg.reduceMotion)
-        XCTAssertNil(funCfg.skinOverride)
-        XCTAssertEqual(funCfg.skin, "pixel-biome")
-
-        // 2. speak.skin="auto" or explicit legacy speak.skin never overrides global display.biome.
-        let autoCfg = SpeakRuntimeConfig.parse(fromConfigResult: [
-            "display.biome": .string("space"),
-            "speak.skin": .string("auto"),
-            "accessibility.reduce_motion": .bool(true),
-        ])
-        XCTAssertNil(autoCfg.skinOverride)
-        XCTAssertEqual(autoCfg.skin, "pixel-biome")
-        XCTAssertEqual(autoCfg.displayBiome, "space")
-        XCTAssertTrue(autoCfg.reduceMotion)
-
-        let overrideCfg = SpeakRuntimeConfig.parse(fromConfigResult: [
-            "display.biome": .string("cyber-arcade"),
-            "speak.skin": .string("native-minimal"),
-        ])
-        XCTAssertEqual(overrideCfg.skinOverride, "native-minimal")
-        XCTAssertEqual(overrideCfg.skin, "pixel-biome")
-
-        // 3. Nested display/accessibility/speak objects with minimal BiomePack.
-        let nestedCfg = SpeakRuntimeConfig.parse(fromConfigResult: [
-            "display": .object([
-                "biome": .string("paper-light"),
-            ]),
-            "accessibility": .object([
-                "reduce_motion": .bool(false),
-            ]),
-        ])
-        XCTAssertEqual(nestedCfg.displayBiome, "paper-light")
-        XCTAssertEqual(nestedCfg.displayPalette, "paper-light")
-        XCTAssertFalse(nestedCfg.reduceMotion)
-        XCTAssertEqual(nestedCfg.skin, "native-minimal")
-
-        // 4. Unknown values fall back safely to canonical defaults ("minimal" + "slate-dark").
-        let unknownCfg = SpeakRuntimeConfig.parse(fromConfigResult: [
-            "display.biome": .string("unknown-biome"),
-            "display.palette": .string("nord-clean"),
-            "speak.skin": .string("unknown-skin"),
-        ])
-        XCTAssertEqual(unknownCfg.displayBiome, "minimal", "present invalid display.biome must not fall through to legacy display.palette")
-        XCTAssertEqual(unknownCfg.displayColorScheme, "slate-dark")
-        XCTAssertEqual(unknownCfg.displayPalette, "slate-dark")
-        XCTAssertNil(unknownCfg.skinOverride)
-        XCTAssertEqual(unknownCfg.skin, "native-minimal")
-
-        // 4b. updatingDisplayBiome canonicalizes Biome #1 presets to display.biome="minimal" + display.color_scheme="<preset>",
-        //     clears skinOverride, and rejects unknown slugs fail-closed.
-        let switchedToMinimal = try overrideCfg.updatingDisplayBiome("  NORD-CLEAN  ")
-        XCTAssertEqual(switchedToMinimal.displayBiome, "minimal")
-        XCTAssertEqual(switchedToMinimal.displayColorScheme, "nord-clean")
-        XCTAssertEqual(switchedToMinimal.displayPalette, "nord-clean")
-        XCTAssertEqual(switchedToMinimal.skin, "native-minimal")
-        XCTAssertNil(switchedToMinimal.skinOverride)
-        let switchedToPixel = try switchedToMinimal.updatingDisplayBiome("halloween")
-        XCTAssertEqual(switchedToPixel.displayBiome, "halloween")
-        XCTAssertEqual(switchedToPixel.skin, "pixel-biome")
-        XCTAssertThrowsError(try switchedToPixel.updatingDisplayBiome("volcano-lair")) { err in
-            guard case OwoCtlError.invalidParams = err else {
-                XCTFail("expected invalidParams for unknown biome, got \(err)")
-                return
-            }
-        }
-
-        // 5. Backward-compatible decoding of legacy lkg-config.json (missing display.biome).
-        let legacyJSON = """
-        {
-          "speak.compute_units": "cpuAndGPU",
-          "speak.encrypt": true,
-          "speak.native_minimal_only": false,
-          "speak.overlay_ttl_ms": 20000,
-          "speak.skin": "pixel-biome"
-        }
-        """
-        let legacyURL = tmpDir.appendingPathComponent("legacy-lkg.json")
-        try SpeakVault.atomicWrite0600(data: Data(legacyJSON.utf8), to: legacyURL, ensureSecureParent: true)
-        let decodedLegacy = try XCTUnwrap(try SpeakRuntimeConfig.loadLKG(from: legacyURL))
-        XCTAssertEqual(decodedLegacy.skin, "native-minimal")
-        XCTAssertEqual(decodedLegacy.skinOverride, "pixel-biome")
-        XCTAssertEqual(decodedLegacy.displayBiome, "minimal")
-        XCTAssertEqual(decodedLegacy.displayColorScheme, "slate-dark")
-        XCTAssertEqual(decodedLegacy.displayPalette, "slate-dark")
-        XCTAssertFalse(decodedLegacy.reduceMotion)
-
-        // 5b. Legacy LKG lacking display.biome but carrying valid display.palette migrates to that minimal pack.
-        let legacyPaletteJSON = """
-        {
-          "display.palette": "graphite",
-          "speak.encrypt": false
-        }
-        """
-        let legacyPaletteURL = tmpDir.appendingPathComponent("legacy-palette-lkg.json")
-        try SpeakVault.atomicWrite0600(data: Data(legacyPaletteJSON.utf8), to: legacyPaletteURL, ensureSecureParent: true)
-        let decodedPaletteLegacy = try XCTUnwrap(try SpeakRuntimeConfig.loadLKG(from: legacyPaletteURL))
-        XCTAssertEqual(decodedPaletteLegacy.displayBiome, "graphite")
-        XCTAssertEqual(decodedPaletteLegacy.displayPalette, "graphite")
-        XCTAssertEqual(decodedPaletteLegacy.skin, "native-minimal")
-
-        // 6. Round-trip saveLKG/loadLKG preserves all display.* fields (both with nil and non-nil skinOverride).
-        let roundTripURL = tmpDir.appendingPathComponent("modern-lkg.json")
-        try SpeakRuntimeConfig.saveLKG(funCfg, to: roundTripURL)
-        XCTAssertEqual(try SpeakRuntimeConfig.loadLKG(from: roundTripURL), funCfg)
-        try SpeakRuntimeConfig.saveLKG(overrideCfg, to: roundTripURL)
-        XCTAssertEqual(try SpeakRuntimeConfig.loadLKG(from: roundTripURL), overrideCfg)
-    }
-
-    func testStaleSpeakSkinNeverOverridesGlobalDisplayBiome() throws {
-        // Global display.biome="nord-clean" with stale speak.skin="pixel-biome" must resolve to native-minimal.
-        let staleMinimal = SpeakRuntimeConfig.parse(fromConfigResult: [
-            "config": .object([
-                "display.biome": .string("nord-clean"),
-                "display.palette": .string("paper-light"),
-                "speak.skin": .string("pixel-biome"),
-            ]),
-        ])
-        XCTAssertEqual(staleMinimal.displayBiome, "nord-clean")
-        XCTAssertEqual(staleMinimal.displayPalette, "nord-clean")
-        XCTAssertEqual(staleMinimal.skinOverride, "pixel-biome", "stale speak.skin stays detectable for auto-heal")
-        XCTAssertEqual(staleMinimal.skin, "native-minimal", "global display.biome must win over stale speak.skin")
-
-        // Inverse: global display.biome="cyber-arcade" with stale speak.skin="native-minimal" must resolve to pixel-biome.
-        let stalePixel = SpeakRuntimeConfig.parse(fromConfigResult: [
-            "display.biome": .string("cyber-arcade"),
-            "speak.skin": .string("native-minimal"),
-        ])
-        XCTAssertEqual(stalePixel.skinOverride, "native-minimal")
-        XCTAssertEqual(stalePixel.skin, "pixel-biome")
-
-        // Mixed-case legacy speak.skin is normalized and still ignored in favor of global display.biome.
-        let mixedCaseStale = SpeakRuntimeConfig.parse(fromConfigResult: [
-            "config": .object([
-                "display.biome": .string("slate-dark"),
-                "speak.skin": .string("PIXEL-BIOME"),
-            ]),
-        ])
-        XCTAssertEqual(mixedCaseStale.skinOverride, "pixel-biome")
-        XCTAssertEqual(mixedCaseStale.skin, "native-minimal")
-
-        // Local setting path must refuse re-introducing a sticky speak.skin override with invalidParams (PROG-019).
-        XCTAssertThrowsError(try SpeakRuntimeConfig.defaultConfig.updatingSpeakSetting(
-            key: "speak.skin",
-            value: .string("pixel-biome"),
-            markStandaloneDirty: true
-        )) { err in
-            guard case OwoCtlError.invalidParams(let msg) = err else {
-                XCTFail("expected OwoCtlError.invalidParams, got \(err)")
-                return
-            }
-            XCTAssertTrue(msg.contains("display.biome"))
-        }
-        XCTAssertThrowsError(try SpeakRuntimeConfig.defaultConfig.updatingSpeakSetting(
-            key: "speak.skin",
-            value: .string("native-minimal"),
-            markStandaloneDirty: false
-        )) { err in
-            guard case OwoCtlError.invalidParams(let msg) = err else {
-                XCTFail("expected OwoCtlError.invalidParams, got \(err)")
-                return
-            }
-            XCTAssertTrue(msg.contains("display.biome"))
-        }
-        let cleared = try staleMinimal.updatingSpeakSetting(
-            key: "speak.skin",
-            value: .string("auto"),
-            markStandaloneDirty: true
-        )
-        XCTAssertNil(cleared.skinOverride)
-        XCTAssertTrue(cleared.standaloneDirtyKeys.isEmpty)
     }
 
     func testSpeakPositionConfigParsingNormalizationAndBackwardCompatLKG() throws {
@@ -916,23 +665,23 @@ final class OwoCtlAndSocketTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
-        XCTAssertEqual(SpeakRuntimeConfig.defaultConfig.panelPosition, "bottom")
+        XCTAssertEqual(SpeakCoreConfig.defaultConfig.panelPosition, "bottom")
 
-        let flatTop = SpeakRuntimeConfig.parse(fromConfigResult: [
+        let flatTop = SpeakCoreConfig.parse(fromConfigResult: [
             "config": .object([
                 "speak.position": .string("  TOP  "),
             ]),
         ])
         XCTAssertEqual(flatTop.panelPosition, "top")
 
-        let nestedTop = SpeakRuntimeConfig.parse(fromConfigResult: [
+        let nestedTop = SpeakCoreConfig.parse(fromConfigResult: [
             "speak": .object([
                 "position": .string("top"),
             ]),
         ])
         XCTAssertEqual(nestedTop.panelPosition, "top")
 
-        let unknownPos = SpeakRuntimeConfig.parse(fromConfigResult: [
+        let unknownPos = SpeakCoreConfig.parse(fromConfigResult: [
             "speak.position": .string("left-floating"),
         ])
         XCTAssertEqual(unknownPos.panelPosition, "bottom")
@@ -942,100 +691,74 @@ final class OwoCtlAndSocketTests: XCTestCase {
         {
           "speak.compute_units": "cpuAndNeuralEngine",
           "speak.encrypt": false,
-          "speak.native_minimal_only": false,
           "speak.overlay_ttl_ms": 30000
         }
         """
         let legacyURL = tmpDir.appendingPathComponent("legacy-pos-lkg.json")
         try SpeakVault.atomicWrite0600(data: Data(legacyJSON.utf8), to: legacyURL, ensureSecureParent: true)
-        let decodedLegacy = try XCTUnwrap(try SpeakRuntimeConfig.loadLKG(from: legacyURL))
+        let decodedLegacy = try XCTUnwrap(try SpeakCoreConfig.loadLKG(from: legacyURL))
         XCTAssertEqual(decodedLegacy.panelPosition, "bottom")
 
-        // Round-trip saveLKG/loadLKG preserves "top" and "bottom".
+        // Round-trip encode/loadLKG preserves "top" and "bottom".
         let roundTripURL = tmpDir.appendingPathComponent("pos-lkg.json")
-        try SpeakRuntimeConfig.saveLKG(flatTop, to: roundTripURL)
-        XCTAssertEqual(try SpeakRuntimeConfig.loadLKG(from: roundTripURL), flatTop)
-        XCTAssertEqual(try SpeakRuntimeConfig.loadLKG(from: roundTripURL)?.panelPosition, "top")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try SpeakVault.atomicWrite0600(data: try encoder.encode(flatTop), to: roundTripURL, ensureSecureParent: true)
+        XCTAssertEqual(try SpeakCoreConfig.loadLKG(from: roundTripURL), flatTop)
+        XCTAssertEqual(try SpeakCoreConfig.loadLKG(from: roundTripURL)?.panelPosition, "top")
     }
 
-    func testSpeakRuntimeConfigAutoPasteLanguageDirtyKeysAndReconciliation() throws {
+    func testSpeakCoreConfigAutoPasteLanguageAndReadOnlyLKG() throws {
         let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("owo-cfg-sync-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
-        // Defaults: auto_paste=true, language="en-US", standaloneDirtyKeys=[]
-        XCTAssertTrue(SpeakRuntimeConfig.defaultConfig.autoPaste)
-        XCTAssertEqual(SpeakRuntimeConfig.defaultConfig.language, "en-US")
-        XCTAssertEqual(SpeakRuntimeConfig.defaultConfig.standaloneDirtyKeys, [])
+        XCTAssertTrue(SpeakCoreConfig.defaultConfig.autoPaste)
+        XCTAssertEqual(SpeakCoreConfig.defaultConfig.language, "en-US")
 
-        // Backward-compatible decoding of legacy LKG lacking auto_paste, language, standalone_dirty_keys.
         let legacyJSON = """
         {
           "speak.encrypt": true,
-          "speak.position": "top"
+          "speak.position": "top",
+          "display.biome": "cyber-arcade"
         }
         """
         let legacyURL = tmpDir.appendingPathComponent("legacy-sync-lkg.json")
         try SpeakVault.atomicWrite0600(data: Data(legacyJSON.utf8), to: legacyURL, ensureSecureParent: true)
-        let decoded = try XCTUnwrap(try SpeakRuntimeConfig.loadLKG(from: legacyURL))
+        let decoded = try XCTUnwrap(try SpeakCoreConfig.loadLKG(from: legacyURL))
         XCTAssertTrue(decoded.autoPaste)
         XCTAssertEqual(decoded.language, "en-US")
-        XCTAssertEqual(decoded.standaloneDirtyKeys, [])
+        XCTAssertTrue(decoded.encrypt)
+        XCTAssertEqual(decoded.panelPosition, "top")
 
-        // Updating speak.* settings standalone marks them dirty; display.* writes fail closed.
-        var local = try SpeakRuntimeConfig.defaultConfig.updatingSpeakSetting(
+        var local = try SpeakCoreConfig.defaultConfig.updatingCoreSetting(
             key: "speak.auto_paste",
-            value: .bool(false),
-            markStandaloneDirty: true
+            value: .bool(false)
         )
-        local = try local.updatingSpeakSetting(
+        local = try local.updatingCoreSetting(
             key: "speak.language",
-            value: .string("de-DE"),
-            markStandaloneDirty: true
+            value: .string("de-DE")
         )
-        local = try local.updatingSpeakSetting(
+        local = try local.updatingCoreSetting(
             key: "speak.encrypt",
-            value: .bool(true),
-            markStandaloneDirty: true
+            value: .bool(true)
         )
-        XCTAssertThrowsError(try local.updatingSpeakSetting(
+        XCTAssertThrowsError(try local.updatingCoreSetting(
             key: "display.biome",
-            value: .string("cyber-arcade"),
-            markStandaloneDirty: true
-        ))
-        XCTAssertEqual(local.standaloneDirtyKeys, ["speak.auto_paste", "speak.encrypt", "speak.language"])
+            value: .string("cyber-arcade")
+        )) { err in
+            guard case OwoCtlError.invalidParams = err else {
+                return XCTFail("expected invalidParams for display.biome in SpeakCoreConfig, got \(err)")
+            }
+        }
 
-        // Persist and reload dirty keys cleanly.
-        let lkgURL = tmpDir.appendingPathComponent("dirty-lkg.json")
-        try SpeakRuntimeConfig.saveLKG(local, to: lkgURL)
-        let reloaded = try XCTUnwrap(try SpeakRuntimeConfig.loadLKG(from: lkgURL))
+        let lkgURL = tmpDir.appendingPathComponent("core-lkg.json")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try SpeakVault.atomicWrite0600(data: try encoder.encode(local), to: lkgURL, ensureSecureParent: true)
+        let reloaded = try XCTUnwrap(try SpeakCoreConfig.loadLKG(from: lkgURL))
         XCTAssertEqual(reloaded, local)
-        XCTAssertEqual(reloaded.standaloneDirtyKeys, ["speak.auto_paste", "speak.encrypt", "speak.language"])
-
-        // Reconciliation: owod has explicit speak.encrypt=false (owod wins!), but lacks speak.auto_paste and speak.language (local seeds!).
-        let plan = SpeakRuntimeConfig.reconcileStandalone(
-            localLKG: reloaded,
-            remoteConfigResult: [
-                "config": .object([
-                    "speak.encrypt": .bool(false),
-                    "display.biome": .string("cyber-arcade"),
-                ]),
-            ]
-        )
-        XCTAssertEqual(
-            plan.entriesToSeed,
-            [
-                SpeakConfigEntry(key: "speak.auto_paste", value: .bool(false)),
-                SpeakConfigEntry(key: "speak.language", value: .string("de-DE")),
-            ]
-        )
-        XCTAssertFalse(plan.mergedConfig.encrypt, "explicit owod value must win over standalone dirty key")
-        XCTAssertFalse(plan.mergedConfig.autoPaste, "unset owod key must keep seeded standalone value")
-        XCTAssertEqual(plan.mergedConfig.language, "de-DE")
-        XCTAssertEqual(plan.mergedConfig.displayBiome, "cyber-arcade")
-        XCTAssertEqual(plan.mergedConfig.skin, "pixel-biome")
-        XCTAssertEqual(plan.mergedConfig.standaloneDirtyKeys, [])
     }
 
     func testGoertzelVoiceBandExtractionAndPerceptualDBScaling() {

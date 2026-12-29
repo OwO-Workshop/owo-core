@@ -1,6 +1,7 @@
 import CoreVideo
 import Foundation
 import OwoSpeakCore
+import SpeakCameraContract
 import SpeakSkin
 import XCTest
 
@@ -254,11 +255,11 @@ final class CameraBridgeTests: XCTestCase {
         XCTAssertLessThanOrEqual(firstJSON.utf8.count, CameraOverlayState.maxEncodedBytes)
         let decoded = try CameraOverlayState.decodeValidated(from: Data(firstJSON.utf8))
         XCTAssertEqual(decoded.skin, "native-minimal", "enforced guard must clamp pushed 'owos' skin to native-minimal")
-        XCTAssertEqual(decoded.biome, "cyber-arcade")
+        XCTAssertEqual(decoded.biome, "nord-clean", "enforced guard must clamp pixel biome to active minimal palette")
         XCTAssertEqual(decoded.palette, "nord-clean")
         XCTAssertEqual(decoded.elapsedSec, 12)
 
-        // Biome / palette change triggers a new 'owos' push.
+        // Biome / palette change triggers a new 'owos' push with canonical clamped biome.
         let changedBiome = CameraOverlayState(
             enabled: true,
             recording: true,
@@ -272,7 +273,8 @@ final class CameraBridgeTests: XCTestCase {
         controller.updateOverlayState(changedBiome)
         XCTAssertEqual(sink.pushedStates.count, 2)
         let decoded2 = try CameraOverlayState.decodeValidated(from: Data(sink.pushedStates[1].utf8))
-        XCTAssertEqual(decoded2.biome, "sakura-shrine")
+        XCTAssertEqual(decoded2.skin, "native-minimal")
+        XCTAssertEqual(decoded2.biome, "paper-light")
         XCTAssertEqual(decoded2.palette, "paper-light")
 
         // Republish re-emits latest state when virtual device reconnects.
@@ -297,6 +299,54 @@ final class CameraBridgeTests: XCTestCase {
         XCTAssertEqual(decodedMinimal.skin, "native-minimal")
         XCTAssertEqual(decodedMinimal.biome, "nord-clean")
         XCTAssertEqual(decodedMinimal.palette, "nord-clean")
+    }
+
+    func testLiveRuntimeNativeMinimalOnlyProviderHotClampsCameraBridgeWithoutRestart() throws {
+        let capture = MockCaptureBackend()
+        let sink = MockCMIOSinkBackend()
+        let registry = SpeakSkinRegistry(
+            initialBiome: "cyber-arcade",
+            initialPalette: "nord-clean",
+            skinGuard: SpeakSkinGuard(runtimeNativeMinimalOnly: false, environment: [:])
+        )
+        let compositor = CameraOverlayCompositor(
+            skinGuard: registry.skinGuard,
+            nativeMinimalOnlyProvider: registry.makeNativeMinimalOnlyProvider()
+        )
+        let controller = CameraBridgeController(
+            captureBackend: capture,
+            sinkBackend: sink,
+            compositor: compositor
+        )
+
+        let pixelState = CameraOverlayState(
+            enabled: true,
+            recording: true,
+            meeting: true,
+            skin: "pixel-biome",
+            biome: "cyber-arcade",
+            palette: "nord-clean",
+            elapsedSec: 8,
+            reduceMotion: false
+        )
+        controller.updateOverlayState(pixelState)
+        if !SpeakDisplayPolicy.isCompileTimeNativeMinimalOnly {
+            XCTAssertEqual(controller.currentOverlayState.skin, "pixel-biome")
+            XCTAssertEqual(controller.currentOverlayState.biome, "cyber-arcade")
+        }
+
+        // Toggle speak.native_minimal_only = true live on the registry.
+        _ = registry.setConfigNativeMinimalOnly(true)
+        XCTAssertEqual(controller.currentOverlayState.skin, "native-minimal")
+        XCTAssertEqual(controller.currentOverlayState.biome, "nord-clean")
+        XCTAssertEqual(controller.currentOverlayState.palette, "nord-clean")
+
+        controller.republishOverlayState()
+        let pushedJSON = try XCTUnwrap(sink.pushedStates.last)
+        let decoded = try CameraOverlayState.decodeValidated(from: Data(pushedJSON.utf8))
+        XCTAssertEqual(decoded.skin, "native-minimal")
+        XCTAssertEqual(decoded.biome, "nord-clean")
+        XCTAssertEqual(decoded.palette, "nord-clean")
     }
 
     func testConstantsMatchCMIOFourCCAndBundleIDs() {

@@ -1,6 +1,7 @@
 import Foundation
 import OwoKit
 import OwoSpeakCore
+import SpeakCameraContract
 import SpeakSkin
 import XCTest
 
@@ -13,9 +14,8 @@ final class BiomeCatalogParityTests: XCTestCase {
     }
 
     func testAllCanonicalBiomesIncludingHighContrastMatchOwoKitCatalog() throws {
-        XCTAssertEqual(SpeakRuntimeConfig.canonicalBiomes, BiomeCatalog.canonicalIDs)
-        XCTAssertEqual(SpeakRuntimeConfig.canonicalMinimalBiomes, BiomeCatalog.canonicalMinimalIDs)
-        XCTAssertTrue(SpeakRuntimeConfig.supportedMinimalBiomes.contains("high-contrast"))
+        XCTAssertEqual(BiomeCatalog.canonicalMinimalIDs, ["minimal"])
+        XCTAssertTrue(BiomeCatalog.canonicalColorSchemeIDSet.contains("high-contrast"))
 
         let hcDesc = try XCTUnwrap(BiomeCatalog.shared.descriptor(for: "high-contrast"))
         let hcTokens = SpeakThemeTokens.boring(.highContrast)
@@ -28,7 +28,7 @@ final class BiomeCatalogParityTests: XCTestCase {
         XCTAssertEqual(registry.currentDisplayBiome, "high-contrast")
         XCTAssertEqual(registry.currentPalette, .highContrast)
         XCTAssertEqual(registry.currentSkin.themeTokens, hcTokens)
-        XCTAssertEqual(SpeakRuntimeConfig.displayName(forBiome: "high-contrast"), "High Contrast")
+        XCTAssertEqual(BiomeCatalog.shared.displayName(for: "high-contrast"), "High Contrast")
     }
 
     func testCustomUserBiomePackResolvesWithoutFallbackAndPreservesStrictLayoutInvariant() throws {
@@ -59,10 +59,10 @@ final class BiomeCatalogParityTests: XCTestCase {
         """.write(to: sunsetDir.appendingPathComponent("biome.json"), atomically: true, encoding: .utf8)
 
         let catalog = BiomeCatalog.load(owoHome: tmp)
-        XCTAssertTrue(SpeakRuntimeConfig.isSupportedBiome("custom-sunset", catalog: catalog))
-        XCTAssertTrue(SpeakRuntimeConfig.isPixelBiome("custom-sunset", catalog: catalog))
-        XCTAssertEqual(SpeakRuntimeConfig.displayName(forBiome: "custom-sunset", catalog: catalog), "Custom Sunset")
-        XCTAssertEqual(SpeakRuntimeConfig.skinSlug(forBiome: "custom-sunset", catalog: catalog), "pixel-biome")
+        XCTAssertTrue(catalog.contains("custom-sunset"))
+        XCTAssertTrue(catalog.isPixel("custom-sunset"))
+        XCTAssertEqual(catalog.displayName(for: "custom-sunset"), "Custom Sunset")
+        XCTAssertEqual(catalog.skinSlug(for: "custom-sunset"), "pixel-biome")
 
         let customTokens = SpeakThemeTokens.resolve(biome: "custom-sunset", catalog: catalog)
         XCTAssertEqual(customTokens.bg, RGBA8Color(r: 28, g: 16, b: 36))

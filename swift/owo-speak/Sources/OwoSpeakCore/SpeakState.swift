@@ -17,33 +17,9 @@ public enum SpeakErrorCode: String, Sendable, Equatable, Codable {
     case asrFailed = "asr_failed"
     case vaultFailed = "vault_failed"
     case permissionDenied = "permission_denied"
-
-    /// Concise human-readable label rendered on the native-minimal pill.
-    public var userFacingShortLabel: String {
-        switch self {
-        case .hardMuteUnavailable: return "Audio busy"
-        case .overlayLeaseInvalid: return "Session reset"
-        case .audioCaptureFailed: return "Mic unavailable"
-        case .asrFailed: return "Speech failed"
-        case .vaultFailed: return "Save failed"
-        case .permissionDenied: return "Permission needed"
-        }
-    }
-
-    /// Compact uppercase label rendered on the pixel-biome pill.
-    public var userFacingFunLabel: String {
-        switch self {
-        case .hardMuteUnavailable: return "AUDIO BUSY"
-        case .overlayLeaseInvalid: return "RESET"
-        case .audioCaptureFailed: return "NO MIC"
-        case .asrFailed: return "ASR ERR"
-        case .vaultFailed: return "SAVE ERR"
-        case .permissionDenied: return "ALLOW MIC"
-        }
-    }
 }
 
-/// Skin-agnostic state machine emitted to `SpeakSkin` renderers (`v2-master.md` §3.2).
+/// Display-blind state machine emitted by `OwoSpeakCore` (`CHARTER.md` §5).
 public enum SpeakState: Sendable, Equatable {
     case idle
     case listening(rmsBands: [Float], elapsedMs: UInt64, activeTarget: String?)
@@ -114,7 +90,6 @@ public enum SpeakState: Sendable, Equatable {
     }
 
     public func toStatePayload(
-        skin: String,
         activeMeetingId: String?,
         dictationCount: Int? = nil,
         meetingCount: Int? = nil,
@@ -122,7 +97,6 @@ public enum SpeakState: Sendable, Equatable {
     ) -> [String: JSONValue] {
         var payload: [String: JSONValue] = [
             "state": .string(kindName),
-            "skin": .string(skin),
         ]
         if let activeMeetingId {
             payload["active_meeting_id"] = .string(activeMeetingId)

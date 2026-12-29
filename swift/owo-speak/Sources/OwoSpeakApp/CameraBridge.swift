@@ -5,6 +5,7 @@ import AppKit
 import CoreVideo
 import Foundation
 import OwoSpeakCore
+import SpeakCameraContract
 import SpeakSkin
 @preconcurrency import SystemExtensions
 
@@ -503,6 +504,7 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, Camera
 
     init(
         skinGuard: SpeakSkinGuard,
+        nativeMinimalOnlyProvider: (@Sendable () -> Bool)? = nil,
         activationGuard: CameraExtensionActivationGuard = CameraExtensionActivationGuard(),
         cameraAuthorized: @escaping @Sendable () -> Bool,
         onWarning: (@Sendable (String) -> Void)? = nil
@@ -513,7 +515,10 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, Camera
         self.onWarning = onWarning
         super.init()
 
-        let compositor = CameraOverlayCompositor(skinGuard: skinGuard)
+        let compositor = CameraOverlayCompositor(
+            skinGuard: skinGuard,
+            nativeMinimalOnlyProvider: nativeMinimalOnlyProvider
+        )
         let sink = LiveCMIOSinkBackend(
             // CMIO delivers these on the sink's serial queue. Both handlers call
             // back into that queue synchronously, so deliver in order on main.
