@@ -1277,7 +1277,8 @@ public final class MacroDispatcher: @unchecked Sendable {
     public func handleServiceCall(
         action: String,
         arguments: [String: JSONValue],
-        callStack: [String] = []
+        callStack: [String] = [],
+        deferQuitSideEffect: Bool = false
     ) throws -> [String: JSONValue] {
         switch action {
         case "inject":
@@ -1445,7 +1446,13 @@ public final class MacroDispatcher: @unchecked Sendable {
             guard arguments.isEmpty else {
                 throw OwoCtlError.invalidParams("lifecycle.quit accepts no arguments")
             }
-            _ = host.quit()
+            if !deferQuitSideEffect {
+                guard host.quit() else {
+                    throw OwoCtlError.remoteError(
+                        ErrorObject(code: .unavailable, message: "macros quit handler unavailable")
+                    )
+                }
+            }
             return ["quitting": .bool(true)]
 
         default:

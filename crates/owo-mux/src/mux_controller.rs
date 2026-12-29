@@ -113,6 +113,16 @@ impl HostEffectExecutor for RecordingHostEffectExecutor {
     }
 }
 
+/// Production headless [`HostEffectExecutor`] used by `owo-mux --headless` so `mux.inject`
+/// drains typed [`HostEffect`] queues through the same [`MuxController`] seam without stealing
+/// OS focus or touching AppKit.
+#[derive(Debug, Default)]
+pub struct HeadlessHostEffectExecutor;
+
+impl HostEffectExecutor for HeadlessHostEffectExecutor {
+    fn execute_host_effect(&mut self, _effect: HostEffect) {}
+}
+
 /// Clock-driven coordinator owning UI, session, and host-effect collection.
 pub struct MuxController<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     runtime: MuxRuntime<T, C, B>,
@@ -188,6 +198,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxController<T, C, B>
     }
 
     /// AppKit input seam that applies input and drains host effects through `executor` in one call.
+    /// Drains any partial host effects queued before a mid-batch error so none are stranded.
     pub fn apply_window_input_with_executor<E: HostEffectExecutor + ?Sized>(
         runtime: &mut MuxRuntime<T, C, B>,
         batch: &InjectBatchParams,
@@ -196,20 +207,21 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxController<T, C, B>
         auto_repeat: bool,
         executor: &mut E,
     ) -> Result<ShellInjectOutcome, RenderError> {
-        let outcome = Self::apply_window_input(runtime, batch, width, height, auto_repeat)?;
+        let result = Self::apply_window_input(runtime, batch, width, height, auto_repeat);
         let _ = Self::drain_host_effects_with(runtime, executor);
-        Ok(outcome)
+        result
     }
 
     /// Headless `mux.inject` seam that applies input and drains host effects through `executor` in one call.
+    /// Drains any partial host effects queued before a mid-batch error so none are stranded.
     pub fn apply_inject_with_executor<E: HostEffectExecutor + ?Sized>(
         runtime: &mut MuxRuntime<T, C, B>,
         batch: &InjectBatchParams,
         executor: &mut E,
     ) -> Result<ShellInjectOutcome, RenderError> {
-        let outcome = Self::apply_inject(runtime, batch)?;
+        let result = Self::apply_inject(runtime, batch);
         let _ = Self::drain_host_effects_with(runtime, executor);
-        Ok(outcome)
+        result
     }
 
     /// Pointer-move / hover inject against the live window viewport.

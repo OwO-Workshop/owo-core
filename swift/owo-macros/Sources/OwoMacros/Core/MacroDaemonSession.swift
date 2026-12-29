@@ -251,15 +251,7 @@ public final class MacroDaemonSession: @unchecked Sendable {
                 )
             }
         )
-        port.deadlineChangedHandler = { [weak self] in self?.requestWake() }
-        // Connected `quit` flushes `.resOk(["quitting": true])` in `MacroDaemonRunner` before invoking `hostAdapter.quit()`.
-        port.quitHandler = { [weak self] in
-            guard let self else { return false }
-            if !self.isSyncedToOwod {
-                self.hostAdapter.quit()
-            }
-            return true
-        }
+        bindHostPortCallbacks()
     }
 
     /// Adopts an already-built dispatcher so the live runner can share one session owner.
@@ -279,12 +271,14 @@ public final class MacroDaemonSession: @unchecked Sendable {
         self.vault = vault
         self.actionExecutor = actionExecutor
         self.latestConfigStorage = initialConfig
+        bindHostPortCallbacks()
+    }
+
+    private func bindHostPortCallbacks() {
         hostPort.deadlineChangedHandler = { [weak self] in self?.requestWake() }
         hostPort.quitHandler = { [weak self] in
             guard let self else { return false }
-            if !self.isSyncedToOwod {
-                self.hostAdapter.quit()
-            }
+            self.hostAdapter.quit()
             return true
         }
     }
@@ -309,12 +303,14 @@ public final class MacroDaemonSession: @unchecked Sendable {
     public func handleServiceCall(
         action: String,
         arguments: [String: JSONValue],
-        callStack: [String] = []
+        callStack: [String] = [],
+        deferQuitSideEffect: Bool = false
     ) throws -> [String: JSONValue] {
         var payload = try dispatcher.handleServiceCall(
             action: action,
             arguments: arguments,
-            callStack: callStack
+            callStack: callStack,
+            deferQuitSideEffect: deferQuitSideEffect
         )
         if action == "status" {
             payload["input_queue_drops"] = .int(Int64(clamping: inputQueueDropCount))

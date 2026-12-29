@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use owo_ctl::{
     ArtifactKind, ArtifactRef, CAPTURE_MAX_PNG_DIM, CaptureError, CaptureRequest, CaptureResult,
-    Clock, CtlError, LayoutRect, stage_validate_and_promote_png, strip_trailing_slashes,
-    validate_capture_out_path,
+    Clock, CtlError, LayoutRect, StagedCaptureGuard, stage_validate_and_promote_png,
+    strip_trailing_slashes, validate_capture_out_path,
 };
 
 use crate::metal_renderer::MetalSceneRenderer;
@@ -608,29 +608,6 @@ fn default_home_owo() -> Result<PathBuf, RenderError> {
     Ok(home_path.join(".owo"))
 }
 
-/// Ensures `<owo_home>/global/captures/` exists with `0700` permissions and zero symlinks.
-pub fn ensure_captures_dir(owo_home: &Path) -> Result<PathBuf, RenderError> {
-    owo_ctl::ensure_captures_dir(owo_home).map_err(map_capture_err)
-}
-
-/// Writes `bytes` atomically to `dest` with mode `0600` using the shared `owo-ctl` capture
-/// staging/validation/promotion policy (`CHARTER.md` §9).
-pub fn write_atomic_0600(dest: &Path, bytes: &[u8], _temp_seq: u64) -> Result<(), RenderError> {
-    let dest_str = dest
-        .to_str()
-        .ok_or_else(|| RenderError::PathRejected("capture path must be valid UTF-8".into()))?;
-    let owo_home = resolve_owo_home(None)?;
-    let _ = stage_validate_and_promote_png(
-        &owo_home,
-        "mux",
-        bytes,
-        Some(dest_str),
-        CAPTURE_MAX_PNG_DIM,
-    )
-    .map_err(map_capture_err)?;
-    Ok(())
-}
-
 fn validate_mux_surface(surface: Option<&str>) -> Result<(), RenderError> {
     if let Some(surf) = surface {
         if surf != "mux" {
@@ -793,22 +770,30 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
     ) -> Result<CaptureResult, RenderError> {
         let frame = self.target.render_frame(scene)?;
         let png_bytes = encode_rgba_png(frame.width, frame.height, &frame.rgba_pixels)?;
-        let digest = sha256_hex(&png_bytes);
 
         self.capture_seq = self.capture_seq.saturating_add(1);
         let seq = self.capture_seq;
 
         // Pre-validate DTO metadata BEFORE staging/writing so invalid fields never touch disk.
-        let provisional_path = req
-            .out_path
-            .clone()
-            .unwrap_or_else(|| format!("/owo-provisional/mux-{}-{seq}.png", self.clock.now_ms()));
+        let provisional_path = req.out_path.clone().unwrap_or_else(|| {
+            owo_home
+                .join("global")
+                .join("captures")
+                .join(format!(
+                    "mux-{}-{}-{seq}.png",
+                    self.clock.now_ms(),
+                    std::process::id()
+                ))
+                .to_string_lossy()
+                .into_owned()
+        });
+        let placeholder_sha = "0".repeat(64);
         let mut artifact = ArtifactRef {
             artifact_id: format!("mux-capture-{}-{seq}", scene.frame_time_ms),
             path: provisional_path.clone(),
             mime_type: "image/png".to_owned(),
             byte_len: u64::try_from(png_bytes.len()).unwrap_or(u64::MAX),
-            sha256: digest.clone(),
+            sha256: placeholder_sha.clone(),
             expires_at_unix_ms: None,
             host_id: req.host_id.clone(),
             kind: Some(ArtifactKind::Screenshot),
@@ -825,7 +810,7 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
             width: frame.width,
             height: frame.height,
             scale: frame.scale,
-            sha256: digest,
+            sha256: placeholder_sha,
             skin: scene.skin.clone(),
             display_mode: chrome_style_wire_display_mode(scene.chrome_style).to_owned(),
             render_ms: frame.render_ms,
@@ -847,6 +832,11 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
             CAPTURE_MAX_PNG_DIM,
         )
         .map_err(map_capture_err)?;
+        // Guard default staged files until final CaptureResult validation succeeds so no orphan leaks.
+        let mut cleanup_guard = req
+            .out_path
+            .is_none()
+            .then(|| StagedCaptureGuard::new(final_path.clone()));
 
         let png_path = final_path
             .to_str()
@@ -858,6 +848,9 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
         result.sha256 = validated.sha256;
         result.artifact = Some(artifact);
         result.validate()?;
+        if let Some(ref mut guard) = cleanup_guard {
+            guard.disarm();
+        }
         Ok(result)
     }
 }

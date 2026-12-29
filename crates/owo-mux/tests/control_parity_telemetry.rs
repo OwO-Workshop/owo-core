@@ -297,7 +297,8 @@ fn explicit_telemetry_retains_pi_across_poller_ticks_renders_monitor_tooltip_and
         SceneRasterTarget::new()?,
         MockAudioBackend::new(),
         Some(root.clone()),
-    )?;
+    )?
+    .with_owo_home(root.clone());
 
     // Hydrate one local `generic_shell` (running `pi`) and one remote `generic_shell`.
     let ptyd_sessions = json!({

@@ -276,7 +276,7 @@ public struct ScreenshotInput: FrameCommandInput, Equatable {
         }
         if let outPath {
             do {
-                _ = try CaptureStagingStore.validateOutPath(outPath)
+                _ = try CaptureStagingStore.validateOutPathSyntax(outPath)
             } catch {
                 throw FrameError.invalidArguments("\(command) invalid 'out_path': \(error)")
             }

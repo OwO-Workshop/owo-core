@@ -12,11 +12,11 @@
 
 use std::ffi::CString;
 use std::fmt;
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -126,11 +126,6 @@ impl StagedCaptureGuard {
     pub fn disarm(&mut self) {
         self.path = None;
     }
-
-    #[must_use]
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
-    }
 }
 
 impl Drop for StagedCaptureGuard {
@@ -161,7 +156,7 @@ pub fn strip_trailing_slashes(path: &Path) -> PathBuf {
 }
 
 /// Validates absolute path syntax, rejecting empty paths, NUL/control bytes, `.`, and `..`.
-pub fn validate_capture_path_syntax(path: &Path, label: &str) -> Result<(), CaptureError> {
+fn validate_capture_path_syntax(path: &Path, label: &str) -> Result<(), CaptureError> {
     let raw = path.as_os_str().as_bytes();
     if raw.is_empty() {
         return Err(CaptureError::InvalidPath(format!(
@@ -194,7 +189,7 @@ pub fn validate_capture_path_syntax(path: &Path, label: &str) -> Result<(), Capt
 
 /// Rejects `.`/`..` segments and any symlink along `path`, permitting only macOS top-level
 /// `/tmp` and `/var` system links when they appear strictly as non-terminal ancestors.
-pub fn validate_no_symlinks_in_capture_path(path: &Path) -> Result<(), CaptureError> {
+fn validate_no_symlinks_in_capture_path(path: &Path) -> Result<(), CaptureError> {
     validate_capture_path_syntax(path, "capture path")?;
     let mut current = PathBuf::new();
     let components: Vec<Component<'_>> = path.components().collect();
@@ -239,8 +234,25 @@ pub fn validate_no_symlinks_in_capture_path(path: &Path) -> Result<(), CaptureEr
     Ok(())
 }
 
+fn validate_capture_prefix(prefix: &str) -> Result<(), CaptureError> {
+    if prefix.is_empty() || prefix.len() > 64 {
+        return Err(CaptureError::InvalidPath(format!(
+            "capture prefix '{prefix}' must be 1..=64 ASCII characters"
+        )));
+    }
+    if !prefix
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(CaptureError::InvalidPath(format!(
+            "capture prefix '{prefix}' must contain only [A-Za-z0-9_-]"
+        )));
+    }
+    Ok(())
+}
+
 /// Opens an existing directory with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
-pub fn open_capture_dir_nofollow(dir: &Path, label: &str) -> Result<OwnedFd, CaptureError> {
+fn open_capture_dir_nofollow(dir: &Path, label: &str) -> Result<OwnedFd, CaptureError> {
     let clean = strip_trailing_slashes(dir);
     let cpath = CString::new(clean.as_os_str().as_bytes()).map_err(|_| {
         CaptureError::InvalidPath(format!("{label} '{}' contains NUL byte", clean.display()))
@@ -255,6 +267,12 @@ pub fn open_capture_dir_nofollow(dir: &Path, label: &str) -> Result<OwnedFd, Cap
     };
     if raw_fd < 0 {
         let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Err(CaptureError::NotFound(format!(
+                "{label} '{}' does not exist",
+                clean.display()
+            )));
+        }
         if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR) {
             return Err(CaptureError::PermissionDenied(format!(
                 "{label} '{}' is a symlink or not a directory",
@@ -288,7 +306,23 @@ fn validate_existing_capture_dir(dir: &Path) -> Result<Option<u32>, CaptureError
                     dir.display()
                 )));
             }
-            let mode = meta.permissions().mode() & 0o777;
+            // SAFETY: `geteuid` is always safe and infallible.
+            let euid = unsafe { libc::geteuid() };
+            if meta.uid() != euid {
+                return Err(CaptureError::PermissionDenied(format!(
+                    "capture directory '{}' is owned by uid {}, expected {euid}",
+                    dir.display(),
+                    meta.uid()
+                )));
+            }
+            let mode = meta.permissions().mode() & 0o7777;
+            if (mode & 0o7000) != 0 {
+                return Err(CaptureError::PermissionDenied(format!(
+                    "capture directory '{}' has disallowed special mode bits (mode {:04o})",
+                    dir.display(),
+                    mode
+                )));
+            }
             if (mode & 0o002) != 0 {
                 return Err(CaptureError::PermissionDenied(format!(
                     "capture directory '{}' is world-writable (mode {:04o})",
@@ -310,7 +344,10 @@ fn ensure_private_capture_dir(dir: &Path) -> Result<(), CaptureError> {
     let clean = strip_trailing_slashes(dir);
     validate_no_symlinks_in_capture_path(&clean)?;
     if validate_existing_capture_dir(&clean)?.is_none() {
-        fs::create_dir_all(&clean)?;
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&clean)?;
         let _ = validate_existing_capture_dir(&clean)?;
     }
 
@@ -331,13 +368,21 @@ fn ensure_private_capture_dir(dir: &Path) -> Result<(), CaptureError> {
             st.st_uid
         )));
     }
+    let full_mode = st.st_mode & 0o7777;
+    if (full_mode & 0o7000) != 0 {
+        return Err(CaptureError::PermissionDenied(format!(
+            "capture directory '{}' has disallowed special mode bits (mode {:04o})",
+            clean.display(),
+            full_mode
+        )));
+    }
     if (st.st_mode & libc::S_IWOTH) != 0 {
         return Err(CaptureError::PermissionDenied(format!(
             "capture directory '{}' is world-writable",
             clean.display()
         )));
     }
-    if (st.st_mode & 0o777) != 0o700 {
+    if full_mode != 0o700 {
         // SAFETY: `fchmod` operates on the verified open directory FD (zero path TOCTOU).
         if unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
             return Err(CaptureError::Io(io::Error::last_os_error()));
@@ -464,6 +509,7 @@ pub fn allocate_staged_capture_path(
     prefix: &str,
     avoid_target: Option<&Path>,
 ) -> Result<PathBuf, CaptureError> {
+    validate_capture_prefix(prefix)?;
     let captures_dir = ensure_captures_dir(owo_home)?;
     let ts_ms = now_unix_ms();
     let pid = std::process::id();
@@ -534,7 +580,7 @@ fn verify_target_slot_nofollow(
 }
 
 /// Cross-filesystem atomic `0600` temp+rename promotion inside a verified parent directory FD.
-pub fn promote_via_dirfd_temp_rename(
+fn promote_via_dirfd_temp_rename(
     target_parent_fd: i32,
     target_name: &CString,
     target_display: &Path,
@@ -616,6 +662,10 @@ pub fn promote_via_dirfd_temp_rename(
                 target_display.display()
             )));
         }
+        // SAFETY: best-effort durability sync on verified parent directory FD.
+        unsafe {
+            let _ = libc::fsync(target_parent_fd);
+        }
         return Ok(());
     }
 
@@ -666,6 +716,39 @@ pub fn promote_staged_png(
     let staged_parent_fd = open_capture_dir_nofollow(staged_parent, "captures directory")?;
     let target_parent_fd = open_capture_dir_nofollow(target_parent, "out_path parent")?;
 
+    // Verify staged slot via fstatat(AT_SYMLINK_NOFOLLOW) before promotion.
+    let mut staged_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            staged_parent_fd.as_raw_fd(),
+            staged_name_c.as_ptr(),
+            &raw mut staged_st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(CaptureError::NotFound(format!(
+            "staged capture '{}' missing before promotion: {}",
+            staged_path.display(),
+            io::Error::last_os_error()
+        )));
+    }
+    if (staged_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(CaptureError::PermissionDenied(format!(
+            "staged capture '{}' is not a regular file",
+            staged_path.display()
+        )));
+    }
+    // SAFETY: `geteuid` is always safe and infallible.
+    let euid = unsafe { libc::geteuid() };
+    if staged_st.st_uid != euid {
+        return Err(CaptureError::PermissionDenied(format!(
+            "staged capture '{}' is owned by uid {}, expected {euid}",
+            staged_path.display(),
+            staged_st.st_uid
+        )));
+    }
+
     // Re-verify parent directory is not world-writable at promotion time (closes TOCTOU).
     let parent_st = fstat_fd(&target_parent_fd)?;
     if (parent_st.st_mode & libc::S_IWOTH) != 0 {
@@ -687,6 +770,10 @@ pub fn promote_staged_png(
         )
     };
     if rc == 0 {
+        // SAFETY: best-effort durability sync on verified target parent directory FD.
+        unsafe {
+            let _ = libc::fsync(target_parent_fd.as_raw_fd());
+        }
         return Ok(());
     }
 
@@ -698,7 +785,10 @@ pub fn promote_staged_png(
             target,
             png_bytes,
         )?;
-        remove_regular_file_best_effort(staged_path);
+        // SAFETY: unlinks the verified staged regular file inside pinned `staged_parent_fd`.
+        unsafe {
+            let _ = libc::unlinkat(staged_parent_fd.as_raw_fd(), staged_name_c.as_ptr(), 0);
+        }
         return Ok(());
     }
 
@@ -709,7 +799,7 @@ pub fn promote_staged_png(
 }
 
 /// Removes a regular non-symlink file best-effort (used for staging cleanup on error/EXDEV).
-pub fn remove_regular_file_best_effort(path: &Path) {
+fn remove_regular_file_best_effort(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path)
         && !meta.file_type().is_symlink()
         && meta.is_file()
@@ -900,6 +990,23 @@ pub fn read_and_validate_png_file_with_max_dim(
             path.display()
         )));
     }
+    // SAFETY: `geteuid` is always safe and infallible.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(CaptureError::PermissionDenied(format!(
+            "capture PNG '{}' is owned by uid {}, expected {euid}",
+            path.display(),
+            meta.uid()
+        )));
+    }
+    let file_mode = meta.permissions().mode() & 0o7777;
+    if (file_mode & 0o7000) != 0 {
+        return Err(CaptureError::PermissionDenied(format!(
+            "capture PNG '{}' has disallowed special mode bits (mode {:04o})",
+            path.display(),
+            file_mode
+        )));
+    }
     if meta.len() > u64::try_from(CAPTURE_MAX_PNG_BYTES).unwrap_or(u64::MAX) {
         return Err(CaptureError::InvalidPng(format!(
             "capture PNG '{}' size {} exceeds {} byte cap",
@@ -909,23 +1016,24 @@ pub fn read_and_validate_png_file_with_max_dim(
         )));
     }
 
-    // Re-enforce 0600 on the opened inode in case an external jailed writer wrote via temp+rename.
-    if (meta.permissions().mode() & 0o777) != 0o600 {
-        file.set_permissions(Permissions::from_mode(0o600))?;
-    }
-
     let mut bytes = Vec::new();
     let cap = u64::try_from(CAPTURE_MAX_PNG_BYTES + 1).unwrap_or(u64::MAX);
-    file.take(cap).read_to_end(&mut bytes)?;
+    (&file).take(cap).read_to_end(&mut bytes)?;
 
     let validated = validate_png_bytes_with_max_dim(&bytes, max_dim)?;
+
+    // Tighten to 0600 on the opened inode ONLY after UID and PNG validation succeed
+    // (never chmod arbitrary non-PNG or foreign-owned files on error).
+    if file_mode != 0o600 {
+        file.set_permissions(Permissions::from_mode(0o600))?;
+    }
     Ok((validated, bytes))
 }
 
 /// Full 3-step capture policy (Stage -> Validate -> Promote) for in-process Rust producers:
-/// 1. Upfront external `--out` validation (zero files touched on invalid paths).
+/// 1. Upfront external `--out` and PNG payload validation (zero files touched on invalid inputs).
 /// 2. Atomic `0600` staging inside `${OWO_HOME}/global/captures/`.
-/// 3. Read-back PNG validation (`O_NOFOLLOW`, `0600`, `<= 16 MiB`, magic/`IHDR`/CRC-32/`IDAT`/`IEND`, SHA-256).
+/// 3. On-disk `O_NOFOLLOW` `0600` owner-UID and byte-equality verification.
 /// 4. Atomic `0600` promotion to `requested_out_path` when supplied (cleaning up staging on success/error).
 pub fn stage_validate_and_promote_png(
     owo_home: &Path,
@@ -934,13 +1042,14 @@ pub fn stage_validate_and_promote_png(
     requested_out_path: Option<&str>,
     max_dim: u32,
 ) -> Result<(PathBuf, ValidatedPng), CaptureError> {
+    validate_capture_prefix(prefix)?;
     let target = match requested_out_path {
         Some(raw) => Some(validate_capture_out_path(raw)?),
         None => None,
     };
 
-    // Validate bytes before touching disk so malformed renders never write a file.
-    let _ = validate_png_bytes_with_max_dim(png_bytes, max_dim)?;
+    // Validate PNG bytes once before touching disk so malformed renders never write a file.
+    let validated = validate_png_bytes_with_max_dim(png_bytes, max_dim)?;
 
     let captures_dir = ensure_captures_dir(owo_home)?;
     let stage_prefix = if target.is_some() {
@@ -948,15 +1057,28 @@ pub fn stage_validate_and_promote_png(
     } else {
         prefix.to_owned()
     };
-    let staged_path = allocate_staged_capture_path(&owo_home_from_captures_dir(&captures_dir, owo_home), &stage_prefix, target.as_deref())?;
-    let mut staged_guard = StagedCaptureGuard::new(staged_path.clone());
-
-    let staged_parent = staged_path.parent().ok_or_else(|| {
-        CaptureError::InvalidPath(format!(
-            "staged capture path '{}' missing parent directory",
-            staged_path.display()
+    let ts_ms = now_unix_ms();
+    let pid = std::process::id();
+    let mut staged_path = None;
+    for _ in 0..16 {
+        let seq = CAPTURE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = captures_dir.join(format!("{stage_prefix}-{ts_ms}-{pid}-{seq}.png"));
+        if target.as_deref() == Some(candidate.as_path()) {
+            continue;
+        }
+        if fs::symlink_metadata(&candidate).is_err() {
+            staged_path = Some(candidate);
+            break;
+        }
+    }
+    let staged_path = staged_path.ok_or_else(|| {
+        CaptureError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted retries allocating unique staged capture PNG path",
         ))
     })?;
+    let mut staged_guard = StagedCaptureGuard::new(staged_path.clone());
+
     let staged_name = staged_path.file_name().ok_or_else(|| {
         CaptureError::InvalidPath(format!(
             "staged capture path '{}' missing filename",
@@ -965,7 +1087,7 @@ pub fn stage_validate_and_promote_png(
     })?;
     let staged_name_c = CString::new(staged_name.as_bytes())
         .map_err(|_| CaptureError::InvalidPath("staged filename contains NUL byte".into()))?;
-    let staged_dir_fd = open_capture_dir_nofollow(staged_parent, "captures directory")?;
+    let staged_dir_fd = open_capture_dir_nofollow(&captures_dir, "captures directory")?;
     promote_via_dirfd_temp_rename(
         staged_dir_fd.as_raw_fd(),
         &staged_name_c,
@@ -973,21 +1095,45 @@ pub fn stage_validate_and_promote_png(
         png_bytes,
     )?;
 
-    let (validated, verified_bytes) =
-        read_and_validate_png_file_with_max_dim(&staged_path, max_dim)?;
+    // Verify staged inode is regular, owned by euid, mode 0600, and matches validated bytes
+    // (single SHA-256 across the entire pipeline).
+    let staged_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&staged_path)
+        .map_err(|err| {
+            CaptureError::PermissionDenied(format!(
+                "failed re-opening staged capture '{}': {err}",
+                staged_path.display()
+            ))
+        })?;
+    let meta = staged_file.metadata()?;
+    // SAFETY: `geteuid` is always safe and infallible.
+    let euid = unsafe { libc::geteuid() };
+    if !meta.is_file() || meta.uid() != euid || (meta.permissions().mode() & 0o7777) != 0o600 {
+        return Err(CaptureError::PermissionDenied(format!(
+            "staged capture '{}' failed inode/mode verification",
+            staged_path.display()
+        )));
+    }
+    let mut on_disk = Vec::with_capacity(png_bytes.len());
+    let cap = u64::try_from(CAPTURE_MAX_PNG_BYTES + 1).unwrap_or(u64::MAX);
+    (&staged_file).take(cap).read_to_end(&mut on_disk)?;
+    if on_disk != png_bytes {
+        return Err(CaptureError::InvalidPng(format!(
+            "staged capture '{}' diverged on disk during verification",
+            staged_path.display()
+        )));
+    }
 
     if let Some(dest) = target {
-        promote_staged_png(&staged_path, &dest, &verified_bytes)?;
+        promote_staged_png(&staged_path, &dest, &on_disk)?;
         staged_guard.disarm();
         return Ok((dest, validated));
     }
 
     staged_guard.disarm();
     Ok((staged_path, validated))
-}
-
-fn owo_home_from_captures_dir(_captures_dir: &Path, owo_home: &Path) -> PathBuf {
-    strip_trailing_slashes(owo_home)
 }
 
 #[cfg(test)]
@@ -1190,6 +1336,67 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read(&existing)?, original);
+
+        // Invalid prefix must fail closed before creating directories.
+        for bad_prefix in ["", "../escape", "a/b", "bad.prefix"] {
+            assert!(
+                stage_validate_and_promote_png(
+                    &owo_home,
+                    bad_prefix,
+                    &synthetic_png(16, 16),
+                    None,
+                    CAPTURE_MAX_PNG_DIM
+                )
+                .is_err(),
+                "invalid prefix '{bad_prefix}' must fail closed"
+            );
+        }
+
+        // Non-PNG 0644 file must NOT have its permissions mutated when read_and_validate fails.
+        let plain_txt = approved.join("note.png");
+        fs::write(&plain_txt, b"not a png payload")?;
+        fs::set_permissions(&plain_txt, Permissions::from_mode(0o644))?;
+        assert!(read_and_validate_png_file_with_max_dim(&plain_txt, CAPTURE_MAX_PNG_DIM).is_err());
+        assert_eq!(
+            fs::symlink_metadata(&plain_txt)?.permissions().mode() & 0o7777,
+            0o644,
+            "failed PNG validation must never chmod non-PNG files"
+        );
+
+        // Missing parent directory maps to CaptureError::NotFound (not PermissionDenied).
+        let missing_parent = root.0.join("does-not-exist/shot.png");
+        let missing_err = validate_capture_out_path(&missing_parent.to_string_lossy());
+        assert!(
+            matches!(missing_err, Err(CaptureError::NotFound(_))),
+            "expected NotFound for missing parent dir, got {missing_err:?}"
+        );
+
+        // EXDEV dirfd temp+rename helper overwrites regular target 0600 and refuses symlink target.
+        let parent_fd = open_capture_dir_nofollow(&approved, "approved")?;
+        let new_bytes = synthetic_png(40, 30);
+        let existing_name = CString::new("keep.png")?;
+        promote_via_dirfd_temp_rename(
+            parent_fd.as_raw_fd(),
+            &existing_name,
+            &existing,
+            &new_bytes,
+        )?;
+        assert_eq!(fs::read(&existing)?, new_bytes);
+        assert_eq!(
+            fs::symlink_metadata(&existing)?.permissions().mode() & 0o7777,
+            0o600
+        );
+        let sym_name = CString::new("sym.png")?;
+        assert!(
+            promote_via_dirfd_temp_rename(
+                parent_fd.as_raw_fd(),
+                &sym_name,
+                &sym_target,
+                &original
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&existing)?, new_bytes);
 
         Ok(())
     }

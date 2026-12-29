@@ -89,7 +89,8 @@ final class SpeakSurfaceControllerTests: XCTestCase {
             }
             return try dispatcher.dispatchRequest(
                 method: "service.call",
-                params: try JSONValue.fromEncodable(call)
+                params: try JSONValue.fromEncodable(call),
+                deferQuitSideEffect: true
             )
         }
 
@@ -103,6 +104,7 @@ final class SpeakSurfaceControllerTests: XCTestCase {
 
         // 1. Open and toggle studio route through `panel_open` and `panel_close`.
         surface.handleOpenStudio(tab: .settings)
+        surface.waitForPendingActions()
         surface.handleToggleStudio()
         surface.waitForPendingActions()
         studioVisible.set(true)
@@ -302,5 +304,41 @@ final class SpeakSurfaceControllerTests: XCTestCase {
         }
         XCTAssertTrue(serveExited.get(), "OwodProductLink.run must exit cleanly after lifecycle.quit RPC")
         XCTAssertEqual(quitFired.snapshot().count, 1)
+    }
+
+    @MainActor
+    func testDispatcherLifecycleQuitServiceCallAndRapidDoubleToggle() throws {
+        let (dispatcher, _) = try makeDispatcher(connected: false)
+        let quitCount = LockedList<Bool>()
+        dispatcher.onQuitRequested = { quitCount.append(true) }
+
+        // Direct service.call(action: "lifecycle.quit") must normalize cleanly instead of "speak.lifecycle.quit".
+        let quitParams: [String: JSONValue] = [
+            "service_id": .string("speak"),
+            "action": .string("lifecycle.quit"),
+            "arguments": .object([:]),
+        ]
+        let res = try dispatcher.dispatchRequest(
+            method: "service.call",
+            params: quitParams
+        )
+        XCTAssertEqual(res["quitting"]?.boolValue, true)
+        XCTAssertEqual(quitCount.snapshot().count, 1)
+
+        // Rapid double-toggle while window visibility hasn't flipped yet sends panel_open then panel_close.
+        let calls = LockedList<String>()
+        let (connectedDispatcher, _) = try makeDispatcher(connected: true)
+        let actions = SpeakUIActions(dispatcher: connectedDispatcher) { req in
+            calls.append(req.action)
+            return ["open": .bool(req.action == "panel_open")]
+        }
+        let surface = SpeakSurfaceController(
+            actions: actions,
+            isStudioVisible: { false }
+        )
+        surface.handleToggleStudio()
+        surface.handleToggleStudio()
+        surface.waitForPendingActions()
+        XCTAssertEqual(calls.snapshot(), ["panel_open", "panel_close"])
     }
 }

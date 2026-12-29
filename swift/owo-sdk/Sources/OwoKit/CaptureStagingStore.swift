@@ -51,31 +51,43 @@ public enum CaptureStagingStore {
         }
     }()
 
+    /// Resolves and validates `~/.owo/global/captures` via `$OWO_HOME/global/captures` ->
+    /// `$HOME/.owo/global/captures`, failing closed on relative or unsafe env paths.
+    public static func resolveDefaultCapturesRoot(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> URL {
+        let owoHomePath: String
+        if let raw = environment["OWO_HOME"], !raw.isEmpty {
+            try validateAbsoluteDirSyntax(raw, label: "OWO_HOME")
+            owoHomePath = SafePathPolicy.collapseRepeatedSlashes(raw)
+        } else if let home = environment["HOME"], !home.isEmpty {
+            try validateAbsoluteDirSyntax(home, label: "HOME")
+            owoHomePath = SafePathPolicy.collapseRepeatedSlashes(home + "/.owo")
+        } else {
+            let fallback = FileManager.default.homeDirectoryForCurrentUser.path
+            try validateAbsoluteDirSyntax(fallback, label: "HOME")
+            owoHomePath = SafePathPolicy.collapseRepeatedSlashes(fallback + "/.owo")
+        }
+        return URL(fileURLWithPath: owoHomePath + "/global/captures", isDirectory: true)
+    }
+
     /// Resolves `~/.owo/global/captures` via `$OWO_HOME/global/captures` -> `$HOME/.owo/global/captures`.
     public static func defaultCapturesRoot(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> URL {
-        let owoHome: URL
-        if let raw = environment["OWO_HOME"], !raw.isEmpty {
-            owoHome = URL(fileURLWithPath: raw, isDirectory: true)
-        } else if let home = environment["HOME"], !home.isEmpty {
-            owoHome = URL(fileURLWithPath: home, isDirectory: true)
-                .appendingPathComponent(".owo", isDirectory: true)
-        } else {
-            owoHome = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".owo", isDirectory: true)
+        if let resolved = try? resolveDefaultCapturesRoot(environment: environment) {
+            return resolved
         }
-        return owoHome
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".owo", isDirectory: true)
             .appendingPathComponent("global", isDirectory: true)
             .appendingPathComponent("captures", isDirectory: true)
     }
 
-    /// Validates a caller-supplied `--out` path without creating, modifying, or truncating any file.
-    ///
-    /// Rejects relative paths, `.`/`..`, NUL/control bytes, non-`.png` extensions, target or ancestor
-    /// symlinks (permitting only Darwin `/tmp` and `/var` as non-terminal root aliases), missing or
-    /// world-writable parent directories, and existing symlink or non-regular target entries.
-    public static func validateOutPath(_ rawPath: String) throws -> URL {
+    /// Pure syntax validation for `--out` paths (zero filesystem syscalls; safe for DTO validation).
+    /// Returns the collapsed absolute path string.
+    @discardableResult
+    public static func validateOutPathSyntax(_ rawPath: String) throws -> String {
         let utf8 = Array(rawPath.utf8)
         guard utf8.count >= 2 && utf8.count <= 1024 else {
             throw OwoCtlError.invalidPath(path: rawPath, reason: "out_path length must be 2..=1024 bytes")
@@ -92,14 +104,25 @@ public enum CaptureStagingStore {
 
         let collapsed = SafePathPolicy.collapseRepeatedSlashes(rawPath)
         let leafName = (collapsed as NSString).lastPathComponent
-        guard !leafName.isEmpty, leafName != "/", leafName.lowercased().hasSuffix(".png") else {
-            throw OwoCtlError.invalidPath(path: rawPath, reason: "out_path must end with .png")
+        guard leafName.count > 4, leafName != "/", leafName.lowercased().hasSuffix(".png") else {
+            throw OwoCtlError.invalidPath(path: rawPath, reason: "out_path must end with a non-empty .png filename")
         }
         if leafName.utf8.count > 255 {
             throw OwoCtlError.invalidPath(path: rawPath, reason: "out_path filename exceeds NAME_MAX")
         }
+        return collapsed
+    }
 
-        try refuseSymlinksStrict(collapsed)
+    /// Validates a caller-supplied `--out` path without creating, modifying, or truncating any file.
+    ///
+    /// Rejects relative paths, `.`/`..`, NUL/control bytes, non-`.png` extensions, target or ancestor
+    /// symlinks (permitting only Darwin `/tmp` and `/var` as non-terminal root aliases), missing or
+    /// world-writable parent directories, and existing symlink or non-regular target entries.
+    public static func validateOutPath(_ rawPath: String) throws -> URL {
+        let collapsed = try validateOutPathSyntax(rawPath)
+        let leafName = (collapsed as NSString).lastPathComponent
+
+        try SafePathPolicy.refuseSymlinksOnAncestors(collapsed, allowRootAliasesOnTerminal: false)
 
         let parentPath = SafePathPolicy.parentDirectory(of: collapsed)
         let parentFD = try openDirNoFollow(parentPath)
@@ -224,9 +247,9 @@ public enum CaptureStagingStore {
     }
 
     /// Executes the full three-step capture policy:
-    /// 1. Upfront validation of `requestedOutPath` (zero disk writes on invalid path).
-    /// 2. Atomic `0600` staging inside `capturesRoot` (`0700` dir, `O_NOFOLLOW`).
-    /// 3. On-disk `O_NOFOLLOW` `0600` read-back + strict PNG & SHA-256 validation.
+    /// 1. Upfront validation of `prefix`, `requestedOutPath`, and PNG payload (zero disk writes on invalid inputs).
+    /// 2. Atomic `0600` staging inside `capturesRoot` (`0700` dir, `O_NOFOLLOW`, fail-closed on world-writable dirs).
+    /// 3. On-disk `O_NOFOLLOW` `0600` owner-UID and byte-equality verification.
     /// 4. Atomic `0600` dirfd promotion to `requestedOutPath` when supplied (cleaning up staging on success/error).
     public static func stageValidateAndPromote(
         pngData: Data,
@@ -234,8 +257,10 @@ public enum CaptureStagingStore {
         prefix: String,
         requestedOutPath: String? = nil,
         defaultFilename: String? = nil,
-        maxDimension: Int = defaultMaxPngDimension
+        maxDimension: Int = defaultMaxPngDimension,
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> (url: URL, validated: ValidatedCapturePNG) {
+        try validatePrefix(prefix)
         let externalTarget: URL?
         if let requestedOutPath {
             externalTarget = try validateOutPath(requestedOutPath)
@@ -243,19 +268,26 @@ public enum CaptureStagingStore {
             externalTarget = nil
         }
 
-        // Reject malformed PNG bytes before touching disk.
-        _ = try validatePNGBytes(pngData, maxDimension: maxDimension)
+        // Reject malformed PNG bytes once before touching disk.
+        let validated = try validatePNGBytes(pngData, maxDimension: maxDimension)
 
-        let rootURL = (capturesRoot ?? defaultCapturesRoot()).standardizedFileURL
-        let rootPath = SafePathPolicy.collapseRepeatedSlashes(rootURL.path)
-        try refuseSymlinksStrict(rootPath)
-        try OwoCtlSwift.ensureSocketDir(rootPath)
+        let rawRootPath: String
+        if let capturesRoot {
+            rawRootPath = capturesRoot.path
+            try validateAbsoluteDirSyntax(rawRootPath, label: "capturesRoot")
+        } else {
+            rawRootPath = try resolveDefaultCapturesRoot(environment: environment).path
+        }
+        let rootPath = SafePathPolicy.collapseRepeatedSlashes(rawRootPath)
+        try ensurePrivateCapturesRoot(rootPath)
 
         let stageName: String
+        let isFreshUniqueName: Bool
         if externalTarget != nil {
             stageName = "\(prefix)-stage-\(UUID().uuidString.lowercased()).png"
+            isFreshUniqueName = true
         } else if let defaultFilename {
-            guard !defaultFilename.isEmpty,
+            guard defaultFilename.count > 4,
                   !defaultFilename.contains("/"),
                   defaultFilename != ".",
                   defaultFilename != "..",
@@ -264,20 +296,28 @@ public enum CaptureStagingStore {
                 throw OwoCtlError.invalidPath(path: defaultFilename, reason: "invalid default capture filename")
             }
             stageName = defaultFilename
+            isFreshUniqueName = false
         } else {
             stageName = "\(prefix)-\(UUID().uuidString.lowercased()).png"
+            isFreshUniqueName = true
         }
 
         let stagedURL = URL(fileURLWithPath: rootPath, isDirectory: true)
             .appendingPathComponent(stageName, isDirectory: false)
-        var shouldCleanupStaged = true
+        var existedBeforeWrite = false
+        if !isFreshUniqueName {
+            var st = Darwin.stat()
+            existedBeforeWrite = (Darwin.lstat(stagedURL.path, &st) == 0)
+        }
+        var shouldCleanupStaged = false
         defer {
             if shouldCleanupStaged {
                 unlinkRegularFileBestEffort(parentPath: rootPath, leafName: stageName)
             }
         }
 
-        try SafeFileStore.atomicWrite0600(data: pngData, to: stagedURL, ensureSecureParent: true)
+        try SafeFileStore.atomicWrite0600(data: pngData, to: stagedURL, ensureSecureParent: false)
+        shouldCleanupStaged = isFreshUniqueName || !existedBeforeWrite
 
         guard let verifiedBytes = try SafeFileStore.read0600NoFollow(
             at: stagedURL,
@@ -286,7 +326,9 @@ public enum CaptureStagingStore {
         ) else {
             throw OwoCtlError.invalidPath(path: stagedURL.path, reason: "staged capture file disappeared")
         }
-        let validated = try validatePNGBytes(verifiedBytes, maxDimension: maxDimension)
+        guard verifiedBytes == pngData else {
+            throw OwoCtlError.invalidParams("staged capture diverged on disk during verification")
+        }
 
         if let target = externalTarget {
             try promoteStagedPNG(
@@ -305,33 +347,174 @@ public enum CaptureStagingStore {
 
     // MARK: - Private Helpers
 
+    private static func validatePrefix(_ prefix: String) throws {
+        let bytes = Array(prefix.utf8)
+        guard !bytes.isEmpty, bytes.count <= 64 else {
+            throw OwoCtlError.invalidPath(path: prefix, reason: "capture prefix must be 1..=64 ASCII characters")
+        }
+        for b in bytes {
+            let ok = (b >= 0x30 && b <= 0x39)
+                || (b >= 0x41 && b <= 0x5A)
+                || (b >= 0x61 && b <= 0x7A)
+                || b == 0x2D
+                || b == 0x5F
+            if !ok {
+                throw OwoCtlError.invalidPath(path: prefix, reason: "capture prefix must contain only [A-Za-z0-9_-]")
+            }
+        }
+    }
+
+    private static func validateAbsoluteDirSyntax(_ rawPath: String, label: String) throws {
+        let utf8 = Array(rawPath.utf8)
+        guard !utf8.isEmpty, rawPath.hasPrefix("/") else {
+            throw OwoCtlError.invalidPath(path: rawPath, reason: "\(label) must be an absolute path")
+        }
+        if utf8.contains(where: { $0 == 0 || $0 < 0x20 || $0 == 0x7F }) {
+            throw OwoCtlError.invalidPath(path: rawPath, reason: "\(label) must not contain NUL or control bytes")
+        }
+        for segment in rawPath.split(separator: "/") where segment == "." || segment == ".." {
+            throw OwoCtlError.invalidPath(path: rawPath, reason: "\(label) must not contain '.' or '..' segments")
+        }
+    }
+
+    /// Mirrors Rust `owo_ctl::capture::ensure_captures_dir`: validates raw path + ancestors,
+    /// fails closed on existing world-writable (`0o002`), special-bit (`0o7000`), or foreign-owned
+    /// directories instead of silently `fchmod`ing them, and creates missing directories with `0700`.
+    private static func ensurePrivateCapturesRoot(_ rootPath: String) throws {
+        try SafePathPolicy.refuseSymlinksOnAncestors(rootPath, allowRootAliasesOnTerminal: false)
+
+        // When laid out as `<owo_home>/global/captures`, enforce the same private-dir policy on
+        // `<owo_home>` and `<owo_home>/global` before creating/verifying `captures`.
+        let leaf = (rootPath as NSString).lastPathComponent
+        let parent = SafePathPolicy.parentDirectory(of: rootPath)
+        let parentLeaf = (parent as NSString).lastPathComponent
+        if leaf == "captures", parentLeaf == "global" {
+            let owoHome = SafePathPolicy.parentDirectory(of: parent)
+            if !owoHome.isEmpty, owoHome != "/" {
+                try ensureSinglePrivateDir(owoHome)
+            }
+            try ensureSinglePrivateDir(parent)
+        }
+        try ensureSinglePrivateDir(rootPath)
+    }
+
+    private static func ensureSinglePrivateDir(_ dirPath: String) throws {
+        try SafePathPolicy.refuseSymlinksOnAncestors(dirPath, allowRootAliasesOnTerminal: false)
+        var st = Darwin.stat()
+        let euid = Darwin.geteuid()
+        if Darwin.lstat(dirPath, &st) == 0 {
+            let ftype = st.st_mode & S_IFMT
+            if ftype == S_IFLNK {
+                throw OwoCtlError.symlinkRefused(dirPath)
+            }
+            if ftype != S_IFDIR {
+                throw OwoCtlError.invalidPath(path: dirPath, reason: "capture directory path is not a directory")
+            }
+            let mode = UInt32(st.st_mode) & 0o7777
+            if st.st_uid != euid {
+                throw OwoCtlError.insecurePermissions(
+                    path: dirPath,
+                    mode: mode,
+                    uid: st.st_uid,
+                    expectedUid: euid,
+                    reason: "capture directory is not owned by the current effective user"
+                )
+            }
+            if (mode & 0o7000) != 0 {
+                throw OwoCtlError.insecurePermissions(
+                    path: dirPath,
+                    mode: mode,
+                    uid: st.st_uid,
+                    expectedUid: euid,
+                    reason: "capture directory has disallowed special mode bits"
+                )
+            }
+            if (mode & 0o002) != 0 {
+                throw OwoCtlError.insecurePermissions(
+                    path: dirPath,
+                    mode: mode,
+                    uid: st.st_uid,
+                    expectedUid: euid,
+                    reason: "capture directory is world-writable"
+                )
+            }
+        } else if errno == ENOENT {
+            try createDirChain0700(dirPath)
+        } else {
+            throw SafeFileStore.ioError(context: "lstat(dir)", code: errno, path: dirPath)
+        }
+
+        let dirFD = try openDirNoFollow(dirPath)
+        defer { _ = Darwin.close(dirFD) }
+        var fdStat = Darwin.stat()
+        guard Darwin.fstat(dirFD, &fdStat) == 0 else {
+            throw SafeFileStore.ioError(context: "fstat(dir)", code: errno, path: dirPath)
+        }
+        guard (fdStat.st_mode & S_IFMT) == S_IFDIR else {
+            throw OwoCtlError.invalidPath(path: dirPath, reason: "capture directory is not a directory")
+        }
+        let fullMode = UInt32(fdStat.st_mode) & 0o7777
+        if fdStat.st_uid != euid {
+            throw OwoCtlError.insecurePermissions(
+                path: dirPath,
+                mode: fullMode,
+                uid: fdStat.st_uid,
+                expectedUid: euid,
+                reason: "capture directory is not owned by the current effective user"
+            )
+        }
+        if (fullMode & 0o7000) != 0 || (fullMode & 0o002) != 0 {
+            throw OwoCtlError.insecurePermissions(
+                path: dirPath,
+                mode: fullMode,
+                uid: fdStat.st_uid,
+                expectedUid: euid,
+                reason: "capture directory has world-writable or special mode bits"
+            )
+        }
+        if fullMode != 0o700 {
+            guard Darwin.fchmod(dirFD, mode_t(0o700)) == 0 else {
+                throw SafeFileStore.ioError(context: "fchmod 0700", code: errno, path: dirPath)
+            }
+        }
+    }
+
+    private static func createDirChain0700(_ dirPath: String) throws {
+        var missing: [String] = []
+        var cursor = dirPath
+        while cursor != "/" && !cursor.isEmpty {
+            var st = Darwin.stat()
+            if Darwin.lstat(cursor, &st) == 0 {
+                if (st.st_mode & S_IFMT) == S_IFLNK {
+                    if !SafePathPolicy.allowedDarwinRootAliases.contains(cursor) {
+                        throw OwoCtlError.symlinkRefused(cursor)
+                    }
+                }
+                break
+            }
+            if errno != ENOENT {
+                throw SafeFileStore.ioError(context: "lstat(mkdir)", code: errno, path: cursor)
+            }
+            missing.append(cursor)
+            let parent = SafePathPolicy.parentDirectory(of: cursor)
+            if parent == cursor { break }
+            cursor = parent
+        }
+        for path in missing.reversed() {
+            if Darwin.mkdir(path, mode_t(0o700)) != 0 {
+                let code = errno
+                if code != EEXIST {
+                    throw SafeFileStore.ioError(context: "mkdir", code: code, path: path)
+                }
+            }
+        }
+    }
+
     private static func readBEU32(_ bytes: UnsafeBufferPointer<UInt8>, at index: Int) -> UInt32 {
         (UInt32(bytes[index]) << 24)
             | (UInt32(bytes[index + 1]) << 16)
             | (UInt32(bytes[index + 2]) << 8)
             | UInt32(bytes[index + 3])
-    }
-
-    /// Rejects symlinks on `path` and every ancestor, allowing `/tmp` and `/var` ONLY as non-terminal ancestors.
-    private static func refuseSymlinksStrict(_ collapsedPath: String) throws {
-        try SafePathPolicy.validateSafePath(collapsedPath)
-        var current = collapsedPath
-        var isTerminal = true
-        var visited = Set<String>()
-        while !current.isEmpty && current != "/" && !visited.contains(current) {
-            visited.insert(current)
-            var st = Darwin.stat()
-            if Darwin.lstat(current, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
-                let allowedRootAlias = !isTerminal && SafePathPolicy.allowedDarwinRootAliases.contains(current)
-                if !allowedRootAlias {
-                    throw OwoCtlError.symlinkRefused(current)
-                }
-            }
-            let parent = (current as NSString).deletingLastPathComponent
-            if parent == current { break }
-            current = parent
-            isTerminal = false
-        }
     }
 
     private static func openDirNoFollow(_ path: String) throws -> Int32 {
@@ -341,7 +524,7 @@ public enum CaptureStagingStore {
             if code == ELOOP {
                 throw OwoCtlError.symlinkRefused(path)
             }
-            throw ioError(context: "open(dir)", code: code, path: path)
+            throw SafeFileStore.ioError(context: "open(dir)", code: code, path: path)
         }
         return fd
     }
@@ -349,7 +532,7 @@ public enum CaptureStagingStore {
     private static func verifyNotWorldWritableDirectory(fd: Int32, path: String) throws {
         var st = Darwin.stat()
         guard Darwin.fstat(fd, &st) == 0 else {
-            throw ioError(context: "fstat(dir)", code: errno, path: path)
+            throw SafeFileStore.ioError(context: "fstat(dir)", code: errno, path: path)
         }
         guard (st.st_mode & S_IFMT) == S_IFDIR else {
             throw OwoCtlError.invalidPath(path: path, reason: "out_path parent must be a directory")
@@ -382,7 +565,7 @@ public enum CaptureStagingStore {
         if code == ENOENT {
             return
         }
-        throw ioError(context: "fstatat(target)", code: code, path: fullPath)
+        throw SafeFileStore.ioError(context: "fstatat(target)", code: code, path: fullPath)
     }
 
     private static func promoteStagedPNG(
@@ -392,7 +575,7 @@ public enum CaptureStagingStore {
         pngBytes: Data
     ) throws {
         let targetPath = SafePathPolicy.collapseRepeatedSlashes(targetURL.path)
-        try refuseSymlinksStrict(targetPath)
+        try SafePathPolicy.refuseSymlinksOnAncestors(targetPath, allowRootAliasesOnTerminal: false)
         let targetParentPath = SafePathPolicy.parentDirectory(of: targetPath)
         let targetLeafName = (targetPath as NSString).lastPathComponent
 
@@ -420,7 +603,7 @@ public enum CaptureStagingStore {
             _ = Darwin.unlinkat(stagedDirFD, stagedLeafName, 0)
             return
         }
-        throw ioError(context: "renameat(promote)", code: code, path: targetPath)
+        throw SafeFileStore.ioError(context: "renameat(promote)", code: code, path: targetPath)
     }
 
     private static func promoteViaDirFDTempRename(
@@ -441,7 +624,7 @@ public enum CaptureStagingStore {
             if code == ELOOP {
                 throw OwoCtlError.symlinkRefused(targetPath)
             }
-            throw ioError(context: "openat(promote-tmp)", code: code, path: targetPath)
+            throw SafeFileStore.ioError(context: "openat(promote-tmp)", code: code, path: targetPath)
         }
 
         var renamed = false
@@ -452,21 +635,21 @@ public enum CaptureStagingStore {
         }
 
         guard Darwin.fchmod(tmpFD, mode_t(0o600)) == 0 else {
-            throw ioError(context: "fchmod(promote-tmp)", code: errno, path: targetPath)
+            throw SafeFileStore.ioError(context: "fchmod(promote-tmp)", code: errno, path: targetPath)
         }
-        try writeAll(fd: tmpFD, data: pngBytes, path: targetPath)
+        try SafeFileStore.writeAll(fd: tmpFD, data: pngBytes, path: targetPath)
         guard Darwin.fsync(tmpFD) == 0 else {
-            throw ioError(context: "fsync(promote-tmp)", code: errno, path: targetPath)
+            throw SafeFileStore.ioError(context: "fsync(promote-tmp)", code: errno, path: targetPath)
         }
         guard Darwin.close(tmpFD) == 0 else {
             tmpOpen = false
-            throw ioError(context: "close(promote-tmp)", code: errno, path: targetPath)
+            throw SafeFileStore.ioError(context: "close(promote-tmp)", code: errno, path: targetPath)
         }
         tmpOpen = false
 
         try verifyTargetSlotNoFollow(dirFD: targetDirFD, leafName: targetLeafName, fullPath: targetPath)
         guard Darwin.renameat(targetDirFD, tmpName, targetDirFD, targetLeafName) == 0 else {
-            throw ioError(context: "renameat(promote-exdev)", code: errno, path: targetPath)
+            throw SafeFileStore.ioError(context: "renameat(promote-exdev)", code: errno, path: targetPath)
         }
         renamed = true
         _ = Darwin.fsync(targetDirFD)
@@ -482,32 +665,5 @@ public enum CaptureStagingStore {
         {
             _ = Darwin.unlinkat(dirFD, leafName, 0)
         }
-    }
-
-    private static func writeAll(fd: Int32, data: Data, path: String) throws {
-        try data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return }
-            var offset = 0
-            while offset < rawBuf.count {
-                let n = Darwin.write(fd, base.advanced(by: offset), rawBuf.count - offset)
-                if n < 0 {
-                    let code = errno
-                    if code == EINTR { continue }
-                    throw ioError(context: "write", code: code, path: path)
-                }
-                if n == 0 {
-                    throw ioError(context: "write EOF", code: EPIPE, path: path)
-                }
-                offset += n
-            }
-        }
-    }
-
-    private static func ioError(context: String, code: Int32, path: String) -> OwoCtlError {
-        .ioError(
-            context: "\(context) \(path)",
-            code: code,
-            message: String(cString: Darwin.strerror(code))
-        )
     }
 }

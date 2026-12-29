@@ -1803,6 +1803,7 @@ mod macos_window {
         pending_link: Option<(u16, u16, String, String)>,
         pending_refresh: Option<RefreshRequest>,
         external_activate_pid: Option<u32>,
+        needs_terminal_grid_resize: bool,
     }
 
     impl AppKitHostEffectExecutor {
@@ -1812,6 +1813,7 @@ mod macos_window {
                 pending_link: None,
                 pending_refresh: None,
                 external_activate_pid: None,
+                needs_terminal_grid_resize: false,
             }
         }
 
@@ -1824,6 +1826,12 @@ mod macos_window {
             logical_w: u32,
             logical_h: u32,
         ) -> DeferredAppKitHostEffects {
+            if self.needs_terminal_grid_resize {
+                let (cols, rows) = rt.terminal_grid_for_current_state(logical_w, logical_h);
+                if let Err(err) = rt.resize_active_terminal(cols, rows) {
+                    eprintln!("owo-mux terminal-grid resize warning: {err}");
+                }
+            }
             if let Some((row, column, session, url)) = self.pending_link {
                 if let Some(request) = rt.link_request_for_open(row, column, session, url) {
                     if let Err(err) = std::thread::Builder::new()
@@ -1882,8 +1890,10 @@ mod macos_window {
                         self.pending_refresh = Some(RefreshRequest::LiveRefresh);
                     }
                 }
+                HostEffect::TerminalGridResize { .. } => {
+                    self.needs_terminal_grid_resize = true;
+                }
                 HostEffect::HyperlinkOpen { .. }
-                | HostEffect::TerminalGridResize { .. }
                 | HostEffect::Shutdown
                 | HostEffect::AudioCue { .. }
                 | HostEffect::Caffeine { .. }
@@ -2268,8 +2278,6 @@ mod macos_window {
                     );
                     if let Err(err) = &result {
                         eprintln!("owo-mux ui input dispatch warning: {err}");
-                        // Drain any partial host effects queued before the warning.
-                        let _ = MuxController::drain_host_effects_with(&mut rt, &mut executor);
                     }
                     deferred = executor.apply_runtime_effects(
                         &mut rt,
@@ -6842,7 +6850,12 @@ fn main() -> ExitCode {
             }
         };
         let rt = match build_capture_runtime(&opts, UptimeClock::new(), target, false) {
-            Ok(r) => Arc::new(Mutex::new(r)),
+            Ok(mut r) => {
+                r.set_host_effect_executor(Some(Arc::new(Mutex::new(
+                    owo_mux::mux_controller::HeadlessHostEffectExecutor,
+                ))));
+                Arc::new(Mutex::new(r))
+            }
             Err(err) => {
                 eprintln!("owo-mux headless init error: {err}");
                 return ExitCode::FAILURE;

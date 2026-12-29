@@ -1,6 +1,5 @@
 import CoreGraphics
 import CoreText
-import CryptoKit
 import Darwin
 import Foundation
 import ImageIO
@@ -604,25 +603,6 @@ public enum SpeakOffscreenRenderer {
             displayMode: skin.displayMode,
             renderMs: renderMs,
             layoutRects: layoutRects
-        )
-    }
-
-    /// Resolves a validated capture output URL using the shared `OwoKit.CaptureStagingStore` policy:
-    /// omitted paths allocate inside `capturesRoot` (`~/.owo/global/captures/`); explicit external
-    /// `--out` paths must pass fail-closed symlink, traversal, `.png`, and non-world-writable checks.
-    public static func resolveSafeOutputURL(
-        requestedPath: String?,
-        capturesRoot: URL?,
-        defaultPrefix: String = "speak"
-    ) throws -> URL {
-        if let requestedPath {
-            return try CaptureStagingStore.validateOutPath(requestedPath)
-        }
-        let defaultRoot = (capturesRoot ?? CaptureStagingStore.defaultCapturesRoot()).standardizedFileURL
-        try SpeakPathPolicy.ensureSecureDirectory(defaultRoot.path)
-        return defaultRoot.appendingPathComponent(
-            "\(defaultPrefix)-\(UUID().uuidString.lowercased()).png",
-            isDirectory: false
         )
     }
 

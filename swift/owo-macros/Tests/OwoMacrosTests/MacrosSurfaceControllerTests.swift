@@ -244,4 +244,37 @@ final class MacrosSurfaceControllerTests: XCTestCase {
         XCTAssertTrue(runnerExited.get(), "MacroDaemonRunner must exit cleanly after lifecycle.quit RPC")
         XCTAssertEqual(hostAdapter.quitCount, 1)
     }
+
+    @MainActor
+    func testRapidDoubleToggleEvaluatesVisibilityAfterPriorActionCompletes() async throws {
+        let visible = MutableBox(false)
+        let actions = MutableBox<[String]>([])
+        let backend = MacrosStudioControlBackend(
+            initialSnapshot: MacrosStudioDaemonSnapshot(isSyncedToOwod: true),
+            controlCall: { call in
+                actions.value.append(call.action)
+                if call.action == "panel_open" {
+                    visible.value = true
+                    return ["opened": .bool(true)]
+                }
+                if call.action == "panel_close" {
+                    visible.value = false
+                    return ["closed": .bool(true)]
+                }
+                return [:]
+            },
+            configSet: { _, _, _ in [:] }
+        )
+        let surface = MacrosSurfaceController(
+            backend: backend,
+            isWindowVisible: { visible.value }
+        )
+
+        surface.handleToggleWindow()
+        surface.handleToggleWindow()
+        await surface.waitForPendingAction()
+
+        XCTAssertNil(surface.lastErrorMessage)
+        XCTAssertEqual(actions.value, ["panel_open", "panel_close"])
+    }
 }

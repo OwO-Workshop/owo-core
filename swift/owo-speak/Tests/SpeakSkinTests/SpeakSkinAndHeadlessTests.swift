@@ -96,7 +96,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertNotEqual(biomeCap.sha256, minimalCap.sha256)
         XCTAssertEqual(biomeCap.layoutRects, minimalCap.layoutRects)
 
-        // Fail-closed: reject `..` traversal, external absolute paths, non-.png extensions, foreign surface, and OOM pixel sizes.
+        // Fail-closed: reject `..` traversal, world-writable /tmp paths, non-.png extensions, foreign surface, and OOM pixel sizes.
         XCTAssertThrowsError(try SpeakOffscreenRenderer.capture(
             request: CaptureRequest(outPath: "../escape.png"),
             skin: NativeMinimalSkin(),

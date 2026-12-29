@@ -1,5 +1,3 @@
-import Foundation
-import OwoCtlSwift
 import OwoMacros
 
 /// Single-entry `@MainActor` surface controller routing OwO Macros menu-bar actions
@@ -51,14 +49,15 @@ public final class MacrosSurfaceController {
     }
 
     /// Routes menu-bar icon toggle through `macros.panel_close` (when visible) or `macros.panel_open`.
+    /// Evaluates `isWindowVisible()` inside the serialized `@MainActor` chain so rapid double-clicks
+    /// observe post-transition visibility instead of stale pre-dispatch state.
     public func handleToggleWindow() {
         guard let backend else {
             onPreAttachToggleWindow()
             return
         }
-        let visible = isWindowVisible()
-        enqueue(action: visible ? "panel_close" : "panel_open") {
-            if visible {
+        enqueue(action: "panel_toggle") { [isWindowVisible] in
+            if isWindowVisible() {
                 _ = try await backend.closePanel()
             } else {
                 _ = try await backend.openPanel(tab: nil)

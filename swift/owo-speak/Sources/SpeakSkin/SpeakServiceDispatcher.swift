@@ -714,14 +714,20 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         return (res, streamID, ownedFD)
     }
 
-    public func dispatchRequest(method: String, params: [String: JSONValue]) throws -> [String: JSONValue] {
+    public func dispatchRequest(
+        method: String,
+        params: [String: JSONValue],
+        deferQuitSideEffect: Bool = false
+    ) throws -> [String: JSONValue] {
         let commandName: String
         let arguments: [String: JSONValue]
         var callContext: CallContext?
 
         if method == "service.call" {
             let call = try JSONValue.object(params).decode(ServiceCallParams.self)
-            commandName = "\(call.serviceId).\(call.action)"
+            commandName = call.action == "lifecycle.quit"
+                ? "lifecycle.quit"
+                : "\(call.serviceId).\(call.action)"
             arguments = call.arguments
             let stack = call.callStack + (call.callStack.contains(OwoCtlConstants.speakServiceID) ? [] : [OwoCtlConstants.speakServiceID])
             callContext = CallContext(
@@ -864,11 +870,11 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             callback?()
             return ["open": .bool(false)]
 
-        case "speak.quit", "lifecycle.quit":
+        case "speak.quit", "lifecycle.quit", "speak.lifecycle.quit":
             guard arguments.isEmpty else {
                 throw OwoCtlError.invalidParams("lifecycle.quit accepts no arguments")
             }
-            if isStandalone {
+            if !deferQuitSideEffect {
                 let callback = callbackLock.withLock { _onQuitRequested }
                 callback?()
             }

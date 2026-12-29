@@ -6947,6 +6947,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 ))));
             }
         }
+        // Fail closed on unsafe `--out` BEFORE `build_scene` mutates runtime state.
+        if let Some(ref explicit) = req.out_path {
+            let _ = owo_ctl::validate_capture_out_path(explicit).map_err(|err| match err {
+                owo_ctl::CaptureError::InvalidPath(msg)
+                | owo_ctl::CaptureError::PermissionDenied(msg)
+                | owo_ctl::CaptureError::NotFound(msg) => RenderError::PathRejected(msg),
+                other => RenderError::Ctl(other.into()),
+            })?;
+        }
         let logical_w = req.width.unwrap_or(DEFAULT_CAPTURE_WIDTH);
         let logical_h = req.height.unwrap_or(DEFAULT_CAPTURE_HEIGHT);
         let scale = req.scale.unwrap_or(2.0);

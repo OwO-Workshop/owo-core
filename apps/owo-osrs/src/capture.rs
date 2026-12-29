@@ -352,14 +352,6 @@ pub fn validate_png_bytes(bytes: &[u8]) -> Result<ValidatedPng, OsrsError> {
     owo_ctl::validate_png_bytes_with_max_dim(bytes, MAX_PNG_DIM).map_err(map_capture_err)
 }
 
-/// Reads and validates a screenshot PNG file via `O_NOFOLLOW | O_NONBLOCK`, verifying via
-/// `fstat` that it is a regular file `<= 16 MiB` and enforcing `0600` on the opened FD.
-pub fn validate_png_file(path: &Path) -> Result<ValidatedPng, OsrsError> {
-    owo_ctl::read_and_validate_png_file_with_max_dim(path, MAX_PNG_DIM)
-        .map(|(validated, _)| validated)
-        .map_err(map_capture_err)
-}
-
 /// Builds and validates a wire-compliant `owo_ctl::CaptureResult` from a validated PNG file.
 pub fn build_capture_result(
     png_path: &Path,
@@ -516,9 +508,7 @@ pub fn validate_jailed_capture_path(
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use std::ffi::CString;
     use std::fs::Permissions;
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     static TEST_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -970,7 +960,6 @@ mod tests {
         fs::set_permissions(&world_dir, Permissions::from_mode(0o777))?;
         assert!(validate_requested_out_path(&world_dir.join("shot.png").to_string_lossy()).is_err());
 
-        // Exercise EXDEV temp+rename promotion directly via dirfd.
         // Intermediate ancestor symlink: <root>/link-anc/sub/shot.png must fail closed.
         let real_anc_sub = root.join("real-anc/sub");
         fs::create_dir_all(&real_anc_sub)?;
@@ -978,28 +967,9 @@ mod tests {
         symlink(root.join("real-anc"), &link_anc)?;
         assert!(validate_requested_out_path(&link_anc.join("sub/shot.png").to_string_lossy()).is_err());
 
-        let parent_fd = owo_ctl::open_capture_dir_nofollow(&approved, "approved")?;
-        let new_bytes = synthetic_png(40, 30);
-        let target_name = CString::new("existing.png")?;
-        owo_ctl::promote_via_dirfd_temp_rename(parent_fd.as_raw_fd(), &target_name, &existing, &new_bytes)?;
-        assert_eq!(fs::read(&existing)?, new_bytes);
-        assert_eq!(
-            fs::symlink_metadata(&existing)?.permissions().mode() & 0o777,
-            0o600
-        );
-
-        // EXDEV temp+rename refuses symlink target without clobbering link destination.
-        let sym_name = CString::new("sym.png")?;
-        assert!(
-            owo_ctl::promote_via_dirfd_temp_rename(
-                parent_fd.as_raw_fd(),
-                &sym_name,
-                &sym_target,
-                &original
-            )
-            .is_err()
-        );
-        assert_eq!(fs::read(&existing)?, new_bytes);
+        // Existing target remains intact after every rejected out_path.
+        assert_eq!(fs::read(&existing)?, original);
+        assert!(validate_requested_out_path(&sym_target.to_string_lossy()).is_err());
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

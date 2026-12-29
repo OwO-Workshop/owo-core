@@ -189,4 +189,50 @@ final class CaptureStagingStoreTests: XCTestCase {
         XCTAssertThrowsError(try CaptureStagingStore.validatePNGBytes(syntheticPNG(width: 0, height: 10)))
         XCTAssertThrowsError(try CaptureStagingStore.validatePNGBytes(syntheticPNG(width: 16_385, height: 10)))
     }
+
+    func testCapturesRootWorldWritableTraversalPrefixDotfileAndPreExistingPreserved() throws {
+        let root = try makeTempDir("hardening")
+        let approvedDir = root.appendingPathComponent("approved", isDirectory: true)
+        try FileManager.default.createDirectory(at: approvedDir, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: approvedDir.path)
+
+        // 1. Existing 0777 capturesRoot MUST fail closed without silently chmodding it to 0700.
+        let worldCaptures = root.appendingPathComponent("world-owo/global/captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: worldCaptures, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: worldCaptures.path)
+        XCTAssertThrowsError(try CaptureStagingStore.stageValidateAndPromote(
+            pngData: syntheticPNG(),
+            capturesRoot: worldCaptures,
+            prefix: "speak"
+        ))
+        var st = Darwin.stat()
+        XCTAssertEqual(Darwin.lstat(worldCaptures.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o777, "world-writable capturesRoot must not be silently chmodded")
+
+        // 2. Traversal `..` in capturesRoot must fail closed (must not be collapsed by standardizedFileURL).
+        let traversalCaptures = URL(fileURLWithPath: "\(root.path)/sub/../captures", isDirectory: true)
+        XCTAssertThrowsError(try CaptureStagingStore.stageValidateAndPromote(
+            pngData: syntheticPNG(),
+            capturesRoot: traversalCaptures,
+            prefix: "speak"
+        ))
+
+        // 3. Relative OWO_HOME must fail closed instead of anchoring to CWD.
+        XCTAssertThrowsError(try CaptureStagingStore.stageValidateAndPromote(
+            pngData: syntheticPNG(),
+            capturesRoot: nil,
+            prefix: "speak",
+            environment: ["OWO_HOME": "relative/owo"]
+        ))
+
+        // 4. Empty-stem dotfile `/.png` and invalid prefixes must fail closed.
+        XCTAssertThrowsError(try CaptureStagingStore.validateOutPath("\(approvedDir.path)/.png"))
+        for badPrefix in ["", "../escape", "a/b", "bad.prefix"] {
+            XCTAssertThrowsError(try CaptureStagingStore.stageValidateAndPromote(
+                pngData: syntheticPNG(),
+                capturesRoot: root.appendingPathComponent("ok-owo/global/captures", isDirectory: true),
+                prefix: badPrefix
+            ), "invalid prefix '\(badPrefix)' must fail closed")
+        }
+    }
 }

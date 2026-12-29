@@ -230,19 +230,4 @@ public enum FrameCaptureStorage {
             throw FrameError.captureFailed(String(describing: error))
         }
     }
-
-    /// Ensures `directory` exists with `0700` permissions (refusing symlinks) and writes `data`
-    /// atomically as a `0600` regular file (`O_NOFOLLOW`, `O_CREAT | O_EXCL`).
-    public static func writeAtomicSecureFile(
-        data: Data,
-        directory: URL,
-        filename: String
-    ) throws -> URL {
-        try stageValidateAndPromote(
-            data: data,
-            directory: directory,
-            filename: filename,
-            requestedOutPath: nil
-        )
-    }
 }

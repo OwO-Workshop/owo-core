@@ -274,6 +274,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
     }
     defer { memoryPressureMonitor.stop() }
     let serveGroup = DispatchGroup()
+    var surfaceControllerRef: SpeakSurfaceController?
 
     MainActor.assumeIsolated {
         let app = NSApplication.shared
@@ -311,10 +312,21 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         pushCameraOverlayState()
 
         let studioHost = LazySpeakStudioWindowHost()
-        let openSettingsTab: @Sendable () -> Void = { [weak studioHost] in
+        let surfaceController = SpeakSurfaceController(
+            actions: actions,
+            isStudioVisible: { [weak studioHost] in
+                studioHost?.isVisible ?? false
+            },
+            onError: { action, error in
+                logStderr("Error: owo-speak menu action '\(action)' failed: \(error)")
+            }
+        )
+        surfaceControllerRef = surfaceController
+        let openSettingsTab: @Sendable () -> Void = { [weak surfaceController] in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    studioHost?.open(tab: .settings, activateApp: true)
+                    NSApp.activate(ignoringOtherApps: true)
+                    surfaceController?.handleOpenStudio(tab: .settings)
                 }
             }
         }
@@ -480,15 +492,6 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             stack.signalWake()
         }
 
-        let surfaceController = SpeakSurfaceController(
-            actions: actions,
-            isStudioVisible: { [weak studioHost] in
-                studioHost?.isVisible ?? false
-            },
-            onError: { action, error in
-                logStderr("Error: owo-speak menu action '\(action)' failed: \(error)")
-            }
-        )
         let statusItemController = SpeakStatusItemController(
             skin: stack.skinRegistry.currentSkin,
             onUIEvent: { event in
@@ -641,8 +644,9 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         stopApp()
     }
 
-    // Drain serveThread and queued coordinator actions, then cancel active dictation before closing outbound sessions.
+    // Drain serveThread, queued surface-controller RPCs, and coordinator actions before closing outbound sessions.
     serveGroup.wait()
+    surfaceControllerRef?.waitForPendingActions()
     coordinator.drainPendingActions()
     if controller.currentState.isListening {
         controller.cancelDictation()

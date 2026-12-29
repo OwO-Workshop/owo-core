@@ -101,11 +101,10 @@ pub use auth_ref::{
 pub use capture::{
     CAPTURE_MAX_PNG_BYTES, CAPTURE_MAX_PNG_DIM, CAPTURE_PNG_MAGIC, CaptureError,
     CapturesDirHealth, StagedCaptureGuard, ValidatedPng, allocate_staged_capture_path,
-    ensure_captures_dir, inspect_captures_dir, open_capture_dir_nofollow, promote_staged_png,
-    promote_via_dirfd_temp_rename, read_and_validate_png_file_with_max_dim,
-    remove_regular_file_best_effort, stage_validate_and_promote_png, strip_trailing_slashes,
-    validate_capture_out_path, validate_capture_path_syntax, validate_no_symlinks_in_capture_path,
-    validate_png_bytes, validate_png_bytes_with_max_dim,
+    ensure_captures_dir, inspect_captures_dir, promote_staged_png,
+    read_and_validate_png_file_with_max_dim, stage_validate_and_promote_png,
+    strip_trailing_slashes, validate_capture_out_path, validate_png_bytes,
+    validate_png_bytes_with_max_dim,
 };
 pub use client::{CtlClient, DaemonSession, PeerReverifyFn, SyncCursor, SyncStep};
 pub use clock::{Clock, UptimeClock};

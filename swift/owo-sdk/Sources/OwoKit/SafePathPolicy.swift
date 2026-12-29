@@ -45,21 +45,30 @@ public enum SafePathPolicy {
     }
 
     /// Refuses symlinks on `path` and every existing ancestor, permitting only `/tmp` and `/var`.
-    public static func refuseSymlinksOnAncestors(_ path: String) throws {
+    /// When `allowRootAliasesOnTerminal` is `false`, `/tmp` and `/var` are allowed strictly as
+    /// non-terminal ancestors (never as the terminal path component itself).
+    public static func refuseSymlinksOnAncestors(
+        _ path: String,
+        allowRootAliasesOnTerminal: Bool = true
+    ) throws {
         try validateSafePath(path)
         var current = collapseRepeatedSlashes(path)
+        var isTerminal = true
         var visited = Set<String>()
         while !current.isEmpty && current != "/" && !visited.contains(current) {
             visited.insert(current)
             var st = Darwin.stat()
             if Darwin.lstat(current, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
-                if !allowedDarwinRootAliases.contains(current) {
+                let allowedAlias = (allowRootAliasesOnTerminal || !isTerminal)
+                    && allowedDarwinRootAliases.contains(current)
+                if !allowedAlias {
                     throw OwoCtlError.symlinkRefused(current)
                 }
             }
             let parent = (current as NSString).deletingLastPathComponent
             if parent == current { break }
             current = parent
+            isTerminal = false
         }
     }
 }
