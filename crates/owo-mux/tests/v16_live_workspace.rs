@@ -1754,8 +1754,8 @@ fn speak_dictation_list_parses_records_and_legacy_schemas() -> TestResult {
 }
 
 #[test]
-fn gh_issues_labels_in_progress_triggers_amber_blinking_pip() -> TestResult {
-    // Loading an in_progress ticket into RightPanelState enables the amber blinking pip.
+fn gh_issues_labels_in_progress_title_only_card_has_no_blinking_pip() -> TestResult {
+    // Title-only ticket cards (#684) never render blinking status pips on the right panel.
     let mut shell = BoringShell::with_v16_live_workspace(None, Some("mbp".into()));
     shell.right_panel_mut().is_open = true;
     shell.right_panel_mut().active_tab = RightPanelTab::Tickets;
@@ -1767,10 +1767,11 @@ fn gh_issues_labels_in_progress_triggers_amber_blinking_pip() -> TestResult {
         labels: vec!["runbook:06-test".into()],
         body: "Test runbook mapping.".into(),
         url: Some("https://github.com/OwO-Workshop/owo-core-v2/issues/120".into()),
+        ..owo_mux::right_panel::TicketEntry::default()
     }];
     assert!(
-        shell.right_panel().has_blinking_pip(),
-        "runbook:* -> in_progress ticket must trigger amber blinking pip"
+        !shell.right_panel().has_blinking_pip(),
+        "title-only ticket cards must not wake frames with a blinking pip"
     );
     Ok(())
 }
@@ -4648,6 +4649,7 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
                 body: "Alpha ticket body".into(),
                 labels: Vec::new(),
                 url: None,
+                ..TicketEntry::default()
             }],
             empty_message: String::new(),
         },
@@ -4699,7 +4701,8 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
         .iter()
         .any(|a| a.title == "alpha-event.pdf"));
 
-    // Switch active session to sess-beta via Left Rail click: must IMMEDIATELY swap away alpha data.
+    // Switch active session to sess-beta via Left Rail click: artifacts MUST isolate strictly
+    // per session while workspace-wide tickets remain visible across sessions (#684).
     let click_beta = InjectBatchParams {
         surface: Some("mux".into()),
         events: vec![InjectEvent::PointerClick {
@@ -4717,17 +4720,19 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
         rt.shell().left_rail().active_session_id() == "sess-beta",
         "expected beta session to be active after left-rail click"
     );
-    assert!(
-        rt.shell().right_panel().tickets.is_empty(),
-        "switching to unpolled session must immediately clear previous session tickets"
+    assert_eq!(
+        rt.shell().right_panel().tickets.len(),
+        1,
+        "workspace-wide tickets from open sess-alpha remain visible while viewing sess-beta"
     );
+    assert_eq!(rt.shell().right_panel().tickets[0].id, "#101");
     assert!(
         rt.shell().right_panel().artifacts.is_empty(),
         "switching to unpolled session must immediately clear previous session artifacts"
     );
 
-    // Deliver a stale update for sess-alpha while sess-beta is active:
-    // must NOT overwrite sess-beta's Right Panel view, while updating sess-alpha's cache.
+    // Deliver a background update for sess-alpha while sess-beta is active:
+    // workspace-wide tickets update to #102, while sess-alpha artifacts MUST NOT bleed onto sess-beta!
     rt.apply_live_data_update(LiveDataUpdate::SessionGithubIssues {
         session_id: "sess-alpha".into(),
         cwd: tmp.join("ws_alpha"),
@@ -4740,6 +4745,7 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
                 body: "Updated body".into(),
                 labels: Vec::new(),
                 url: None,
+                ..TicketEntry::default()
             }],
             empty_message: String::new(),
         },
@@ -4763,12 +4769,12 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
         }],
     });
     assert!(
-        !rt.shell()
+        rt.shell()
             .right_panel()
             .tickets
             .iter()
             .any(|t| t.id == "#102"),
-        "stale cross-session ticket update must not overwrite active session view"
+        "background repo refresh must update workspace-wide tickets across open sessions"
     );
     assert!(
         !rt.shell()
@@ -4779,7 +4785,8 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
         "stale cross-session artifact update must not overwrite active session view"
     );
 
-    // Deliver sess-beta owner updates and verify isolated Right Panel rendering.
+    // Deliver sess-beta owner updates: artifacts stay strictly isolated to sess-beta,
+    // while Tickets aggregates both active beta-repo (#201 first) and alpha-repo (#102).
     rt.apply_live_data_update(LiveDataUpdate::SessionArtifacts {
         session_id: "sess-beta".into(),
         cwd: ws_beta.clone(),
@@ -4797,13 +4804,15 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
                 body: "Beta ticket body".into(),
                 labels: Vec::new(),
                 url: None,
+                ..TicketEntry::default()
             }],
             empty_message: String::new(),
         },
         updated_unix_ms: 8_500_000,
     });
-    assert_eq!(rt.shell().right_panel().tickets.len(), 1);
+    assert_eq!(rt.shell().right_panel().tickets.len(), 2);
     assert_eq!(rt.shell().right_panel().tickets[0].id, "#201");
+    assert_eq!(rt.shell().right_panel().tickets[1].id, "#102");
     assert!(rt
         .shell()
         .right_panel()
@@ -4822,11 +4831,12 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
         beta_scene
             .texts
             .iter()
-            .any(|t| t.id == "right_tickets_scope_txt" && t.text.contains("beta-repo")),
-        "Tickets footer must update workspace/repo label to beta-repo"
+            .any(|t| t.id == "right_tickets_scope_txt" && t.text.contains("2 repos")),
+        "Tickets footer must display multi-repo scope count when 2 repos contribute tickets"
     );
 
-    // Switch back to sess-alpha: must IMMEDIATELY render cached #102 & alpha-late.md + alpha-event.pdf!
+    // Switch back to sess-alpha: active alpha-repo #102 moves first, latest timestamp is preserved,
+    // and Artifacts strictly restore alpha-late.md + alpha-event.pdf without beta-spec.md!
     let click_alpha = InjectBatchParams {
         surface: Some("mux".into()),
         events: vec![InjectEvent::PointerClick {
@@ -4844,8 +4854,9 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
         rt.shell().left_rail().active_session_id() == "sess-alpha",
         "expected alpha session to be active after switching back"
     );
-    assert_eq!(rt.shell().right_panel().tickets.len(), 1);
+    assert_eq!(rt.shell().right_panel().tickets.len(), 2);
     assert_eq!(rt.shell().right_panel().tickets[0].id, "#102");
+    assert_eq!(rt.shell().right_panel().tickets[1].id, "#201");
     assert_eq!(
         rt.shell().right_panel().tickets_updated_unix_ms,
         Some(9_000_000)
@@ -6360,6 +6371,7 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
                 body: String::new(),
                 labels: Vec::new(),
                 url: None,
+                ..TicketEntry::default()
             }],
             empty_message: String::new(),
         },
@@ -6377,6 +6389,7 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
                 body: String::new(),
                 labels: Vec::new(),
                 url: None,
+                ..TicketEntry::default()
             }],
             empty_message: String::new(),
         },

@@ -778,12 +778,13 @@ pub(crate) fn parse_gh_issues_json(
             body,
             labels,
             url,
+            ..TicketEntry::default()
         });
     }
     Ok(out)
 }
 
-fn extract_repo_from_github_url(url: &str) -> Option<String> {
+pub(crate) fn extract_repo_from_github_url(url: &str) -> Option<String> {
     let rest = url
         .strip_prefix("https://github.com/")
         .or_else(|| url.strip_prefix("http://github.com/"))?;
@@ -1060,6 +1061,7 @@ pub(crate) fn parse_issue_tracker_markdown(content: &str, repo_label: &str) -> V
                 body: "Local ticket from issue-tracker.md".to_owned(),
                 labels,
                 url: None,
+                ..TicketEntry::default()
             });
             continue;
         }
@@ -1102,6 +1104,7 @@ pub(crate) fn parse_issue_tracker_markdown(content: &str, repo_label: &str) -> V
                 body: "Local ticket from issue-tracker.md".to_owned(),
                 labels: Vec::new(),
                 url: None,
+                ..TicketEntry::default()
             });
         }
     }
@@ -1175,6 +1178,7 @@ fn parse_local_ticket_file<P: HostProbePort + ?Sized>(
         },
         labels,
         url: None,
+        ..TicketEntry::default()
     })
 }
 
@@ -3620,6 +3624,8 @@ pub type SystemMetricsSnapshot = (
 pub struct LivePollInputs<'a> {
     pub session_targets: &'a [SessionPollTarget],
     pub active_workspace: Option<(&'a str, &'a Path)>,
+    /// Unique canonical workspace roots across open sessions polled in offline mode (`#684`).
+    pub ticket_workspaces: &'a [PathBuf],
     pub artifacts_dir: &'a str,
     pub auth_owner_online: bool,
     pub ptyd_owner_online: bool,
@@ -3640,6 +3646,8 @@ pub struct LivePollSchedule {
     last_artifacts_key: Option<(String, PathBuf, String)>,
     last_tickets_ms: Option<u64>,
     last_tickets_key: Option<(String, PathBuf)>,
+    last_tickets_ms_by_root: HashMap<PathBuf, u64>,
+    last_paused_by_root: HashMap<PathBuf, (TccProtectedFolder, TccGateBlockReason)>,
     last_paused_key: Option<(String, PathBuf, TccProtectedFolder, TccGateBlockReason)>,
     metrics_interval_ms: u64,
     poll_workspace: bool,
@@ -3659,6 +3667,8 @@ impl LivePollSchedule {
             last_artifacts_key: None,
             last_tickets_ms: None,
             last_tickets_key: None,
+            last_tickets_ms_by_root: HashMap::new(),
+            last_paused_by_root: HashMap::new(),
             last_paused_key: None,
             metrics_interval_ms,
             poll_workspace,
@@ -3880,6 +3890,109 @@ impl LivePollSchedule {
         }
     }
 
+    /// Polls all due TCC-allowed roots in [`LivePollInputs::ticket_workspaces`] when offline,
+    /// falling back to [`Self::tick_workspace_tickets`] when `ticket_workspaces` is empty.
+    pub fn tick_workspace_tickets_all<P: HostProbePort + ?Sized>(
+        &mut self,
+        probe: &P,
+        now_ms: u64,
+        force_refresh: bool,
+        inputs: &LivePollInputs<'_>,
+        tcc_gate: &mut TccScopeGate,
+    ) -> Vec<LiveDataUpdate> {
+        if !self.poll_workspace || inputs.auth_owner_online {
+            return Vec::new();
+        }
+        if inputs.ticket_workspaces.is_empty() {
+            return self
+                .tick_workspace_tickets(probe, now_ms, force_refresh, inputs, tcc_gate)
+                .into_iter()
+                .collect();
+        }
+        let interval_ms = u64::try_from(GITHUB_ISSUES_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+        let active_ws = inputs.active_workspace;
+        let mut updates = Vec::new();
+        for root in inputs
+            .ticket_workspaces
+            .iter()
+            .take(crate::workspace_data_engine::MAX_TICKET_ROOTS)
+        {
+            if is_placeholder_cwd(root) || crate::session_ledger::is_workspace_uri(root) {
+                continue;
+            }
+            if let TccGateDecision::Paused { folder, reason } = tcc_gate.gate_path(root) {
+                let key = (folder, reason);
+                if self.last_paused_by_root.get(root) != Some(&key) {
+                    self.last_paused_by_root.insert(root.clone(), key);
+                    let sid = active_ws
+                        .filter(|(_, p)| *p == root.as_path())
+                        .map_or_else(String::new, |(s, _)| s.to_owned());
+                    updates.push(LiveDataUpdate::TccScopePaused {
+                        session_id: sid,
+                        cwd: root.clone(),
+                        folder,
+                        reason,
+                    });
+                }
+                continue;
+            }
+            let due = force_refresh
+                || self
+                    .last_tickets_ms_by_root
+                    .get(root)
+                    .is_none_or(|t| now_ms.saturating_sub(*t) >= interval_ms);
+            if !due {
+                continue;
+            }
+            match fetch_workspace_tickets_with_probe(probe, root, Some(tcc_gate)) {
+                Ok(refresh) => {
+                    tcc_gate.observe_success(root);
+                    self.last_paused_by_root.remove(root);
+                    self.last_tickets_ms_by_root.insert(root.clone(), now_ms);
+                    let updated_unix_ms = probe.unix_now_ms();
+                    if let Some((active_sid, active_cwd)) = active_ws {
+                        if active_cwd == root.as_path() {
+                            self.last_paused_key = None;
+                            self.last_tickets_key = Some((active_sid.to_owned(), root.clone()));
+                            self.last_tickets_ms = Some(now_ms);
+                            updates.push(LiveDataUpdate::SessionGithubIssues {
+                                session_id: active_sid.to_owned(),
+                                cwd: root.clone(),
+                                refresh,
+                                updated_unix_ms,
+                            });
+                            continue;
+                        }
+                    }
+                    updates.push(LiveDataUpdate::GithubIssues {
+                        cwd: root.clone(),
+                        refresh,
+                        updated_unix_ms,
+                    });
+                }
+                Err((folder, reason)) => {
+                    if reason == TccGateBlockReason::EpermLatched {
+                        tcc_gate.latch_eperm(folder);
+                    }
+                    let key = (folder, reason);
+                    if self.last_paused_by_root.get(root) != Some(&key) {
+                        self.last_paused_by_root.insert(root.clone(), key);
+                        let sid = active_ws
+                            .filter(|(_, p)| *p == root.as_path())
+                            .map_or_else(String::new, |(s, _)| s.to_owned());
+                        updates.push(LiveDataUpdate::TccScopePaused {
+                            session_id: sid,
+                            cwd: root.clone(),
+                            folder,
+                            reason,
+                        });
+                    }
+                }
+            }
+        }
+        updates
+    }
+
     /// Runs one deterministic synchronous scheduling tick at `now_ms`, returning all emitted updates.
     pub fn tick<P: HostProbePort + ?Sized>(
         &mut self,
@@ -3904,7 +4017,15 @@ impl LivePollSchedule {
         if let Some(upd) = art {
             updates.push(upd);
         }
-        if !art_paused {
+        if !inputs.ticket_workspaces.is_empty() {
+            updates.extend(self.tick_workspace_tickets_all(
+                probe,
+                now_ms,
+                force_refresh,
+                inputs,
+                tcc_gate,
+            ));
+        } else if !art_paused {
             if let Some(tkt) =
                 self.tick_workspace_tickets(probe, now_ms, force_refresh, inputs, tcc_gate)
             {
@@ -3926,6 +4047,7 @@ pub type LiveWakeCallback = Arc<dyn Fn() + Send + Sync>;
 struct PollerSharedState {
     session_targets: Mutex<Vec<SessionPollTarget>>,
     active_workspace: Mutex<Option<(String, PathBuf)>>,
+    ticket_workspaces: Mutex<Vec<PathBuf>>,
     artifacts_dir: Mutex<String>,
     tcc_gate: Mutex<TccScopeGate>,
     single_owner_online: Mutex<(bool, bool)>,
@@ -3943,6 +4065,7 @@ pub(crate) struct LivePollerInit {
     pub paused: bool,
     pub single_owner_online: (bool, bool),
     pub active_workspace: Option<(String, PathBuf)>,
+    pub ticket_workspaces: Vec<PathBuf>,
     pub artifacts_dir: String,
     pub session_targets: Vec<SessionPollTarget>,
     pub wake_callback: Option<LiveWakeCallback>,
@@ -3961,6 +4084,7 @@ impl PollerSharedState {
         Self {
             session_targets: Mutex::new(init.session_targets),
             active_workspace: Mutex::new(init.active_workspace),
+            ticket_workspaces: Mutex::new(init.ticket_workspaces),
             artifacts_dir: Mutex::new(artifacts_dir),
             tcc_gate: Mutex::new(init.tcc_gate),
             single_owner_online: Mutex::new(init.single_owner_online),
@@ -4026,6 +4150,7 @@ impl LiveDataPoller {
                 paused: false,
                 single_owner_online: (false, false),
                 active_workspace: None,
+                ticket_workspaces: Vec::new(),
                 artifacts_dir: DEFAULT_ARTIFACTS_DIR.to_owned(),
                 session_targets: Vec::new(),
                 wake_callback: None,
@@ -4120,10 +4245,24 @@ impl LiveDataPoller {
     }
 
     /// Clears the poller's active workspace (e.g. when switching to an `ExternalApp` without a
-    /// repo) so background scans do not overwrite `EXTERNAL_APP_NO_REPO_TICKETS_MSG`.
+    /// repo) while preserving multi-root [`Self::set_ticket_workspaces`] polling.
     pub fn clear_active_workspace(&self) {
         if let Ok(mut guard) = self.shared.active_workspace.lock() {
             *guard = None;
+        }
+    }
+
+    /// Updates the unique canonical workspace roots polled for cross-session offline tickets.
+    pub fn set_ticket_workspaces(&self, workspaces: Vec<PathBuf>) {
+        if let Ok(mut guard) = self.shared.ticket_workspaces.lock() {
+            if *guard != workspaces {
+                let has_new_root = workspaces.iter().any(|w| !guard.contains(w));
+                *guard = workspaces;
+                drop(guard);
+                if has_new_root {
+                    self.trigger_refresh();
+                }
+            }
         }
     }
 
@@ -4228,7 +4367,11 @@ fn sync_tcc_outcome_back(
         return;
     };
     match update {
-        Some(LiveDataUpdate::SessionArtifacts { .. } | LiveDataUpdate::SessionGithubIssues { .. }) => {
+        Some(
+            LiveDataUpdate::SessionArtifacts { .. }
+            | LiveDataUpdate::SessionGithubIssues { .. }
+            | LiveDataUpdate::GithubIssues { .. },
+        ) => {
             gate.observe_success(cwd);
         }
         Some(LiveDataUpdate::TccScopePaused {
@@ -4302,8 +4445,19 @@ fn run_live_data_loop(
         }
 
         if schedule.poll_workspace {
-            let ws_snap = shared.active_workspace.lock().ok().and_then(|g| g.clone());
-            if let Some((session_id, cwd)) = ws_snap.filter(|(_, p)| !is_placeholder_cwd(p)) {
+            let ws_snap = shared
+                .active_workspace
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .filter(|(_, p)| !is_placeholder_cwd(p));
+            let ticket_roots = shared
+                .ticket_workspaces
+                .lock()
+                .ok()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if ws_snap.is_some() || !ticket_roots.is_empty() {
                 let (auth_owner_online, ptyd_owner_online) = shared
                     .single_owner_online
                     .lock()
@@ -4316,35 +4470,41 @@ fn run_live_data_loop(
                     .ok()
                     .map(|g| g.clone())
                     .unwrap_or_else(|| DEFAULT_ARTIFACTS_DIR.to_owned());
-
+                let active_ref = ws_snap
+                    .as_ref()
+                    .map(|(sid, p)| (sid.as_str(), p.as_path()));
                 let poll_inputs = LivePollInputs {
                     session_targets: &[],
-                    active_workspace: Some((&session_id, &cwd)),
+                    active_workspace: active_ref,
+                    ticket_workspaces: &ticket_roots,
                     artifacts_dir: &art_dir,
                     auth_owner_online,
                     ptyd_owner_online,
                 };
 
-                // Never hold `shared.tcc_gate.lock()` across filesystem scans or CLI subprocesses.
-                let mut local_gate = shared
-                    .tcc_gate
-                    .lock()
-                    .map_or_else(|_| fail_closed_lock_gate(), |g| g.clone());
-                let art_upd = schedule.tick_workspace_artifacts(
-                    &probe,
-                    clock.now_ms(),
-                    force_refresh,
-                    &poll_inputs,
-                    &mut local_gate,
-                );
-                if matches!(art_upd, Some(LiveDataUpdate::SessionArtifacts { .. })) {
-                    schedule.record_artifacts_completed_ms(clock.now_ms());
-                }
-                let art_paused = matches!(art_upd, Some(LiveDataUpdate::TccScopePaused { .. }));
-                sync_tcc_outcome_back(&shared.tcc_gate, &cwd, &art_upd);
-                if let Some(upd) = art_upd {
-                    if tx.send(upd).is_err() {
-                        break;
+                let mut art_paused = false;
+                if let Some((_, ref cwd)) = ws_snap {
+                    // Never hold `shared.tcc_gate.lock()` across filesystem scans or CLI subprocesses.
+                    let mut local_gate = shared
+                        .tcc_gate
+                        .lock()
+                        .map_or_else(|_| fail_closed_lock_gate(), |g| g.clone());
+                    let art_upd = schedule.tick_workspace_artifacts(
+                        &probe,
+                        clock.now_ms(),
+                        force_refresh,
+                        &poll_inputs,
+                        &mut local_gate,
+                    );
+                    if matches!(art_upd, Some(LiveDataUpdate::SessionArtifacts { .. })) {
+                        schedule.record_artifacts_completed_ms(clock.now_ms());
+                    }
+                    art_paused = matches!(art_upd, Some(LiveDataUpdate::TccScopePaused { .. }));
+                    sync_tcc_outcome_back(&shared.tcc_gate, cwd, &art_upd);
+                    if let Some(upd) = art_upd {
+                        if tx.send(upd).is_err() {
+                            break;
+                        }
                     }
                 }
 
@@ -4352,25 +4512,53 @@ fn run_live_data_loop(
                     break;
                 }
 
-                if !art_paused {
+                if !ticket_roots.is_empty() {
                     let mut ticket_gate = shared
                         .tcc_gate
                         .lock()
                         .map_or_else(|_| fail_closed_lock_gate(), |g| g.clone());
-                    let tkt_upd = schedule.tick_workspace_tickets(
+                    let tkt_updates = schedule.tick_workspace_tickets_all(
                         &probe,
                         clock.now_ms(),
                         force_refresh,
                         &poll_inputs,
                         &mut ticket_gate,
                     );
-                    if matches!(tkt_upd, Some(LiveDataUpdate::SessionGithubIssues { .. })) {
-                        schedule.record_tickets_completed_ms(clock.now_ms());
-                    }
-                    sync_tcc_outcome_back(&shared.tcc_gate, &cwd, &tkt_upd);
-                    if let Some(upd) = tkt_upd {
+                    for upd in tkt_updates {
+                        let upd_cwd = match &upd {
+                            LiveDataUpdate::SessionGithubIssues { cwd, .. }
+                            | LiveDataUpdate::GithubIssues { cwd, .. }
+                            | LiveDataUpdate::TccScopePaused { cwd, .. } => Some(cwd.clone()),
+                            _ => None,
+                        };
+                        if let Some(ref c) = upd_cwd {
+                            sync_tcc_outcome_back(&shared.tcc_gate, c, &Some(upd.clone()));
+                        }
                         if tx.send(upd).is_err() {
-                            break;
+                            return;
+                        }
+                    }
+                } else if !art_paused {
+                    if let Some((_, ref cwd)) = ws_snap {
+                        let mut ticket_gate = shared
+                            .tcc_gate
+                            .lock()
+                            .map_or_else(|_| fail_closed_lock_gate(), |g| g.clone());
+                        let tkt_upd = schedule.tick_workspace_tickets(
+                            &probe,
+                            clock.now_ms(),
+                            force_refresh,
+                            &poll_inputs,
+                            &mut ticket_gate,
+                        );
+                        if matches!(tkt_upd, Some(LiveDataUpdate::SessionGithubIssues { .. })) {
+                            schedule.record_tickets_completed_ms(clock.now_ms());
+                        }
+                        sync_tcc_outcome_back(&shared.tcc_gate, cwd, &tkt_upd);
+                        if let Some(upd) = tkt_upd {
+                            if tx.send(upd).is_err() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -5180,6 +5368,7 @@ mod daemon_health_tests {
             let inputs = LivePollInputs {
                 session_targets: &[],
                 active_workspace: Some(("s1", docs_repo.as_path())),
+                ticket_workspaces: &[],
                 artifacts_dir: DEFAULT_ARTIFACTS_DIR,
                 auth_owner_online: auth_on,
                 ptyd_owner_online: ptyd_on,
@@ -6417,6 +6606,7 @@ mod daemon_health_tests {
         let inputs = LivePollInputs {
             session_targets: &[],
             active_workspace: Some(("local-1", link_ws.as_path())),
+            ticket_workspaces: &[],
             artifacts_dir: DEFAULT_ARTIFACTS_DIR,
             auth_owner_online: false,
             ptyd_owner_online: false,
@@ -6519,6 +6709,78 @@ mod daemon_health_tests {
             LiveDataUpdate::SessionAgentTelemetry { session_id, ctx_pct: Some(_), .. } if session_id == "pty-shell-2"
         )));
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn offline_multi_root_schedule_polls_allowed_roots_without_blocking_on_tcc_paused_root(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let probe = FakeHostProbe::new();
+        let fake_home = PathBuf::from("/sim/home");
+        let docs_repo = fake_home.join("Documents/locked-repo");
+        let work_a = PathBuf::from("/sim/work/repo-a");
+        let work_b = PathBuf::from("/sim/work/repo-b");
+
+        probe.set_env("HOME", &fake_home);
+        probe.set_unix_now_ms(1_750_000_000_000);
+        probe.add_file(
+            docs_repo.join("docs/agents/issue-tracker.md"),
+            "- [ ] #900 Locked\n",
+            1_700_000_000,
+        );
+        probe.add_file(
+            work_a.join("docs/agents/issue-tracker.md"),
+            "- [ ] #101 Work A\n",
+            1_700_000_000,
+        );
+        probe.add_file(
+            work_b.join("docs/agents/issue-tracker.md"),
+            "- [ ] #202 Work B\n",
+            1_700_000_000,
+        );
+
+        let mut gate = TccScopeGate::with_home(Some(fake_home));
+        let mut schedule = LivePollSchedule::new(SYSTEM_METRICS_INTERVAL, true);
+        let roots = vec![docs_repo.clone(), work_a.clone(), work_b.clone()];
+        let inputs = LivePollInputs {
+            session_targets: &[],
+            active_workspace: Some(("s-docs", docs_repo.as_path())),
+            ticket_workspaces: &roots,
+            artifacts_dir: DEFAULT_ARTIFACTS_DIR,
+            auth_owner_online: false,
+            ptyd_owner_online: false,
+        };
+
+        let updates = schedule.tick(&probe, 10_000, false, &inputs, &mut gate);
+        assert!(
+            updates.iter().any(|u| matches!(
+                u,
+                LiveDataUpdate::TccScopePaused { cwd, folder: TccProtectedFolder::Documents, .. }
+                    if cwd == &docs_repo
+            )),
+            "paused Documents root must still report TccScopePaused"
+        );
+        assert!(
+            updates.iter().any(|u| matches!(
+                u,
+                LiveDataUpdate::GithubIssues { cwd, refresh, .. }
+                    if cwd == &work_a && refresh.tickets.len() == 1 && refresh.tickets[0].id == "#101"
+            )),
+            "allowed work_a root must poll even when active Documents root is TCC-paused"
+        );
+        assert!(
+            updates.iter().any(|u| matches!(
+                u,
+                LiveDataUpdate::GithubIssues { cwd, refresh, .. }
+                    if cwd == &work_b && refresh.tickets.len() == 1 && refresh.tickets[0].id == "#202"
+            )),
+            "allowed work_b root must poll even when active Documents root is TCC-paused"
+        );
+        assert_eq!(
+            probe.path_probe_count(&docs_repo),
+            0,
+            "TCC-paused Documents root must execute zero FS probes"
+        );
         Ok(())
     }
 }

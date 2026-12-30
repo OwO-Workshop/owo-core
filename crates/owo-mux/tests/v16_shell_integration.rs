@@ -943,8 +943,13 @@ fn wave3_overgrown_modals_helper_hallway_session_picker_buddy_customizer_and_tic
     assert_eq!(updated.hat, BuddyHat::Crown);
     assert_eq!(updated.accessory, BuddyAccessory::Shades);
 
-    // 5. Ticket Detail Modal: clicking right_ticket_140 opens overgrown modal; close dismisses it.
-    let res = shell.inject_batch(&batch(vec![click_target("right_ticket_140")]), &clock)?;
+    // 5. Ticket fold-down & Detail Modal: clicking right_ticket_fold_0 toggles fold-down;
+    //    clicking right_ticket_detail_0 opens overgrown modal; close dismisses it.
+    let _ = shell.inject_batch(&batch(vec![click_target("right_ticket_fold_0")]), &clock)?;
+    assert!(shell.right_panel().is_ticket_expanded(0));
+    let _ = shell.inject_batch(&batch(vec![click_target("right_ticket_fold_0")]), &clock)?;
+    assert!(!shell.right_panel().is_ticket_expanded(0));
+    let res = shell.inject_batch(&batch(vec![click_target("right_ticket_detail_0")]), &clock)?;
     assert!(res.ticket_modal_open);
     let (ticket_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
     assert!(
@@ -1672,7 +1677,7 @@ fn ticket_86_universal_cmd_arrow_enter_and_double_tap_intra_menu_navigation() ->
         rp_scene
             .quads
             .iter()
-            .any(|q| q.id == "right_ticket_141_kb_glow"),
+            .any(|q| q.id == "right_ticket_fold_1_kb_glow"),
         "focused Right Panel ticket card must render visible accent glow"
     );
     let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
@@ -4026,6 +4031,7 @@ fn ticket_134_active_window_and_active_pane_scroll_routing() -> TestResult {
             body: format!("Detail {i}"),
             labels: Vec::new(),
             url: None,
+            ..TicketEntry::default()
         })
         .collect();
     shell.right_panel_mut().artifacts = (0..25)
@@ -5858,7 +5864,7 @@ fn ticket_149_six_state_semantic_lamps_distinct_buffers_and_reduce_motion() -> T
         "reduce_motion must keep static deterministic lamps across timestamps"
     );
 
-    // Right Panel maps all 6 semantic ticket states cleanly.
+    // Right Panel title-only cards render cleanly without status pips (#684).
     let mut panel = RightPanelState::default();
     panel.is_open = true;
     panel.active_tab = RightPanelTab::Tickets;
@@ -5872,6 +5878,7 @@ fn ticket_149_six_state_semantic_lamps_distinct_buffers_and_reduce_motion() -> T
             body: String::new(),
             labels: Vec::new(),
             url: None,
+            ..TicketEntry::default()
         },
         TicketEntry {
             id: "#2".into(),
@@ -5881,6 +5888,7 @@ fn ticket_149_six_state_semantic_lamps_distinct_buffers_and_reduce_motion() -> T
             body: String::new(),
             labels: Vec::new(),
             url: None,
+            ..TicketEntry::default()
         },
         TicketEntry {
             id: "#3".into(),
@@ -5890,6 +5898,7 @@ fn ticket_149_six_state_semantic_lamps_distinct_buffers_and_reduce_motion() -> T
             body: String::new(),
             labels: Vec::new(),
             url: None,
+            ..TicketEntry::default()
         },
         TicketEntry {
             id: "#4".into(),
@@ -5899,6 +5908,7 @@ fn ticket_149_six_state_semantic_lamps_distinct_buffers_and_reduce_motion() -> T
             body: String::new(),
             labels: Vec::new(),
             url: None,
+            ..TicketEntry::default()
         },
         TicketEntry {
             id: "#5".into(),
@@ -5908,6 +5918,7 @@ fn ticket_149_six_state_semantic_lamps_distinct_buffers_and_reduce_motion() -> T
             body: String::new(),
             labels: Vec::new(),
             url: None,
+            ..TicketEntry::default()
         },
         TicketEntry {
             id: "#6".into(),
@@ -5917,9 +5928,10 @@ fn ticket_149_six_state_semantic_lamps_distinct_buffers_and_reduce_motion() -> T
             body: String::new(),
             labels: Vec::new(),
             url: None,
+            ..TicketEntry::default()
         },
     ];
-    assert!(panel.has_blinking_pip());
+    assert!(!panel.has_blinking_pip());
     let mut rp_scene = RenderScene::new(
         340,
         800,
@@ -5937,13 +5949,20 @@ fn ticket_149_six_state_semantic_lamps_distinct_buffers_and_reduce_motion() -> T
         &mut rp_scene,
         &mut Vec::new(),
     );
-    for n in 1..=6 {
+    for idx in 0..6 {
         assert!(
             rp_scene
                 .quads
                 .iter()
-                .any(|q| q.id == format!("right_ticket_{n}_pip")),
-            "missing right_ticket_{n}_pip"
+                .any(|q| q.id == format!("right_ticket_fold_{idx}")),
+            "missing right_ticket_fold_{idx}"
+        );
+        assert!(
+            !rp_scene
+                .quads
+                .iter()
+                .any(|q| q.id.contains("_pip")),
+            "title-only ticket card must not emit status pip quad"
         );
     }
     Ok(())

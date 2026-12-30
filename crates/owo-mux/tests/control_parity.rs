@@ -649,6 +649,11 @@ fn git_workspace_auto_primes_once_and_wakes_host() -> Result {
 }
 
 #[test]
+fn cross_session_tickets_fold_down_and_session_select_parity() -> Result {
+    workspace::cross_session_tickets_fold_down_and_session_select_parity()
+}
+
+#[test]
 fn artifact_list_retries_after_ptyd_reconnect() -> Result {
     artifacts::artifact_list_retries_after_ptyd_reconnect()
 }

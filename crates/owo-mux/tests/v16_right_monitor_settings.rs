@@ -116,17 +116,21 @@ fn right_panel_tickets_tab_and_overgrown_ticket_detail_modal() -> TestResult {
     assert_eq!(RightPanelTab::Files.label(), "Artifacts");
     assert!(scene.texts.iter().any(|t| t.text == "ACTIVE TICKETS"));
     assert!(scene.texts.iter().any(|t| t.text == "3 ITEMS"));
-    assert!(find_rect(&hits, "right_ticket_140").is_some());
-    assert!(find_rect(&hits, "right_ticket_141").is_some());
-    assert!(find_rect(&hits, "right_ticket_139").is_some());
+    assert!(find_rect(&hits, "right_ticket_fold_0").is_some());
+    assert!(find_rect(&hits, "right_ticket_fold_1").is_some());
+    assert!(find_rect(&hits, "right_ticket_fold_2").is_some());
+    assert!(find_rect(&hits, "right_ticket_detail_0").is_some());
     assert!(scene
         .sprites
         .iter()
-        .any(|s| s.id == "right_ticket_140_icon"));
-    assert!(scene.sprites.iter().any(|s| s.id == "right_ticket_140_pip"));
-    assert!(scene.texts.iter().any(|t| t.text == "done"));
-    assert!(scene.texts.iter().any(|t| t.text == "in_progress"));
-    assert!(scene.texts.iter().any(|t| t.text == "todo"));
+        .any(|s| s.id == "right_ticket_fold_0_chevron"));
+    assert!(!scene.sprites.iter().any(|s| s.id.contains("_pip")));
+    assert!(!scene.texts.iter().any(|t| t.text == "#140"));
+    assert!(!scene.texts.iter().any(|t| t.text == "in_progress"));
+    assert!(scene
+        .texts
+        .iter()
+        .any(|t| t.text.contains("Warm launchd peer")));
 
     let frame = target.render_frame(&scene)?;
     let png = encode_rgba_png(frame.width, frame.height, &frame.rgba_pixels)?;
@@ -897,201 +901,129 @@ fn non_finite_and_tiny_viewports_fail_closed_without_overflow() {
 }
 
 #[test]
-fn ticket_86_in_progress_ticket_pip_blinks_and_freezes_on_reduce_motion() {
+fn ticket_684_title_only_ticket_cards_and_session_fold_down_across_biomes_and_short_viewports() {
+    use owo_mux::left_rail::SessionStatus;
+    use owo_mux::render_target::Rect;
+    use owo_mux::right_panel::{TicketEntry, TicketSessionRef};
+
     let reg = common::registry_with_shipped_biomes();
     let fun_theme = reg.resolve("ancient-temple");
     let boring_theme = reg.resolve("slate-dark");
 
     let mut panel = RightPanelState::default_seeded();
-    assert!(panel.has_blinking_pip());
-
-    let pip_anim = owo_mux::anim::OrganicAnim::new(1_000, 10);
-    let pip_seed = owo_mux::anim::derive_anim_seed(0, "ticket_pip_141");
-    let on_ms = (0u64..1_200)
-        .step_by(20)
-        .find(|&ms| owo_mux::anim::SeededAnimation::step(&pip_anim, ms, pip_seed, 2, false) == 0)
-        .unwrap_or(0);
-    let off_ms = (0u64..1_200)
-        .step_by(20)
-        .find(|&ms| owo_mux::anim::SeededAnimation::step(&pip_anim, ms, pip_seed, 2, false) == 1)
-        .unwrap_or(500);
-
-    // 1. Fun mode: bright + SceneGlow at seeded on_ms, dimmed + no glow at seeded off_ms.
-    let mut fun_on = RenderScene::new(
-        340,
-        760,
-        1.0,
-        fun_theme.tokens.bg,
-        &fun_theme.skin,
-        fun_theme.chrome_style,
-    );
-    fun_on.frame_time_ms = on_ms;
-    panel.append_right_panel_scene(
-        10.0,
-        10.0,
-        316.0,
-        720.0,
-        &fun_theme,
-        &mut fun_on,
-        &mut Vec::new(),
-    );
     assert!(
-        fun_on
-            .glows
-            .iter()
-            .any(|g| g.id == "right_ticket_141_pip_glow"),
-        "in_progress ticket #141 must emit SceneGlow at {on_ms}ms"
+        !panel.has_blinking_pip(),
+        "title-only ticket cards must never report a blinking pip"
     );
-    let spr_on = fun_on
-        .sprites
-        .iter()
-        .find(|s| s.id == "right_ticket_141_pip")
-        .map(|s| {
-            s.rgba_pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|p| p[3])
-                .max()
-                .unwrap_or(0)
-        })
-        .unwrap_or(0);
-    assert_eq!(spr_on, 255);
+    panel.tickets[0].sessions = vec![
+        TicketSessionRef {
+            session_id: "sess-main".into(),
+            title: "owo-core".into(),
+            monogram: "CLD".into(),
+            status: SessionStatus::Running,
+            is_active: true,
+        },
+        TicketSessionRef {
+            session_id: "sess-wt".into(),
+            title: "owo-core-684".into(),
+            monogram: "SHE".into(),
+            status: SessionStatus::NeedsAttention,
+            is_active: false,
+        },
+    ];
+    assert!(panel.toggle_ticket_expanded(0));
 
-    let mut fun_off = RenderScene::new(
-        340,
-        760,
-        1.0,
-        fun_theme.tokens.bg,
-        &fun_theme.skin,
-        fun_theme.chrome_style,
-    );
-    fun_off.frame_time_ms = off_ms;
-    panel.append_right_panel_scene(
-        10.0,
-        10.0,
-        316.0,
-        720.0,
-        &fun_theme,
-        &mut fun_off,
-        &mut Vec::new(),
-    );
-    assert!(
-        !fun_off
-            .glows
-            .iter()
-            .any(|g| g.id == "right_ticket_141_pip_glow"),
-        "in_progress ticket #141 must suppress SceneGlow during {off_ms}ms dim phase"
-    );
-    let spr_off = fun_off
-        .sprites
-        .iter()
-        .find(|s| s.id == "right_ticket_141_pip")
-        .map(|s| {
-            s.rgba_pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|p| p[3])
-                .max()
-                .unwrap_or(0)
-        })
-        .unwrap_or(0);
-    assert!(
-        spr_off > 0 && spr_off < 120,
-        "in_progress ticket #141 pip sprite must dim during {off_ms}ms phase (got {spr_off})"
-    );
+    for theme in [&fun_theme, &boring_theme] {
+        let mut scene = RenderScene::new(
+            340,
+            760,
+            1.0,
+            theme.tokens.bg,
+            &theme.skin,
+            theme.chrome_style,
+        );
+        let mut hits = Vec::new();
+        panel.append_right_panel_scene(
+            10.0,
+            10.0,
+            316.0,
+            720.0,
+            theme,
+            &mut scene,
+            &mut hits,
+        );
+        assert!(find_rect(&hits, "right_ticket_fold_0").is_some());
+        assert!(find_rect(&hits, "right_ticket_detail_0").is_some());
+        assert!(find_rect(&hits, "right_ticket_session_0_sess-main").is_some());
+        assert!(find_rect(&hits, "right_ticket_session_0_sess-wt").is_some());
+        assert!(!scene.texts.iter().any(|t| t.text == "#140"));
+        assert!(!scene.texts.iter().any(|t| t.text == "done"));
+        assert!(!scene.glows.iter().any(|g| g.id.contains("_pip_glow")));
+        assert!(scene.texts.iter().any(|t| t.text == "owo-core" && t.bold));
+        assert!(scene.texts.iter().any(|t| t.text == "CLD"));
+    }
 
-    // 2. Boring mode: SceneQuad pip alpha is 255 at on_ms and dimmed (~76) at off_ms.
-    let mut boring_on = RenderScene::new(
-        340,
-        760,
-        1.0,
-        boring_theme.tokens.bg,
-        &boring_theme.skin,
-        boring_theme.chrome_style,
-    );
-    boring_on.frame_time_ms = on_ms;
-    panel.append_right_panel_scene(
-        10.0,
-        10.0,
-        316.0,
-        720.0,
+    // Short viewport clipping: 24 linked sessions render individually without vanishing.
+    let mut dense = RightPanelState::empty_live();
+    dense.tickets = vec![TicketEntry {
+        id: "#684".into(),
+        title: "Cross-session tickets".into(),
+        status: "open".into(),
+        repo: "OwO-Workshop/owo-core".into(),
+        body: String::new(),
+        labels: Vec::new(),
+        url: None,
+        sessions: (0..24)
+            .map(|i| TicketSessionRef {
+                session_id: format!("sess-{i:02}"),
+                title: format!("shell-{i:02}"),
+                monogram: "SHE".into(),
+                status: SessionStatus::Running,
+                is_active: i == 0,
+            })
+            .collect(),
+        stable_key: "owo-workshop/owo-core#684".into(),
+    }];
+    assert!(dense.toggle_ticket_expanded(0));
+    let short_bounds = Rect::new(10.0, 10.0, 316.0, 260.0);
+    let mut hits = Vec::new();
+    dense.append_right_panel_scene(
+        short_bounds.x,
+        short_bounds.y,
+        short_bounds.width,
+        short_bounds.height,
         &boring_theme,
-        &mut boring_on,
-        &mut Vec::new(),
+        &mut RenderScene::new(
+            340,
+            300,
+            1.0,
+            boring_theme.tokens.bg,
+            &boring_theme.skin,
+            boring_theme.chrome_style,
+        ),
+        &mut hits,
     );
-    let quad_on_a = boring_on
-        .quads
-        .iter()
-        .find(|q| q.id == "right_ticket_141_pip")
-        .map(|q| q.color.a)
-        .unwrap_or(0);
-    assert_eq!(quad_on_a, 255);
-
-    let mut boring_off = RenderScene::new(
-        340,
-        760,
-        1.0,
-        boring_theme.tokens.bg,
-        &boring_theme.skin,
-        boring_theme.chrome_style,
-    );
-    boring_off.frame_time_ms = off_ms;
-    panel.append_right_panel_scene(
-        10.0,
-        10.0,
-        316.0,
-        720.0,
+    assert!(find_rect(&hits, "right_ticket_session_0_sess-00").is_some());
+    assert!(find_rect(&hits, "right_ticket_session_0_sess-23").is_none());
+    dense.scroll_by_px(10_000.0, short_bounds);
+    let mut bottom_hits = Vec::new();
+    dense.append_right_panel_scene(
+        short_bounds.x,
+        short_bounds.y,
+        short_bounds.width,
+        short_bounds.height,
         &boring_theme,
-        &mut boring_off,
-        &mut Vec::new(),
+        &mut RenderScene::new(
+            340,
+            300,
+            1.0,
+            boring_theme.tokens.bg,
+            &boring_theme.skin,
+            boring_theme.chrome_style,
+        ),
+        &mut bottom_hits,
     );
-    let quad_off_a = boring_off
-        .quads
-        .iter()
-        .find(|q| q.id == "right_ticket_141_pip")
-        .map(|q| q.color.a)
-        .unwrap_or(0);
-    assert!(
-        quad_off_a > 0 && quad_off_a < 120,
-        "Boring mode in_progress pip must dim at {off_ms}ms (got {quad_off_a})"
-    );
-
-    // 3. reduce_motion freezes bright + glow even at off_ms.
-    panel.reduce_motion = true;
-    let mut fun_rm = RenderScene::new(
-        340,
-        760,
-        1.0,
-        fun_theme.tokens.bg,
-        &fun_theme.skin,
-        fun_theme.chrome_style,
-    );
-    fun_rm.frame_time_ms = off_ms;
-    panel.append_right_panel_scene(
-        10.0,
-        10.0,
-        316.0,
-        720.0,
-        &fun_theme,
-        &mut fun_rm,
-        &mut Vec::new(),
-    );
-    assert!(
-        fun_rm
-            .glows
-            .iter()
-            .any(|g| g.id == "right_ticket_141_pip_glow"),
-        "reduce_motion must freeze in_progress pip bright + glow"
-    );
-
-    // Switching away from Tickets or closing panel turns off has_blinking_pip().
-    panel.set_tab(RightPanelTab::Files);
-    assert!(!panel.has_blinking_pip());
-    panel.set_tab(RightPanelTab::Tickets);
-    panel.toggle_open();
-    assert!(!panel.has_blinking_pip());
+    assert!(find_rect(&bottom_hits, "right_ticket_session_0_sess-23").is_some());
 }
 
 #[test]
@@ -1114,6 +1046,7 @@ fn ticket_134_right_panel_per_tab_scrolling_and_bounded_artifact_preview() -> Te
             body: format!("Body {i}"),
             labels: Vec::new(),
             url: None,
+            ..TicketEntry::default()
         })
         .collect();
     panel.dictations = (0..20)
@@ -1161,10 +1094,10 @@ fn ticket_134_right_panel_per_tab_scrolling_and_bounded_artifact_preview() -> Te
         &mut t_hits,
     );
     assert!(
-        t_scene.quads.iter().any(|q| q.id == "right_ticket_224"),
+        t_scene.quads.iter().any(|q| q.id == "right_ticket_fold_24"),
         "last ticket #224 must be visible at bottom scroll"
     );
-    assert!(!t_scene.quads.iter().any(|q| q.id == "right_ticket_200"));
+    assert!(!t_scene.quads.iter().any(|q| q.id == "right_ticket_fold_0"));
     let t_track = t_scene
         .quads
         .iter()

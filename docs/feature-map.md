@@ -4,11 +4,19 @@
 
 | Mux | CLI | MCP |
 | --- | --- | --- |
-| Click the tile for session `local-1` | `owo mux session_select --json '{"session_id":"local-1"}'` | `owo_mux_session_select` with `{"session_id":"local-1"}` |
+| Click the tile for session `local-1` (or click a linked session inside a Right Panel ticket fold-down) | `owo mux session_select --json '{"session_id":"local-1"}'` | `owo_mux_session_select` with `{"session_id":"local-1"}` |
 | ⌘↓ or Down in the rail | `owo mux session_next` | `owo_mux_session_next` |
 | ⌘↑ or Up in the rail | `owo mux session_prev` | `owo_mux_session_prev` |
 
 Navigation goes through OwO Control. Tab and Shift-Tab use the same actions when Mux handles them as navigation. A disconnected window keeps its selection. A held shortcut cannot cycle repeatedly. Do not automatically retry a relative switch after a timeout.
+
+## Cross-session tickets and session fold-down
+
+Workspace tickets stay visible in the Right Panel Tickets tab across every surface that does not host a contextual chat (`Shell`, `Agent`, `ExternalApp`, non-git PTY, and empty rail; `Print` and context-providing registered surfaces keep their tab-less Contextual Agent). Tickets are aggregated across all open sessions' repositories (deduplicating GitHub issues across checkouts, subdirectories, and git worktrees by `owner/repo` + `#id`, and local markdown tickets by canonical root + `#id`), while Artifacts remain strictly scoped to the active session.
+
+Each collapsed ticket card renders only its title, a fold-down chevron (plus linked session count when non-empty), and a compact details button (`↗`) for the `520px` Ticket Detail Modal. Click a ticket card (or press `Space`, `Right`, or `Left` while focused in the Right Panel) to expand or collapse its participating sessions in deterministic left-rail order, and click any session row (or press `Enter` on it) to switch directly to that session through `mux.session_select`.
+
+Replay cross-session visibility, fold-down, and isolated Control parity with `cargo test --locked -p owo-mux --test control_parity cross_session_tickets_fold_down_and_session_select_parity -- --nocapture`.
 
 Use `owo mux status` or `owo_mux_status` for the selected tile (`active_session_id`), its mapped PTY (`pty_session_id`, when known) and attachment (`pty_attached`). The process counts explicit switches that changed selection in `selection_revision` and records the most recent action in `last_selection_action`. Workspace restoration, session creation and fallback when a session closes are separate lifecycle events. Refreshing saved preferences leaves a valid selection in place.
 

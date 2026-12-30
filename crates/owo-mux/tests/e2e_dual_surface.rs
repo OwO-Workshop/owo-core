@@ -1582,8 +1582,12 @@ fn run_tier4_fuzz_sequence(
                         "step {step_idx}: session switch missing effect (active={actual_sid}, expected={sid})"
                     ));
                 }
-                // Independent zero-bleed check: Right Panel tickets & artifacts MUST match the
-                // active session's expected IDs, never a sibling session's items.
+                // Independent cross-session ticket oracle (#684): active slot's tickets first,
+                // then sibling slots in left-rail order, with strict session linkage.
+                let expected_ws_ids: Vec<String> = std::iter::once(idx)
+                    .chain((0..3).filter(|&s| s != idx))
+                    .flat_map(|s| expected_tickets[s].iter().cloned())
+                    .collect();
                 let actual_ticket_ids: Vec<String> = rt
                     .shell()
                     .right_panel()
@@ -1591,12 +1595,13 @@ fn run_tier4_fuzz_sequence(
                     .iter()
                     .map(|t| t.id.clone())
                     .collect();
-                if actual_ticket_ids != expected_tickets[idx] {
+                if actual_ticket_ids != expected_ws_ids {
                     return Err(format!(
-                        "step {step_idx}: cross-session ticket bleed on {sid}: got {actual_ticket_ids:?}, expected {:?}",
-                        expected_tickets[idx]
+                        "step {step_idx}: cross-session ticket projection mismatch on {sid}: got {actual_ticket_ids:?}, expected {expected_ws_ids:?}"
                     ));
                 }
+                // Independent zero-bleed check: Right Panel artifacts MUST stay strictly scoped
+                // to the active session, never bleeding sibling sessions' items.
                 let actual_art_titles: Vec<String> = rt
                     .shell()
                     .right_panel()
@@ -1624,6 +1629,7 @@ fn run_tier4_fuzz_sequence(
                         labels: vec!["fuzz".into()],
                         body: "seeded".into(),
                         url: None,
+                        ..TicketEntry::default()
                     })
                     .collect();
                 expected_tickets[idx] = tickets.iter().map(|t| t.id.clone()).collect();
@@ -1636,6 +1642,10 @@ fn run_tier4_fuzz_sequence(
                     },
                     updated_unix_ms: clock.now_ms(),
                 });
+                let expected_ws_ids: Vec<String> = std::iter::once(active_slot)
+                    .chain((0..3).filter(|&s| s != active_slot))
+                    .flat_map(|s| expected_tickets[s].iter().cloned())
+                    .collect();
                 let actual_ids: Vec<String> = rt
                     .shell()
                     .right_panel()
@@ -1643,10 +1653,9 @@ fn run_tier4_fuzz_sequence(
                     .iter()
                     .map(|t| t.id.clone())
                     .collect();
-                if actual_ids != expected_tickets[active_slot] {
+                if actual_ids != expected_ws_ids {
                     return Err(format!(
-                        "step {step_idx}: ticket update bled across sessions (active={active_slot}, got {actual_ids:?}, expected {:?})",
-                        expected_tickets[active_slot]
+                        "step {step_idx}: workspace ticket aggregation mismatch (active={active_slot}, got {actual_ids:?}, expected {expected_ws_ids:?})"
                     ));
                 }
             }
