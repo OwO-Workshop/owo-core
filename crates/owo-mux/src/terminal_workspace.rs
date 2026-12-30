@@ -1328,18 +1328,7 @@ fn terminal_viewport_layout(pane: Rect, show_offline: bool) -> TerminalViewportL
     }
 }
 
-/// Computes the exact VT100 `(cols, rows)` that fit inside `pane` without clipping
-/// at the supplied [`TerminalCellMetrics`], accounting for the telemetry strip, frame inset,
-/// offline banner, and terminal grid padding.
-#[must_use]
-pub(crate) fn terminal_grid_for_pane_with_metrics(
-    pane: Rect,
-    show_offline: bool,
-    metrics: TerminalCellMetrics,
-) -> (u16, u16) {
-    let pane = sanitize_pane(pane);
-    let vp = terminal_viewport_layout(pane, show_offline);
-    let content = vp.grid_content_rect;
+fn grid_dims_for_content_rect(content: Rect, metrics: TerminalCellMetrics) -> (u16, u16) {
     let grid_x = content.x + TERM_PAD_X;
     let grid_y = content.y + TERM_PAD_Y;
     let grid_w = (content.width - TERM_PAD_X * 2.0).max(0.0);
@@ -1361,6 +1350,20 @@ pub(crate) fn terminal_grid_for_pane_with_metrics(
     }
 
     (cols.max(1) as u16, rows.max(1) as u16)
+}
+
+/// Computes the exact VT100 `(cols, rows)` that fit inside `pane` without clipping
+/// at the supplied [`TerminalCellMetrics`], accounting for the telemetry strip, frame inset,
+/// offline banner, and terminal grid padding.
+#[must_use]
+pub(crate) fn terminal_grid_for_pane_with_metrics(
+    pane: Rect,
+    show_offline: bool,
+    metrics: TerminalCellMetrics,
+) -> (u16, u16) {
+    let pane = sanitize_pane(pane);
+    let vp = terminal_viewport_layout(pane, show_offline);
+    grid_dims_for_content_rect(vp.grid_content_rect, metrics)
 }
 
 /// Computes the exact VT100 `(cols, rows)` that fit inside `pane` without clipping
@@ -1948,10 +1951,19 @@ impl TerminalWorkspace {
         }
     }
 
-    pub fn resize_all(&mut self, cols: u16, rows: u16) {
+    /// Resizes only sessions accepted by `pred` (so center viewport resizes never clobber
+    /// embedded contextual terminals with center grid dimensions).
+    pub fn resize_sessions_where(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        mut pred: impl FnMut(&str) -> bool,
+    ) {
         self.dims = (cols, rows);
-        for session in self.sessions.values_mut() {
-            let _ = session.resize(cols, rows);
+        for (id, session) in &mut self.sessions {
+            if pred(id) {
+                let _ = session.resize(cols, rows);
+            }
         }
     }
 

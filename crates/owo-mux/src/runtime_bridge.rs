@@ -1460,6 +1460,16 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     #[must_use]
+    pub fn any_pty_input_active(&self) -> bool {
+        self.shell.any_pty_input_active()
+    }
+
+    #[must_use]
+    pub fn any_pty_report_event_types(&self) -> bool {
+        self.shell.any_pty_report_event_types()
+    }
+
+    #[must_use]
     pub fn terminal_scroll_offset(&self) -> usize {
         self.shell.terminal().with_vt(|vt| vt.scroll_offset())
     }
@@ -1963,9 +1973,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         } else if framed {
             self.replay_bytes.remove(&key);
         }
+        let is_contextual = self.shell.is_contextual_pty_session(&key);
+        if is_contextual {
+            self.terminal_dirty = true;
+        }
         self.pty_id_by_session
             .insert(key.clone(), pty_session_id.clone());
-        self.live_pty_session_id = Some(pty_session_id);
+        if !is_contextual {
+            self.live_pty_session_id = Some(pty_session_id);
+        }
         self.finalize_pty_attach_activity(key);
         Ok(true)
     }
@@ -4599,8 +4615,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             sessions.iter().map(|s| s.session_id.as_str()).collect();
         self.detached_pty_ids
             .retain(|id| !live_ids.contains(id.as_str()));
-        self.pty_id_by_session
-            .retain(|k, _| live_ids.contains(k.as_str()));
+        self.pty_id_by_session.retain(|k, v| {
+            live_ids.contains(k.as_str())
+                || self.shell.is_contextual_pty_session(k)
+                || self.shell.is_contextual_pty_session(v)
+        });
         self.session_activity
             .retain(|k, _| live_ids.contains(k.as_str()));
         self.workspace
@@ -11424,10 +11443,34 @@ impl ConnectedSessionState {
                     cols,
                     rows,
                 } => {
-                    let target_pty = pty_map_snapshot
-                        .get(&session_id)
-                        .map(String::as_str)
-                        .or(live_pty_id);
+                    let (is_non_pty, is_contextual) = runtime.lock().ok().map_or(
+                        (
+                            session_id.starts_with(crate::print_view::PRINT_SESSION_ID_PREFIX)
+                                || session_id.starts_with("external:"),
+                            false,
+                        ),
+                        |g| {
+                            let non_pty = session_id
+                                .starts_with(crate::print_view::PRINT_SESSION_ID_PREFIX)
+                                || session_id.starts_with("external:")
+                                || g.shell()
+                                    .left_rail()
+                                    .sessions()
+                                    .iter()
+                                    .any(|s| s.id == session_id && s.kind.is_non_pty());
+                            let contextual = g.shell().is_contextual_pty_session(&session_id);
+                            (non_pty, contextual)
+                        },
+                    );
+                    let target_pty = if is_non_pty {
+                        None
+                    } else if let Some(mapped) = pty_map_snapshot.get(&session_id) {
+                        Some(mapped.as_str())
+                    } else if is_contextual {
+                        Some(session_id.as_str())
+                    } else {
+                        live_pty_id
+                    };
                     if let Some(sid) = target_pty {
                         let metrics = runtime
                             .lock()
@@ -11673,8 +11716,8 @@ impl ConnectedSessionState {
                         args.insert("context_effort".into(), Value::String(effort));
                     }
                     args.insert("briefing".into(), Value::String(briefing));
-                    args.insert("cols".into(), Value::from(cols.max(20)));
-                    args.insert("rows".into(), Value::from(rows.max(6)));
+                    args.insert("cols".into(), Value::from(cols.max(8)));
+                    args.insert("rows".into(), Value::from(rows.max(4)));
                     args.insert("spawn_pty".into(), Value::Bool(true));
                     if let Some(cwd) = cwd.filter(|s| !s.is_empty()) {
                         args.insert("cwd".into(), Value::String(cwd));
@@ -13138,21 +13181,29 @@ impl ConnectedSessionState {
                         let Some(key) = rec.get("context_key").and_then(Value::as_str) else {
                             continue;
                         };
-                        if let Ok(mut guard) = runtime.lock() {
+                        let needs_open = if let Ok(mut guard) = runtime.lock() {
                             guard
                                 .shell_mut()
                                 .bind_contextual_pty_session(key, sid, None);
-                        }
-                        if let Err(err) = request_pty_stream_open(
-                            stream,
-                            &mut self.next_req_id,
-                            &mut self.pending,
-                            self.max_frame_bytes,
-                            sid,
-                            sid,
-                            self.clock_now_ms,
-                        ) {
-                            eprintln!("owo-mux contextual reattach stream.open failed: {err}");
+                            guard
+                                .shell()
+                                .terminal_for_session(sid)
+                                .is_none_or(|t| !t.is_attached())
+                        } else {
+                            false
+                        };
+                        if needs_open {
+                            if let Err(err) = request_pty_stream_open(
+                                stream,
+                                &mut self.next_req_id,
+                                &mut self.pending,
+                                self.max_frame_bytes,
+                                sid,
+                                sid,
+                                self.clock_now_ms,
+                            ) {
+                                eprintln!("owo-mux contextual reattach stream.open failed: {err}");
+                            }
                         }
                     }
                 }
@@ -13335,6 +13386,17 @@ impl ConnectedSessionState {
                                         match attach_res {
                                             Ok(true) => {
                                                 attached = true;
+                                                let is_ctx =
+                                                    guard.shell().is_contextual_pty_session(&key);
+                                                if is_ctx {
+                                                    guard
+                                                        .shell_mut()
+                                                        .sync_contextual_pool_activity();
+                                                    let _ = guard
+                                                        .shell_mut()
+                                                        .sync_visible_contextual_terminal_grid();
+                                                    guard.notify_host_wake();
+                                                }
                                                 attached_key = Some(key);
                                                 guard.set_last_ptyd_error(None);
                                             }
@@ -21560,6 +21622,275 @@ mod tests {
             .ok_or("recovery PtySessionList must not swallow unpersisted workspace edits")?;
         assert_eq!(persisted["right_panel_open"], json!(false));
         assert_eq!(persisted["right_panel_tab"], json!("speak"));
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_683_contextual_bridge_preserves_live_pty_skips_list_churn_and_protects_resize(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rt = Arc::new(Mutex::new(MuxRuntime::new_live_with_probe(
+            ManualClock::new(20_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            Some(PathBuf::from("/sim/ws")),
+            Arc::new(crate::host_probe::FakeHostProbe::new()),
+        )?));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let pool = crate::pty_pool::PtyWorkerPool::new(
+            2,
+            Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        )?;
+
+        let (mut mux_stream, hub_stream) = UnixStream::pair()?;
+        hub_stream.set_nonblocking(true)?;
+        let (mut state, _cfg_rx) = ConnectedSessionState::new_for_test(
+            PathBuf::from("/tmp/owo-683-bridge-nonexistent.sock"),
+            MAX_FRAME_BYTES,
+        );
+        state.ptyd_seen = true;
+        state.pty_list_checked = true;
+        state.bootstrapped_initial_pty = true;
+
+        // 1. Seed one primary PTY session + one docked Print surface with a live contextual PTY.
+        let (_primary_peer, mut ctx_peer) = {
+            let mut guard = rt.lock().map_err(|_| "lock")?;
+            guard.shell_mut().set_pty_worker_pool(Arc::clone(&pool));
+            let list_map = json!({
+                "sessions": [{
+                    "live": true,
+                    "link_state": "connected",
+                    "session": {
+                        "session_id": "primary-1",
+                        "title": "zsh",
+                        "host_id": "local",
+                        "cwd": "/sim/ws"
+                    }
+                }]
+            });
+            let _ = guard.apply_live_ptyd_sessions_inner(
+                list_map.as_object().ok_or("list obj")?,
+                true,
+            );
+            let (p_client, p_peer) = UnixStream::pair()?;
+            let _ = guard.attach_live_pty_for_session_with_replay(
+                "primary-1",
+                "primary-1".into(),
+                p_client,
+                Vec::new(),
+            )?;
+            assert_eq!(guard.live_pty_session_id.as_deref(), Some("primary-1"));
+
+            let pv_payload = json!({
+                "device_id": "h2c",
+                "device_name": "Bambu H2C",
+                "state": "printing",
+                "stage": "Printing",
+                "progress_pct": 42
+            });
+            let pv = crate::print_view::PrintViewState::from_state_payload(
+                pv_payload.as_object().ok_or("pv obj")?,
+            )
+            .ok_or("valid pv")?;
+            guard.shell_mut().surfaces_mut().insert_print_view(pv);
+            guard.shell_mut().left_rail_mut().upsert_surface_tile(
+                crate::surface_registry::print_tile_from_rail_args(
+                    "print:h2c",
+                    "Bambu H2C",
+                    "printing",
+                ),
+            );
+            assert!(guard.shell_mut().select_session("print:h2c"));
+            guard.shell_mut().bind_contextual_pty_session(
+                "print:h2c",
+                "ctx-print-h2c",
+                Some("CLAUDE · LOW"),
+            );
+            let (c_client, c_peer) = UnixStream::pair()?;
+            let attached = guard.attach_live_pty_for_session_with_replay(
+                "ctx-print-h2c",
+                "ctx-print-h2c".into(),
+                c_client,
+                Vec::new(),
+            )?;
+            assert!(attached);
+
+            // Root Cause E: attaching contextual PTY must NOT overwrite live_pty_session_id.
+            assert_eq!(
+                guard.live_pty_session_id.as_deref(),
+                Some("primary-1"),
+                "contextual PTY attach must never overwrite live_pty_session_id"
+            );
+            assert_eq!(
+                guard
+                    .pty_id_by_session
+                    .get("ctx-print-h2c")
+                    .map(String::as_str),
+                Some("ctx-print-h2c")
+            );
+            (p_peer, c_peer)
+        };
+
+        // 2. Root Cause C: primary PtySessionList refresh omits contextual sessions; must retain both
+        //    workspace TerminalSession and pty_id_by_session mapping.
+        state.pending.insert(
+            101,
+            InFlightMuxReq {
+                kind: PendingMuxReq::PtySessionList {
+                    requested_active: "print:h2c".into(),
+                },
+                method: "service.call".into(),
+                dst: "ptyd".into(),
+                sent_at_ms: 20_100,
+                req_bytes: 0,
+            },
+        );
+        let mut cursor = SyncCursor::new();
+        let primary_list = json!({
+            "sessions": [{
+                "live": true,
+                "link_state": "connected",
+                "session": {
+                    "session_id": "primary-1",
+                    "title": "zsh",
+                    "host_id": "local",
+                    "cwd": "/sim/ws"
+                }
+            }]
+        });
+        let _ = state.handle_inbound_envelope(
+            &mut mux_stream,
+            &rt,
+            &mut cursor,
+            Envelope::ResOk {
+                id: 101,
+                result: primary_list.as_object().cloned().ok_or("primary list")?,
+            },
+        )?;
+        {
+            let guard = rt.lock().map_err(|_| "lock")?;
+            assert!(
+                guard
+                    .shell()
+                    .terminal_for_session("ctx-print-h2c")
+                    .is_some_and(|t| t.is_attached()),
+                "PtySessionList must not evict attached contextual PTY"
+            );
+            assert_eq!(
+                guard
+                    .pty_id_by_session
+                    .get("ctx-print-h2c")
+                    .map(String::as_str),
+                Some("ctx-print-h2c"),
+                "PtySessionList must retain contextual entry in pty_id_by_session"
+            );
+        }
+
+        // 3. Root Cause C: PtyContextualList for an already-attached contextual PTY must NOT emit
+        //    a redundant `stream.open` request.
+        state.pending.insert(
+            102,
+            InFlightMuxReq {
+                kind: PendingMuxReq::PtyContextualList,
+                method: "service.call".into(),
+                dst: "ptyd".into(),
+                sent_at_ms: 20_200,
+                req_bytes: 0,
+            },
+        );
+        let ctx_list = json!({
+            "sessions": [{
+                "live": true,
+                "session": {
+                    "session_id": "ctx-print-h2c",
+                    "context_key": "print:h2c",
+                    "session_role": "contextual"
+                }
+            }]
+        });
+        let pending_before = state.pending.len();
+        let _ = state.handle_inbound_envelope(
+            &mut mux_stream,
+            &rt,
+            &mut cursor,
+            Envelope::ResOk {
+                id: 102,
+                result: ctx_list.as_object().cloned().ok_or("ctx list")?,
+            },
+        )?;
+        assert_eq!(
+            state.pending.len(),
+            pending_before.saturating_sub(1),
+            "PtyContextualList must not open a fresh stream when contextual PTY is already attached"
+        );
+
+        // 4. Root Cause B + D: visible contextual PTY skips sync_background_pooled_sessions, wakes
+        //    UI via poll_terminal_result().active_bytes, and reports any_pty_input_active() +
+        //    any_pty_report_event_types() when focused with Kitty REPORT_EVENT_TYPES enabled.
+        ctx_peer.write_all(b"\x1b[>2uBRIDGE_CTX_OK\r\n")?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut active_bytes = 0usize;
+        while std::time::Instant::now() < deadline {
+            let mut guard = rt.lock().map_err(|_| "lock")?;
+            let (bg_bytes, _) = guard.shell_mut().sync_background_pooled_sessions();
+            assert_eq!(
+                bg_bytes, 0,
+                "sync_background_pooled_sessions must skip visible contextual PTY"
+            );
+            let res = guard.poll_terminal_result()?;
+            active_bytes += res.active_bytes;
+            if active_bytes > 0 {
+                break;
+            }
+            drop(guard);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(active_bytes > 0);
+        {
+            let mut guard = rt.lock().map_err(|_| "lock")?;
+            guard.shell_mut().right_panel_mut().ctx_agent_focused = true;
+            assert!(guard.any_pty_input_active());
+            assert!(guard.any_pty_report_event_types());
+        }
+
+        // 5. Root Cause E: ResizeSession for non-PTY `print:h2c` must NOT fall back to `live_pty_id`
+        //    and send a bogus resize for `primary-1`.
+        let pty_map_snapshot = rt
+            .lock()
+            .map_err(|_| "lock")?
+            .pty_id_by_session
+            .clone();
+        let pending_before_resize = state.pending.len();
+        state.dispatch_pty_actions(
+            &mut mux_stream,
+            &rt,
+            vec![PtyShellAction::ResizeSession {
+                session_id: "print:h2c".into(),
+                cols: 120,
+                rows: 40,
+            }],
+            PtyDispatchContext {
+                pty_map_snapshot: &pty_map_snapshot,
+                live_pty_id: Some("primary-1"),
+                active_cwd: "/sim/ws",
+                is_live_ws: true,
+                cols: 120,
+                rows: 40,
+                force_owod_refresh: false,
+                preset_edit_pending: false,
+                preset_edit_failed: false,
+            },
+        );
+        assert_eq!(
+            state.pending.len(),
+            pending_before_resize,
+            "ResizeSession for print:* must never fall back to primary live_pty_session_id"
+        );
         Ok(())
     }
 }

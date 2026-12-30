@@ -2068,7 +2068,7 @@ mod macos_window {
                     rt.left_option_as_alt(),
                     rt.right_option_as_alt(),
                 );
-                let pty_focused = rt.terminal_is_attached() && rt.terminal_viewport_focused();
+                let pty_focused = rt.any_pty_input_active();
                 Some(KeyDownContext {
                     opt_acts_as_alt,
                     pty_focused,
@@ -2106,7 +2106,7 @@ mod macos_window {
         fn capture(rt: &MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>) -> Self {
             let now_ms = rt.now_ms();
             Self {
-                attached: rt.terminal_is_attached(),
+                attached: rt.any_pty_input_active() || rt.terminal_is_attached(),
                 scroll_offset: rt.terminal_scroll_offset(),
                 overlay_fp: rt.terminal_overlay_fingerprint(),
                 focused_panel: rt.focused_panel(),
@@ -2298,9 +2298,8 @@ mod macos_window {
                         } else {
                             match &result {
                                 Ok(outcome) => {
-                                    let kitty_report_events = rt.terminal_is_attached()
-                                        && rt.terminal_viewport_focused()
-                                        && rt.terminal_report_event_types();
+                                    let kitty_report_events = rt.any_pty_input_active()
+                                        && rt.any_pty_report_event_types();
                                     classify_input_wake_action(
                                         &batch.events,
                                         outcome,
@@ -3080,10 +3079,9 @@ mod macos_window {
         let key_up_opt_alt = slot.lock().ok().and_then(|guard| {
             let ui = guard.as_ref()?;
             let rt = ui.runtime.lock().ok()?;
-            let kitty_report_events = rt.terminal_is_attached()
-                && rt.terminal_viewport_focused()
+            let kitty_report_events = rt.any_pty_input_active()
                 && !has_cmd
-                && rt.terminal_report_event_types();
+                && rt.any_pty_report_event_types();
             let hold_delete_active = rt.hold_delete_active();
             let has_pressed_keycap = rt.pressed_keycap().is_some();
             if !(kitty_report_events || hold_delete_active || has_pressed_keycap) {
