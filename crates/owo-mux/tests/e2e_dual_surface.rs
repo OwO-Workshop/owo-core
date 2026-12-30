@@ -1584,20 +1584,36 @@ fn run_tier4_fuzz_sequence(
                 }
                 // Independent cross-session ticket oracle (#684): active slot's tickets first,
                 // then sibling slots in left-rail order, with strict session linkage.
-                let expected_ws_ids: Vec<String> = std::iter::once(idx)
+                let expected_ws_tickets: Vec<(String, &'static str, bool)> = std::iter::once(idx)
                     .chain((0..3).filter(|&s| s != idx))
-                    .flat_map(|s| expected_tickets[s].iter().cloned())
+                    .flat_map(|s| {
+                        expected_tickets[s]
+                            .iter()
+                            .map(move |id| (id.clone(), session_ids[s], s == idx))
+                    })
                     .collect();
-                let actual_ticket_ids: Vec<String> = rt
+                let actual_ws_tickets: Vec<(String, Vec<(&str, bool)>)> = rt
                     .shell()
                     .right_panel()
                     .tickets
                     .iter()
-                    .map(|t| t.id.clone())
+                    .map(|t| {
+                        (
+                            t.id.clone(),
+                            t.sessions
+                                .iter()
+                                .map(|s| (s.session_id.as_str(), s.is_active))
+                                .collect(),
+                        )
+                    })
                     .collect();
-                if actual_ticket_ids != expected_ws_ids {
+                let expected_paired: Vec<(String, Vec<(&str, bool)>)> = expected_ws_tickets
+                    .into_iter()
+                    .map(|(id, owner, active)| (id, vec![(owner, active)]))
+                    .collect();
+                if actual_ws_tickets != expected_paired {
                     return Err(format!(
-                        "step {step_idx}: cross-session ticket projection mismatch on {sid}: got {actual_ticket_ids:?}, expected {expected_ws_ids:?}"
+                        "step {step_idx}: cross-session ticket projection/sessions mismatch on {sid}: got {actual_ws_tickets:?}, expected {expected_paired:?}"
                     ));
                 }
                 // Independent zero-bleed check: Right Panel artifacts MUST stay strictly scoped
@@ -1642,20 +1658,33 @@ fn run_tier4_fuzz_sequence(
                     },
                     updated_unix_ms: clock.now_ms(),
                 });
-                let expected_ws_ids: Vec<String> = std::iter::once(active_slot)
-                    .chain((0..3).filter(|&s| s != active_slot))
-                    .flat_map(|s| expected_tickets[s].iter().cloned())
-                    .collect();
-                let actual_ids: Vec<String> = rt
+                let expected_ws_tickets: Vec<(String, Vec<(&str, bool)>)> =
+                    std::iter::once(active_slot)
+                        .chain((0..3).filter(|&s| s != active_slot))
+                        .flat_map(|s| {
+                            expected_tickets[s].iter().map(move |id| {
+                                (id.clone(), vec![(session_ids[s], s == active_slot)])
+                            })
+                        })
+                        .collect();
+                let actual_ws_tickets: Vec<(String, Vec<(&str, bool)>)> = rt
                     .shell()
                     .right_panel()
                     .tickets
                     .iter()
-                    .map(|t| t.id.clone())
+                    .map(|t| {
+                        (
+                            t.id.clone(),
+                            t.sessions
+                                .iter()
+                                .map(|s| (s.session_id.as_str(), s.is_active))
+                                .collect(),
+                        )
+                    })
                     .collect();
-                if actual_ids != expected_ws_ids {
+                if actual_ws_tickets != expected_ws_tickets {
                     return Err(format!(
-                        "step {step_idx}: workspace ticket aggregation mismatch (active={active_slot}, got {actual_ids:?}, expected {expected_ws_ids:?})"
+                        "step {step_idx}: workspace ticket aggregation/sessions mismatch (active={active_slot}, got {actual_ws_tickets:?}, expected {expected_ws_tickets:?})"
                     ));
                 }
             }

@@ -731,22 +731,45 @@ esac
             until(|| Ok(fixture.status()?["active_session_id"] == sid))
         };
 
-        // 2. Tickets remain visible on ExternalApp (`osrs:main`) without contextual agent.
+        // 2. Tickets remain visible on ExternalApp (`osrs:main`) without contextual agent,
+        //    and `osrs:main` MUST NOT appear in any ticket's linked sessions.
         select_session_control("osrs:main")?;
         let tickets_on_osrs: Vec<String> = {
             let guard = mux.lock().map_err(|_| "Mux lock")?;
             let panel = guard.shell().right_panel();
             assert!(panel.ctx_agent.is_none());
+            for t in &panel.tickets {
+                assert!(
+                    t.sessions.iter().all(|s| s.session_id != "osrs:main" && !s.is_active),
+                    "ExternalApp must never be linked into ticket sessions: {:?}",
+                    t.sessions
+                );
+            }
             panel.tickets.iter().map(|t| t.title.clone()).collect()
         };
         assert_eq!(tickets_on_osrs, vec!["Alpha feature", "Beta feature"]);
 
-        // 3. Tickets remain visible on non-git PTY (`sess-plain`) without contextual agent.
+        // 3. Tickets remain visible on non-git PTY (`sess-plain`) without contextual agent,
+        //    linked strictly to their owning repo sessions (`sess-alpha` / `sess-beta`).
         select_session_control("sess-plain")?;
         let (tickets_on_plain, beta_idx) = {
             let guard = mux.lock().map_err(|_| "Mux lock")?;
             let panel = guard.shell().right_panel();
             assert!(panel.ctx_agent.is_none());
+            let alpha_sids: Vec<&str> = panel
+                .tickets
+                .iter()
+                .find(|t| t.title == "Alpha feature")
+                .map(|t| t.sessions.iter().map(|s| s.session_id.as_str()).collect())
+                .unwrap_or_default();
+            let beta_sids: Vec<&str> = panel
+                .tickets
+                .iter()
+                .find(|t| t.title == "Beta feature")
+                .map(|t| t.sessions.iter().map(|s| s.session_id.as_str()).collect())
+                .unwrap_or_default();
+            assert_eq!(alpha_sids, vec!["sess-alpha"]);
+            assert_eq!(beta_sids, vec!["sess-beta"]);
             let titles: Vec<String> = panel.tickets.iter().map(|t| t.title.clone()).collect();
             let idx = panel
                 .tickets

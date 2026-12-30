@@ -1663,6 +1663,7 @@ pub struct BoringShell {
     left_rail: LeftRailState,
     workspace: TerminalWorkspace,
     right_panel: RightPanelState,
+    last_ticket_fold_tap: Option<(String, bool, u64)>,
     monitor_wire: MonitorWireState,
     settings: SettingsViewState,
     pub(crate) screensaver_control_tx: Option<std::sync::mpsc::Sender<Value>>,
@@ -1896,6 +1897,7 @@ impl BoringShell {
             left_rail,
             workspace,
             right_panel: RightPanelState::empty_live(),
+            last_ticket_fold_tap: None,
             monitor_wire,
             settings: SettingsViewState::with_core_defaults(),
             screensaver_control_tx: None,
@@ -2048,6 +2050,7 @@ impl BoringShell {
             left_rail,
             workspace,
             right_panel: RightPanelState::default_seeded(),
+            last_ticket_fold_tap: None,
             monitor_wire: MonitorWireState::new(),
             settings: SettingsViewState::with_core_defaults(),
             screensaver_control_tx: None,
@@ -3491,11 +3494,10 @@ impl BoringShell {
             && self.right_panel.ctx_agent.is_none()
             && self.right_panel.active_tab == RightPanelTab::Tickets
             && !self.any_overlay_open()
+            && !self.is_terminal_search_open()
+            && self.left_rail.inline_edit().is_none()
         {
-            if let Some(TicketListRow::Ticket { ticket_idx }) =
-                self.right_panel.focused_ticket_row()
-            {
-                let expanded = self.right_panel.toggle_ticket_expanded(ticket_idx);
+            if let Some((ticket_idx, expanded)) = self.try_toggle_focused_ticket_fold() {
                 Ok(format!(
                     "{prefix}:right_ticket_fold:{ticket_idx}:expanded:{expanded}"
                 ))
@@ -15700,6 +15702,16 @@ impl BoringShell {
         }
         h.u64(self.right_panel.dictations.len() as u64);
         h.u64(self.right_panel.artifacts.len() as u64);
+        for card in [&self.right_panel.tcc_card, &self.right_panel.tickets_tcc_card] {
+            if let Some(c) = card {
+                h.u64(1);
+                h.bytes(c.folder.display_name().unwrap_or_default().as_bytes());
+                h.u64(c.reason as u64);
+                h.u64(c.unstable_bundles.len() as u64);
+            } else {
+                h.u64(0);
+            }
+        }
         h.u64(self.right_panel.scroll_offset_px().to_bits());
         if let Some(agent) = self.right_panel.ctx_agent.as_ref() {
             h.u64(1);
@@ -19274,14 +19286,13 @@ impl BoringShell {
                 "space" | " "
                     if !has_alt
                         && !self.any_overlay_open()
+                        && !self.is_terminal_search_open()
+                        && self.left_rail.inline_edit().is_none()
                         && self.focused_panel == Some(PanelFocus::RightPanel)
                         && self.right_panel.ctx_agent.is_none()
                         && self.right_panel.active_tab == RightPanelTab::Tickets =>
                 {
-                    if let Some(TicketListRow::Ticket { ticket_idx }) =
-                        self.right_panel.focused_ticket_row()
-                    {
-                        let expanded = self.right_panel.toggle_ticket_expanded(ticket_idx);
+                    if let Some((ticket_idx, expanded)) = self.try_toggle_focused_ticket_fold() {
                         return format!(
                             "key_tap:space->right_ticket_fold:{ticket_idx}:expanded:{expanded}"
                         );
@@ -19891,11 +19902,7 @@ impl BoringShell {
                                         self.right_panel.set_tab(prev_tab);
                                     }
                                     ArrowSingleTapUndo::RightTicketFold(key, was_expanded) => {
-                                        if was_expanded {
-                                            self.right_panel.expanded_tickets.insert(key);
-                                        } else {
-                                            self.right_panel.expanded_tickets.remove(&key);
-                                        }
+                                        self.apply_ticket_fold_undo(key, was_expanded);
                                     }
                                     ArrowSingleTapUndo::LeftFolder(folder) => {
                                         let _ = self.left_rail.toggle_folder_collapsed(&folder);
@@ -20063,11 +20070,7 @@ impl BoringShell {
                                 if undo_dir == dir
                                     && is_within_window(ts, now_ms, ARROW_DOUBLE_TAP_WINDOW_MS)
                                 {
-                                    if was_expanded {
-                                        self.right_panel.expanded_tickets.insert(key);
-                                    } else {
-                                        self.right_panel.expanded_tickets.remove(&key);
-                                    }
+                                    self.apply_ticket_fold_undo(key, was_expanded);
                                 }
                             }
                             let tab = self.right_panel.cycle_tab(delta);
@@ -20081,7 +20084,7 @@ impl BoringShell {
                                         .right_panel
                                         .tickets
                                         .get(ticket_idx)
-                                        .map(crate::right_panel::TicketEntry::stable_key);
+                                        .map(|t| t.stable_key().into_owned());
                                     let changed = self
                                         .right_panel
                                         .set_ticket_expanded(ticket_idx, want_expanded);
@@ -20107,7 +20110,7 @@ impl BoringShell {
                                         .right_panel
                                         .tickets
                                         .get(ticket_idx)
-                                        .map(crate::right_panel::TicketEntry::stable_key);
+                                        .map(|t| t.stable_key().into_owned());
                                     if self.right_panel.set_ticket_expanded(ticket_idx, false) {
                                         if let Some(k) = key {
                                             self.lock_outbox().arrow_undo = Some((
@@ -20120,8 +20123,6 @@ impl BoringShell {
                                             ));
                                         }
                                     }
-                                    self.right_panel.focused_item_idx =
-                                        self.right_panel.ticket_nav_index_for_ticket(ticket_idx);
                                     let (w, h) = self.last_viewport;
                                     if let Some(rp) =
                                         compute_v16_layout(w, h, self.right_panel.is_open)
@@ -20161,6 +20162,65 @@ impl BoringShell {
             },
             _ => None,
         }
+    }
+
+    fn activate_ticket_session(&mut self, ticket_idx: usize, sid: &str) -> bool {
+        if !is_valid_session_id(sid) {
+            return false;
+        }
+        let linked = self
+            .right_panel
+            .tickets
+            .get(ticket_idx)
+            .is_some_and(|t| t.sessions.iter().any(|s| s.session_id == sid));
+        let live = self.left_rail.sessions().iter().any(|s| s.id == sid);
+        if !linked || !live {
+            return false;
+        }
+        self.left_rail.clear_multi_select();
+        self.broadcast_input.clear();
+        self.request_selection(SessionIntent::Select(sid.to_owned()))
+    }
+
+    fn open_ticket_modal_with_buddy_event(&mut self, idx: usize, now_ms: u64) -> bool {
+        let Some(ticket_title) = self
+            .right_panel
+            .tickets
+            .get(idx)
+            .map(|t| t.title.clone())
+        else {
+            return false;
+        };
+        self.close_all_overlays();
+        self.right_panel.open_ticket(idx);
+        self.queue_mux_buddy_event("mux.ticket_updated", &ticket_title, None, None, now_ms);
+        true
+    }
+
+    fn apply_ticket_fold_undo(&mut self, key: String, was_expanded: bool) {
+        if was_expanded {
+            self.right_panel.expanded_tickets.insert(key);
+        } else {
+            self.right_panel.expanded_tickets.remove(&key);
+        }
+        self.right_panel.clamp_ticket_focus();
+    }
+
+    fn try_toggle_focused_ticket_fold(&mut self) -> Option<(usize, bool)> {
+        if self.any_overlay_open()
+            || self.is_terminal_search_open()
+            || self.left_rail.inline_edit().is_some()
+            || self.focused_panel != Some(PanelFocus::RightPanel)
+            || self.right_panel.ctx_agent.is_some()
+            || self.right_panel.active_tab != RightPanelTab::Tickets
+        {
+            return None;
+        }
+        if let Some(TicketListRow::Ticket { ticket_idx }) = self.right_panel.focused_ticket_row() {
+            let expanded = self.right_panel.toggle_ticket_expanded(ticket_idx);
+            return Some((ticket_idx, expanded));
+        }
+        None
     }
 
     fn handle_menu_enter(&mut self, has_cmd: bool, has_shift: bool, now_ms: u64) -> Option<String> {
@@ -20388,16 +20448,21 @@ impl BoringShell {
                             .and_then(|t| t.sessions.get(session_idx))
                             .map(|s| s.session_id.clone())
                         {
-                            let _ = self.request_selection(SessionIntent::Select(sid.clone()));
-                            format!("key_tap:enter->right_ticket_session:{sid}")
+                            if self.activate_ticket_session(ticket_idx, &sid) {
+                                format!("key_tap:enter->right_ticket_session:{sid}")
+                            } else {
+                                "key_tap:enter->right_ticket_noop".to_owned()
+                            }
                         } else {
                             "key_tap:enter->right_ticket_noop".to_owned()
                         }
                     }
                     Some(TicketListRow::Ticket { ticket_idx }) => {
-                        self.close_all_overlays();
-                        self.right_panel.open_ticket(ticket_idx);
-                        format!("key_tap:enter->right_ticket:{ticket_idx}")
+                        if self.open_ticket_modal_with_buddy_event(ticket_idx, now_ms) {
+                            format!("key_tap:enter->right_ticket:{ticket_idx}")
+                        } else {
+                            "key_tap:enter->right_ticket_noop".to_owned()
+                        }
                     }
                     _ => "key_tap:enter->right_ticket_noop".to_owned(),
                 },
@@ -21756,75 +21821,58 @@ impl BoringShell {
             return self.open_core_v2_session(tpl_id, now_ms);
         }
         if let Some(rest) = other.strip_prefix("right_ticket_session_") {
-            if let Some((_, sid)) = rest.split_once('_') {
-                if !sid.is_empty() {
-                    let _ = self.request_selection(SessionIntent::Select(sid.to_owned()));
-                    return format!("click:right_ticket_session:{sid}");
+            self.last_ticket_fold_tap = None;
+            if let Some((idx_str, sid)) = rest.split_once('_') {
+                if let Ok(ticket_idx) = idx_str.parse::<usize>() {
+                    if self.activate_ticket_session(ticket_idx, sid) {
+                        return format!("click:right_ticket_session:{sid}");
+                    }
                 }
             }
+            return "click:right_ticket_session:noop".to_owned();
         }
         if let Some(idx_str) = other.strip_prefix("right_ticket_detail_") {
+            self.last_ticket_fold_tap = None;
             if let Ok(idx) = idx_str.parse::<usize>() {
-                if idx < self.right_panel.tickets.len() {
-                    self.close_all_overlays();
-                    self.right_panel.open_ticket(idx);
-                    let ticket_title = self
-                        .right_panel
-                        .tickets
-                        .get(idx)
-                        .map(|t| t.title.clone())
-                        .unwrap_or_else(|| idx_str.to_owned());
-                    self.queue_mux_buddy_event(
-                        "mux.ticket_updated",
-                        &ticket_title,
-                        None,
-                        None,
-                        now_ms,
-                    );
+                if self.open_ticket_modal_with_buddy_event(idx, now_ms) {
                     return format!("click:right_ticket_detail:{idx}");
                 }
             }
+            return "click:right_ticket_detail:noop".to_owned();
         }
         if let Some(idx_str) = other.strip_prefix("right_ticket_fold_") {
             if let Ok(idx) = idx_str.parse::<usize>() {
                 if idx < self.right_panel.tickets.len() {
                     if count >= 2 {
-                        self.close_all_overlays();
-                        self.right_panel.open_ticket(idx);
-                        let ticket_title = self
-                            .right_panel
-                            .tickets
-                            .get(idx)
-                            .map(|t| t.title.clone())
-                            .unwrap_or_else(|| idx_str.to_owned());
-                        self.queue_mux_buddy_event(
-                            "mux.ticket_updated",
-                            &ticket_title,
-                            None,
-                            None,
-                            now_ms,
-                        );
-                        return format!("click:right_ticket_fold:{idx}:modal");
+                        let target_idx = if let Some((prev_key, was_expanded, ts)) =
+                            self.last_ticket_fold_tap.take()
+                        {
+                            if is_within_window(ts, now_ms, DOUBLE_TAP_WINDOW_MS) {
+                                self.apply_ticket_fold_undo(prev_key.clone(), was_expanded);
+                                self.right_panel
+                                    .tickets
+                                    .iter()
+                                    .position(|t| t.stable_key().as_ref() == prev_key.as_str())
+                                    .unwrap_or(idx)
+                            } else {
+                                idx
+                            }
+                        } else {
+                            idx
+                        };
+                        if self.open_ticket_modal_with_buddy_event(target_idx, now_ms) {
+                            return format!("click:right_ticket_fold:{target_idx}:modal");
+                        }
+                    } else {
+                        let was_expanded = self.right_panel.is_ticket_expanded(idx);
+                        let key = self.right_panel.tickets[idx].stable_key().into_owned();
+                        let expanded = self.right_panel.toggle_ticket_expanded(idx);
+                        self.last_ticket_fold_tap = Some((key, was_expanded, now_ms));
+                        return format!("click:right_ticket_fold:{idx}:expanded:{expanded}");
                     }
-                    let expanded = self.right_panel.toggle_ticket_expanded(idx);
-                    return format!("click:right_ticket_fold:{idx}:expanded:{expanded}");
                 }
             }
-        }
-        if let Some(slug) = other.strip_prefix("right_ticket_") {
-            if self.right_panel.open_ticket_by_id(slug) {
-                let opened_idx = self.right_panel.open_ticket_idx;
-                self.close_all_overlays();
-                self.right_panel.open_ticket_idx = opened_idx;
-                let ticket_title = self
-                    .right_panel
-                    .open_ticket_idx
-                    .and_then(|i| self.right_panel.tickets.get(i))
-                    .map(|t| t.title.clone())
-                    .unwrap_or_else(|| slug.to_owned());
-                self.queue_mux_buddy_event("mux.ticket_updated", &ticket_title, None, None, now_ms);
-                return format!("click:right_ticket:{slug}");
-            }
+            return "click:right_ticket_fold:noop".to_owned();
         }
         if other == "right_speak_dictate_btn" {
             self.lock_outbox()
@@ -26003,11 +26051,47 @@ mod helper_intent_tests {
         assert_eq!(shell.right_panel().open_ticket_idx, Some(0));
         shell.right_panel_mut().close_ticket();
 
-        // 4. Double-clicking right_ticket_fold_0 opens Ticket Detail Modal without closing fold-down.
+        // 4. Real macOS double-click sequence ([count: 1, count: 2]) on right_ticket_fold_0 opens
+        //    Ticket Detail Modal AND preserves the pre-click-1 fold-down state!
+        assert!(shell.right_panel().is_ticket_expanded(0));
+        let _ = shell.inject_batch(&click("right_ticket_fold_0", 1), &clock)?;
+        assert!(!shell.right_panel().is_ticket_expanded(0));
+        clock.advance_ms(80);
         let res = shell.inject_batch(&click("right_ticket_fold_0", 2), &clock)?;
         assert!(res.ticket_modal_open);
-        assert!(shell.right_panel().is_ticket_expanded(0));
+        assert!(
+            shell.right_panel().is_ticket_expanded(0),
+            "double-click [1, 2] must restore pre-click-1 expanded state"
+        );
         shell.right_panel_mut().close_ticket();
+
+        // Untrusted / invalid / unlinked session_id injection on right_ticket_session_ MUST fail closed!
+        for bad_target in [
+            "right_ticket_session_0_../evil",
+            "right_ticket_session_0_nonexistent",
+            "right_ticket_session_bad_s1",
+            "right_ticket_session_99_s1",
+        ] {
+            let action = shell.apply_prefixed_click(bad_target, 1, clock.now_ms());
+            assert_eq!(
+                action, "click:right_ticket_session:noop",
+                "must reject untrusted target {bad_target}"
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "rejected target {bad_target} must dispatch zero SessionIntent::Select"
+            );
+        }
+
+        // Changing tcc_card / tickets_tcc_card updates hit_rects_fingerprint.
+        let fp_no_tcc = shell.hit_rects_fingerprint(1440, 900);
+        shell.right_panel_mut().tickets_tcc_card = Some(crate::right_panel::RightPanelTccCard {
+            folder: owo_ctl::TccProtectedFolder::Documents,
+            reason: owo_ctl::TccGateBlockReason::DrUnaudited,
+            unstable_bundles: Vec::new(),
+        });
+        assert_ne!(fp_no_tcc, shell.hit_rects_fingerprint(1440, 900));
+        shell.right_panel_mut().tickets_tcc_card = None;
 
         // 5. Keyboard navigation: focus RightPanel, Left collapses, Space expands, Down steps into
         //    child session row, Enter dispatches SessionIntent::Select(s1), Right x2 switches tab!
