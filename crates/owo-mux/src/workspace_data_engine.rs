@@ -760,6 +760,69 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
         resolve_allowed_workspace_root_with_probe(&self.probe, &self.tcc_gate, raw_cwd)
     }
 
+    /// Evicts any cached root and session mapping for `raw_cwd` after a live `EPERM` or TCC block
+    /// so stale pre-revocation tickets never linger in the panel projection.
+    pub(crate) fn evict_blocked_workspace_path(&mut self, raw_cwd: &Path) {
+        let affected_sids: Vec<String> = self
+            .session_raw_cwds
+            .iter()
+            .filter(|(_, raw)| raw.as_path() == raw_cwd)
+            .map(|(sid, _)| sid.clone())
+            .chain(
+                self.session_workspace_roots
+                    .iter()
+                    .filter(|(_, root)| root.as_path() == raw_cwd)
+                    .map(|(sid, _)| sid.clone()),
+            )
+            .collect();
+        for sid in affected_sids {
+            self.session_workspace_roots.remove(&sid);
+        }
+        self.root_resolution_cache
+            .insert(raw_cwd.to_path_buf(), (self.tcc_gate_epoch, None));
+        self.retain_live_roots();
+        self.ticket_cache_revision = self.ticket_cache_revision.wrapping_add(1);
+    }
+
+    /// Re-binds live sessions referencing `raw_cwd` to a freshly resolved allowed `root` after
+    /// transient `EPERM` clears so subsequent `sync_session_workspace_roots` retains the root.
+    pub(crate) fn bind_resolved_session_root(
+        &mut self,
+        target_sid: &str,
+        raw_cwd: &Path,
+        root: &Path,
+    ) {
+        if raw_cwd == Path::new(".") {
+            return;
+        }
+        let has_source = self
+            .root_has_ticket_source
+            .get(root)
+            .copied()
+            .unwrap_or_else(|| workspace_has_ticket_source_with_probe(&self.probe, root));
+        self.root_has_ticket_source
+            .insert(root.to_path_buf(), has_source);
+        self.root_resolution_cache.insert(
+            raw_cwd.to_path_buf(),
+            (self.tcc_gate_epoch, Some((root.to_path_buf(), has_source))),
+        );
+        let matching_sids: Vec<String> = self
+            .session_raw_cwds
+            .iter()
+            .filter(|(_, raw)| raw.as_path() == raw_cwd)
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        for sid in matching_sids {
+            self.session_workspace_roots
+                .insert(sid, root.to_path_buf());
+        }
+        if self.session_raw_cwds.contains_key(target_sid) {
+            self.session_workspace_roots
+                .insert(target_sid.to_owned(), root.to_path_buf());
+        }
+        self.ticket_cache_revision = self.ticket_cache_revision.wrapping_add(1);
+    }
+
     /// Synchronizes `session_workspace_roots` against live `sessions`, prunes unreferenced
     /// and TCC-revoked ticket roots, updates offline poller `ticket_workspaces`, and returns
     /// unique TCC-allowed canonical roots in priority order (active session first, then left-rail

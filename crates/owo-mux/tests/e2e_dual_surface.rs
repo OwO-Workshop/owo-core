@@ -1461,6 +1461,7 @@ fn run_tier4_fuzz_sequence(
     let mut expected_tickets: [Vec<String>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut expected_artifacts: [Vec<String>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut docs_latched = false;
+    let mut ws1_eperm = false;
     let mut docs_dr_state = TccDrState::Stable;
     let mut eperm_latch_hits: usize = 0;
     let mut unlock_successes: usize = 0;
@@ -1644,7 +1645,11 @@ fn run_tier4_fuzz_sequence(
                         ..TicketEntry::default()
                     })
                     .collect();
-                expected_tickets[idx] = tickets.iter().map(|t| t.id.clone()).collect();
+                if idx == 1 && ws1_eperm {
+                    expected_tickets[1].clear();
+                } else {
+                    expected_tickets[idx] = tickets.iter().map(|t| t.id.clone()).collect();
+                }
                 rt.apply_live_data_update(LiveDataUpdate::SessionGithubIssues {
                     session_id: sid.to_owned(),
                     cwd: ws_paths[idx].clone(),
@@ -1744,6 +1749,7 @@ fn run_tier4_fuzz_sequence(
                     // Latch Documents folder via REAL EPERM on canonicalize/read_dir when DR is
                     // Stable and folder permission is granted.
                     probe.set_path_error(&ws_paths[1], Some(io::ErrorKind::PermissionDenied));
+                    ws1_eperm = true;
                     let is_latched = matches!(
                         engine.gate_workspace_path(&ws_paths[1]),
                         owo_ctl::TccGateDecision::Paused {
@@ -1792,6 +1798,7 @@ fn run_tier4_fuzz_sequence(
                     }
                     if unlocked {
                         probe.set_path_error(&ws_paths[1], None);
+                        ws1_eperm = false;
                         docs_latched = false;
                         unlock_successes += 1;
                     } else {

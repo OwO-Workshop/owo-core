@@ -3867,8 +3867,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .resolve_allowed_workspace_root(cwd)
             .or_else(|| (cwd == Path::new(".")).then(|| cwd.to_path_buf()))
         else {
+            self.workspace.evict_blocked_workspace_path(cwd);
+            let _ = self.reproject_aggregated_tickets_with_descriptors(descriptors, false);
             return;
         };
+        self.workspace
+            .bind_resolved_session_root(target_sid, cwd, &root);
         let prev_tickets = self
             .workspace
             .workspace_tickets_cache()
@@ -4700,8 +4704,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let Some(cache_root) = resolved_reply_root
             .or_else(|| (reply_path == Path::new(".")).then(|| reply_path.to_path_buf()))
         else {
+            self.workspace.evict_blocked_workspace_path(reply_path);
+            let _ = self.reproject_aggregated_tickets_with_descriptors(&descriptors, false);
             return;
         };
+        self.workspace
+            .bind_resolved_session_root(&sid, reply_path, &cache_root);
         let missing_ticket_source = !self.workspace.cached_root_has_ticket_source(&cache_root)
             && !self.workspace.workspace_has_ticket_source(&cache_root);
         let failed = data.get("failed") == Some(&Value::Bool(true));
@@ -22797,6 +22805,78 @@ mod tests {
         assert_eq!(
             rt.shell().right_panel().tickets_empty_reason.as_deref(),
             Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_684_eperm_evicts_stale_root_tickets_and_recovers_after_eperm_clears(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let probe = crate::host_probe::FakeHostProbe::new();
+        let ws0 = PathBuf::from("/sim/work/alpha");
+        let ws1 = PathBuf::from("/sim/home/Documents/protected");
+        let ws2 = PathBuf::from("/sim/work/beta");
+        probe.add_dir(&ws0);
+        probe.add_dir(&ws1);
+        probe.add_dir(&ws2);
+        probe.set_unix_now_ms(1_750_000_000_000);
+
+        let mut rt = MuxRuntime::new_live_with_probe(
+            ManualClock::new(50_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            Some(ws0.clone()),
+            Arc::new(probe.clone()),
+        )?;
+        let ptyd = json!({
+            "sessions": [
+                { "session_id": "sess-0", "title": "alpha", "cwd": ws0.to_string_lossy(), "live": true },
+                { "session_id": "sess-1", "title": "docs", "cwd": ws1.to_string_lossy(), "live": true },
+                { "session_id": "sess-2", "title": "beta", "cwd": ws2.to_string_lossy(), "live": true }
+            ]
+        });
+        assert!(rt.apply_live_ptyd_sessions(ptyd.as_object().ok_or("ptyd")?));
+
+        let deliver = |rt: &mut MuxRuntime<_, _, _>, sid: &str, cwd: &Path, id: &str| {
+            rt.apply_live_data_update(LiveDataUpdate::SessionGithubIssues {
+                session_id: sid.to_owned(),
+                cwd: cwd.to_path_buf(),
+                refresh: IssuesRefresh {
+                    tickets: vec![TicketEntry {
+                        id: id.to_owned(),
+                        repo: format!("org/{sid}"),
+                        title: format!("Ticket {id}"),
+                        status: "open".into(),
+                        ..TicketEntry::default()
+                    }],
+                    empty_message: String::new(),
+                },
+                updated_unix_ms: 50_000,
+            });
+        };
+
+        deliver(&mut rt, "sess-0", &ws0, "#00");
+        deliver(&mut rt, "sess-1", &ws1, "#10");
+        deliver(&mut rt, "sess-2", &ws2, "#20");
+        let ids: Vec<&str> = rt.shell().right_panel().tickets.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["#00", "#10", "#20"]);
+
+        probe.set_path_error(&ws1, Some(io::ErrorKind::PermissionDenied));
+        deliver(&mut rt, "sess-1", &ws1, "#11");
+        let ids_blocked: Vec<&str> = rt.shell().right_panel().tickets.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids_blocked, vec!["#00", "#20"]);
+
+        probe.set_path_error(&ws1, None);
+        deliver(&mut rt, "sess-1", &ws1, "#12");
+        let ids_recovered: Vec<&str> = rt.shell().right_panel().tickets.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids_recovered, vec!["#00", "#12", "#20"]);
+        assert_eq!(
+            rt.shell().right_panel().tickets[1]
+                .sessions
+                .iter()
+                .map(|s| (s.session_id.as_str(), s.is_active))
+                .collect::<Vec<_>>(),
+            vec![("sess-1", false)]
         );
         Ok(())
     }
