@@ -507,7 +507,6 @@ fn ticket_683_print_contextual_pty_real_click_typing_live_render_and_no_eviction
                 .map_err(|_| "lock")?
                 .is_session_control_connected())
         })?;
-        // Wait for initial primary PTY to be live on the rail so we can also test eviction & live_pty_session_id safety.
         until("initial primary PTY attached", || {
             let g = mux_rt.lock().map_err(|_| "lock")?;
             Ok(g.shell().terminal().is_attached() && !g.shell().left_rail().sessions().is_empty())
@@ -520,7 +519,6 @@ fn ticket_683_print_contextual_pty_real_click_typing_live_render_and_no_eviction
             .active_session_id()
             .to_owned();
 
-        // Dock a print surface and switch to it via the left-rail tile.
         {
             let mut g = mux_rt.lock().map_err(|_| "lock")?;
             let payload = json!({
@@ -543,7 +541,6 @@ fn ticket_683_print_contextual_pty_real_click_typing_live_render_and_no_eviction
         }
         let _ = fixture.click_target("session_tile_print:h2c")?;
 
-        // Wait for contextual PTY to be created AND attached in Mux.
         let mut ctx_sid = String::new();
         until("mux creates and attaches contextual PTY for print:h2c", || {
             let g = mux_rt.lock().map_err(|_| "lock")?;
@@ -561,7 +558,6 @@ fn ticket_683_print_contextual_pty_real_click_typing_live_render_and_no_eviction
         })?;
         assert_ne!(ctx_sid, primary_sid);
 
-        // Trigger a primary session creation + session_list refresh; contextual PTY must NOT be evicted!
         let extra_primary = call_cli(
             &socket,
             "ptyd",
@@ -590,7 +586,6 @@ fn ticket_683_print_contextual_pty_real_click_typing_live_render_and_no_eviction
             Ok(has_extra && ctx_still_attached)
         })?;
 
-        // Build scene and locate real logical coordinates of `ctx_agent_terminal`.
         let (scene_before, hits_before) = mux_rt
             .lock()
             .map_err(|_| "lock")?
@@ -616,7 +611,6 @@ fn ticket_683_print_contextual_pty_real_click_typing_live_render_and_no_eviction
         let click_x = ctx_rect.x + ctx_rect.width * 0.5;
         let click_y = ctx_rect.y + ctx_rect.height * 0.5;
 
-        // Real coordinate click (target_id: None) + interactive typing + Enter via Mux UI (no target_id shortcut!).
         let inject_reply = fixture.inject_typed(&[
             InjectEvent::PointerDown {
                 x: click_x,
@@ -661,7 +655,6 @@ fn ticket_683_print_contextual_pty_real_click_typing_live_render_and_no_eviction
             "typing after coordinate click must route to ctx_agent_terminal, got {actions:?}"
         );
 
-        // Owner parity: both CLI and MCP scrollback must observe CTX683_UI_OK and zero `/bin/sh` prose errors.
         until("ptyd CLI and MCP scrollback observe UI-typed CTX683_UI_OK", || {
             let mcp_scroll = call_mcp(
                 &socket,
@@ -683,8 +676,6 @@ fn ticket_683_print_contextual_pty_real_click_typing_live_render_and_no_eviction
             "shell fallback must not execute briefing prose as commands: {scroll_str}"
         );
 
-        // Live wakeup & render: Mux `poll_terminal_result()` must count contextual output in `active_bytes`
-        // and the rendered `RenderScene` must display `CTX683_UI_OK`.
         let mut saw_active_bytes = false;
         let mut saw_rendered_text = false;
         until("mux polls active_bytes and renders CTX683_UI_OK in scene", || {
@@ -704,7 +695,7 @@ fn ticket_683_print_contextual_pty_real_click_typing_live_render_and_no_eviction
             saw_rendered_text,
             "rendered Mux scene must display live contextual PTY output"
         );
-        // Trigger a fresh echo and verify `poll_terminal_result()` explicitly delivers `active_bytes > 0`.
+        saw_active_bytes = false;
         let _ = fixture.inject_typed(&[
             InjectEvent::Text {
                 text: "echo CTX683_WAKE".into(),

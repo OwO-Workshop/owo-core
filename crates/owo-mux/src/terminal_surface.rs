@@ -55,6 +55,11 @@ fn finite_or_zero(v: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// Maximum terminal columns computed from a logical viewport rectangle.
+pub(crate) const MAX_TERMINAL_COLS: u32 = 320;
+/// Maximum terminal rows computed from a logical viewport rectangle.
+pub(crate) const MAX_TERMINAL_ROWS: u32 = 200;
+
 pub(crate) fn sanitize_pane(pane: Rect) -> Rect {
     Rect::new(
         finite_or_zero(pane.x),
@@ -62,6 +67,32 @@ pub(crate) fn sanitize_pane(pane: Rect) -> Rect {
         finite_or_zero(pane.width).max(0.0),
         finite_or_zero(pane.height).max(0.0),
     )
+}
+
+/// Computes exact non-clipping VT100 `(cols, rows)` inside an inset `content` rectangle
+/// for the supplied `metrics`.
+pub(crate) fn grid_dims_for_content_rect(content: Rect, metrics: TerminalCellMetrics) -> (u16, u16) {
+    let grid_x = content.x + TERM_PAD_X;
+    let grid_y = content.y + TERM_PAD_Y;
+    let grid_w = (content.width - TERM_PAD_X * 2.0).max(0.0);
+    let grid_right = grid_x + grid_w;
+    let grid_bottom = content.y + content.height - TERM_PAD_Y;
+    let grid_h = (grid_bottom - grid_y).max(0.0);
+
+    let cell_w = metrics.cell_width.max(1.0);
+    let line_h = metrics.line_height.max(1.0);
+
+    let mut cols = ((grid_w / cell_w).floor().max(0.0) as u32).min(MAX_TERMINAL_COLS);
+    while cols > 1 && grid_x + f64::from(cols - 1) * cell_w + cell_w > grid_right {
+        cols -= 1;
+    }
+
+    let mut rows = ((grid_h / line_h).floor().max(0.0) as u32).min(MAX_TERMINAL_ROWS);
+    while rows > 1 && grid_y + f64::from(rows - 1) * line_h + line_h > grid_bottom {
+        rows -= 1;
+    }
+
+    (cols.max(1) as u16, rows.max(1) as u16)
 }
 
 /// Computes the flush `.v16-main.v16-frame` rectangle inside the center terminal column.

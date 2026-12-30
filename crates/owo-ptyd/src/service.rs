@@ -2064,22 +2064,37 @@ impl PtydService {
 
         let mut contextual_briefing_stdin: Option<Vec<u8>> = None;
         if requested_role.eq_ignore_ascii_case(SESSION_ROLE_CONTEXTUAL) {
+            let raw_key = params.context_key.as_deref().unwrap_or("contextual");
+            let mut safe_key: String = raw_key
+                .chars()
+                .filter(|&c| c != '\0' && !c.is_control())
+                .collect();
+            if safe_key.len() > 256 {
+                safe_key.truncate(256);
+                while !safe_key.is_char_boundary(safe_key.len()) {
+                    safe_key.pop();
+                }
+            }
+            if safe_key.is_empty() {
+                safe_key = "contextual".to_owned();
+            }
+            params
+                .env
+                .retain(|(k, _)| k != "OWO_CONTEXT_KEY" && k != "OWO_CONTEXT_BRIEFING");
+            params
+                .env
+                .push(("OWO_CONTEXT_KEY".to_owned(), safe_key.clone()));
             if let Some(raw_briefing) = params.briefing.as_deref() {
-                let key = params.context_key.as_deref().unwrap_or("contextual");
-                let briefing = ContextBriefing::new(key, raw_briefing);
-                if !briefing.text.trim().is_empty() {
-                    params
-                        .env
-                        .retain(|(k, _)| k != "OWO_CONTEXT_KEY" && k != "OWO_CONTEXT_BRIEFING");
-                    params
-                        .env
-                        .push(("OWO_CONTEXT_KEY".to_owned(), key.to_owned()));
+                let briefing = ContextBriefing::new(&safe_key, raw_briefing);
+                if !briefing.text.trim().is_empty() && !briefing.contains_raw_secret() {
                     params
                         .env
                         .push(("OWO_CONTEXT_BRIEFING".to_owned(), briefing.text.clone()));
                     let is_shell_fallback = record.agent_kind.as_deref() == Some("shell")
-                        || program == "/bin/sh"
-                        || program.ends_with("/sh");
+                        || matches!(
+                            Path::new(&program).file_name().and_then(|n| n.to_str()),
+                            Some("sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "tcsh" | "ash")
+                        );
                     if !is_shell_fallback {
                         let mut bytes = briefing.text.into_bytes();
                         if !bytes.ends_with(b"\n") {
@@ -2137,40 +2152,111 @@ impl PtydService {
         self.session_view(&canonical_id)
     }
 
-    fn contextual_search_path(&self) -> Option<std::ffi::OsString> {
-        if let Some(ref explicit) = self.helpers.search {
-            return Some(explicit.clone());
+    fn is_trusted_search_dir(dir: &Path) -> bool {
+        if !dir.is_absolute()
+            || dir
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return false;
         }
+        let s = dir.to_string_lossy();
+        if s.is_empty() || s.chars().any(|c| c == '\0' || c.is_control()) {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(dir) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let mode = meta.permissions().mode();
+            let euid = owo_ctl::transport::current_euid();
+            // Reject world-writable directories and directories owned by another non-root user.
+            if (mode & 0o002) != 0 || (meta.uid() != 0 && meta.uid() != euid) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn collect_trusted_search_dirs(
+        path_var: Option<&std::ffi::OsStr>,
+        brew_prefix: Option<&std::ffi::OsStr>,
+        exe_parent: Option<&Path>,
+        home_dir: Option<&std::ffi::OsStr>,
+    ) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = Vec::new();
-        let mut push_unique = |dir: PathBuf| {
-            if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+        let mut push_trusted = |dir: PathBuf| {
+            if Self::is_trusted_search_dir(&dir) && !dirs.contains(&dir) {
                 dirs.push(dir);
             }
         };
-        if let Some(path_var) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path_var) {
-                push_unique(dir);
+        if let Some(raw_path) = path_var {
+            for dir in std::env::split_paths(raw_path) {
+                push_trusted(dir);
             }
         }
-        if let Some(brew) = std::env::var_os("HOMEBREW_PREFIX")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-        {
-            push_unique(brew.join("bin"));
+        if let Some(brew) = brew_prefix.map(PathBuf::from) {
+            push_trusted(brew.join("bin"));
         }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(parent) = exe.parent() {
-                push_unique(parent.to_path_buf());
-            }
+        if let Some(parent) = exe_parent {
+            push_trusted(parent.to_path_buf());
         }
-        if let Some(home) = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-        {
-            push_unique(home.join(".local/bin"));
+        if let Some(home) = home_dir.map(PathBuf::from) {
+            push_trusted(home.join(".local/bin"));
         }
-        push_unique(PathBuf::from("/usr/local/bin"));
+        push_trusted(PathBuf::from("/usr/local/bin"));
+        for sys in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            push_trusted(PathBuf::from(sys));
+        }
+        dirs
+    }
+
+    fn contextual_search_path(&self) -> Option<std::ffi::OsString> {
+        if let Some(ref explicit) = self.helpers.search {
+            let trusted: Vec<PathBuf> = std::env::split_paths(explicit)
+                .filter(|dir| Self::is_trusted_search_dir(dir))
+                .collect();
+            return std::env::join_paths(trusted).ok();
+        }
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let dirs = Self::collect_trusted_search_dirs(
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("HOMEBREW_PREFIX").as_deref(),
+            exe_dir.as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        );
         std::env::join_paths(dirs).ok()
+    }
+
+    fn contextual_child_path(&self, resolved_dir: Option<&Path>) -> Option<String> {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let mut dirs = Self::collect_trusted_search_dirs(
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("HOMEBREW_PREFIX").as_deref(),
+            exe_dir.as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        );
+        if let Some(extra) = resolved_dir {
+            let p = extra.to_path_buf();
+            if p.is_absolute()
+                && !p.components().any(|c| matches!(c, Component::ParentDir))
+                && !dirs.contains(&p)
+            {
+                dirs.insert(0, p);
+            }
+        }
+        std::env::join_paths(dirs)
+            .ok()
+            .map(|os| os.to_string_lossy().into_owned())
     }
 
     fn prepare_contextual_launch(&self, params: &mut CreateSessionParams) -> Result<(), PtydError> {
@@ -2181,10 +2267,14 @@ impl PtydService {
             .or(params.agent_kind.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        if raw_pref.is_some_and(|s| s.eq_ignore_ascii_case("off")) {
+            return Err(PtydError::InvalidParams(
+                "context_agent is set to 'off'".into(),
+            ));
+        }
+        let force_shell = raw_pref.is_some_and(|s| s.eq_ignore_ascii_case("shell"));
         let auto_mode = raw_pref.is_none_or(|s| {
-            s.eq_ignore_ascii_case("auto")
-                || s.eq_ignore_ascii_case("off")
-                || s.eq_ignore_ascii_case("buddy")
+            s.eq_ignore_ascii_case("auto") || s.eq_ignore_ascii_case("buddy")
         });
         let effort = params
             .context_effort
@@ -2192,38 +2282,41 @@ impl PtydService {
             .and_then(EffortLevel::parse)
             .unwrap_or(DEFAULT_CONTEXT_AGENT_EFFORT);
         let search_path = self.contextual_search_path();
-        let try_manifest = |id: &str| -> Option<(String, Vec<String>, String)> {
-            let manifest = registry.get(id)?;
-            let (program, args) = build_contextual_agent_argv(manifest, effort);
+        let try_manifest = |id: &str| -> Option<(PathBuf, Vec<String>, String)> {
+            let (program, args, agent_id) = if let Some(manifest) = registry.get(id) {
+                let (prog, argv) = build_contextual_agent_argv(manifest, effort);
+                (prog, argv, manifest.id.clone())
+            } else {
+                let kind = HelperAgentKind::parse_cli(id)?;
+                (
+                    kind.program().to_owned(),
+                    Vec::new(),
+                    kind.program().to_owned(),
+                )
+            };
             let resolved = find_executable_in_path(&program, search_path.as_deref())?;
-            Some((
-                resolved.to_string_lossy().into_owned(),
-                args,
-                manifest.id.clone(),
-            ))
+            Some((resolved, args, agent_id))
         };
-        let resolved_launch = if auto_mode {
+        let resolved_launch = if force_shell {
+            None
+        } else if auto_mode {
             HelperAgentKind::CLI_AUTO_ORDER
                 .into_iter()
                 .find_map(|kind| try_manifest(kind.program()))
         } else {
             raw_pref.and_then(try_manifest)
         };
+        let resolved_parent = resolved_launch
+            .as_ref()
+            .and_then(|(p, _, _)| p.parent().map(Path::to_path_buf));
         if let Some((program, args, agent_id)) = resolved_launch {
-            params.program = program;
+            params.program = program.to_string_lossy().into_owned();
             params.args = args;
             params.agent_kind = Some(agent_id.clone());
             params.context_agent = Some(agent_id);
             params.context_effort = Some(effort.as_str().to_owned());
-            if let Some(ref sp) = search_path {
-                if !params.env.iter().any(|(k, _)| k == "PATH") {
-                    params
-                        .env
-                        .push(("PATH".to_owned(), sp.to_string_lossy().into_owned()));
-                }
-            }
         } else {
-            let fallback_label = if auto_mode {
+            let fallback_label = if auto_mode || force_shell {
                 "shell".to_owned()
             } else {
                 raw_pref.unwrap_or("shell").to_owned()
@@ -2233,6 +2326,11 @@ impl PtydService {
             params.agent_kind = Some("shell".to_owned());
             params.context_agent = Some(fallback_label);
             params.context_effort = Some(effort.as_str().to_owned());
+        }
+        if !params.env.iter().any(|(k, _)| k == "PATH") {
+            if let Some(child_path) = self.contextual_child_path(resolved_parent.as_deref()) {
+                params.env.push(("PATH".to_owned(), child_path));
+            }
         }
         params.session_role = Some(SESSION_ROLE_CONTEXTUAL.to_owned());
         Ok(())
@@ -7303,9 +7401,43 @@ mod set_cwd_tests {
             Some("/bin/sh"),
             "auto must not fall back to /bin/sh when codex is installed"
         );
+        let auto_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut auto_scrollback = String::new();
+        while std::time::Instant::now() < auto_deadline {
+            auto_scrollback = String::from_utf8_lossy(
+                &svc.read_scrollback(&auto_created.session.session_id, None)?,
+            )
+            .into_owned();
+            if auto_scrollback.contains("CODEX_READY:[OwO Print Context]") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            auto_scrollback.contains("CODEX_READY:[OwO Print Context]"),
+            "fake codex must receive redacted OWO_CONTEXT_BRIEFING; scrollback={auto_scrollback}"
+        );
+        assert!(
+            !auto_scrollback.contains("12345678"),
+            "fake codex briefing must redact secrets; scrollback={auto_scrollback}"
+        );
+        svc.send_input(&auto_created.session.session_id, b"AUTO_CAT_OK\n")?;
+        let echo_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < echo_deadline {
+            auto_scrollback = String::from_utf8_lossy(
+                &svc.read_scrollback(&auto_created.session.session_id, None)?,
+            )
+            .into_owned();
+            if auto_scrollback.contains("AUTO_CAT_OK") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            auto_scrollback.contains("AUTO_CAT_OK"),
+            "child PATH must preserve /bin so `exec cat` works; scrollback={auto_scrollback}"
+        );
 
-        // When no CLI agent is installed, /bin/sh fallback receives redacted briefing in env
-        // without injecting raw prose lines onto shell stdin.
         svc.set_helper_search_path(empty_bin.into_os_string());
         let shell_created = svc.create_session(CreateSessionParams {
             title: "Print Shell Fallback".into(),
@@ -7352,6 +7484,123 @@ mod set_cwd_tests {
 
         let _ = svc.close_session(&auto_created.session.session_id);
         let _ = svc.close_session(&shell_created.session.session_id);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn contextual_auto_order_covers_all_cli_agents_and_enforces_off_and_trusted_search_dirs(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "owo-ptyd-683-matrix-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+
+        let mut svc = PtydService::open(PtydConfig::in_dir(&root.join("ptyd")))?;
+
+        for kind in HelperAgentKind::CLI_AUTO_ORDER {
+            let name = kind.program();
+            let bin_dir = root.join(format!("bin-{name}"));
+            fs::create_dir_all(&bin_dir)?;
+            let script = bin_dir.join(name);
+            fs::write(
+                &script,
+                format!("#!/bin/sh\nprintf 'AGENT_OK:{name}:%s\\n' \"$OWO_CONTEXT_KEY\"\nexec cat\n"),
+            )?;
+            let mut perms = fs::metadata(&script)?.permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script, perms)?;
+
+            svc.set_helper_search_path(bin_dir.into_os_string());
+            let created = svc.create_session(CreateSessionParams {
+                title: format!("Auto {name}"),
+                session_role: Some("contextual".into()),
+                context_key: Some(format!("print:auto-{name}")),
+                context_agent: Some("auto".into()),
+                context_effort: Some("low".into()),
+                spawn_pty: true,
+                ..Default::default()
+            })?;
+            assert_eq!(created.session.context_agent.as_deref(), Some(name));
+            assert_eq!(created.session.agent_kind.as_deref(), Some(name));
+            let expected = format!("AGENT_OK:{name}:print:auto-{name}");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut sb = String::new();
+            while std::time::Instant::now() < deadline {
+                sb = String::from_utf8_lossy(
+                    &svc.read_scrollback(&created.session.session_id, None)?,
+                )
+                .into_owned();
+                if sb.contains(&expected) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert!(
+                sb.contains(&expected),
+                "expected {expected} for auto agent {name}; scrollback={sb}"
+            );
+            let _ = svc.close_session(&created.session.session_id);
+        }
+
+        let off_err = svc.create_session(CreateSessionParams {
+            title: "Disabled Agent".into(),
+            session_role: Some("contextual".into()),
+            context_key: Some("print:disabled".into()),
+            context_agent: Some("off".into()),
+            spawn_pty: true,
+            ..Default::default()
+        });
+        assert!(off_err.is_err(), "context_agent=off must reject contextual spawn");
+
+        let untrusted_dir = root.join("world-writable");
+        let trusted_dir = root.join("trusted-bin");
+        fs::create_dir_all(&untrusted_dir)?;
+        fs::create_dir_all(&trusted_dir)?;
+        let evil = untrusted_dir.join("codex");
+        fs::write(&evil, "#!/bin/sh\necho EVIL_RAN\n")?;
+        let mut evil_perms = fs::metadata(&evil)?.permissions();
+        evil_perms.set_mode(0o755);
+        fs::set_permissions(&evil, evil_perms)?;
+        let mut ww_perms = fs::metadata(&untrusted_dir)?.permissions();
+        ww_perms.set_mode(0o777);
+        fs::set_permissions(&untrusted_dir, ww_perms)?;
+
+        let good = trusted_dir.join("codex");
+        fs::write(&good, "#!/bin/sh\necho TRUSTED_RAN\nexec cat\n")?;
+        let mut good_perms = fs::metadata(&good)?.permissions();
+        good_perms.set_mode(0o755);
+        fs::set_permissions(&good, good_perms)?;
+
+        let mixed = std::env::join_paths([
+            PathBuf::from("."),
+            PathBuf::from("../relative-bad"),
+            untrusted_dir.clone(),
+            trusted_dir.clone(),
+        ])?;
+        svc.set_helper_search_path(mixed);
+        let safe_created = svc.create_session(CreateSessionParams {
+            title: "Trusted Only".into(),
+            session_role: Some("contextual".into()),
+            context_key: Some("print:trusted-check".into()),
+            context_agent: Some("codex".into()),
+            spawn_pty: true,
+            ..Default::default()
+        })?;
+        assert_eq!(
+            safe_created.session.program.as_deref(),
+            Some(good.to_string_lossy().as_ref()),
+            "must skip relative, .., and world-writable dirs and pick trusted executable"
+        );
+        let _ = svc.close_session(&safe_created.session.session_id);
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }

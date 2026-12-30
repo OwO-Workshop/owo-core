@@ -286,20 +286,24 @@ pub struct ContextBriefing {
 }
 
 impl ContextBriefing {
-    /// Builds a bounded briefing after secret redaction and ANSI stripping.
+    /// Builds a bounded briefing after stripping NUL/bidi controls, redacting secrets, and stripping ANSI.
     #[must_use]
     pub fn new(context_key: impl Into<String>, raw: impl AsRef<str>) -> Self {
-        let mut text = scrub_sensitive_briefing_keys(&redact_text(raw.as_ref()));
-        text.retain(|ch| !is_bidi_control(ch));
-        if text.len() > MAX_CONTEXT_BRIEFING_BYTES {
-            text.truncate(MAX_CONTEXT_BRIEFING_BYTES);
-            while !text.is_char_boundary(text.len()) {
-                text.pop();
+        let mut sanitized: String = raw
+            .as_ref()
+            .chars()
+            .filter(|&ch| ch != '\0' && !is_bidi_control(ch))
+            .collect();
+        sanitized = scrub_sensitive_briefing_keys(&redact_text(&sanitized));
+        if sanitized.len() > MAX_CONTEXT_BRIEFING_BYTES {
+            sanitized.truncate(MAX_CONTEXT_BRIEFING_BYTES);
+            while !sanitized.is_char_boundary(sanitized.len()) {
+                sanitized.pop();
             }
         }
         Self {
             context_key: context_key.into(),
-            text,
+            text: sanitized,
         }
     }
 
@@ -313,8 +317,11 @@ impl ContextBriefing {
 fn is_bidi_control(ch: char) -> bool {
     matches!(
         ch,
-        '\u{202A}' | '\u{202B}' | '\u{202C}' | '\u{202D}' | '\u{202E}' | '\u{2066}'
-            | '\u{2067}' | '\u{2068}' | '\u{2069}'
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
     )
 }
 
@@ -341,35 +348,76 @@ fn scrub_sensitive_briefing_keys(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0usize;
+    let mut pending_sep = false;
+    let mut redact_next = false;
     while i < bytes.len() {
         let start = i;
         while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
             i += 1;
         }
         let token = &input[start..i];
-        out.push_str(&scrub_sensitive_token(token));
+        if redact_next {
+            let suffix = token
+                .chars()
+                .rev()
+                .take_while(|c| matches!(c, ',' | '}' | ']' | ';'))
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect::<String>();
+            if token.starts_with('"') {
+                out.push_str("\"[REDACTED]\"");
+            } else {
+                out.push_str("[REDACTED]");
+            }
+            out.push_str(&suffix);
+            redact_next = false;
+            pending_sep = false;
+        } else if pending_sep && matches!(token, "=" | ":") {
+            out.push_str(token);
+            pending_sep = false;
+            redact_next = true;
+        } else {
+            let (rewritten, expect_val, expect_sep) = scrub_sensitive_token(token);
+            out.push_str(&rewritten);
+            redact_next = expect_val;
+            pending_sep = expect_sep;
+        }
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            out.push(bytes[i] as char);
+            let ch = bytes[i] as char;
+            if ch == '\n' || ch == '\r' {
+                pending_sep = false;
+                redact_next = false;
+            }
+            out.push(ch);
             i += 1;
         }
     }
     out
 }
 
-fn scrub_sensitive_token(token: &str) -> String {
+fn scrub_sensitive_token(token: &str) -> (String, bool, bool) {
     if let Some((lhs, rhs)) = token.split_once('=')
         && briefing_key_is_sensitive(lhs)
-        && !rhs.is_empty()
     {
-        return format!("{lhs}=[REDACTED]");
+        if rhs.is_empty() {
+            return (token.to_owned(), true, false);
+        }
+        return (format!("{lhs}=[REDACTED]"), false, false);
     }
     if let Some((lhs, rhs)) = token.split_once(':') {
         let key = lhs.trim_matches('"');
-        if briefing_key_is_sensitive(key) && !rhs.is_empty() {
-            return format!("{lhs}:[REDACTED]");
+        if briefing_key_is_sensitive(key) {
+            if rhs.is_empty() {
+                return (token.to_owned(), true, false);
+            }
+            return (format!("{lhs}:[REDACTED]"), false, false);
         }
     }
-    token.to_owned()
+    if briefing_key_is_sensitive(token) {
+        return (token.to_owned(), false, true);
+    }
+    (token.to_owned(), false, false)
 }
 
 /// Validates `context_agent.agent`. Accepts `auto`, `off`, `buddy`, or a launchable slug.
@@ -458,8 +506,24 @@ pub fn build_buddy_context_briefing(workspace_summary: &str) -> ContextBriefing 
 }
 
 /// Searches `path_var` for an executable file named `program` without spawning a subprocess.
+///
+/// Absolute paths are checked directly even when `path_var` is `None`. Programs containing
+/// parent-directory traversal (`..`) or NUL bytes are rejected fail-closed.
 #[must_use]
 pub fn find_executable_in_path(program: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    if program.is_empty() || program.contains('\0') {
+        return None;
+    }
+    let prog_path = Path::new(program);
+    if prog_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    if prog_path.is_absolute() {
+        return is_executable_file(prog_path).then(|| prog_path.to_path_buf());
+    }
     let paths = path_var?;
     for dir in std::env::split_paths(paths) {
         if dir.as_os_str().is_empty() {
@@ -637,9 +701,29 @@ mod tests {
         );
         assert!(!ansi.text.contains("99998888"));
         assert!(!ansi.text.contains('\u{1b}'));
+        let nul_and_bidi = ContextBriefing::new(
+            "print:h2c",
+            "a\0b access_\u{202e}code=12345678 \"access_code\": \"87654321\", password = topsecret",
+        );
+        assert!(!nul_and_bidi.text.contains('\0'));
+        assert!(!nul_and_bidi.text.contains("12345678"));
+        assert!(!nul_and_bidi.text.contains("87654321"));
+        assert!(!nul_and_bidi.text.contains("topsecret"));
+        assert!(!nul_and_bidi.contains_raw_secret());
         let huge = "x".repeat(MAX_CONTEXT_BRIEFING_BYTES + 64);
         let bounded = ContextBriefing::new("buddy:workspace", huge);
         assert!(bounded.text.len() <= MAX_CONTEXT_BRIEFING_BYTES);
+    }
+
+    #[test]
+    fn find_executable_in_path_handles_absolute_without_path_and_rejects_traversal() {
+        assert_eq!(
+            find_executable_in_path("/bin/sh", None),
+            Some(PathBuf::from("/bin/sh"))
+        );
+        assert_eq!(find_executable_in_path("../bin/sh", None), None);
+        assert_eq!(find_executable_in_path("/bin/../bin/sh", None), None);
+        assert_eq!(find_executable_in_path("sh\0", None), None);
     }
 
     #[test]

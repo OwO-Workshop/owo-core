@@ -152,4 +152,4 @@ Click inside `ctx_agent_terminal` (or `helper_terminal`) to focus and type direc
 | Send input / inspect scrollback | Click embedded terminal and type | `owo ptyd session_send` / `owo ptyd session_scrollback` | `owo_ptyd_session_send` / `owo_ptyd_session_scrollback` |
 | Pop out / Reset | Click **POP** (`ctx_agent_pop_out`) or **RST** (`ctx_agent_reset`) | `owo ptyd session_create` (`session_role: "primary"`) / `owo ptyd session_close` | `owo_ptyd_session_create` / `owo_ptyd_session_close` |
 
-Replay embedded surface, wakeup, eviction, keyboard/search/selection/IME/sizing, and isolated Control parity with `cargo test --locked -p owo-mux --test v16_right_monitor_settings ticket_683_ --test control_parity_contextual_pty -- --nocapture` and `cargo test --locked -p owo-ptyd contextual_ -- --nocapture`.
+Replay embedded surface, wakeup, eviction, keyboard/search/selection/IME/sizing, and isolated Control parity with `cargo test --locked -p owo-mux --test v16_right_monitor_settings --test control_parity_contextual_pty ticket_683_ -- --nocapture` and `cargo test --locked -p owo-ptyd contextual_ -- --nocapture`.
