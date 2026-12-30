@@ -802,10 +802,17 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
             .unwrap_or_else(|| workspace_has_ticket_source_with_probe(&self.probe, root));
         self.root_has_ticket_source
             .insert(root.to_path_buf(), has_source);
-        self.root_resolution_cache.insert(
-            raw_cwd.to_path_buf(),
-            (self.tcc_gate_epoch, Some((root.to_path_buf(), has_source))),
-        );
+        let mut root_changed = false;
+        if self.root_resolution_cache.get(raw_cwd).is_none_or(|(ep, val)| {
+            *ep != self.tcc_gate_epoch
+                || val.as_ref().map(|(r, hs)| (r.as_path(), *hs)) != Some((root, has_source))
+        }) {
+            self.root_resolution_cache.insert(
+                raw_cwd.to_path_buf(),
+                (self.tcc_gate_epoch, Some((root.to_path_buf(), has_source))),
+            );
+            root_changed = true;
+        }
         let matching_sids: Vec<String> = self
             .session_raw_cwds
             .iter()
@@ -813,14 +820,31 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
             .map(|(sid, _)| sid.clone())
             .collect();
         for sid in matching_sids {
-            self.session_workspace_roots
-                .insert(sid, root.to_path_buf());
+            if self
+                .session_workspace_roots
+                .get(&sid)
+                .map(PathBuf::as_path)
+                != Some(root)
+            {
+                self.session_workspace_roots
+                    .insert(sid, root.to_path_buf());
+                root_changed = true;
+            }
         }
-        if self.session_raw_cwds.contains_key(target_sid) {
+        if self.session_raw_cwds.contains_key(target_sid)
+            && self
+                .session_workspace_roots
+                .get(target_sid)
+                .map(PathBuf::as_path)
+                != Some(root)
+        {
             self.session_workspace_roots
                 .insert(target_sid.to_owned(), root.to_path_buf());
+            root_changed = true;
         }
-        self.ticket_cache_revision = self.ticket_cache_revision.wrapping_add(1);
+        if root_changed {
+            self.ticket_cache_revision = self.ticket_cache_revision.wrapping_add(1);
+        }
     }
 
     /// Synchronizes `session_workspace_roots` against live `sessions`, prunes unreferenced
@@ -1472,9 +1496,27 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
             .values()
             .flat_map(|rows| rows.iter().cloned())
             .collect();
+        let gate_before = (
+            self.tcc_gate.dr_state(),
+            [
+                self.tcc_gate.check_folder(TccProtectedFolder::Desktop),
+                self.tcc_gate.check_folder(TccProtectedFolder::Documents),
+                self.tcc_gate.check_folder(TccProtectedFolder::Downloads),
+            ],
+        );
         let mut perms = merge_permission_health_rows(&self.auth_permissions_local, &service_rows);
         sync_tcc_gate_from_permissions(&mut self.tcc_gate, &perms);
-        self.bump_tcc_gate_epoch();
+        let gate_after = (
+            self.tcc_gate.dr_state(),
+            [
+                self.tcc_gate.check_folder(TccProtectedFolder::Desktop),
+                self.tcc_gate.check_folder(TccProtectedFolder::Documents),
+                self.tcc_gate.check_folder(TccProtectedFolder::Downloads),
+            ],
+        );
+        if gate_after != gate_before {
+            self.bump_tcc_gate_epoch();
+        }
         if let Some(ref poller) = self.live_poller {
             poller.sync_tcc_from_permissions(&perms);
         }

@@ -3566,12 +3566,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 return false;
             }
             let changed = self.reproject_aggregated_tickets(false);
-            if changed
-                || self.shell.right_panel().tcc_card.is_some()
-                || self.shell.right_panel().tickets_tcc_card.is_some()
-            {
-                self.reconcile_right_panel_tcc_state(&BTreeSet::new());
-            }
+            self.reconcile_sibling_tickets_tcc_card();
             return changed;
         }
 
@@ -4570,6 +4565,45 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
     }
 
+    fn reconcile_sibling_tickets_tcc_card(&mut self) {
+        if !self.shell.is_live_workspace() {
+            return;
+        }
+        if self.shell.right_panel().tcc_card.is_some()
+            || !self.shell.right_panel().tickets.is_empty()
+        {
+            self.shell.right_panel_mut().tickets_tcc_card = None;
+            return;
+        }
+        let active_sid = self.shell.left_rail().active_session_id().to_owned();
+        let descriptors = self.ticket_session_descriptors();
+        let sibling_pause = self
+            .first_paused_open_session(&descriptors, &active_sid)
+            .map(|(_, _, folder, reason)| (folder, reason));
+        let was_showing_sibling = self.shell.right_panel().tickets_tcc_card.is_some();
+        if let Some((folder, reason)) = sibling_pause {
+            let unstable_bundles = if reason == TccGateBlockReason::DrUnstable {
+                self.unstable_mux_or_daemon_bundle_names()
+            } else {
+                Vec::new()
+            };
+            let rp = self.shell.right_panel_mut();
+            rp.tickets_tcc_card = Some(RightPanelTccCard {
+                folder,
+                reason,
+                unstable_bundles,
+            });
+            if rp.tickets.is_empty() {
+                rp.tickets_empty_reason = Some(format_tcc_paused_status(folder, reason));
+            }
+        } else {
+            self.shell.right_panel_mut().tickets_tcc_card = None;
+            if was_showing_sibling {
+                let _ = self.reproject_aggregated_tickets_with_descriptors(&descriptors, false);
+            }
+        }
+    }
+
     fn refresh_monitor_health_and_surfaces(&mut self) {
         let eff_cwd = self.effective_tickets_cwd();
         let (perms, newly_unlocked_folders) = self
@@ -4731,7 +4765,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 Some(message.to_owned()),
             );
             let _ = self.reproject_aggregated_tickets_with_descriptors(&descriptors, false);
-            self.reconcile_right_panel_tcc_state(&BTreeSet::new());
+            self.reconcile_sibling_tickets_tcc_card();
             return;
         };
         if let Some(rows) = data.get("tickets") {
@@ -4759,7 +4793,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         (failed, refreshing),
                         Some(&descriptors),
                     );
-                    self.reconcile_right_panel_tcc_state(&BTreeSet::new());
+                    self.reconcile_sibling_tickets_tcc_card();
                 }
                 Err(err) => eprintln!("Invalid ticket snapshot: {err}"),
             }
@@ -22877,6 +22911,78 @@ mod tests {
                 .map(|s| (s.session_id.as_str(), s.is_active))
                 .collect::<Vec<_>>(),
             vec![("sess-1", false)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_684_steady_state_workspace_status_and_poll_preserve_active_tcc_card_for_audit_cta(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let probe = crate::host_probe::FakeHostProbe::new();
+        let plain = PathBuf::from("/sim/work/plain-audit");
+        probe.add_dir(&plain);
+        probe.set_unix_now_ms(1_750_000_000_000);
+
+        let mut rt = MuxRuntime::new_live_with_probe(
+            ManualClock::new(30_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            Some(plain.clone()),
+            Arc::new(probe),
+        )?;
+        let sid = rt.shell().left_rail().active_session_id().to_owned();
+        let unstable = json!({
+            "items": [
+                { "bundle_id": "dev.owo.mux", "id": "code_signing", "status": "denied", "dr_stable": false }
+            ]
+        });
+        rt.apply_auth_permissions_payload(unstable.as_object().ok_or("obj")?);
+
+        rt.shell_mut().right_panel_mut().is_open = true;
+        rt.shell_mut().right_panel_mut().active_tab = crate::right_panel::RightPanelTab::Tickets;
+        rt.shell_mut().right_panel_mut().tcc_card = Some(RightPanelTccCard {
+            folder: TccProtectedFolder::Documents,
+            reason: TccGateBlockReason::DrUnstable,
+            unstable_bundles: vec!["OwO Mux".to_owned()],
+        });
+
+        rt.apply_workspace_status(
+            sid,
+            &plain.to_string_lossy(),
+            json!({
+                "refreshing": false,
+                "failed": false,
+                "stale": true,
+                "tickets": null
+            })
+            .as_object(),
+        );
+        let _ = rt.poll_live_data();
+        assert!(
+            rt.shell().right_panel().tcc_card.is_some(),
+            "steady-state workspace_status/poll must not wipe active tcc_card"
+        );
+
+        let click_audit = InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![owo_ctl::InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                target_id: Some("right_tickets_empty_audit".into()),
+                meta: false,
+            }],
+            extra: Map::new(),
+        };
+        let outcome = rt.inject(&click_audit)?;
+        assert!(
+            outcome
+                .dispatched
+                .iter()
+                .any(|d| d.hit_target_id.as_deref() == Some("right_tickets_empty_audit")),
+            "right_tickets_empty_audit must remain clickable in layout_rects: {:?}",
+            outcome.dispatched
         );
         Ok(())
     }
