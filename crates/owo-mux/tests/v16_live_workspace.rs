@@ -1755,7 +1755,6 @@ fn speak_dictation_list_parses_records_and_legacy_schemas() -> TestResult {
 
 #[test]
 fn gh_issues_labels_in_progress_title_only_card_has_no_blinking_pip() -> TestResult {
-    // Title-only ticket cards (#684) never render blinking status pips on the right panel.
     let mut shell = BoringShell::with_v16_live_workspace(None, Some("mbp".into()));
     shell.right_panel_mut().is_open = true;
     shell.right_panel_mut().active_tab = RightPanelTab::Tickets;
@@ -4701,8 +4700,6 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
         .iter()
         .any(|a| a.title == "alpha-event.pdf"));
 
-    // Switch active session to sess-beta via Left Rail click: artifacts MUST isolate strictly
-    // per session while workspace-wide tickets remain visible across sessions (#684).
     let click_beta = InjectBatchParams {
         surface: Some("mux".into()),
         events: vec![InjectEvent::PointerClick {
@@ -4731,8 +4728,6 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
         "switching to unpolled session must immediately clear previous session artifacts"
     );
 
-    // Deliver a background update for sess-alpha while sess-beta is active:
-    // workspace-wide tickets update to #102, while sess-alpha artifacts MUST NOT bleed onto sess-beta!
     rt.apply_live_data_update(LiveDataUpdate::SessionGithubIssues {
         session_id: "sess-alpha".into(),
         cwd: tmp.join("ws_alpha"),
@@ -4785,8 +4780,6 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
         "stale cross-session artifact update must not overwrite active session view"
     );
 
-    // Deliver sess-beta owner updates: artifacts stay strictly isolated to sess-beta,
-    // while Tickets aggregates both active beta-repo (#201 first) and alpha-repo (#102).
     rt.apply_live_data_update(LiveDataUpdate::SessionArtifacts {
         session_id: "sess-beta".into(),
         cwd: ws_beta.clone(),
@@ -4835,8 +4828,6 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
         "Tickets footer must display multi-repo scope count when 2 repos contribute tickets"
     );
 
-    // Switch back to sess-alpha: active alpha-repo #102 moves first, latest timestamp is preserved,
-    // and Artifacts strictly restore alpha-late.md + alpha-event.pdf without beta-spec.md!
     let click_alpha = InjectBatchParams {
         surface: Some("mux".into()),
         events: vec![InjectEvent::PointerClick {

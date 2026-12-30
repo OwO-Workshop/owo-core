@@ -963,7 +963,6 @@ fn ticket_684_title_only_ticket_cards_and_session_fold_down_across_biomes_and_sh
         assert!(scene.texts.iter().any(|t| t.text == "CLD"));
     }
 
-    // Short viewport clipping: 24 linked sessions render individually without vanishing.
     let mut dense = RightPanelState::empty_live();
     dense.tickets = vec![TicketEntry {
         id: "#684".into(),

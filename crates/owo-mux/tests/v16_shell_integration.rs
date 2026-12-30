@@ -943,8 +943,6 @@ fn wave3_overgrown_modals_helper_hallway_session_picker_buddy_customizer_and_tic
     assert_eq!(updated.hat, BuddyHat::Crown);
     assert_eq!(updated.accessory, BuddyAccessory::Shades);
 
-    // 5. Ticket fold-down & Detail Modal: clicking right_ticket_fold_0 toggles fold-down;
-    //    clicking right_ticket_detail_0 opens overgrown modal; close dismisses it.
     let _ = shell.inject_batch(&batch(vec![click_target("right_ticket_fold_0")]), &clock)?;
     assert!(shell.right_panel().is_ticket_expanded(0));
     let _ = shell.inject_batch(&batch(vec![click_target("right_ticket_fold_0")]), &clock)?;
@@ -5864,7 +5862,6 @@ fn ticket_149_six_state_semantic_lamps_distinct_buffers_and_reduce_motion() -> T
         "reduce_motion must keep static deterministic lamps across timestamps"
     );
 
-    // Right Panel title-only cards render cleanly without status pips (#684).
     let mut panel = RightPanelState::default();
     panel.is_open = true;
     panel.active_tab = RightPanelTab::Tickets;

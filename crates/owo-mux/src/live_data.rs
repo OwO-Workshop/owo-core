@@ -6829,7 +6829,6 @@ mod daemon_health_tests {
             "TCC-paused Documents root must execute zero FS probes"
         );
 
-        // Pruning: removing work_b and docs_repo drops them from internal schedule maps.
         let shrunk = vec![work_a.clone()];
         let shrunk_inputs = LivePollInputs {
             session_targets: &[],

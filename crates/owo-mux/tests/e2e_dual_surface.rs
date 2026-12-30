@@ -1582,8 +1582,6 @@ fn run_tier4_fuzz_sequence(
                         "step {step_idx}: session switch missing effect (active={actual_sid}, expected={sid})"
                     ));
                 }
-                // Independent cross-session ticket oracle (#684): active slot's tickets first,
-                // then sibling slots in left-rail order, with strict session linkage.
                 let expected_ws_tickets: Vec<(String, &'static str, bool)> = std::iter::once(idx)
                     .chain((0..3).filter(|&s| s != idx))
                     .flat_map(|s| {
@@ -1616,8 +1614,6 @@ fn run_tier4_fuzz_sequence(
                         "step {step_idx}: cross-session ticket projection/sessions mismatch on {sid}: got {actual_ws_tickets:?}, expected {expected_paired:?}"
                     ));
                 }
-                // Independent zero-bleed check: Right Panel artifacts MUST stay strictly scoped
-                // to the active session, never bleeding sibling sessions' items.
                 let actual_art_titles: Vec<String> = rt
                     .shell()
                     .right_panel()

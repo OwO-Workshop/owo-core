@@ -4575,12 +4575,10 @@ mod tests {
             "scrolling short viewport must reveal bottom session row #21"
         );
 
-        // 4. Collapsing after deep scroll leaves zero deadzone on scroll_by_px up!
         big.toggle_ticket_expanded(0);
         assert_eq!(big.max_scroll_px(short_bounds), 0.0);
         assert_eq!(big.scroll_by_px(-20.0, short_bounds), 0.0);
 
-        // 5. Collapsing parent while focused on child returns focus to parent (not wrong sibling).
         let mut focus_panel = RightPanelState::empty_live();
         focus_panel.tickets = vec![
             TicketEntry {
@@ -4625,7 +4623,6 @@ mod tests {
             "collapsing parent while focused on child must return focus to parent ticket 0"
         );
 
-        // 6. Sibling TCC card (`tickets_tcc_card`) renders on Tickets tab ONLY — zero bleed onto Artifacts!
         let mut tcc_panel = RightPanelState::empty_live();
         tcc_panel.tickets_tcc_card = Some(super::RightPanelTccCard {
             folder: owo_ctl::TccProtectedFolder::Documents,
@@ -4660,7 +4657,6 @@ mod tests {
             "sibling tickets_tcc_card must never bleed onto Artifacts tab"
         );
 
-        // 7. Narrow panel width (60px outer -> 36px inner) renders cleanly without overflowing bounds.
         let mut narrow_scene = RenderScene::new(
             100,
             300,

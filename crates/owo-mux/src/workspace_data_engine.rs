@@ -367,7 +367,6 @@ impl RemoteWorkspacePollState {
             self.refreshing_root = None;
         }
 
-        // 1. Explicit refreshes run strictly 1-at-a-time when no other root is refreshing.
         let explicit_ready = self
             .explicit_retry_after_ms
             .is_none_or(|until| ctx.now_ms >= until);
@@ -386,7 +385,6 @@ impl RemoteWorkspacePollState {
                 });
             }
 
-            // 2. Auto-prime at most 1 stale non-failed root at a time (60s per-root cooldown).
             let cooldown_ms =
                 u64::try_from(WORKSPACE_AUTO_PRIME_COOLDOWN.as_millis()).unwrap_or(u64::MAX);
             while let Some((sid, root)) = self.auto_prime_queue.pop_front() {
@@ -410,8 +408,6 @@ impl RemoteWorkspacePollState {
             }
         }
 
-        // 3. Read-only `auth.workspace_status`: prioritize active refreshing root when due,
-        //    then any other due eligible root in priority order.
         if let Some(ref active_refresh_root) = self.refreshing_root {
             if let Some((sid, root)) = ctx
                 .eligible_roots
@@ -2507,7 +2503,6 @@ mod tests {
             },
         ];
 
-        // 1. Sync roots strictly TCC-gated: Documents repo must have ZERO FS probes while allowed roots resolve!
         let docs_probes_before = probe.path_probe_count(&docs_repo);
         let allowed_roots = engine.sync_session_workspace_roots(&sessions, "s-a-wt");
         assert_eq!(
@@ -2515,7 +2510,6 @@ mod tests {
             docs_probes_before,
             "TCC-paused Documents path must suffer zero canonicalize/.git probes"
         );
-        // Active root (repo_a_wt) first, then repo_a_main (sub deduped into main!), local_b, local_c.
         assert_eq!(
             allowed_roots,
             vec![
@@ -2526,7 +2520,6 @@ mod tests {
             ]
         );
 
-        // 2. Store tickets for repo_a_main + repo_a_wt (same GitHub owner/repo) and local_b + local_c (both #1).
         engine.upsert_workspace_tickets(
             repo_a_main.clone(),
             CachedWorkspaceTickets {
@@ -2608,10 +2601,6 @@ mod tests {
             },
         );
 
-        // 3. Project across all sessions when active is ExternalApp `osrs:main`:
-        //    - GitHub #684 merged across main + sub + worktree into ONE entry with 3 sessions in left-rail order!
-        //    - Local #1 from local_b and local_c remain TWO distinct entries with distinct stable_keys!
-        //    - scope_label is "3 repos" and updated_unix_ms is max (2_000).
         let proj = engine.build_aggregated_tickets(&sessions, "osrs:main");
         assert_eq!(proj.tickets.len(), 3);
         assert_eq!(proj.updated_unix_ms, Some(2_000));
@@ -2635,7 +2624,6 @@ mod tests {
         assert_eq!(local_keys.len(), 2);
         assert_ne!(local_keys[0], local_keys[1]);
 
-        // 4. Closing local_b and local_c prunes their cached roots and updates scope_label to "owo-core".
         let shrunk: Vec<TicketSessionDescriptor> = sessions
             .into_iter()
             .filter(|s| s.session_id != "s-local-b" && s.session_id != "s-local-c")
@@ -2649,13 +2637,11 @@ mod tests {
             .iter()
             .any(|s| s.session_id == "s-a-wt" && s.is_active));
 
-        // 5. RemoteWorkspacePollState serial multi-root polling respects refreshing_root lock (zero Conflict!).
         let mut poll = RemoteWorkspacePollState::default();
         let eligible = vec![
             ("s-a-wt".to_owned(), repo_a_wt.clone()),
             ("s-a-main".to_owned(), repo_a_main.clone()),
         ];
-        // First tick polls status for root 0.
         let a1 = poll
             .next_workspace_poll_action(WorkspacePollContext {
                 eligible_roots: &eligible,
@@ -2677,7 +2663,6 @@ mod tests {
             1_050,
         );
 
-        // Next tick dispatches auto-prime refresh for root 0.
         let a2 = poll
             .next_workspace_poll_action(WorkspacePollContext {
                 eligible_roots: &eligible,
@@ -2700,7 +2685,6 @@ mod tests {
             1_120,
         );
 
-        // While root 0 is refreshing, root 1 gets read-only status (NOT refresh!).
         let a3 = poll
             .next_workspace_poll_action(WorkspacePollContext {
                 eligible_roots: &eligible,
@@ -2722,7 +2706,6 @@ mod tests {
             1_180,
         );
 
-        // Still before root 0's 250ms poll: root 1's auto-prime MUST WAIT until root 0 finishes refreshing!
         assert!(
             poll.next_workspace_poll_action(WorkspacePollContext {
                 eligible_roots: &eligible,
@@ -2736,7 +2719,6 @@ mod tests {
             "must not dispatch second workspace_refresh while root 0 is refreshing"
         );
 
-        // At +250ms, root 0 status polls and completes refreshing -> unlocks root 1 auto-prime!
         let a4 = poll
             .next_workspace_poll_action(WorkspacePollContext {
                 eligible_roots: &eligible,
@@ -2827,8 +2809,6 @@ mod tests {
             },
         ];
 
-        // 1. Symlink into Documents (DrUnaudited) & EPERM symlink both fail closed with 0 .git probes
-        //    and ZERO repeated canonicalize probes on steady-state ticks.
         let allowed = engine.sync_session_workspace_roots(&sessions, "s-git");
         assert_eq!(allowed, vec![git_repo.clone(), plain_dir.clone()]);
         assert_eq!(
@@ -2852,8 +2832,6 @@ mod tests {
             "steady-state ticks must not re-canonicalize EPERM path"
         );
 
-        // 2. Granting Documents unlocks symlink_docs & caches tickets; revoking Documents IMMEDIATELY
-        //    evicts the root from session_workspace_roots, ticket_workspaces, and projected tickets!
         engine.set_tcc_dr_state(TccDrState::Stable);
         assert!(engine.unlock_tcc_scope(TccProtectedFolder::Documents));
         let allowed2 = engine.sync_session_workspace_roots(&sessions, "s-git");
@@ -2879,7 +2857,6 @@ mod tests {
             engine.build_aggregated_tickets(&sessions, "s-git").tickets.len(),
             1
         );
-        // Revoke Documents permission -> immediate eviction.
         engine.tcc_gate_mut().latch_eperm(TccProtectedFolder::Documents);
         let allowed3 = engine.sync_session_workspace_roots(&sessions, "s-git");
         assert!(!allowed3.contains(&docs_secret));
@@ -2890,7 +2867,6 @@ mod tests {
             .tickets
             .is_empty());
 
-        // 3. id_slug unification (`#42`, `##42`, `42`) + non-git coexistence scope_label & empty_reason.
         engine.upsert_workspace_tickets(
             git_repo.clone(),
             CachedWorkspaceTickets {
@@ -2945,7 +2921,6 @@ mod tests {
         );
         assert_eq!(proj.scope_label.as_deref(), Some("repo-a"));
 
-        // With 0 tickets in git_repo and NON_GIT notice in plain_dir, NON_GIT notice is suppressed.
         engine.upsert_workspace_tickets(
             git_repo.clone(),
             CachedWorkspaceTickets {
@@ -2961,12 +2936,8 @@ mod tests {
         assert_eq!(proj_empty.empty_reason.as_deref(), Some("No open issues"));
         assert_eq!(proj_empty.scope_label.as_deref(), Some("repo-a"));
 
-        // 4. RemoteWorkspacePollState: urgent_refresh survives workspace_pending, timeout unlocks
-        //    refreshing_root & rolls back auto_primed, Conflict re-queues explicit ⌘R behind backoff,
-        //    empty eligible_roots fails closed, and rename_session rekeys queues.
         let mut poll = RemoteWorkspacePollState::default();
         let eligible = vec![("s-git".to_owned(), git_repo.clone())];
-        // Enqueue urgent while workspace_pending == true -> returns None now, dispatches once clear!
         assert!(poll
             .next_workspace_poll_action(WorkspacePollContext {
                 eligible_roots: &eligible,
@@ -2992,7 +2963,6 @@ mod tests {
         assert!(act.is_refresh && act.is_explicit);
         assert_eq!(act.sid, "s-git-renamed");
 
-        // Conflict on explicit refresh re-queues behind 500ms backoff.
         poll.record_workspace_poll_conflict(&act.sid, &git_repo, true, 1_100);
         assert!(poll
             .next_workspace_poll_action(WorkspacePollContext {
@@ -3016,7 +2986,6 @@ mod tests {
             .ok_or("explicit refresh must re-dispatch after Conflict backoff")?;
         assert!(retry.is_refresh && retry.is_explicit);
 
-        // RPC timeout unlocks refreshing_root and rolls back auto_primed.
         poll.record_auto_primed(git_repo.clone(), 1_600);
         poll.record_workspace_poll_result(
             &retry.sid,
@@ -3026,7 +2995,6 @@ mod tests {
             None,
             1_610,
         );
-        // Empty eligible_roots MUST fail closed (never dispatch uneligible queued root!).
         poll.queue_explicit_refreshes(vec![("s-git-renamed".to_owned(), git_repo.clone())]);
         assert!(poll
             .next_workspace_poll_action(WorkspacePollContext {
@@ -3038,8 +3006,6 @@ mod tests {
                 now_ms: 2_000,
             })
             .is_none());
-        // Timeout clears refreshing_root AND rolls back auto_primed so auto-prime unblocks
-        // immediately (well inside the 60s cooldown).
         poll.record_workspace_poll_timeout(&git_repo, true);
         poll.record_workspace_poll_result(
             "s-git-renamed",

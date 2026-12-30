@@ -15478,11 +15478,8 @@ mod tests {
         let response = json!({"tickets":[{"number":1,"title":"Cached"}],
             "updated_unix_ms":12, "stale":true});
         let path = cwd.to_str().ok_or("test directory")?;
-        // Reply for an unrelated root outside all open sessions MUST be dropped.
         rt.apply_workspace_status(sid.clone(), "/other", response.as_object());
         assert!(rt.shell().right_panel().tickets.is_empty());
-        // Reply for a live session's root is accepted into the root cache and projected
-        // even when triggered from a background session or different session ID.
         rt.apply_workspace_status("bg-session".to_owned(), path, response.as_object());
         assert_eq!(rt.shell().right_panel().tickets.len(), 1);
         rt.apply_workspace_status(sid, path, None);
@@ -21909,9 +21906,6 @@ mod tests {
             Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG)
         );
 
-        // 4. Open PTY git repo populates the root-keyed ticket cache; switching to ExternalApp
-        //    (`osrs:main`) shows cross-session tickets while keeping `effective_tickets_cwd() == None`
-        //    and NEVER attaching `osrs:main` to `tickets[0].sessions`.
         assert!(rt.shell_mut().left_rail_mut().select_session(&sid));
         let repo_str = git_repo.to_string_lossy().into_owned();
         rt.shell_mut().apply_session_cwd(&sid, &repo_str);
@@ -22035,7 +22029,6 @@ mod tests {
             .as_object(),
         );
 
-        // Deliver per-session artifacts (must stay strictly isolated) and multi-repo tickets.
         rt.apply_live_data_update(LiveDataUpdate::SessionArtifacts {
             session_id: "sess-alpha".into(),
             cwd: repo_a.clone(),
@@ -22060,7 +22053,6 @@ mod tests {
             })
             .as_object(),
         );
-        // Background root reply for sess-beta arrives while sess-alpha is active -> accepted and aggregated!
         rt.apply_workspace_status(
             "sess-beta".into(),
             &repo_b.to_string_lossy(),
@@ -22073,7 +22065,6 @@ mod tests {
             })
             .as_object(),
         );
-        // Non-git plain session status arrives with empty tickets -> MUST NOT clear workspace tickets!
         rt.apply_workspace_status(
             "sess-plain".into(),
             &plain_dir.to_string_lossy(),
@@ -22086,7 +22077,6 @@ mod tests {
             .as_object(),
         );
 
-        // 1. Both repo tickets show on sess-alpha, sess-plain (non-git PTY), and osrs:main (ExternalApp).
         for sid in ["sess-alpha", "sess-plain", "osrs:main"] {
             assert!(rt.shell_mut().select_session(sid));
             let _ = rt.sync_active_session_scope();
@@ -22107,13 +22097,10 @@ mod tests {
             }
         }
 
-        // 2. Print session keeps its Contextual Agent untouched (`ctx_agent.is_some()`).
         assert!(rt.shell_mut().select_session("print:h2c"));
         let _ = rt.sync_active_session_scope();
         assert!(rt.shell().right_panel().ctx_agent.is_some());
 
-        // 3. Switching back to sess-docs (TCC-paused): aggregated tickets STILL show (not blocked),
-        //    while Artifacts tab keeps per-session TCC pause card!
         assert!(rt.shell_mut().select_session("sess-docs"));
         let _ = rt.sync_active_session_scope();
         assert!(rt.shell().right_panel().ctx_agent.is_none());
@@ -22121,7 +22108,6 @@ mod tests {
         assert!(rt.shell().right_panel().tcc_card.is_some());
         assert!(rt.shell().right_panel().artifacts.is_empty());
 
-        // 4. Closing sess-beta prunes repo_b's root immediately (`len == 1`, scope -> "alpha-repo").
         let shrunk = json!({
             "sessions": [
                 { "session_id": "sess-alpha", "title": "alpha-shell", "cwd": repo_a.to_string_lossy(), "live": true }
@@ -22135,8 +22121,6 @@ mod tests {
             Some("alpha-repo")
         );
 
-        // 5. Relative cwd "." when process runs inside TCC-protected ~/Documents still projects
-        //    direct LiveDataUpdate::GithubIssues updates cleanly without dropping timestamp.
         let mut demo_rt = MuxRuntime::new(
             ManualClock::new(1_000),
             crate::raster::SceneRasterTarget::new()?,
@@ -22677,10 +22661,6 @@ mod tests {
         )?;
         rt.set_tcc_home_override(Some(fake_home));
 
-        // 1. Plain session + TCC-paused Documents sibling with 0 tickets:
-        //    - Tickets tab gets sibling `tickets_tcc_card`
-        //    - Artifacts tab has `tcc_card == None` (zero sibling TCC bleed!)
-        //    - Explicit ⌘R targets `sess-docs` for TCC unlock while setting `workspace_refresh_all = true`.
         let ptyd_list = json!({
             "sessions": [
                 { "session_id": "sess-plain", "title": "plain", "cwd": plain_dir.to_string_lossy(), "live": true },
@@ -22698,7 +22678,6 @@ mod tests {
         );
         assert!(rt.workspace_refresh_all);
 
-        // 2. Steady-state poll_live_data() ticks with 0 tickets perform ZERO FS probes!
         let _ = rt.poll_live_data();
         let plain_probes_before = probe.path_probe_count(&plain_dir);
         let docs_probes_before = probe.path_probe_count(&docs_repo);
@@ -22712,7 +22691,6 @@ mod tests {
         );
         assert_eq!(probe.path_probe_count(&docs_repo), docs_probes_before);
 
-        // 3. Closing sess-docs clears `tickets_tcc_card` and restores truthful empty state.
         let ptyd_plain_only = json!({
             "sessions": [
                 { "session_id": "sess-plain", "title": "plain", "cwd": plain_dir.to_string_lossy(), "live": true }
@@ -22725,11 +22703,6 @@ mod tests {
             Some("Refreshing issues…")
         );
 
-        // 4. Add git_repo + ExternalApp (`osrs:main`), populate 2 tickets, verify:
-        //    - `osrs:main` NEVER appears in `tickets[*].sessions` and receives 0 prior-PTY artifacts
-        //    - `"Updated Xm ago"` rollover causes `poll_live_data()` to return `true`!
-        //    - Shrinking tickets clamps `focused_item_idx` and prunes stale `expanded_tickets` keys!
-        //    - Closing all PTY sessions restores `EXTERNAL_APP_NO_REPO_TICKETS_MSG` on `osrs:main`.
         let ptyd_git = json!({
             "sessions": [
                 { "session_id": "sess-git", "title": "git", "cwd": git_repo.to_string_lossy(), "live": true }
@@ -22787,7 +22760,6 @@ mod tests {
             );
         }
 
-        // Minute rollover check for "Updated Xm ago" footer repaint!
         rt.shell_mut().right_panel_mut().is_open = true;
         rt.shell_mut().right_panel_mut().active_tab = crate::right_panel::RightPanelTab::Tickets;
         rt.shell_mut().right_panel_mut().now_unix_ms_override = Some(1_750_000_005_000);
@@ -22799,7 +22771,6 @@ mod tests {
             "poll_live_data must return true when Updated Xm ago rolls over"
         );
 
-        // Background ticket shrink clamps focused_item_idx & prunes expanded_tickets.
         rt.shell_mut().right_panel_mut().toggle_ticket_expanded(1);
         rt.shell_mut().right_panel_mut().focused_item_idx = Some(2);
         rt.apply_workspace_status(
@@ -22819,7 +22790,6 @@ mod tests {
         assert_eq!(rt.shell().right_panel().focused_item_idx, Some(0));
         assert!(rt.shell().right_panel().expanded_tickets.is_empty());
 
-        // Closing all PTY sessions leaves only osrs:main -> restores empty-state hint!
         let ptyd_empty = json!({ "sessions": [] });
         let _ = rt.apply_live_ptyd_sessions(ptyd_empty.as_object().ok_or("ptyd")?);
         let _ = rt.sync_active_session_scope();

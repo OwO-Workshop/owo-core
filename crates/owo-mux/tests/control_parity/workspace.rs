@@ -660,7 +660,6 @@ esac
         )?;
     }
 
-    // Register a real docked ExternalApp (`osrs:main`) through `owod` StateTable.
     let mut osrs_hello = default_hello_params();
     osrs_hello.role = PeerRole::Product;
     osrs_hello.client.service_id = Some("osrs".into());
@@ -710,7 +709,6 @@ esac
     let mux = Arc::clone(fixture.runtime());
 
     let result = (|| -> Result<Value> {
-        // 1. Wait for serial multi-root auto-prime across both git repos (zero Conflict) and osrs tile.
         until(|| {
             let guard = mux.lock().map_err(|_| "Mux lock")?;
             let rail = guard.shell().left_rail();
@@ -731,8 +729,6 @@ esac
             until(|| Ok(fixture.status()?["active_session_id"] == sid))
         };
 
-        // 2. Tickets remain visible on ExternalApp (`osrs:main`) without contextual agent,
-        //    and `osrs:main` MUST NOT appear in any ticket's linked sessions.
         select_session_control("osrs:main")?;
         let tickets_on_osrs: Vec<String> = {
             let guard = mux.lock().map_err(|_| "Mux lock")?;
@@ -749,8 +745,6 @@ esac
         };
         assert_eq!(tickets_on_osrs, vec!["Alpha feature", "Beta feature"]);
 
-        // 3. Tickets remain visible on non-git PTY (`sess-plain`) without contextual agent,
-        //    linked strictly to their owning repo sessions (`sess-alpha` / `sess-beta`).
         select_session_control("sess-plain")?;
         let (tickets_on_plain, beta_idx) = {
             let guard = mux.lock().map_err(|_| "Mux lock")?;
@@ -784,7 +778,6 @@ esac
             .as_u64()
             .ok_or("missing selection_revision")?;
 
-        // 4. Exercise selecting `sess-beta` via Mux fold-down UI, CLI, or MCP through `owod`.
         match entry {
             Entry::Simulator => {
                 fixture.click_target(&format!("right_ticket_fold_{beta_idx}"))?;

@@ -26012,8 +26012,6 @@ mod helper_intent_tests {
             stable_key: "owo-workshop/owo-core#684".into(),
         }];
 
-        // Intercept SessionIntent::Select through the connected selection channel to prove
-        // session row activation routes strictly through request_selection.
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
         shell.session_control = SessionControl::Connected(tx);
 
@@ -26031,13 +26029,11 @@ mod helper_intent_tests {
             extra: serde_json::Map::new(),
         };
 
-        // 1. Single click on right_ticket_fold_0 toggles fold-down & changes hit_rects_fingerprint.
         let _ = shell.inject_batch(&click("right_ticket_fold_0", 1), &clock)?;
         assert!(shell.right_panel().is_ticket_expanded(0));
         let fp_expanded = shell.hit_rects_fingerprint(1440, 900);
         assert_ne!(fp_collapsed, fp_expanded);
 
-        // 2. Clicking a linked session row routes via SessionIntent::Select(s2).
         let _ = shell.inject_batch(
             &click(&format!("right_ticket_session_0_{s2}"), 1),
             &clock,
@@ -26045,14 +26041,11 @@ mod helper_intent_tests {
         let (_, intent) = rx.try_recv()?;
         assert!(matches!(intent, SessionIntent::Select(ref id) if id == &s2));
 
-        // 3. Clicking right_ticket_detail_0 opens Ticket Detail Modal.
         let res = shell.inject_batch(&click("right_ticket_detail_0", 1), &clock)?;
         assert!(res.ticket_modal_open);
         assert_eq!(shell.right_panel().open_ticket_idx, Some(0));
         shell.right_panel_mut().close_ticket();
 
-        // 4. Real macOS double-click sequence ([count: 1, count: 2]) on right_ticket_fold_0 opens
-        //    Ticket Detail Modal AND preserves the pre-click-1 fold-down state!
         assert!(shell.right_panel().is_ticket_expanded(0));
         let _ = shell.inject_batch(&click("right_ticket_fold_0", 1), &clock)?;
         assert!(!shell.right_panel().is_ticket_expanded(0));
@@ -26065,7 +26058,6 @@ mod helper_intent_tests {
         );
         shell.right_panel_mut().close_ticket();
 
-        // Untrusted / invalid / unlinked session_id injection on right_ticket_session_ MUST fail closed!
         for bad_target in [
             "right_ticket_session_0_../evil",
             "right_ticket_session_0_nonexistent",
@@ -26083,7 +26075,6 @@ mod helper_intent_tests {
             );
         }
 
-        // Changing tcc_card / tickets_tcc_card updates hit_rects_fingerprint.
         let fp_no_tcc = shell.hit_rects_fingerprint(1440, 900);
         shell.right_panel_mut().tickets_tcc_card = Some(crate::right_panel::RightPanelTccCard {
             folder: owo_ctl::TccProtectedFolder::Documents,
@@ -26093,8 +26084,6 @@ mod helper_intent_tests {
         assert_ne!(fp_no_tcc, shell.hit_rects_fingerprint(1440, 900));
         shell.right_panel_mut().tickets_tcc_card = None;
 
-        // 5. Keyboard navigation: focus RightPanel, Left collapses, Space expands, Down steps into
-        //    child session row, Enter dispatches SessionIntent::Select(s1), Right x2 switches tab!
         shell.set_focused_panel(Some(PanelFocus::RightPanel));
         assert_eq!(shell.right_panel().focused_item_idx, Some(0));
         let key = |k: &str, mods: &[&str], count: u8| InjectBatchParams {
@@ -26116,19 +26105,16 @@ mod helper_intent_tests {
         let (_, intent2) = rx.try_recv()?;
         assert!(matches!(intent2, SessionIntent::Select(ref id) if id == &s2));
 
-        // Plain Left on child session collapses parent and returns focus to parent ticket row (0).
         clock.advance_ms(400);
         let _ = shell.inject_batch(&key("ArrowLeft", &[], 1), &clock)?;
         assert!(!shell.right_panel().is_ticket_expanded(0));
         assert_eq!(shell.right_panel().focused_item_idx, Some(0));
 
-        // Plain Right x2 switches tab cleanly AND undoes speculative tap-1 expand!
         clock.advance_ms(400);
         let _ = shell.inject_batch(&key("ArrowRight", &[], 2), &clock)?;
         assert_eq!(shell.right_panel().active_tab, RightPanelTab::Speak);
         assert!(!shell.right_panel().is_ticket_expanded(0));
 
-        // Active flag flip changes hit_rects_fingerprint.
         let fp_before_active = shell.hit_rects_fingerprint(1440, 900);
         shell.right_panel_mut().tickets[0].sessions[0].is_active = false;
         shell.right_panel_mut().tickets[0].sessions[1].is_active = true;
