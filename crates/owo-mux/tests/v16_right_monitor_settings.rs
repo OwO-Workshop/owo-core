@@ -5789,18 +5789,44 @@ fn ticket_683_buddy_approval_card_double_click_and_single_cmd_k_close() -> TestR
 
     let clock = ManualClock::new(94_000);
     let mut shell = BoringShell::with_v16_live_workspace(None, None);
-    let _ = shell.inject_batch(
+    let open_res = shell.inject_batch(
         &InjectBatchParams {
             surface: Some("mux".into()),
-            events: vec![InjectEvent::KeyTap {
-                key: "k".into(),
-                modifiers: vec!["cmd".into()],
-                count: 2,
-            }],
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: "k".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 2,
+                },
+                InjectEvent::Text {
+                    text: "ping".into(),
+                },
+            ],
             extra: Default::default(),
         },
         &clock,
     )?;
+    assert_eq!(open_res.dispatched[1].action, "text:helper_input");
+    assert!(
+        shell.take_pty_actions().iter().all(|action| !matches!(
+            action,
+            PtyShellAction::EnsureContextual { context_key, .. } if context_key == "buddy:workspace"
+        )),
+        "Cmd+K x2 before build_scene must not eagerly spawn buddy:workspace contextual PTY"
+    );
+    let _ = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms(),
+    )?;
+    assert!(
+        shell.take_pty_actions().iter().any(|action| matches!(
+            action,
+            PtyShellAction::EnsureContextual { context_key, .. } if context_key == "buddy:workspace"
+        )),
+        "rendering open Buddy modal must queue buddy:workspace contextual ensure"
+    );
     shell.bind_contextual_pty_session("buddy:workspace", "ctx-buddy", Some("CLAUDE · LOW"));
     let (client, mut peer) = UnixStream::pair()?;
     shell.attach_pty_stream_for_session("ctx-buddy", client)?;

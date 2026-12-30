@@ -640,20 +640,25 @@ fn ticket_683_print_contextual_pty_real_click_typing_live_render_and_no_eviction
                 count: 1,
             },
         ])?;
-        let actions: Vec<&str> = inject_reply["dispatched"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|d| d["action"].as_str())
-            .collect();
-        assert!(
-            actions.contains(&"click:ctx_agent_terminal"),
-            "coordinate click must hit ctx_agent_terminal, got {actions:?}"
+        assert_eq!(
+            inject_reply["dispatched_count"],
+            json!(5),
+            "mux.inject must dispatch all 5 coordinate click + typing events: {inject_reply}"
         );
-        assert!(
-            actions.contains(&"text:ctx_agent_terminal"),
-            "typing after coordinate click must route to ctx_agent_terminal, got {actions:?}"
-        );
+        {
+            let g = mux_rt.lock().map_err(|_| "lock")?;
+            assert!(
+                g.shell().right_panel().ctx_agent_focused,
+                "coordinate click inside ctx_agent_terminal must focus contextual terminal"
+            );
+            assert_eq!(
+                g.shell()
+                    .paste_destination()
+                    .and_then(|dest| dest.focused_id),
+                Some("ctx_agent_terminal".to_owned()),
+                "coordinate click must hit ctx_agent_terminal"
+            );
+        }
 
         until("ptyd CLI and MCP scrollback observe UI-typed CTX683_UI_OK", || {
             let mcp_scroll = call_mcp(

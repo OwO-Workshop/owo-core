@@ -7391,7 +7391,13 @@ impl BoringShell {
 
     fn open_helper_modal(&mut self) {
         self.active_overlay = ActiveOverlay::HelperModal;
-        self.queue_buddy_contextual_ensure();
+        // Defer first-time `buddy:workspace` ensure to `build_scene()` so headless `Cmd+K x2`
+        // composer flows (`ptyd.helper`, `buddy.ask`) are not intercepted before a frame renders.
+        if let Some(sid) = self.contextual_pty_by_key.get("buddy:workspace").cloned() {
+            let pill = self.effective_contextual_pill("buddy:workspace");
+            self.buddy_ctx_agent.pty_session_id = Some(sid);
+            self.buddy_ctx_agent.agent_pill = pill;
+        }
         self.sync_contextual_pool_activity();
         let _ = self.sync_visible_contextual_terminal_grid();
         if self.helper_pty_input_active() {
