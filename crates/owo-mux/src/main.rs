@@ -1763,6 +1763,7 @@ mod macos_window {
             return false;
         }
         if req == RefreshRequest::LiveRefresh {
+            rt.set_viewport_size(logical_w, logical_h);
             let (cols, rows) = rt.terminal_grid_for_current_state(logical_w, logical_h);
             let cur_cols = rt.terminal_cols();
             let cur_rows = rt.terminal_rows();
@@ -1770,6 +1771,8 @@ mod macos_window {
                 if let Err(err) = rt.resize_active_terminal(cols, rows) {
                     eprintln!("owo-mux refresh resize warning: {err}");
                 }
+            } else {
+                let _ = rt.sync_terminal_grid_for_viewport(logical_w, logical_h);
             }
             *dirty = true;
         }
@@ -1825,6 +1828,7 @@ mod macos_window {
             logical_h: u32,
         ) -> DeferredAppKitHostEffects {
             if self.needs_terminal_grid_resize {
+                rt.set_viewport_size(logical_w, logical_h);
                 let (cols, rows) = rt.terminal_grid_for_current_state(logical_w, logical_h);
                 if let Err(err) = rt.resize_active_terminal(cols, rows) {
                     eprintln!("owo-mux terminal-grid resize warning: {err}");
@@ -2068,7 +2072,7 @@ mod macos_window {
                     rt.left_option_as_alt(),
                     rt.right_option_as_alt(),
                 );
-                let pty_focused = rt.terminal_is_attached() && rt.terminal_viewport_focused();
+                let pty_focused = rt.any_pty_input_active();
                 Some(KeyDownContext {
                     opt_acts_as_alt,
                     pty_focused,
@@ -2106,7 +2110,7 @@ mod macos_window {
         fn capture(rt: &MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>) -> Self {
             let now_ms = rt.now_ms();
             Self {
-                attached: rt.terminal_is_attached(),
+                attached: rt.any_pty_input_active() || rt.terminal_is_attached(),
                 scroll_offset: rt.terminal_scroll_offset(),
                 overlay_fp: rt.terminal_overlay_fingerprint(),
                 focused_panel: rt.focused_panel(),
@@ -2130,9 +2134,13 @@ mod macos_window {
     }
 
     fn is_pure_pty_key_action(action: &str) -> bool {
-        action == "text:pty_stream"
-            || action.ends_with("->pty")
+        matches!(
+            action,
+            "text:pty_stream" | "text:ctx_agent_terminal" | "text:helper_terminal"
+        ) || action.ends_with("->pty")
             || action.ends_with("->pty_kill_line")
+            || action.ends_with("->ctx_agent_terminal")
+            || action.ends_with("->helper_terminal")
     }
 
     pub(super) fn classify_input_wake_action(
@@ -2286,6 +2294,7 @@ mod macos_window {
                         h,
                     );
                     if rt.right_panel_open() != before.right_panel_open {
+                        rt.set_viewport_size(w, h);
                         let (cols, rows) = rt.terminal_grid_for_current_state(w, h);
                         if let Err(err) = rt.resize_active_terminal(cols, rows) {
                             eprintln!("owo-mux panel-toggle resize warning: {err}");
@@ -2298,9 +2307,8 @@ mod macos_window {
                         } else {
                             match &result {
                                 Ok(outcome) => {
-                                    let kitty_report_events = rt.terminal_is_attached()
-                                        && rt.terminal_viewport_focused()
-                                        && rt.terminal_report_event_types();
+                                    let kitty_report_events = rt.any_pty_input_active()
+                                        && rt.any_pty_report_event_types();
                                     classify_input_wake_action(
                                         &batch.events,
                                         outcome,
@@ -3080,10 +3088,9 @@ mod macos_window {
         let key_up_opt_alt = slot.lock().ok().and_then(|guard| {
             let ui = guard.as_ref()?;
             let rt = ui.runtime.lock().ok()?;
-            let kitty_report_events = rt.terminal_is_attached()
-                && rt.terminal_viewport_focused()
+            let kitty_report_events = rt.any_pty_input_active()
                 && !has_cmd
-                && rt.terminal_report_event_types();
+                && rt.any_pty_report_event_types();
             let hold_delete_active = rt.hold_delete_active();
             let has_pressed_keycap = rt.pressed_keycap().is_some();
             if !(kitty_report_events || hold_delete_active || has_pressed_keycap) {
@@ -4738,6 +4745,7 @@ mod macos_window {
                     let (w, h) = ui.surface.logical_size();
                     if let Ok(mut rt) = ui.runtime.lock() {
                         ui.sched.pending_resize = None;
+                        rt.set_viewport_size(w, h);
                         let (cols, rows) = rt.terminal_grid_for_current_state(w, h);
                         if let Err(err) = rt.resize_active_terminal(cols, rows) {
                             eprintln!("owo-mux end-live-resize warning: {err}");
@@ -4955,6 +4963,7 @@ mod macos_window {
                                 ui.display_hz = ui.surface.query_display_max_hz();
                                 rt.pacer_mut().set_display_max_hz(ui.display_hz);
                                 let _ = rt.sync_display_scale(ui.surface.scale);
+                                rt.set_viewport_size(w, h);
                                 let (cols, rows) = rt.terminal_grid_for_current_state(w, h);
                                 if let Err(err) = rt.resize_active_local_terminal_grid(cols, rows) {
                                     eprintln!("owo-mux tick resize warning: {err}");
@@ -4967,6 +4976,7 @@ mod macos_window {
                                     && at.elapsed() >= Duration::from_millis(RESIZE_DEBOUNCE_MS)
                                 {
                                     ui.sched.pending_resize = None;
+                                    rt.set_viewport_size(w, h);
                                     if let Err(err) = rt.resize_active_terminal(cols, rows) {
                                         eprintln!("owo-mux debounced resize warning: {err}");
                                     }
@@ -6405,6 +6415,7 @@ mod macos_window {
             rt.pacer_mut().set_display_max_hz(display_hz);
             rt.sample_local_telemetry();
             let _ = rt.sync_display_scale(scale);
+            rt.set_viewport_size(w, h);
             let (cols, rows) = rt.terminal_grid_for_current_state(w, h);
             if let Err(err) = rt.resize_active_terminal(cols, rows) {
                 eprintln!("owo-mux initial resize warning: {err}");
@@ -7584,16 +7595,23 @@ mod tests {
         let text_ev = [InjectEvent::Text {
             text: "a".to_owned(),
         }];
-        assert_eq!(
-            macos_window::classify_input_wake_action(
-                &text_ev,
-                &make_outcome(&["text:pty_stream"]),
-                base_snap,
-                base_snap,
-                false,
-            ),
-            macos_window::InputWakeAction::RecordPtyActivityOnly
-        );
+        for action in [
+            "text:pty_stream",
+            "text:ctx_agent_terminal",
+            "text:helper_terminal",
+        ] {
+            assert_eq!(
+                macos_window::classify_input_wake_action(
+                    &text_ev,
+                    &make_outcome(&[action]),
+                    base_snap,
+                    base_snap,
+                    false,
+                ),
+                macos_window::InputWakeAction::RecordPtyActivityOnly,
+                "pure PTY text action {action} must defer pre-echo dirty repaint"
+            );
+        }
         let tap_ev = [InjectEvent::KeyTap {
             key: "Enter".to_owned(),
             modifiers: Vec::new(),
@@ -7605,6 +7623,8 @@ mod tests {
             "ctrl:c->pty",
             "alt:b->pty",
             "chord:cmd+backspace->pty_kill_line",
+            "key_tap:enter->ctx_agent_terminal",
+            "ctrl:c->helper_terminal",
         ] {
             assert_eq!(
                 macos_window::classify_input_wake_action(

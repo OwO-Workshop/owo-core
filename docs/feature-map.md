@@ -138,3 +138,18 @@ There is no Fun/Boring product split: **Biome #1 (`minimal` / Minimal Classic)**
 In Biome #1, the `268×92` left-rail top strip renders live **SYSTEM METRICS** (CPU with Apple Silicon P/E cluster split, RAM used/total, SSD used/total, active session count, truthful optional CTX/5H gauges, and `⌘M` hint) backed by `LiveDataPoller`, which parks unconditionally on a `Condvar` (`0.0%` idle CPU) whenever the Mux window is occluded, hidden, or minimized. Clicking the strip opens `⌘M` System Monitor.
 
 Replay Biome #1 color-scheme, WCAG-AA fail-closed, live metrics strip, and isolated UI/CLI/MCP parity with `cargo test --locked --all-features -p owo-mux --test biome_catalog_isolation --test control_parity biome1_color_scheme_and_wcag_parity -- --nocapture`.
+
+## Contextual Embedded PTY (Print & Buddy Surfaces)
+
+Selecting a docked surface (`print:<device_id>`) or opening the Buddy Helper modal (`⌘K ×2`) binds a real embedded `owo-ptyd` contextual PTY (`session_role: "contextual"`) without emitting center-pane `terminal_pane`, `terminal_viewport`, or `telemetry_bar` chrome on top of the embedded viewport. Live output on the visible contextual PTY wakes the UI directly (`active_bytes > 0`) and survives primary `ptyd.session_list` refreshes without stream churn or overwriting `live_pty_session_id`.
+
+Click inside `ctx_agent_terminal` (or `helper_terminal`) to focus and type directly with full VT encoding (`Ctrl`/`Alt`/`Shift+Tab`/`F1–F12`/`PageUp`/`PageDown`/Kitty `KeyUp` and repeat), `?2004h` bracketed paste (`⌘V`), drag / multi-click / Shift-extend selection (`⌘C`), hover scroll before focusing, in-terminal search (`⌘F` / `⌘G` / `⇧⌘G` / `Esc`), inline IME preedit, and independent embedded-rect grid resizing. When `context_agent.agent` is `"auto"`, `owo-ptyd` probes `HelperAgentKind::CLI_AUTO_ORDER` (`agy`, `claude`, `codex`, `pi`) across `PATH` plus standard user/Homebrew bin directories before falling back to `/bin/sh` with the redacted briefing passed in `OWO_CONTEXT_BRIEFING` (never injected as raw shell commands on stdin).
+
+| Operation | Mux | CLI | MCP |
+| --- | --- | --- | --- |
+| Ensure contextual PTY | Select `print:<device>` or `⌘K ×2` | `owo ptyd session_create --json '{"session_role":"contextual","context_key":"print:h2c","spawn_pty":true}'` | `owo_ptyd_session_create` |
+| List contextual PTYs | Visible in Right Panel / Helper Modal | `owo ptyd session_list --json '{"role":"contextual"}'` | `owo_ptyd_session_list` |
+| Send input / inspect scrollback | Click embedded terminal and type | `owo ptyd session_send` / `owo ptyd session_scrollback` | `owo_ptyd_session_send` / `owo_ptyd_session_scrollback` |
+| Pop out / Reset | Click **POP** (`ctx_agent_pop_out`) or **RST** (`ctx_agent_reset`) | `owo ptyd session_create` (`session_role: "primary"`) / `owo ptyd session_close` | `owo_ptyd_session_create` / `owo_ptyd_session_close` |
+
+Replay embedded surface, wakeup, eviction, keyboard/search/selection/IME/sizing, and isolated Control parity with `cargo test --locked -p owo-mux --test v16_right_monitor_settings --test control_parity_contextual_pty ticket_683_ -- --nocapture` and `cargo test --locked -p owo-ptyd contextual_ -- --nocapture`.

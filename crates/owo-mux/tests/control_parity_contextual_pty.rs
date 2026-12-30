@@ -469,3 +469,280 @@ fn ticket_594_control_parity_contextual_pty_cli_mcp_and_mux() -> TestResult {
     shutdown_res?;
     outcome
 }
+
+#[test]
+fn ticket_683_print_contextual_pty_real_click_typing_live_render_and_no_eviction() -> TestResult {
+    use owo_ctl::InjectEvent;
+    use owo_mux::render_target::{DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH};
+
+    let root_guard = FixtureTempDir::new("owo-683-t5")?;
+    let root = root_guard.path().to_path_buf();
+    let hub_dir = root.join("hub");
+    let ptyd_dir = root.join("ptyd");
+    let empty_bin = root.join("empty-bin");
+    fs::create_dir_all(&hub_dir)?;
+    fs::create_dir_all(&ptyd_dir)?;
+    fs::create_dir_all(&empty_bin)?;
+
+    let hub = IsolatedHub::start_in_dir(&hub_dir)?;
+    let socket = hub.socket().to_path_buf();
+    let mut ptyd_cfg = PtydConfig::in_dir(&ptyd_dir);
+    ptyd_cfg.artifact_home = root.clone();
+    let mut svc = PtydService::open(ptyd_cfg)?;
+    svc.set_helper_search_path(empty_bin.into_os_string());
+    let mut ptyd = PtydDaemon::start(socket.clone(), svc)?;
+    until("ptyd connected", || Ok(ptyd.is_connected()))?;
+
+    let fixture = MuxControlFixture::builder("owo-683-mux")
+        .attach_to_hub(&hub)
+        .use_live_host_probe()
+        .initial_cwd(root.clone())
+        .spawn()?;
+    let mux_rt = Arc::clone(fixture.runtime());
+
+    let outcome = (|| -> TestResult {
+        until("mux connected to isolated owod", || {
+            Ok(mux_rt
+                .lock()
+                .map_err(|_| "lock")?
+                .is_session_control_connected())
+        })?;
+        until("initial primary PTY attached", || {
+            let g = mux_rt.lock().map_err(|_| "lock")?;
+            Ok(g.shell().terminal().is_attached() && !g.shell().left_rail().sessions().is_empty())
+        })?;
+        let primary_sid = mux_rt
+            .lock()
+            .map_err(|_| "lock")?
+            .shell()
+            .left_rail()
+            .active_session_id()
+            .to_owned();
+
+        {
+            let mut g = mux_rt.lock().map_err(|_| "lock")?;
+            let payload = json!({
+                "device_id": "h2c",
+                "device_name": "Bambu H2C",
+                "state": "printing",
+                "stage": "Printing",
+                "progress_pct": 64
+            });
+            let obj = payload.as_object().ok_or("print payload")?;
+            let pv = PrintViewState::from_state_payload(obj).ok_or("print view")?;
+            g.shell_mut().surfaces_mut().insert_print_view(pv);
+            g.shell_mut().left_rail_mut().upsert_surface_tile(
+                owo_mux::surface_registry::print_tile_from_rail_args(
+                    "print:h2c",
+                    "Bambu H2C",
+                    "printing",
+                ),
+            );
+        }
+        let _ = fixture.click_target("session_tile_print:h2c")?;
+
+        let mut ctx_sid = String::new();
+        until("mux creates and attaches contextual PTY for print:h2c", || {
+            let g = mux_rt.lock().map_err(|_| "lock")?;
+            let Some(sid) = g.shell().contextual_session_id_for_key("print:h2c") else {
+                return Ok(false);
+            };
+            if g.shell()
+                .terminal_for_session(sid)
+                .is_some_and(|t| t.is_attached())
+            {
+                ctx_sid = sid.to_owned();
+                return Ok(true);
+            }
+            Ok(false)
+        })?;
+        assert_ne!(ctx_sid, primary_sid);
+
+        let extra_primary = call_cli(
+            &socket,
+            "ptyd",
+            "session_create",
+            json!({
+                "title": "Extra Primary",
+                "cwd": root.to_string_lossy(),
+                "spawn_pty": true
+            }),
+        )?;
+        let extra_sid = session_id_of(&extra_primary)
+            .ok_or("missing extra primary session_id")?
+            .to_owned();
+        until("mux sees extra primary session while retaining contextual PTY", || {
+            let g = mux_rt.lock().map_err(|_| "lock")?;
+            let has_extra = g
+                .shell()
+                .left_rail()
+                .sessions()
+                .iter()
+                .any(|s| s.id == extra_sid);
+            let ctx_still_attached = g
+                .shell()
+                .terminal_for_session(&ctx_sid)
+                .is_some_and(|t| t.is_attached());
+            Ok(has_extra && ctx_still_attached)
+        })?;
+
+        let (scene_before, hits_before) = mux_rt
+            .lock()
+            .map_err(|_| "lock")?
+            .build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+        assert!(
+            !hits_before
+                .iter()
+                .any(|h| matches!(h.id.as_str(), "terminal_pane" | "terminal_viewport" | "telemetry_bar")),
+            "print surface with attached contextual PTY must not emit center chrome hit targets"
+        );
+        assert!(
+            !scene_before
+                .texts
+                .iter()
+                .any(|t| t.id == "ctx_agent_terminal_placeholder"),
+            "attached contextual PTY must suppress placeholder text"
+        );
+        let ctx_rect = hits_before
+            .iter()
+            .find(|h| h.id == "ctx_agent_terminal")
+            .ok_or("missing ctx_agent_terminal hit rect")?
+            .clone();
+        let click_x = ctx_rect.x + ctx_rect.width * 0.5;
+        let click_y = ctx_rect.y + ctx_rect.height * 0.5;
+
+        let inject_reply = fixture.inject_typed(&[
+            InjectEvent::PointerDown {
+                x: click_x,
+                y: click_y,
+                button: Some("left".into()),
+                target_id: None,
+            },
+            InjectEvent::PointerUp {
+                x: click_x,
+                y: click_y,
+                button: Some("left".into()),
+            },
+            InjectEvent::PointerClick {
+                x: click_x,
+                y: click_y,
+                button: Some("left".into()),
+                count: 1,
+                meta: false,
+                target_id: None,
+            },
+            InjectEvent::Text {
+                text: "echo CTX683_UI_OK".into(),
+            },
+            InjectEvent::KeyTap {
+                key: "enter".into(),
+                modifiers: vec![],
+                count: 1,
+            },
+        ])?;
+        assert_eq!(
+            inject_reply["dispatched_count"],
+            json!(5),
+            "mux.inject must dispatch all 5 coordinate click + typing events: {inject_reply}"
+        );
+        {
+            let g = mux_rt.lock().map_err(|_| "lock")?;
+            assert!(
+                g.shell().right_panel().ctx_agent_focused,
+                "coordinate click inside ctx_agent_terminal must focus contextual terminal"
+            );
+            assert_eq!(
+                g.shell()
+                    .paste_destination()
+                    .and_then(|dest| dest.focused_id),
+                Some("ctx_agent_terminal".to_owned()),
+                "coordinate click must hit ctx_agent_terminal"
+            );
+        }
+
+        until("ptyd CLI and MCP scrollback observe UI-typed CTX683_UI_OK", || {
+            let mcp_scroll = call_mcp(
+                &socket,
+                "owo_ptyd_session_scrollback",
+                json!({ "session_id": ctx_sid, "strip_ansi": true }),
+            )?;
+            Ok(mcp_scroll.to_string().contains("CTX683_UI_OK"))
+        })?;
+        let cli_scroll = call_cli(
+            &socket,
+            "ptyd",
+            "session_scrollback",
+            json!({ "session_id": ctx_sid, "strip_ansi": true }),
+        )?;
+        let scroll_str = cli_scroll.to_string();
+        assert!(scroll_str.contains("CTX683_UI_OK"));
+        assert!(
+            !scroll_str.to_ascii_lowercase().contains("not found"),
+            "shell fallback must not execute briefing prose as commands: {scroll_str}"
+        );
+
+        let mut saw_active_bytes = false;
+        let mut saw_rendered_text = false;
+        until("mux polls active_bytes and renders CTX683_UI_OK in scene", || {
+            let mut g = mux_rt.lock().map_err(|_| "lock")?;
+            let poll = g.poll_terminal_result()?;
+            if poll.active_bytes > 0 {
+                saw_active_bytes = true;
+            }
+            let (scene, _) =
+                g.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+            if scene.texts.iter().any(|t| t.text.contains("CTX683_UI_OK")) {
+                saw_rendered_text = true;
+            }
+            Ok(saw_rendered_text)
+        })?;
+        assert!(
+            saw_rendered_text,
+            "rendered Mux scene must display live contextual PTY output"
+        );
+        saw_active_bytes = false;
+        let _ = fixture.inject_typed(&[
+            InjectEvent::Text {
+                text: "echo CTX683_WAKE".into(),
+            },
+            InjectEvent::KeyTap {
+                key: "enter".into(),
+                modifiers: vec![],
+                count: 1,
+            },
+        ])?;
+        until("mux poll_terminal_result delivers active_bytes > 0 for contextual echo", || {
+            let mut g = mux_rt.lock().map_err(|_| "lock")?;
+            let poll = g.poll_terminal_result()?;
+            if poll.active_bytes > 0 {
+                saw_active_bytes = true;
+            }
+            let (scene, _) =
+                g.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+            Ok(saw_active_bytes && scene.texts.iter().any(|t| t.text.contains("CTX683_WAKE")))
+        })?;
+        assert!(
+            saw_active_bytes,
+            "visible contextual PTY output must wake UI via active_bytes > 0"
+        );
+
+        let _ = call_cli(
+            &socket,
+            "ptyd",
+            "session_close",
+            json!({ "session_id": extra_sid }),
+        );
+        let _ = call_cli(
+            &socket,
+            "ptyd",
+            "session_close",
+            json!({ "session_id": ctx_sid }),
+        );
+        Ok(())
+    })();
+
+    let shutdown_res = fixture.shutdown();
+    ptyd.stop();
+    shutdown_res?;
+    outcome
+}

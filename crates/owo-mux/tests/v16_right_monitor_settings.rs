@@ -4864,3 +4864,1132 @@ fn ticket_594_contextual_terminal_capture_standard_and_narrow() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn ticket_683_contextual_terminal_renders_embedded_surface_without_click_hijack() -> TestResult {
+    use owo_ctl::{Clock, InjectEvent};
+    use owo_mux::print_view::PrintViewState;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let clock = ManualClock::new(91_000);
+    let mut shell = BoringShell::with_v16_live_workspace(None, None);
+    let payload = json!({
+        "device_id": "h2c",
+        "device_name": "Bambu H2C",
+        "state": "printing",
+        "stage": "Printing",
+        "progress_pct": 64
+    });
+    let obj = payload.as_object().ok_or("payload obj")?;
+    let pv = PrintViewState::from_state_payload(obj).ok_or("valid pv")?;
+    shell.surfaces_mut().insert_print_view(pv);
+    shell.left_rail_mut().upsert_surface_tile(
+        owo_mux::surface_registry::print_tile_from_rail_args("print:h2c", "Bambu H2C", "printing"),
+    );
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                meta: false,
+                target_id: Some("session_tile_print:h2c".into()),
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    shell.bind_contextual_pty_session("print:h2c", "ctx-print-h2c", Some("CLAUDE · LOW"));
+    let (client, mut peer) = UnixStream::pair()?;
+    peer.set_read_timeout(Some(Duration::from_millis(250)))?;
+    shell.attach_pty_stream_for_session("ctx-print-h2c", client)?;
+    peer.write_all(b"ctx-ready> \r\n")?;
+    let _ = shell.poll_terminal_result()?;
+
+    let (scene, hits) = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms(),
+    )?;
+
+    assert!(
+        !hits
+            .iter()
+            .any(|h| matches!(h.id.as_str(), "terminal_pane" | "terminal_viewport" | "telemetry_bar")),
+        "contextual terminal overlay must not emit center chrome hit rects: {:?}",
+        hits.iter().map(|h| &h.id).collect::<Vec<_>>()
+    );
+    assert!(
+        !scene.quads.iter().any(|q| q.id == "telemetry_bar"),
+        "contextual terminal overlay must not emit duplicate telemetry_bar quad"
+    );
+    assert!(
+        !scene
+            .texts
+            .iter()
+            .any(|t| t.id == "ctx_agent_terminal_placeholder"),
+        "attached contextual terminal must suppress placeholder text"
+    );
+
+    let term_rect = find_rect(&hits, "ctx_agent_terminal")
+        .ok_or("ctx_agent_terminal")?
+        .clone();
+    let click_x = term_rect.x + term_rect.width * 0.5;
+    let click_y = term_rect.y + term_rect.height * 0.5;
+    let click_res = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerDown {
+                    x: click_x,
+                    y: click_y,
+                    button: Some("left".into()),
+                    target_id: None,
+                },
+                InjectEvent::PointerUp {
+                    x: click_x,
+                    y: click_y,
+                    button: Some("left".into()),
+                },
+                InjectEvent::PointerClick {
+                    x: click_x,
+                    y: click_y,
+                    button: Some("left".into()),
+                    count: 1,
+                    meta: false,
+                    target_id: None,
+                },
+                InjectEvent::Text {
+                    text: "hello".into(),
+                },
+                InjectEvent::KeyTap {
+                    key: "enter".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert_eq!(click_res.dispatched[2].action, "click:ctx_agent_terminal");
+    assert_eq!(click_res.dispatched[3].action, "text:ctx_agent_terminal");
+    assert_eq!(
+        click_res.dispatched[4].action,
+        "key_tap:enter->ctx_agent_terminal"
+    );
+    assert!(
+        shell.right_panel().ctx_agent_focused,
+        "coordinate click inside contextual terminal must keep ctx_agent_focused=true"
+    );
+    let mut got = [0u8; 32];
+    let n = peer.read(&mut got)?;
+    assert_eq!(&got[..n], b"hello\r");
+
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "k".into(),
+                modifiers: vec!["cmd".into()],
+                count: 2,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    shell.bind_contextual_pty_session("buddy:workspace", "ctx-buddy", Some("CLAUDE · LOW"));
+    let (buddy_client, mut buddy_peer) = UnixStream::pair()?;
+    buddy_peer.set_read_timeout(Some(Duration::from_millis(250)))?;
+    shell.attach_pty_stream_for_session("ctx-buddy", buddy_client)?;
+    buddy_peer.write_all(b"buddy-ready> ")?;
+    let _ = shell.poll_terminal_result()?;
+    let (buddy_scene, buddy_hits) = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms() + 16,
+    )?;
+    assert!(
+        !buddy_hits
+            .iter()
+            .any(|h| matches!(h.id.as_str(), "terminal_pane" | "terminal_viewport" | "telemetry_bar")),
+        "buddy modal contextual terminal must not emit center chrome hit rects"
+    );
+    assert!(
+        buddy_scene
+            .texts
+            .iter()
+            .any(|t| t.text.contains("buddy-ready") && t.z_layer > Z_MODAL),
+        "buddy modal contextual terminal text must render above Z_MODAL"
+    );
+    let helper_rect = find_rect(&buddy_hits, "helper_terminal")
+        .ok_or("helper_terminal")?
+        .clone();
+    let hclick = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerClick {
+                    x: helper_rect.x + 24.0,
+                    y: helper_rect.y + 24.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    meta: false,
+                    target_id: None,
+                },
+                InjectEvent::Text {
+                    text: "hi".into(),
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert_eq!(hclick.dispatched[0].action, "click:helper_terminal");
+    assert_eq!(hclick.dispatched[1].action, "text:helper_terminal");
+    let mut bgot = [0u8; 16];
+    let bn = buddy_peer.read(&mut bgot)?;
+    assert_eq!(&bgot[..bn], b"hi");
+    Ok(())
+}
+
+#[test]
+fn ticket_683_contextual_pty_live_output_wakes_ui_and_survives_session_list_sync() -> TestResult {
+    use owo_ctl::{Clock, InjectEvent};
+    use owo_mux::left_rail::SessionLinkState;
+    use owo_mux::live_data::LivePtySessionMeta;
+    use owo_mux::print_view::PrintViewState;
+    use owo_mux::pty_pool::PtyWorkerPool;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let clock = ManualClock::new(92_000);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let pool = PtyWorkerPool::new(
+        2,
+        Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        }),
+    )?;
+
+    let mut shell = BoringShell::with_v16_live_workspace(None, None);
+    shell.set_pty_worker_pool(Arc::clone(&pool));
+    let payload = json!({
+        "device_id": "h2c",
+        "device_name": "Bambu H2C",
+        "state": "printing",
+        "stage": "Printing",
+        "progress_pct": 64
+    });
+    let obj = payload.as_object().ok_or("payload obj")?;
+    let pv = PrintViewState::from_state_payload(obj).ok_or("valid pv")?;
+    shell.surfaces_mut().insert_print_view(pv);
+    shell.left_rail_mut().upsert_surface_tile(
+        owo_mux::surface_registry::print_tile_from_rail_args("print:h2c", "Bambu H2C", "printing"),
+    );
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                meta: false,
+                target_id: Some("session_tile_print:h2c".into()),
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    let _ = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms(),
+    )?;
+
+    // Bind THEN attach stream (production order when PtyContextualCreate completes before PtyStreamOpen).
+    shell.bind_contextual_pty_session("print:h2c", "ctx-print-h2c", Some("CLAUDE · LOW"));
+    let (client, mut peer) = UnixStream::pair()?;
+    shell.attach_pty_stream_for_session("ctx-print-h2c", client)?;
+    assert!(
+        shell
+            .terminal_for_session("ctx-print-h2c")
+            .is_some_and(|t| t.surface().slot().is_active()),
+        "visible contextual PTY must attach with pool is_active=true immediately"
+    );
+
+    shell.bind_contextual_pty_session("print:x1c", "ctx-print-x1c", Some("CLAUDE · LOW"));
+    let (hidden_client, mut hidden_peer) = UnixStream::pair()?;
+    shell.attach_pty_stream_for_session("ctx-print-x1c", hidden_client)?;
+    assert!(
+        shell
+            .terminal_for_session("ctx-print-x1c")
+            .is_some_and(|t| !t.surface().slot().is_active()),
+        "hidden contextual PTY must stay pool-inactive"
+    );
+
+    shell.hydrate_live_pty_sessions(&[LivePtySessionMeta {
+        session_id: "primary-1".into(),
+        title: "Primary".into(),
+        folder_id: None,
+        host: "local".into(),
+        workspace: "/tmp".into(),
+        cwd: None,
+        live: true,
+        disconnected: false,
+        link_state: SessionLinkState::Connected,
+        child_pid: Some(42),
+        command: Some("/bin/sh".into()),
+        agent_profile: Some("shell".into()),
+        title_pinned: false,
+    }]);
+    assert!(
+        shell
+            .terminal_for_session("ctx-print-h2c")
+            .is_some_and(|t| t.is_attached()),
+        "primary session_list sync must retain live contextual PTY stream"
+    );
+    assert!(
+        shell
+            .terminal_for_session("ctx-print-h2c")
+            .is_some_and(|t| t.surface().slot().is_active()),
+        "visible contextual PTY must remain pool-active after session_list sync"
+    );
+
+    let wakes_before = wakes.load(Ordering::SeqCst);
+    peer.write_all(b"LIVE_CTX_STREAM_OUTPUT\r\n")?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut got_active = 0usize;
+    let mut got_bg = 0usize;
+    while Instant::now() < deadline {
+        let res = shell.poll_terminal_result()?;
+        got_active += res.active_bytes;
+        got_bg += res.bg_bytes;
+        if got_active > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        wakes.load(Ordering::SeqCst) > wakes_before,
+        "visible contextual PTY output must fire pool wake callback"
+    );
+    assert!(
+        got_active > 0,
+        "visible contextual PTY output must be counted in active_bytes, not bg_bytes"
+    );
+    assert_eq!(
+        got_bg, 0,
+        "visible contextual PTY output must not be classified as bg_bytes"
+    );
+
+    hidden_peer.write_all(b"HIDDEN_CTX_BG_ONLY\r\n")?;
+    let hidden_deadline = Instant::now() + Duration::from_secs(2);
+    let mut hidden_active = 0usize;
+    let mut hidden_bg = 0usize;
+    while Instant::now() < hidden_deadline {
+        let res = shell.poll_terminal_result()?;
+        hidden_active += res.active_bytes;
+        hidden_bg += res.bg_bytes;
+        if hidden_bg > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        hidden_active, 0,
+        "hidden contextual PTY output must not wake UI via active_bytes"
+    );
+    assert!(
+        hidden_bg > 0,
+        "hidden contextual PTY output must drain via bg_bytes"
+    );
+    Ok(())
+}
+
+#[test]
+fn ticket_683_contextual_terminal_keyboard_paste_selection_hover_scroll_search_ime_and_sizing(
+) -> TestResult {
+    use owo_ctl::{Clock, InjectEvent};
+    use owo_mux::print_view::PrintViewState;
+    use owo_mux::shell::MuxCursorKind;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let clock = ManualClock::new(93_000);
+    let mut shell = BoringShell::with_v16_live_workspace(None, None);
+    let payload = json!({
+        "device_id": "h2c",
+        "device_name": "Bambu H2C",
+        "state": "printing",
+        "stage": "Printing",
+        "progress_pct": 64
+    });
+    let obj = payload.as_object().ok_or("payload obj")?;
+    let pv = PrintViewState::from_state_payload(obj).ok_or("valid pv")?;
+    shell.surfaces_mut().insert_print_view(pv);
+    shell.left_rail_mut().upsert_surface_tile(
+        owo_mux::surface_registry::print_tile_from_rail_args("print:h2c", "Bambu H2C", "printing"),
+    );
+    let _ = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms(),
+    )?;
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                meta: false,
+                target_id: Some("session_tile_print:h2c".into()),
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    let (_, hits) = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms() + 16,
+    )?;
+    let term_rect = find_rect(&hits, "ctx_agent_terminal")
+        .ok_or("ctx_agent_terminal")?
+        .clone();
+
+    let ensure_dims = shell.take_pty_actions().into_iter().find_map(|a| match a {
+        PtyShellAction::EnsureContextual {
+            context_key,
+            cols,
+            rows,
+            ..
+        } if context_key == "print:h2c" => Some((cols, rows)),
+        _ => None,
+    });
+    let (ensure_cols, ensure_rows) = ensure_dims.ok_or("expected EnsureContextual")?;
+    assert_ne!(
+        (ensure_cols, ensure_rows),
+        (40, 16),
+        "contextual ensure must compute real cols/rows from embedded rect"
+    );
+
+    shell.bind_contextual_pty_session("print:h2c", "ctx-print-h2c", Some("CLAUDE · LOW"));
+    let (client, mut peer) = UnixStream::pair()?;
+    peer.set_read_timeout(Some(Duration::from_millis(250)))?;
+    shell.attach_pty_stream_for_session("ctx-print-h2c", client)?;
+
+    let ctx_dims_before = shell
+        .terminal_for_session("ctx-print-h2c")
+        .map(|t| t.with_vt(|vt| (vt.cols(), vt.rows())))
+        .ok_or("ctx session")?;
+    assert_eq!(ctx_dims_before, (ensure_cols, ensure_rows));
+
+    let _ = shell.resize_active_terminal(140, 45)?;
+    let ctx_dims_after = shell
+        .terminal_for_session("ctx-print-h2c")
+        .map(|t| t.with_vt(|vt| (vt.cols(), vt.rows())))
+        .ok_or("ctx session after resize")?;
+    assert_eq!(
+        ctx_dims_after, ctx_dims_before,
+        "center resize_active_terminal must not clobber contextual PTY dims"
+    );
+
+    let mut lines = String::new();
+    for i in 0..60 {
+        lines.push_str(&format!("row-{i:02} alpha needle_token https://example.com/{i}\r\n"));
+    }
+    lines.push_str("\x1b[?2004h\x1b[?12h");
+    peer.write_all(lines.as_bytes())?;
+    let _ = shell.poll_terminal_result()?;
+
+    assert!(!shell.right_panel().ctx_agent_focused);
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "f".into(),
+                modifiers: vec!["cmd".into()],
+                count: 1,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert!(
+        !shell.is_terminal_search_open(),
+        "Cmd+F on unfocused Print view must not open invisible center terminal search"
+    );
+
+    let (_, link_hits) = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms() + 32,
+    )?;
+    if let Some(link_rect) = link_hits.iter().find(|h| h.id.starts_with("term_link_")) {
+        let lp = (
+            link_rect.x + link_rect.width * 0.5,
+            link_rect.y + link_rect.height * 0.5,
+        );
+        let _ = shell.inject_batch(
+            &InjectBatchParams {
+                surface: Some("mux".into()),
+                events: vec![InjectEvent::PointerMove { x: lp.0, y: lp.1 }],
+                extra: Default::default(),
+            },
+            &clock,
+        )?;
+        assert_eq!(
+            shell.cursor_kind_at(lp, (DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT)),
+            MuxCursorKind::PointingHand,
+            "hovering a contextual terminal link must show PointingHand"
+        );
+        assert!(
+            shell.terminal().surface().hovered_link().is_none(),
+            "hovering a contextual terminal link must not pollute center hovered_link"
+        );
+    }
+
+    let hover_pt = (term_rect.x + 30.0, term_rect.y + 30.0);
+    assert_eq!(
+        shell.cursor_kind_at(hover_pt, (DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT)),
+        MuxCursorKind::IBeam,
+        "hovering contextual terminal must show IBeam cursor"
+    );
+    let scroll_res = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::Scroll {
+                x: hover_pt.0,
+                y: hover_pt.1,
+                dx: 0.0,
+                dy: 3.0,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert!(
+        scroll_res.dispatched[0].action.starts_with("scroll:ctx_agent"),
+        "hover scroll over unfocused contextual terminal must scroll it, got {}",
+        scroll_res.dispatched[0].action
+    );
+    assert!(
+        shell
+            .terminal_for_session("ctx-print-h2c")
+            .is_some_and(|t| t.with_vt(|vt| vt.scroll_offset()) > 0),
+        "contextual terminal scrollback offset must advance on hover scroll"
+    );
+
+    let paste_unfocused = shell.paste_destination();
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerClick {
+                    x: hover_pt.0,
+                    y: hover_pt.1,
+                    button: Some("left".into()),
+                    count: 1,
+                    meta: false,
+                    target_id: None,
+                },
+                InjectEvent::KeyTap {
+                    key: "c".into(),
+                    modifiers: vec!["ctrl".into()],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "b".into(),
+                    modifiers: vec!["alt".into()],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "tab".into(),
+                    modifiers: vec!["shift".into()],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "f1".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "escape".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    let paste_focused = shell.paste_destination();
+    assert_ne!(
+        paste_unfocused, paste_focused,
+        "paste_destination must reflect contextual focus transitions"
+    );
+    let mut keys_got = [0u8; 64];
+    let kn = peer.read(&mut keys_got)?;
+    assert_eq!(
+        &keys_got[..kn],
+        b"\x03\x1bb\x1b[Z\x1bOP\x1b",
+        "contextual terminal must encode Ctrl+C, Alt+b, Shift+Tab, F1, and Escape"
+    );
+
+    let paste_action = shell.paste_clipboard("hi\nthere")?;
+    assert_eq!(paste_action, "paste:ctx_agent_terminal");
+    let mut paste_got = [0u8; 64];
+    let pn = peer.read(&mut paste_got)?;
+    assert_eq!(&paste_got[..pn], b"\x1b[200~hi\nthere\x1b[201~");
+
+    let cur_rect = shell
+        .cursor_viewport_rect()
+        .ok_or("contextual cursor_viewport_rect")?;
+    assert!(
+        cur_rect.x >= term_rect.x && cur_rect.x <= term_rect.x + term_rect.width,
+        "cursor_viewport_rect must lie inside ctx_agent_terminal: {cur_rect:?} vs {term_rect:?}"
+    );
+    shell.set_ime_preedit(Some("かな".into()));
+    assert_eq!(shell.ime_preedit(), Some("かな"));
+    shell.set_ime_preedit(None);
+    assert!(
+        shell.has_blinking_terminal_cursor(),
+        "focused contextual terminal with DEC ?12h must blink cursor"
+    );
+
+    let search_res = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: "f".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::Text {
+                    text: "needlex".into(),
+                },
+                InjectEvent::KeyTap {
+                    key: "backspace".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "enter".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "g".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert!(shell.is_terminal_search_open());
+    assert_ne!(
+        shell.paste_destination(),
+        paste_focused,
+        "paste_destination must change while contextual search is open"
+    );
+    assert_eq!(shell.terminal_search_query(), "needle");
+    assert!(
+        shell.terminal_search_match_summary().1 > 0,
+        "contextual search must match scrollback rows"
+    );
+    assert!(
+        search_res.dispatched[2].action.contains("search"),
+        "Backspace in contextual search must edit query, not PTY: {}",
+        search_res.dispatched[2].action
+    );
+    assert!(
+        search_res.dispatched[3].action.contains("search"),
+        "Enter in contextual search must advance match, not write \\r to PTY: {}",
+        search_res.dispatched[3].action
+    );
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: "delete".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "home".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "end".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "tab".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "arrowleft".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "arrowleft".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "enter".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "a".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "backspace".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert_eq!(
+        shell.terminal_search_query(),
+        "",
+        "Cmd+Backspace while contextual search is open must clear the query"
+    );
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    meta: false,
+                    target_id: Some("term_search_next".into()),
+                },
+                InjectEvent::KeyTap {
+                    key: "escape".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert!(!shell.is_terminal_search_open());
+    assert!(
+        shell.right_panel().ctx_agent_focused,
+        "closing contextual search with Escape must keep ctx_agent_focused=true"
+    );
+    peer.set_nonblocking(true)?;
+    let mut stray = [0u8; 16];
+    assert!(
+        matches!(peer.read(&mut stray), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "contextual search special keys must not leak bytes to PTY"
+    );
+
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerDown {
+                    x: term_rect.x + 12.0,
+                    y: term_rect.y + 18.0,
+                    button: Some("left".into()),
+                    target_id: None,
+                },
+                InjectEvent::PointerClick {
+                    x: term_rect.x + 12.0,
+                    y: term_rect.y + 18.0,
+                    button: Some("left".into()),
+                    count: 2,
+                    meta: false,
+                    target_id: None,
+                },
+                InjectEvent::PointerMove {
+                    x: term_rect.x + 60.0,
+                    y: term_rect.y + 18.0,
+                },
+                InjectEvent::PointerUp {
+                    x: term_rect.x + 60.0,
+                    y: term_rect.y + 18.0,
+                    button: Some("left".into()),
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert!(
+        !shell.terminal_pointer_captured(),
+        "AppKit double-click sequence must not strand terminal_pointer_captured()"
+    );
+    let pop_rect = find_rect(&hits, "ctx_agent_pop_out")
+        .ok_or("ctx_agent_pop_out")?
+        .clone();
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerDown {
+                x: pop_rect.x + pop_rect.width * 0.5,
+                y: pop_rect.y + pop_rect.height * 0.5,
+                button: Some("left".into()),
+                target_id: None,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert!(
+        !shell.terminal_pointer_captured(),
+        "PointerDown on ctx_agent_pop_out after double-click must not be captured by terminal"
+    );
+
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerDown {
+                x: term_rect.x + 12.0,
+                y: term_rect.y + 18.0,
+                button: Some("left".into()),
+                target_id: None,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert!(
+        shell.terminal_pointer_captured(),
+        "dragging in contextual terminal must report terminal_pointer_captured()=true"
+    );
+    shell.on_window_blur();
+    assert!(
+        !shell.terminal_pointer_captured(),
+        "on_window_blur mid-drag must reset contextual pointer capture"
+    );
+
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerDown {
+                    x: term_rect.x + 12.0,
+                    y: term_rect.y + 18.0,
+                    button: Some("left".into()),
+                    target_id: None,
+                },
+                InjectEvent::PointerMove {
+                    x: term_rect.x + 140.0,
+                    y: term_rect.y + 18.0,
+                },
+                InjectEvent::PointerUp {
+                    x: term_rect.x + 140.0,
+                    y: term_rect.y + 18.0,
+                    button: Some("left".into()),
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert!(!shell.terminal_pointer_captured());
+    assert!(
+        shell.copy_selection().is_some_and(|s| !s.trim().is_empty()),
+        "drag selection in contextual terminal must populate copy_selection()"
+    );
+
+    let primary_id = shell.left_rail().sessions()[0].id.clone();
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                meta: false,
+                target_id: Some(format!("session_tile_{primary_id}")),
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert_eq!(shell.left_rail().active_session_id(), primary_id);
+    shell.set_viewport_size(1440, 1020);
+    let _ = shell.sync_terminal_grid_for_viewport(1440, 1020);
+    let _ = shell.inject_batch_in_viewport(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                meta: false,
+                target_id: Some("session_tile_print:h2c".into()),
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+        1440,
+        1020,
+    )?;
+    assert_eq!(shell.left_rail().active_session_id(), "print:h2c");
+    let ctx_dims_reentered = shell
+        .terminal_for_session("ctx-print-h2c")
+        .map(|t| t.with_vt(|vt| (vt.cols(), vt.rows())))
+        .ok_or("ctx session after reentry")?;
+    assert_ne!(
+        ctx_dims_reentered, ctx_dims_before,
+        "switching back to Print after viewport resize must resync contextual PTY dims"
+    );
+    Ok(())
+}
+
+#[test]
+fn ticket_683_buddy_approval_card_double_click_and_single_cmd_k_close() -> TestResult {
+    use owo_ctl::{Clock, InjectEvent};
+    use owo_mux::shell::{HelperApprovalDecision, HelperApprovalMethod, HelperPendingApproval};
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    let clock = ManualClock::new(94_000);
+    let mut shell = BoringShell::with_v16_live_workspace(None, None);
+    let open_res = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: "k".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 2,
+                },
+                InjectEvent::Text {
+                    text: "ping".into(),
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert_eq!(open_res.dispatched[1].action, "text:helper_input");
+    assert!(
+        shell.take_pty_actions().iter().all(|action| !matches!(
+            action,
+            PtyShellAction::EnsureContextual { context_key, .. } if context_key == "buddy:workspace"
+        )),
+        "Cmd+K x2 before build_scene must not eagerly spawn buddy:workspace contextual PTY"
+    );
+    let _ = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms(),
+    )?;
+    assert!(
+        shell.take_pty_actions().iter().any(|action| matches!(
+            action,
+            PtyShellAction::EnsureContextual { context_key, .. } if context_key == "buddy:workspace"
+        )),
+        "rendering open Buddy modal must queue buddy:workspace contextual ensure"
+    );
+    shell.bind_contextual_pty_session("buddy:workspace", "ctx-buddy", Some("CLAUDE · LOW"));
+    let (client, mut peer) = UnixStream::pair()?;
+    shell.attach_pty_stream_for_session("ctx-buddy", client)?;
+    peer.write_all(b"buddy line alpha beta gamma\r\n")?;
+    let _ = shell.poll_terminal_result()?;
+
+    shell.set_helper_pending_approval(Some(HelperPendingApproval {
+        turn_id: 7,
+        approval_id: "appr-683".into(),
+        method: HelperApprovalMethod::Confirm,
+        title: "Confirm action".into(),
+        message: "Run diagnostic command?".into(),
+        options: Vec::new(),
+        placeholder: None,
+        prefill: None,
+        expires_unix_ms: None,
+    }));
+    let (_, approval_hits) = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms(),
+    )?;
+    assert!(
+        find_rect(&approval_hits, "helper_terminal").is_none(),
+        "Buddy contextual terminal must not paint over or click-hijack Pillar 5 approval card"
+    );
+    let allow_rect = find_rect(&approval_hits, "helper_approval_allow")
+        .ok_or("helper_approval_allow")?
+        .clone();
+    let allow_res = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: allow_rect.x + allow_rect.width * 0.5,
+                y: allow_rect.y + allow_rect.height * 0.5,
+                button: Some("left".into()),
+                count: 1,
+                meta: false,
+                target_id: None,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert_eq!(
+        allow_res.dispatched[0].action,
+        "click:helper_approval->submit",
+        "coordinate click on approval button must not be hijacked"
+    );
+    let approvals = shell.take_helper_approval_actions();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].decision, HelperApprovalDecision::Allow);
+
+    shell.set_helper_pending_approval(None);
+    let (_, buddy_hits) = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms() + 16,
+    )?;
+    let helper_rect = find_rect(&buddy_hits, "helper_terminal")
+        .ok_or("helper_terminal")?
+        .clone();
+    let close_rect = find_rect(&buddy_hits, "helper_modal_close")
+        .ok_or("helper_modal_close")?
+        .clone();
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerDown {
+                    x: helper_rect.x + 20.0,
+                    y: helper_rect.y + 20.0,
+                    button: Some("left".into()),
+                    target_id: None,
+                },
+                InjectEvent::PointerClick {
+                    x: helper_rect.x + 20.0,
+                    y: helper_rect.y + 20.0,
+                    button: Some("left".into()),
+                    count: 2,
+                    meta: false,
+                    target_id: None,
+                },
+                InjectEvent::PointerMove {
+                    x: helper_rect.x + 60.0,
+                    y: helper_rect.y + 20.0,
+                },
+                InjectEvent::PointerUp {
+                    x: helper_rect.x + 60.0,
+                    y: helper_rect.y + 20.0,
+                    button: Some("left".into()),
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert!(!shell.terminal_pointer_captured());
+    let close_res = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerDown {
+                    x: close_rect.x + close_rect.width * 0.5,
+                    y: close_rect.y + close_rect.height * 0.5,
+                    button: Some("left".into()),
+                    target_id: None,
+                },
+                InjectEvent::PointerUp {
+                    x: close_rect.x + close_rect.width * 0.5,
+                    y: close_rect.y + close_rect.height * 0.5,
+                    button: Some("left".into()),
+                },
+                InjectEvent::PointerClick {
+                    x: close_rect.x + close_rect.width * 0.5,
+                    y: close_rect.y + close_rect.height * 0.5,
+                    button: Some("left".into()),
+                    count: 1,
+                    meta: false,
+                    target_id: None,
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert!(!close_res.helper_modal_open);
+    assert!(!shell.terminal_pointer_captured());
+
+    let reopen = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "k".into(),
+                modifiers: vec!["cmd".into()],
+                count: 2,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert!(reopen.helper_modal_open);
+    let single_close = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "k".into(),
+                modifiers: vec!["cmd".into()],
+                count: 1,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert!(!single_close.helper_modal_open);
+    assert!(!shell.terminal_pointer_captured());
+    assert!(
+        shell
+            .terminal_for_session("ctx-buddy")
+            .is_some_and(|t| !t.surface().slot().is_active()),
+        "single-Cmd+K Buddy close must deactivate Buddy contextual pool slot"
+    );
+    Ok(())
+}

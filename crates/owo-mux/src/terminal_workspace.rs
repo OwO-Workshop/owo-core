@@ -27,7 +27,7 @@ use crate::render_target::{
 pub use crate::terminal_input::{TerminalModifiers, TerminalMouseAction, TerminalMouseButton};
 use crate::terminal_link::{link_at_slot, same_link_target_slot};
 use crate::terminal_surface::{
-    OwOMetalSurface, TERM_PAD_X, TERM_PAD_Y, main_frame_rect, sanitize_pane, telemetry_frame_rect,
+    OwOMetalSurface, main_frame_rect, sanitize_pane, telemetry_frame_rect,
 };
 use crate::terminal_vt::{
     CellView, FeedMode, GhosttyVt, TermModes, UnderlineStyle, VtEvent, sanitize_terminal_title,
@@ -1279,8 +1279,6 @@ fn append_terminal_pane_chrome(
 const FRAME_CONTENT_INSET: f64 = 2.0;
 const OFFLINE_BANNER_HEIGHT: f64 = 28.0;
 const OFFLINE_BANNER_MIN_HEIGHT: f64 = 18.0;
-const MAX_TERMINAL_COLS: u32 = 320;
-const MAX_TERMINAL_ROWS: u32 = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct TerminalViewportLayout {
@@ -1339,28 +1337,7 @@ pub(crate) fn terminal_grid_for_pane_with_metrics(
 ) -> (u16, u16) {
     let pane = sanitize_pane(pane);
     let vp = terminal_viewport_layout(pane, show_offline);
-    let content = vp.grid_content_rect;
-    let grid_x = content.x + TERM_PAD_X;
-    let grid_y = content.y + TERM_PAD_Y;
-    let grid_w = (content.width - TERM_PAD_X * 2.0).max(0.0);
-    let grid_right = grid_x + grid_w;
-    let grid_bottom = content.y + content.height - TERM_PAD_Y;
-    let grid_h = (grid_bottom - grid_y).max(0.0);
-
-    let cell_w = metrics.cell_width.max(1.0);
-    let line_h = metrics.line_height.max(1.0);
-
-    let mut cols = ((grid_w / cell_w).floor().max(0.0) as u32).min(MAX_TERMINAL_COLS);
-    while cols > 1 && grid_x + f64::from(cols - 1) * cell_w + cell_w > grid_right {
-        cols -= 1;
-    }
-
-    let mut rows = ((grid_h / line_h).floor().max(0.0) as u32).min(MAX_TERMINAL_ROWS);
-    while rows > 1 && grid_y + f64::from(rows - 1) * line_h + line_h > grid_bottom {
-        rows -= 1;
-    }
-
-    (cols.max(1) as u16, rows.max(1) as u16)
+    crate::terminal_surface::grid_dims_for_content_rect(vp.grid_content_rect, metrics)
 }
 
 /// Computes the exact VT100 `(cols, rows)` that fit inside `pane` without clipping
@@ -1948,10 +1925,19 @@ impl TerminalWorkspace {
         }
     }
 
-    pub fn resize_all(&mut self, cols: u16, rows: u16) {
+    /// Updates the default grid `(cols, rows)` for future sessions and resizes every existing
+    /// session accepted by `pred`, ignoring individual per-session resize errors.
+    pub fn resize_sessions_where(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        mut pred: impl FnMut(&str) -> bool,
+    ) {
         self.dims = (cols, rows);
-        for session in self.sessions.values_mut() {
-            let _ = session.resize(cols, rows);
+        for (id, session) in &mut self.sessions {
+            if pred(id) {
+                let _ = session.resize(cols, rows);
+            }
         }
     }
 

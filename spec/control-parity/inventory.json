@@ -95,7 +95,7 @@
     {
       "service": "mux",
       "source": "core",
-      "human": "OwO Mux settings, ⌘K Screensaver commands, session navigation, Cmd+Click multi-select, broadcast input and batch close, terminal links, Shift-drag, Cmd-C, Cmd-V, Shift-Cmd-Up/Down prompt jump, Shift-Cmd-Click/Shift-Cmd-A command-output selection and input",
+      "human": "OwO Mux settings, ⌘K Screensaver commands, session navigation, Cmd+Click multi-select, broadcast input and batch close, terminal links, Shift-drag, Cmd-C, Cmd-V, Shift-Cmd-Up/Down prompt jump, Shift-Cmd-Click/Shift-Cmd-A command-output selection, contextual right-panel and Buddy modal embedded PTY interaction (click focus, keyboard/Ctrl/Alt/Shift-Tab, bracketed paste, drag selection, hover scroll, ⌘F search, IME) and input",
       "observable": "Caffeine policy and assertion, screensaver phase and PreventUserIdleDisplaySleep assertion, selected session and PTY, selected_session_ids, switch revision and action, native opener count, capture, scroll offset, selected text and PTY input",
       "actions": [
         "mux.caffeine",
@@ -118,7 +118,7 @@
     {
       "service": "ptyd",
       "source": "core",
-      "human": "OwO Mux single Cmd+N terminal, double Cmd+N picker, named tile creation, editing and launch, hold to close a session, folders and boxes, and ⌘K×2 Helper PI brain picker & inline Pillar 5 Micro-Approval Card",
+      "human": "OwO Mux single Cmd+N terminal, double Cmd+N picker, named tile creation, editing and launch, hold to close a session, folders and boxes, contextual PTY auto-agent probing and env-briefing shell fallback, and ⌘K×2 Helper PI brain picker & inline Pillar 5 Micro-Approval Card",
       "observable": "Agent manifest registry, preset catalog, session tree, helper turns & Pillar 5 approvals, explicit session telemetry/usage projections, scrollback, files and PTY writes",
       "actions": [
         "ptyd.agent",
