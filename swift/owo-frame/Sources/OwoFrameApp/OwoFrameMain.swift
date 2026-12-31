@@ -165,6 +165,7 @@ struct OwoFrameMain {
             statusController: statusController,
             socketPath: socketPath,
             standaloneFallback: true,
+            wakeNotificationCenter: NSWorkspace.shared.notificationCenter,
             onTerminate: { NSApp.terminate(nil) }
         )
 

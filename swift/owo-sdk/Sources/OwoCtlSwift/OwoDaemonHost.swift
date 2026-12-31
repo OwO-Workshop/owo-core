@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-/// Inbound event surfaced by [`OwoDaemonHost`].
+/// Inbound event surfaced by [`OwoDaemonHostSession`].
 public enum OwoDaemonHostEvent: Sendable, Equatable {
     case request(id: UInt64, method: String, params: [String: JSONValue])
     case notify(method: String, seq: UInt64?, tsMs: UInt64?, params: [String: JSONValue], sync: SyncStep)
@@ -9,7 +9,7 @@ public enum OwoDaemonHostEvent: Sendable, Equatable {
     case exit(reason: String)
 }
 
-/// Outcome returned by [`OwoDaemonHost.watchStateWithCursor`].
+/// Outcome returned by [`OwoDaemonHostSession.watchStateWithCursor`].
 public struct StateWatchSyncOutcome: Sendable, Equatable {
     public let result: StateWatchResult
     public let resyncRequired: Bool
@@ -22,7 +22,7 @@ public struct StateWatchSyncOutcome: Sendable, Equatable {
     }
 }
 
-/// Outcome returned by [`OwoDaemonHost.subscribeEventsWithCursor`].
+/// Outcome returned by [`OwoDaemonHostSession.subscribeEventsWithCursor`].
 public struct EventSubscribeSyncOutcome: Sendable, Equatable {
     public let result: EventSubscribeResult
     public let resyncRequired: Bool
@@ -33,8 +33,8 @@ public struct EventSubscribeSyncOutcome: Sendable, Equatable {
     }
 }
 
-/// Full snapshot returned by [`OwoDaemonHost.resyncStateAndConfig`] after a transition gap or
-/// hub epoch rollover.
+/// Full snapshot returned by [`OwoDaemonHostSession.resyncStateAndConfig`] after a transition gap
+/// or hub epoch rollover.
 public struct ResyncSnapshot: Sendable, Equatable {
     public let stateEntries: [StateEntry]
     public let config: [String: JSONValue]?
@@ -51,15 +51,33 @@ public struct ResyncSnapshot: Sendable, Equatable {
     }
 }
 
-/// Full-duplex 0 Hz `owod.sock` control-plane host for Swift product daemons.
+/// Result of handling an inbound `config.changed` or `.resyncRequired` notification via
+/// [`OwoDaemonHostSession.processConfigNotification`].
+public enum OwoConfigNotificationOutcome: Sendable, Equatable {
+    /// Notification was neither `.resyncRequired` nor a normalized `config.changed` event.
+    case ignored
+    /// Self-originated `config.changed` echo (`origin_client_id == client.clientId`).
+    case selfEcho(rev: UInt64?, published: Bool)
+    /// External `config.changed` touching only unrelated keys; published only when no prior apply error is active.
+    case unrelatedRev(rev: UInt64?, published: Bool)
+    /// Reload succeeded and `<service_id>.applied_config` advanced to `rev`.
+    case applied(rev: UInt64)
+    /// Reload failed and `config_apply_error` was recorded without advancing `applied_config_rev`.
+    case applyFailed(attemptedRev: UInt64?)
+}
+
+/// Live `AF_UNIX` specialization of [`OwoDaemonHostSession`].
+public typealias OwoDaemonHost = OwoDaemonHostSession<UnixSocketStream>
+
+/// Full-duplex 0 Hz `owod` control-plane host parameterized over [`OwoCtlTransport`].
 ///
 /// Owns `hello` + cold `launchd` re-verification, `service.register`, odd-ID outbound RPC
 /// correlation interleaved with inbound `req`/`notify`/`ping`, `SyncCursor`, bounded owner
 /// `IdempotencyTable`, `ConfigApplyTracker` (`<service_id>.applied_config`), `hub.draining`,
-/// `lifecycle.quit`, and indefinite `poll(2)` idle blocking on the socket plus an optional
-/// `WakePipe`.
-public final class OwoDaemonHost: @unchecked Sendable {
-    public let client: OwoCtlClient<UnixSocketStream>
+/// `lifecycle.quit`, synchronous `SCM_RIGHTS` `stream.open` / `replyOkWithStreamFD`, and
+/// FD-pinned `WakePipe` `poll(2)` idle blocking.
+public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked Sendable {
+    public let client: OwoCtlClient<Transport>
     public private(set) var hello: HelloResult
     public private(set) var registration: RegisterResult?
     public let idempotency: IdempotencyTable
@@ -88,8 +106,17 @@ public final class OwoDaemonHost: @unchecked Sendable {
         ioLock.withLock { _configTracker }
     }
 
+    public var isClosed: Bool {
+        ioLock.withLock { closed }
+    }
+
+    /// Returns `true` when inbound frames are already buffered in either `pending` or `client.pendingIncoming`.
+    public var hasBufferedEvents: Bool {
+        ioLock.withLock { !pending.isEmpty || client.hasBufferedIncoming }
+    }
+
     public init(
-        client: OwoCtlClient<UnixSocketStream>,
+        client: OwoCtlClient<Transport>,
         hello: HelloResult,
         cursor: SyncCursor,
         idempotency: IdempotencyTable = IdempotencyTable()
@@ -101,39 +128,58 @@ public final class OwoDaemonHost: @unchecked Sendable {
         client.autoConsumeStreamFDs = true
     }
 
-    /// Connects, completes `hello`, reconciles `cursor`, and optionally registers in one step.
+    /// Connects over an injected [`OwoCtlTransport`], completes `hello`, reconciles `cursor`,
+    /// and optionally registers in one step.
     public static func connect(
-        path: String,
+        transport: Transport,
+        peer: VerifiedPeer,
         hello: HelloParams,
         register: RegisterParams? = nil,
-        timeoutMs: UInt64 = HANDSHAKE_TIMEOUT_MS,
-        policy: PeerAuthPolicy = .clientDefault,
+        authPolicy: PeerAuthPolicy = .clientDefault,
+        reverifyPeer: OwoCtlClient<Transport>.PeerReverifyHandler? = nil,
         cursor: SyncCursor = SyncCursor(),
         idempotency: IdempotencyTable = IdempotencyTable()
-    ) throws -> OwoDaemonHost {
-        let client = try OwoCtlClient.connect(path: path, timeoutMs: timeoutMs, policy: policy)
+    ) throws -> OwoDaemonHostSession<Transport> {
+        let client = OwoCtlClient(
+            transport: transport,
+            peer: peer,
+            authPolicy: authPolicy,
+            reverifyPeer: reverifyPeer
+        )
+        return try finishConnect(
+            client: client,
+            hello: hello,
+            register: register,
+            cursor: cursor,
+            idempotency: idempotency
+        )
+    }
+
+    private static func finishConnect(
+        client: OwoCtlClient<Transport>,
+        hello: HelloParams,
+        register: RegisterParams?,
+        cursor: SyncCursor,
+        idempotency: IdempotencyTable
+    ) throws -> OwoDaemonHostSession<Transport> {
         do {
             let helloRes = try client.handshake(hello)
             var nextCursor = cursor
             _ = nextCursor.onReconnect(helloRes.hubEpoch)
-            let host = OwoDaemonHost(
+            let host = OwoDaemonHostSession(
                 client: client,
                 hello: helloRes,
                 cursor: nextCursor,
                 idempotency: idempotency
             )
             if let register {
-                host.registration = try client.register(register)
+                host.registration = try host.register(register)
             }
             return host
         } catch {
             client.close()
             throw error
         }
-    }
-
-    public var socketFileDescriptor: Int32 {
-        client.socketFileDescriptor
     }
 
     public func close() {
@@ -143,9 +189,30 @@ public final class OwoDaemonHost: @unchecked Sendable {
         }
     }
 
+    /// Wakes any thread blocked on this host's underlying transport without closing its FD out from under it.
+    public func shutdownTransport() {
+        if let unix = client.rawTransport as? UnixSocketStream {
+            unix.shutdown()
+        } else {
+            close()
+        }
+    }
+
     public func clearCursorResync() {
         ioLock.withLock {
             _cursor.clearResync()
+        }
+    }
+
+    /// Registers a product daemon's `AbilityManifest` under `ioLock`, draining any interleaved
+    /// inbound frames into the host event queue.
+    @discardableResult
+    public func register(_ params: RegisterParams) throws -> RegisterResult {
+        try ioLock.withLock {
+            let result = try client.register(params)
+            drainClientBuffersLocked()
+            registration = result
+            return result
         }
     }
 
@@ -201,35 +268,6 @@ public final class OwoDaemonHost: @unchecked Sendable {
         try sendEnvelope(.resOk(id: id, result: result))
     }
 
-    /// Atomically writes `resOk(id:result:)` followed by the companion `SCM_RIGHTS` FD handoff
-    /// under `ioLock`. If `StreamFdHandoff.send` fails after `resOk` is on the wire, poisons and
-    /// closes the client so the peer never observes a desynced stream or duplicate reply.
-    public func replyOkWithStreamFD(
-        id: UInt64,
-        result: [String: JSONValue],
-        streamID: UInt32,
-        fd: Int32
-    ) throws {
-        try ioLock.withLock {
-            try client.sendEnvelope(.resOk(id: id, result: result))
-            do {
-                let sockFD = client.socketFileDescriptor
-                guard sockFD >= 0 else {
-                    throw OwoCtlError.ioError(
-                        context: "replyOkWithStreamFD",
-                        code: EBADF,
-                        message: "socket is closed"
-                    )
-                }
-                try StreamFdHandoff.send(sockFD: sockFD, streamID: streamID, fd: fd)
-            } catch {
-                closed = true
-                client.poisonAndClose()
-                throw error
-            }
-        }
-    }
-
     public func replyErr(id: UInt64, error: ErrorObject) throws {
         try sendEnvelope(.resErr(id: id, error: error))
     }
@@ -238,6 +276,15 @@ public final class OwoDaemonHost: @unchecked Sendable {
     public func publishState(_ params: StatePublishParams) throws -> [String: JSONValue] {
         try ioLock.withLock {
             let result = try client.publishState(params)
+            drainClientBuffersLocked()
+            return result
+        }
+    }
+
+    /// Reads configuration entries from `owod` via `config.get`.
+    public func getConfig(_ params: ConfigGetParams = ConfigGetParams()) throws -> [String: JSONValue] {
+        try ioLock.withLock {
+            let result = try client.getConfig(params)
             drainClientBuffersLocked()
             return result
         }
@@ -253,6 +300,46 @@ public final class OwoDaemonHost: @unchecked Sendable {
         }
     }
 
+    /// Records a successfully applied configuration revision in this host's [`ConfigApplyTracker`]
+    /// and returns the validated `<service_id>.applied_config` [`StatePublishParams`].
+    public func recordConfigAppliedParams(
+        serviceId: String,
+        rev: UInt64,
+        hostId: String? = nil
+    ) throws -> StatePublishParams {
+        try ioLock.withLock {
+            _ = _configTracker.recordApplied(rev: rev)
+            return try _configTracker.statePublishParams(serviceId: serviceId, hostId: hostId)
+        }
+    }
+
+    /// Records an unrelated config revision ONLY when no `config_apply_error` is active, returning
+    /// validated [`StatePublishParams`] when updated or `nil` when drift is active.
+    public func recordUnrelatedConfigRevIfCleanParams(
+        serviceId: String,
+        rev: UInt64,
+        hostId: String? = nil
+    ) throws -> StatePublishParams? {
+        try ioLock.withLock {
+            guard _configTracker.recordUnrelatedRevIfClean(rev: rev) else { return nil }
+            return try _configTracker.statePublishParams(serviceId: serviceId, hostId: hostId)
+        }
+    }
+
+    /// Records a config apply failure WITHOUT advancing `applied_config_rev` and returns validated
+    /// [`StatePublishParams`] for `<service_id>.applied_config`.
+    public func recordConfigApplyErrorParams(
+        serviceId: String,
+        attemptedRev: UInt64?,
+        error: String,
+        hostId: String? = nil
+    ) throws -> StatePublishParams {
+        try ioLock.withLock {
+            _ = _configTracker.recordApplyError(attemptedRev: attemptedRev, errorMessage: error)
+            return try _configTracker.statePublishParams(serviceId: serviceId, hostId: hostId)
+        }
+    }
+
     /// Publishes `<service_id>.applied_config` to `StateTable` AFTER applying configuration `rev`,
     /// clearing any prior `config_apply_error`.
     @discardableResult
@@ -261,27 +348,25 @@ public final class OwoDaemonHost: @unchecked Sendable {
         rev: UInt64,
         hostId: String? = nil
     ) throws -> [String: JSONValue] {
-        let params: StatePublishParams = try ioLock.withLock {
-            _ = _configTracker.recordApplied(rev: rev)
-            return try _configTracker.statePublishParams(serviceId: serviceId, hostId: hostId)
-        }
+        let params = try recordConfigAppliedParams(serviceId: serviceId, rev: rev, hostId: hostId)
         return try publishState(params)
     }
 
     /// Publishes `<service_id>.applied_config` for an unrelated config revision ONLY when no
-    /// `config_apply_error` is active, preventing unrelated config bumps
-    /// from masking live config drift.
+    /// `config_apply_error` is active, preventing unrelated config bumps from masking live config drift.
     @discardableResult
     public func publishUnrelatedConfigRevIfClean(
         serviceId: String,
         rev: UInt64,
         hostId: String? = nil
     ) throws -> [String: JSONValue]? {
-        let params: StatePublishParams? = try ioLock.withLock {
-            guard _configTracker.recordUnrelatedRevIfClean(rev: rev) else { return nil }
-            return try _configTracker.statePublishParams(serviceId: serviceId, hostId: hostId)
+        guard let params = try recordUnrelatedConfigRevIfCleanParams(
+            serviceId: serviceId,
+            rev: rev,
+            hostId: hostId
+        ) else {
+            return nil
         }
-        guard let params else { return nil }
         return try publishState(params)
     }
 
@@ -294,11 +379,140 @@ public final class OwoDaemonHost: @unchecked Sendable {
         error: String,
         hostId: String? = nil
     ) throws -> [String: JSONValue] {
-        let params: StatePublishParams = try ioLock.withLock {
-            _ = _configTracker.recordApplyError(attemptedRev: attemptedRev, errorMessage: error)
-            return try _configTracker.statePublishParams(serviceId: serviceId, hostId: hostId)
-        }
+        let params = try recordConfigApplyErrorParams(
+            serviceId: serviceId,
+            attemptedRev: attemptedRev,
+            error: error,
+            hostId: hostId
+        )
         return try publishState(params)
+    }
+
+    /// Handles a `.resyncRequired` sync step or any normalized `config.changed` notification
+    /// (`config.changed`, `event.emit`, `events.emit`, `events.event`) through this host's single
+    /// [`ConfigApplyTracker`].
+    ///
+    /// - `onReload` errors are recorded in [`ConfigApplyTracker`] (`config_apply_error`) and reported
+    ///   via `onReloadError`; `publishState` transport failures after a successful `onReload`
+    ///   propagate directly without poisoning `ConfigApplyTracker`.
+    /// - `onSelfEcho` and `onUnrelated` receive `published` (`true` only when `ConfigApplyTracker`
+    ///   is clean and advanced) so callers never advance local `appliedConfigRev` past active drift.
+    @discardableResult
+    public func processConfigNotification(
+        serviceId: String,
+        method: String,
+        params: [String: JSONValue],
+        sync: SyncStep,
+        hostId: String? = nil,
+        isRelevantKey: (String) -> Bool,
+        onSelfEcho: (_ rev: UInt64?, _ published: Bool) throws -> Void = { _, _ in },
+        onBeforeReloadCheck: (_ change: OwoConfigChangedNotification) throws -> Void = { _ in },
+        onUnrelated: (_ rev: UInt64, _ published: Bool) throws -> Void = { _, _ in },
+        onReload: (_ change: OwoConfigChangedNotification?) throws -> UInt64,
+        resolveAttemptedRevOnError: () -> UInt64? = { nil },
+        onReloadError: (_ attemptedRev: UInt64?, _ error: Error) throws -> Void = { _, _ in },
+        publishStateOverride: ((StatePublishParams) throws -> Void)? = nil
+    ) throws -> OwoConfigNotificationOutcome {
+        func emitApplied(_ rev: UInt64) throws {
+            let stateParams = try recordConfigAppliedParams(serviceId: serviceId, rev: rev, hostId: hostId)
+            if let publishStateOverride {
+                try publishStateOverride(stateParams)
+            } else {
+                _ = try publishState(stateParams)
+            }
+        }
+
+        func emitUnrelatedIfClean(_ rev: UInt64) throws -> Bool {
+            guard let stateParams = try recordUnrelatedConfigRevIfCleanParams(
+                serviceId: serviceId,
+                rev: rev,
+                hostId: hostId
+            ) else {
+                return false
+            }
+            if let publishStateOverride {
+                try publishStateOverride(stateParams)
+            } else {
+                _ = try publishState(stateParams)
+            }
+            return true
+        }
+
+        func emitApplyError(attemptedRev: UInt64?, error: Error) {
+            // Best-effort telemetry: record drift unconditionally, and never mask the primary
+            // reload error if the secondary StateTable publish fails.
+            let stateParams = ioLock.withLock { () -> StatePublishParams? in
+                _ = _configTracker.recordApplyError(
+                    attemptedRev: attemptedRev,
+                    errorMessage: String(describing: error)
+                )
+                return try? _configTracker.statePublishParams(serviceId: serviceId, hostId: hostId)
+            }
+            guard let stateParams else { return }
+            if let publishStateOverride {
+                try? publishStateOverride(stateParams)
+            } else {
+                _ = try? publishState(stateParams)
+            }
+        }
+
+        let parsedChange = OwoConfigChangedNotification.parse(method: method, params: params)
+
+        if sync == .resyncRequired {
+            let appliedRev: UInt64
+            do {
+                appliedRev = try onReload(nil)
+            } catch {
+                let attempted = resolveAttemptedRevOnError() ?? parsedChange?.configRev
+                emitApplyError(attemptedRev: attempted, error: error)
+                try onReloadError(attempted, error)
+                return .applyFailed(attemptedRev: attempted)
+            }
+            clearCursorResync()
+            try emitApplied(appliedRev)
+            return .applied(rev: appliedRev)
+        }
+
+        guard let change = parsedChange else {
+            return .ignored
+        }
+
+        if let origin = change.originClientId,
+           let mine = client.clientId,
+           origin == mine
+        {
+            let published: Bool
+            if let rev = change.configRev {
+                published = try emitUnrelatedIfClean(rev)
+            } else {
+                published = false
+            }
+            try onSelfEcho(change.configRev, published)
+            return .selfEcho(rev: change.configRev, published: published)
+        }
+
+        try onBeforeReloadCheck(change)
+
+        if change.affects(isRelevantKey) {
+            let appliedRev: UInt64
+            do {
+                appliedRev = try onReload(change)
+            } catch {
+                let attempted = resolveAttemptedRevOnError() ?? change.configRev
+                emitApplyError(attemptedRev: attempted, error: error)
+                try onReloadError(attempted, error)
+                return .applyFailed(attemptedRev: attempted)
+            }
+            try emitApplied(appliedRev)
+            return .applied(rev: appliedRev)
+        }
+
+        if let rev = change.configRev {
+            let published = try emitUnrelatedIfClean(rev)
+            try onUnrelated(rev, published)
+            return .unrelatedRev(rev: rev, published: published)
+        }
+        return .unrelatedRev(rev: nil, published: false)
     }
 
     public func emitLog(_ params: LogEmitParams) throws {
@@ -506,18 +720,106 @@ public final class OwoDaemonHost: @unchecked Sendable {
     }
 
     /// Waits for the next inbound event. `timeoutMs < 0` blocks indefinitely (0 Hz idle).
-    /// `wakeFd` is an optional `WakePipe` read descriptor multiplexed into the same `poll(2)` set.
-    public func waitForEvent(timeoutMs: Int32, wakeFd: Int32 = -1) throws -> OwoDaemonHostEvent? {
-        if let queued = ioLock.withLock({ takePendingLocked() }) {
-            return queued
+    /// Multiplexes an optional FD-pinned [`WakePipe`] through [`pollSocketOrWakeInternal`],
+    /// preserving simultaneous wake signals whenever a socket frame arrives in the same wakeup.
+    public func waitForEvent(timeoutMs: Int32, wakePipe: WakePipe? = nil) throws -> OwoDaemonHostEvent? {
+        if let buffered = try takePendingOrBufferedLocked() {
+            return buffered
         }
 
-        let poll = try pollSocketOrWake(timeoutMs: timeoutMs, wakeFd: wakeFd)
-        guard poll.socketReady || poll.wakeReady else { return nil }
-        ioLock.withLock { _wakeups &+= 1 }
-        guard poll.socketReady else { return nil }
+        let outcome: WakePollOutcome
+        if let fdTransport = client.rawTransport as? any StreamFDSocketTransport {
+            outcome = try pollSocketOrWakeInternal(
+                socketFD: fdTransport.fd,
+                wakePipe: wakePipe,
+                closeFD: nil,
+                timeoutMs: timeoutMs,
+                drainWakePipe: false
+            )
+        } else if let wakeable = client.rawTransport as? any OwoWakeableTransport {
+            outcome = try wakeable.pollReadable(timeoutMs: timeoutMs, wakePipe: wakePipe)
+        } else {
+            let clamped = timeoutMs < 0 ? 0 : timeoutMs
+            let readable = try client.rawTransport.pollReadable(timeoutMs: clamped)
+            outcome = readable ? .socketReadable : .timedOut
+        }
 
-        return try ioLock.withLock {
+        switch outcome {
+        case .timedOut:
+            return nil
+        case .woken:
+            wakePipe?.drain()
+            ioLock.withLock { _wakeups &+= 1 }
+            return nil
+        case .socketReadable, .socketReadableAndWoken:
+            ioLock.withLock { _wakeups &+= 1 }
+            return try readNextClassifiedLocked()
+        }
+    }
+
+    /// Waits for the next inbound event using a raw POSIX wake pipe descriptor (`-1` if unused).
+    /// Delegates to the shared `WakePipe.swift` `Darwin.poll(2)` core with zero duplicated poll loops.
+    public func waitForEvent(timeoutMs: Int32, wakeFd: Int32) throws -> OwoDaemonHostEvent? {
+        if let buffered = try takePendingOrBufferedLocked() {
+            return buffered
+        }
+
+        let outcome: WakePollOutcome
+        if let fdTransport = client.rawTransport as? any StreamFDSocketTransport {
+            outcome = try pollRawSocketOrWakeFD(
+                socketFD: fdTransport.fd,
+                wakeFd: wakeFd,
+                timeoutMs: timeoutMs
+            )
+        } else {
+            let clamped = timeoutMs < 0 ? 0 : timeoutMs
+            let readable = try client.rawTransport.pollReadable(timeoutMs: clamped)
+            outcome = readable ? .socketReadable : .timedOut
+        }
+
+        switch outcome {
+        case .timedOut:
+            return nil
+        case .woken:
+            if wakeFd >= 0 {
+                let flags = Darwin.fcntl(wakeFd, F_GETFL)
+                let isNonBlocking = flags >= 0 && (flags & O_NONBLOCK) != 0
+                var buf = [UInt8](repeating: 0, count: 64)
+                while true {
+                    let n = buf.withUnsafeMutableBytes { raw in
+                        Darwin.read(wakeFd, raw.baseAddress, raw.count)
+                    }
+                    if !isNonBlocking || n <= 0 { break }
+                }
+            }
+            ioLock.withLock { _wakeups &+= 1 }
+            return nil
+        case .socketReadable, .socketReadableAndWoken:
+            ioLock.withLock { _wakeups &+= 1 }
+            return try readNextClassifiedLocked()
+        }
+    }
+
+    private func takePendingOrBufferedLocked() throws -> OwoDaemonHostEvent? {
+        try ioLock.withLock {
+            if let queued = takePendingLocked() {
+                return queued
+            }
+            while client.hasBufferedIncoming {
+                if closed {
+                    return .exit(reason: "closed")
+                }
+                let frame = try client.nextWireFrame()
+                if let event = classifyLocked(frame) {
+                    return event
+                }
+            }
+            return nil
+        }
+    }
+
+    private func readNextClassifiedLocked() throws -> OwoDaemonHostEvent? {
+        try ioLock.withLock {
             if let queued = takePendingLocked() {
                 return queued
             }
@@ -568,60 +870,63 @@ public final class OwoDaemonHost: @unchecked Sendable {
             return .notify(method: method, seq: seq, tsMs: tsMs, params: params, sync: sync)
         }
     }
+}
 
-    private struct PollOutcome {
-        let socketReady: Bool
-        let wakeReady: Bool
+extension OwoDaemonHostSession where Transport: StreamFDSocketTransport {
+    /// Underlying `AF_UNIX` file descriptor (`-1` when closed).
+    public var socketFileDescriptor: Int32 {
+        client.rawTransport.fd
     }
 
-    private func pollSocketOrWake(timeoutMs: Int32, wakeFd: Int32) throws -> PollOutcome {
-        let sockFD = client.socketFileDescriptor
-        guard sockFD >= 0 else {
-            throw OwoCtlError.ioError(context: "OwoDaemonHost.poll", code: EBADF, message: "socket is closed")
-        }
-        var fds: [pollfd] = [pollfd(fd: sockFD, events: Int16(POLLIN), revents: 0)]
-        if wakeFd >= 0 {
-            fds.append(pollfd(fd: wakeFd, events: Int16(POLLIN), revents: 0))
-        }
-        while true {
-            let rc = fds.withUnsafeMutableBufferPointer { buf in
-                Darwin.poll(buf.baseAddress, nfds_t(buf.count), timeoutMs)
-            }
-            if rc > 0 {
-                if (fds[0].revents & Int16(POLLNVAL)) != 0 {
+    /// Atomically writes `resOk(id:result:)` followed by the companion `SCM_RIGHTS` FD handoff
+    /// under `ioLock`. If `StreamFdHandoff.send` fails after `resOk` is on the wire, poisons and
+    /// closes the client so the peer never observes a desynced stream or duplicate reply.
+    public func replyOkWithStreamFD(
+        id: UInt64,
+        result: [String: JSONValue],
+        streamID: UInt32,
+        fd: Int32
+    ) throws {
+        try ioLock.withLock {
+            try client.sendEnvelope(.resOk(id: id, result: result))
+            do {
+                let sockFD = client.rawTransport.fd
+                guard sockFD >= 0 else {
                     throw OwoCtlError.ioError(
-                        context: "poll(OwoDaemonHost)",
+                        context: "replyOkWithStreamFD",
                         code: EBADF,
-                        message: "socket file descriptor became invalid (POLLNVAL)"
+                        message: "socket is closed"
                     )
                 }
-                if wakeFd >= 0, fds.count > 1, (fds[1].revents & Int16(POLLNVAL)) != 0 {
-                    throw OwoCtlError.ioError(
-                        context: "poll(OwoDaemonHost)",
-                        code: EBADF,
-                        message: "wake file descriptor became invalid (POLLNVAL)"
-                    )
-                }
-                if wakeFd >= 0, fds.count > 1, (fds[1].revents & Int16(POLLIN)) != 0 {
-                    var buf = [UInt8](repeating: 0, count: 64)
-                    _ = buf.withUnsafeMutableBytes { raw in
-                        Darwin.read(wakeFd, raw.baseAddress, raw.count)
-                    }
-                }
-                let sockReady = (fds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0
-                let wakeReady = wakeFd >= 0 && fds.count > 1 && (fds[1].revents & Int16(POLLIN)) != 0
-                return PollOutcome(socketReady: sockReady, wakeReady: wakeReady)
+                try StreamFdHandoff.send(sockFD: sockFD, streamID: streamID, fd: fd)
+            } catch {
+                closed = true
+                client.poisonAndClose()
+                throw error
             }
-            if rc == 0 {
-                return PollOutcome(socketReady: false, wakeReady: false)
-            }
-            let code = errno
-            if code == EINTR { continue }
-            throw OwoCtlError.ioError(
-                context: "poll(OwoDaemonHost)",
-                code: code,
-                message: String(cString: Darwin.strerror(code))
-            )
         }
+    }
+}
+
+extension OwoDaemonHostSession where Transport == UnixSocketStream {
+    /// Connects to a verified `0600` `AF_UNIX` `owod.sock` (enforcing ancestor symlink refusal),
+    /// completes `hello`, reconciles `cursor`, and optionally registers in one step.
+    public static func connect(
+        path: String,
+        hello: HelloParams,
+        register: RegisterParams? = nil,
+        timeoutMs: UInt64 = HANDSHAKE_TIMEOUT_MS,
+        policy: PeerAuthPolicy = .clientDefault,
+        cursor: SyncCursor = SyncCursor(),
+        idempotency: IdempotencyTable = IdempotencyTable()
+    ) throws -> OwoDaemonHost {
+        let client = try OwoCtlClient.connect(path: path, timeoutMs: timeoutMs, policy: policy)
+        return try finishConnect(
+            client: client,
+            hello: hello,
+            register: register,
+            cursor: cursor,
+            idempotency: idempotency
+        )
     }
 }

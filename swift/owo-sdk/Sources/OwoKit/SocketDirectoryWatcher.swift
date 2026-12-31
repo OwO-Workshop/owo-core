@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import OwoCtlSwift
 
 /// Watches a socket's parent directory (or nearest existing ancestor) using a kernel `O_EVTONLY | O_CLOEXEC`
 /// `DispatchSourceFileSystemObject` so reconnect loops wake immediately without polling or `fileExists` TOCTOU.
@@ -174,5 +175,24 @@ public final class SocketDirectoryWatcher: @unchecked Sendable {
         self.watchedFD = fd
         src.resume()
         oldSource?.cancel()
+    }
+}
+
+extension SocketDirectoryWatcher: OwoLifecycleWatchHandle {}
+
+public extension SocketDirectoryWatcher {
+    /// Returns an [`OwoDirectoryWatcherFactory`] backed by a started `SocketDirectoryWatcher`.
+    static func factory(
+        queueLabel: String = "dev.owo.kit.socket-dir-watcher"
+    ) -> OwoDirectoryWatcherFactory {
+        { socketPath, onEvent in
+            let watcher = SocketDirectoryWatcher(
+                socketPath: socketPath,
+                queueLabel: queueLabel,
+                onDirEvent: onEvent
+            )
+            watcher.start()
+            return watcher
+        }
     }
 }

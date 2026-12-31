@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import OwoCtlSwift
 
 /// Non-blocking POSIX self-pipe (`FD_CLOEXEC`, `O_NONBLOCK`, `F_SETNOSIGPIPE`) used to wake
 /// `0 Hz` `Darwin.poll(2)` daemon loops immediately from background input, watcher, or UI threads.
@@ -190,13 +189,6 @@ internal func pollSocketOrWakeInternal(
     timeoutMs: Int32,
     drainWakePipe: Bool
 ) throws -> WakePollOutcome {
-    if let socketFD, socketFD < 0 {
-        throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
-    }
-    if let closeFD, closeFD < 0 {
-        throw OwoCtlError.ioError(context: "poll(closeFD)", code: EBADF, message: "close descriptor is closed")
-    }
-
     let pinnedWakeFD: Int32?
     if let wakePipe {
         guard let fd = wakePipe.acquireReadFDForPoll() else {
@@ -212,7 +204,49 @@ internal func pollSocketOrWakeInternal(
         }
     }
 
-    guard socketFD != nil || pinnedWakeFD != nil else {
+    return try pollDescriptorsCore(
+        socketFD: socketFD,
+        wakeFD: pinnedWakeFD,
+        wakePipe: wakePipe,
+        closeFD: closeFD,
+        timeoutMs: timeoutMs,
+        drainWake: drainWakePipe
+    )
+}
+
+/// Single shared `Darwin.poll(2)` implementation for raw `wakeFd` compatibility callers
+/// (e.g. `OwoDaemonHostSession.waitForEvent(timeoutMs:wakeFd:)`).
+internal func pollRawSocketOrWakeFD(
+    socketFD: Int32,
+    wakeFd: Int32,
+    timeoutMs: Int32
+) throws -> WakePollOutcome {
+    try pollDescriptorsCore(
+        socketFD: socketFD,
+        wakeFD: wakeFd >= 0 ? wakeFd : nil,
+        wakePipe: nil,
+        closeFD: nil,
+        timeoutMs: timeoutMs,
+        drainWake: false
+    )
+}
+
+private func pollDescriptorsCore(
+    socketFD: Int32?,
+    wakeFD: Int32?,
+    wakePipe: WakePipe?,
+    closeFD: Int32?,
+    timeoutMs: Int32,
+    drainWake: Bool
+) throws -> WakePollOutcome {
+    if let socketFD, socketFD < 0 {
+        throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
+    }
+    if let closeFD, closeFD < 0 {
+        throw OwoCtlError.ioError(context: "poll(closeFD)", code: EBADF, message: "close descriptor is closed")
+    }
+
+    guard socketFD != nil || wakeFD != nil else {
         throw OwoCtlError.ioError(context: "poll", code: EINVAL, message: "at least one descriptor is required")
     }
 
@@ -228,9 +262,9 @@ internal func pollSocketOrWakeInternal(
     }
 
     let wakeIdx: Int?
-    if let pinnedWakeFD {
+    if let wakeFD {
         wakeIdx = pfds.count
-        pfds.append(pollfd(fd: pinnedWakeFD, events: Int16(POLLIN), revents: 0))
+        pfds.append(pollfd(fd: wakeFD, events: Int16(POLLIN), revents: 0))
     } else {
         wakeIdx = nil
     }
@@ -292,14 +326,25 @@ internal func pollSocketOrWakeInternal(
         }
 
         let wakeReady: Bool
-        if let wakeIdx, let wakePipe {
+        if let wakeIdx {
             let wakeRevents = pfds[wakeIdx].revents
             let ready = (wakeRevents & Int16(POLLIN)) != 0
-            if (wakeRevents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 || wakePipe.isPipeClosed {
-                throw OwoCtlError.ioError(context: "poll(wakePipe)", code: EBADF, message: "wake pipe closed")
-            }
-            if ready && drainWakePipe {
-                wakePipe.drain()
+            if let wakePipe {
+                if (wakeRevents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 || wakePipe.isPipeClosed {
+                    throw OwoCtlError.ioError(context: "poll(wakePipe)", code: EBADF, message: "wake pipe closed")
+                }
+                if ready && drainWake {
+                    wakePipe.drain()
+                }
+            } else {
+                // Darwin sets POLLIN | POLLHUP when a pipe's write end closes, so treat POLLHUP/POLLERR/POLLNVAL as EBADF unconditionally.
+                if (wakeRevents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 {
+                    throw OwoCtlError.ioError(
+                        context: "poll(wakePipe)",
+                        code: EBADF,
+                        message: "wake file descriptor closed or invalid"
+                    )
+                }
             }
             wakeReady = ready
         } else {

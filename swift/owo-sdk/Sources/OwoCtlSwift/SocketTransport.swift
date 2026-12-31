@@ -16,26 +16,97 @@ public protocol OwoCtlTransport: AnyObject {
     func writeAll(_ data: Data) throws
     func pollReadable(timeoutMs: Int32) throws -> Bool
     func close()
+    /// Returns `true` when an idle pooled connection is healthy to reuse before sending a request.
+    func isIdleConnectionHealthy() -> Bool
+    /// Updates per-call I/O timeout when supported by the underlying transport.
+    func setTimeout(ms: UInt64) throws
+}
+
+public extension OwoCtlTransport {
+    func isIdleConnectionHealthy() -> Bool { true }
+    func setTimeout(ms: UInt64) throws {}
+}
+
+/// Optional transport seam for transports that multiplex a `WakePipe` without an OS socket FD
+/// (e.g., deterministic in-memory test transports).
+public protocol OwoWakeableTransport: OwoCtlTransport {
+    func pollReadable(timeoutMs: Int32, wakePipe: WakePipe?) throws -> WakePollOutcome
+}
+
+/// Darwin system root aliases permitted as ancestor symlinks (`/tmp -> private/tmp`, `/var -> private/var`).
+public let ALLOWED_DARWIN_ROOT_ALIASES: Set<String> = ["/tmp", "/var"]
+
+/// Rejects empty paths, NUL/control bytes (including DEL `0x7F`), URL schemes (`://`), and `..` traversal components.
+public func validateSafePath(_ path: String) throws {
+    let bytes = Array(path.utf8)
+    if bytes.isEmpty {
+        throw OwoCtlError.invalidPath(path: "", reason: "path is empty")
+    }
+    if bytes.contains(where: { $0 == 0 || $0 < 0x20 || $0 == 0x7F }) {
+        throw OwoCtlError.invalidPath(path: path, reason: "path contains NUL or control bytes")
+    }
+    if path.contains("://") {
+        throw OwoCtlError.invalidPath(path: path, reason: "URL schemes are forbidden")
+    }
+    for component in path.split(separator: "/") where component == ".." {
+        throw OwoCtlError.invalidPath(path: path, reason: "path contains disallowed '..' traversal")
+    }
+}
+
+/// Collapses repeated slashes, trailing slashes, and `.` components while preserving a leading `/`
+/// (or `"."` when a relative path reduces to empty), so `/tmp/.` and `/tmp/./.` normalize to `/tmp`.
+public func collapseRepeatedSlashes(_ path: String) -> String {
+    guard !path.isEmpty else { return "" }
+    let isAbsolute = path.hasPrefix("/")
+    let parts = path.split(separator: "/", omittingEmptySubsequences: true)
+    let filtered = parts.filter { $0 != "." }
+    if filtered.isEmpty {
+        if isAbsolute { return "/" }
+        return parts.isEmpty ? "" : "."
+    }
+    let joined = filtered.joined(separator: "/")
+    return isAbsolute ? "/" + joined : joined
+}
+
+/// Refuses symlinks on `path` and every existing ancestor, permitting only Darwin `/tmp` and `/var`.
+/// When `allowRootAliasesOnTerminal` is `false`, `/tmp` and `/var` are allowed strictly as
+/// non-terminal ancestors (never as the terminal component itself).
+public func refuseSymlinksOnAncestors(
+    _ path: String,
+    allowRootAliasesOnTerminal: Bool = true
+) throws {
+    try validateSafePath(path)
+
+    var current = collapseRepeatedSlashes(path)
+    var isTerminal = true
+    var visited = Set<String>()
+    while !current.isEmpty && current != "/" && !visited.contains(current) {
+        visited.insert(current)
+        var st = Darwin.stat()
+        if Darwin.lstat(current, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+            let allowedAlias = (allowRootAliasesOnTerminal || !isTerminal)
+                && ALLOWED_DARWIN_ROOT_ALIASES.contains(current)
+            if !allowedAlias {
+                throw OwoCtlError.symlinkRefused(current)
+            }
+        }
+        let parent = (current as NSString).deletingLastPathComponent
+        if parent == current { break }
+        current = parent
+        isTerminal = false
+    }
 }
 
 /// Validates an `AF_UNIX` socket path against empty input, `SUN_LEN > 103`, NUL/control bytes,
-/// and `..` path traversal components.
+/// URL schemes, and `..` path traversal components.
 public func validateSocketPath(_ path: String) throws {
-    let bytes = Array(path.utf8)
-    if bytes.isEmpty {
-        throw OwoCtlError.invalidPath(path: "", reason: "socket path is empty")
-    }
-    if bytes.count > MAX_SUN_PATH_BYTES {
+    try validateSafePath(path)
+    let byteCount = path.utf8.count
+    if byteCount > MAX_SUN_PATH_BYTES {
         throw OwoCtlError.invalidPath(
             path: path,
-            reason: "socket path is \(bytes.count) bytes, exceeding \(MAX_SUN_PATH_BYTES)-byte sun_path limit"
+            reason: "socket path is \(byteCount) bytes, exceeding \(MAX_SUN_PATH_BYTES)-byte sun_path limit"
         )
-    }
-    if bytes.contains(where: { $0 == 0 || $0 < 0x20 }) {
-        throw OwoCtlError.invalidPath(path: path, reason: "socket path contains NUL or control bytes")
-    }
-    for component in path.split(separator: "/") where component == ".." {
-        throw OwoCtlError.invalidPath(path: path, reason: "socket path contains disallowed '..' traversal")
     }
 }
 
@@ -150,9 +221,11 @@ public func verifySocketDir(_ dir: String) throws {
     }
 }
 
-/// Verifies an existing socket file via `lstat`: non-symlink, `S_IFSOCK`, owned by `geteuid()`, `0600`.
+/// Verifies an existing socket file via `lstat`: non-symlink ancestors + target, `S_IFSOCK`,
+/// owned by `geteuid()`, `0600`.
 public func verifySocketFile(_ path: String) throws {
     try validateSocketPath(path)
+    try refuseSymlinksOnAncestors(path, allowRootAliasesOnTerminal: false)
     // Never bypass verifySocketDir on relative paths: check "." when no "/" is present.
     let parent = parentDirectory(of: path)
     try verifySocketDir(parent.isEmpty ? "." : parent)
@@ -276,13 +349,15 @@ public func ensureSocketDir(_ dir: String) throws {
 public final class UnixSocketStream: OwoCtlTransport {
     private let fdLock = NSLock()
     private var _fd: Int32
+    private var _timeoutMs: UInt64
     public var fd: Int32 {
         fdLock.withLock { _fd }
     }
     public let peer: VerifiedPeer
 
-    init(fd: Int32, peer: VerifiedPeer) {
+    init(fd: Int32, peer: VerifiedPeer, timeoutMs: UInt64 = HANDSHAKE_TIMEOUT_MS) {
         self._fd = fd
+        self._timeoutMs = timeoutMs
         self.peer = peer
     }
 
@@ -331,7 +406,7 @@ public final class UnixSocketStream: OwoCtlTransport {
             }
 
             let peer = try PeerAuthenticator.verifyClientPeer(fd: sockFd, policy: policy)
-            return UnixSocketStream(fd: sockFd, peer: peer)
+            return UnixSocketStream(fd: sockFd, peer: peer, timeoutMs: timeoutMs)
         } catch {
             Darwin.close(sockFd)
             throw error
@@ -464,6 +539,53 @@ public final class UnixSocketStream: OwoCtlTransport {
                 code: code,
                 message: String(cString: Darwin.strerror(code))
             )
+        }
+    }
+
+    /// Updates `SO_RCVTIMEO` and `SO_SNDTIMEO` when `ms` differs from the cached timeout.
+    /// Rejects `ms == 0` with `.invalidParams` so POSIX timeouts are never silently disabled.
+    public func setTimeout(ms: UInt64) throws {
+        guard ms > 0 else {
+            throw OwoCtlError.invalidParams("socket timeoutMs must be > 0")
+        }
+        try fdLock.withLock {
+            guard _fd >= 0 else {
+                throw OwoCtlError.ioError(context: "setTimeout", code: EBADF, message: "socket is closed")
+            }
+            guard _timeoutMs != ms else { return }
+            try setSocketTimeouts(_fd, timeoutMs: ms)
+            _timeoutMs = ms
+        }
+    }
+
+    /// Probes an idle `AF_UNIX` stream without consuming bytes so pooled clients detect peer FIN/RST
+    /// before writing the next request.
+    public func isIdleConnectionHealthy() -> Bool {
+        let currentFd = fd
+        guard currentFd >= 0 else { return false }
+        var pfd = pollfd(fd: currentFd, events: Int16(POLLIN), revents: 0)
+        while true {
+            let rc = Darwin.poll(&pfd, 1, 0)
+            if rc == 0 { return true }
+            if rc < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                return false
+            }
+            if (pfd.revents & Int16(POLLIN)) != 0 {
+                var peekByte: UInt8 = 0
+                let n = Darwin.recv(currentFd, &peekByte, 1, MSG_PEEK | MSG_DONTWAIT)
+                if n == 0 { return false }
+                if n < 0 {
+                    let code = errno
+                    if code == EAGAIN || code == EWOULDBLOCK { return true }
+                    return false
+                }
+                return true
+            }
+            return true
         }
     }
 
@@ -730,7 +852,7 @@ public final class UnixSocketListener: @unchecked Sendable {
             try setNoSigPipe(clientFd)
             try setSocketTimeouts(clientFd, timeoutMs: timeoutMs)
             let peer = try PeerAuthenticator.verifyServerPeer(fd: clientFd, policy: policy)
-            return UnixSocketStream(fd: clientFd, peer: peer)
+            return UnixSocketStream(fd: clientFd, peer: peer, timeoutMs: timeoutMs)
         } catch {
             Darwin.close(clientFd)
             throw error
@@ -832,6 +954,10 @@ private func setNoSigPipe(_ fd: Int32) throws {
 }
 
 private func setSocketTimeouts(_ fd: Int32, timeoutMs: UInt64) throws {
+    // POSIX treats zero timeval as "wait forever", so reject timeoutMs == 0 fail-closed.
+    guard timeoutMs > 0 else {
+        throw OwoCtlError.invalidParams("socket timeoutMs must be > 0")
+    }
     var tv = timeval(
         tv_sec: Int(timeoutMs / 1_000),
         tv_usec: __darwin_suseconds_t((timeoutMs % 1_000) * 1_000)

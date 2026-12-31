@@ -16,6 +16,7 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
     public static var maxInterleavedFramesPerRequest: Int { 1_024 }
 
     private let transport: Transport
+    internal var rawTransport: Transport { transport }
     public private(set) var peer: VerifiedPeer
     private let authPolicy: PeerAuthPolicy
     private let reverifyPeer: PeerReverifyHandler?

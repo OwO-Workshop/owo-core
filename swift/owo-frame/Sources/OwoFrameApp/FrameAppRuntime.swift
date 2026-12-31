@@ -87,10 +87,13 @@ public final class FrameAppRuntime: @unchecked Sendable {
     public let session: FrameDaemonSession?
 
     private var trustWatcher: AccessibilityTrustWatcher?
+    private let wakeNotificationCenter: NotificationCenter?
+    private var _wakeObserver: (any NSObjectProtocol)?
     private let errorSink: ErrorSink
     private let onTerminate: @MainActor () -> Void
 
     private var _opSequence: UInt64 = 0
+    private var _stopped = false
     private var _quitConfirmed = false
     private var _didTerminate = false
     private var _daemonThread: Thread?
@@ -104,6 +107,7 @@ public final class FrameAppRuntime: @unchecked Sendable {
         socketPath: String? = nil,
         standaloneFallback: Bool = true,
         trustWatcher: AccessibilityTrustWatcher? = nil,
+        wakeNotificationCenter: NotificationCenter? = nil,
         errorSink: ErrorSink? = nil,
         onTerminate: @escaping @MainActor () -> Void = { NSApp.terminate(nil) }
     ) {
@@ -113,6 +117,7 @@ public final class FrameAppRuntime: @unchecked Sendable {
         self.hotkeySource = hotkeySource
         self.statusController = statusController
         self.trustWatcher = trustWatcher
+        self.wakeNotificationCenter = wakeNotificationCenter
         self.onTerminate = onTerminate
 
         // Capture a weak-box bridge so FrameDaemonSession callbacks can reference `self` after init.
@@ -151,7 +156,11 @@ public final class FrameAppRuntime: @unchecked Sendable {
         wireCallbacks()
     }
 
-    /// Starts hotkey registration, optional Accessibility trust watching, and optional daemon thread.
+    deinit {
+        removeWakeObserver()
+    }
+
+    /// Starts hotkey registration, optional Accessibility trust watching, sleep-wake observer, and optional daemon thread.
     @MainActor
     public func start(
         startDaemon: Bool = true,
@@ -160,6 +169,7 @@ public final class FrameAppRuntime: @unchecked Sendable {
     ) {
         let watcher = lock.withLock { trustWatcher }
         watcher?.start()
+        installWakeObserverIfNeeded()
         registerHotkeys()
 
         if startDaemon, let session {
@@ -172,10 +182,14 @@ public final class FrameAppRuntime: @unchecked Sendable {
         }
     }
 
-    /// Stops trust watching, unregisters hotkeys, requests daemon stop, and removes the status item.
+    /// Stops trust watching, unregisters hotkeys, removes sleep-wake observer, requests daemon stop, and removes the status item.
     public func stop() {
-        let watcher = lock.withLock { trustWatcher }
+        let watcher = lock.withLock { () -> AccessibilityTrustWatcher? in
+            _stopped = true
+            return trustWatcher
+        }
         watcher?.stop()
+        removeWakeObserver()
         unregisterHotkeys()
         session?.requestStop()
         removeStatusItemOnMain()
@@ -183,11 +197,49 @@ public final class FrameAppRuntime: @unchecked Sendable {
 
     /// Invoked from OS termination signals (`SIGINT`/`SIGTERM`) for clean shutdown.
     public func shutdownFromSignal() {
-        let watcher = lock.withLock { trustWatcher }
+        let watcher = lock.withLock { () -> AccessibilityTrustWatcher? in
+            _stopped = true
+            return trustWatcher
+        }
         watcher?.stop()
+        removeWakeObserver()
         unregisterHotkeys()
         session?.requestStop()
         performAppTeardownOnce()
+    }
+
+    private func installWakeObserverIfNeeded() {
+        guard let center = wakeNotificationCenter, let session else { return }
+        let skip = lock.withLock { _stopped || _wakeObserver != nil }
+        guard !skip else { return }
+        let token = center.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            session.signalWake()
+        }
+        let discard: (any NSObjectProtocol)? = lock.withLock {
+            if !_stopped && _wakeObserver == nil {
+                _wakeObserver = token
+                return nil
+            }
+            return token
+        }
+        if let discard {
+            center.removeObserver(discard)
+        }
+    }
+
+    private func removeWakeObserver() {
+        let token: (any NSObjectProtocol)? = lock.withLock {
+            let current = _wakeObserver
+            _wakeObserver = nil
+            return current
+        }
+        if let token {
+            wakeNotificationCenter?.removeObserver(token)
+        }
     }
 
     /// Attaches an `AccessibilityTrustWatcher` whose callback refreshes permissions and status UI.
@@ -437,6 +489,7 @@ public final class FrameAppRuntime: @unchecked Sendable {
 
     private func performAppTeardownOnce() {
         let shouldRun: Bool = lock.withLock {
+            _stopped = true
             guard !_didTerminate else { return false }
             _didTerminate = true
             return true
@@ -445,6 +498,7 @@ public final class FrameAppRuntime: @unchecked Sendable {
 
         let watcher = lock.withLock { trustWatcher }
         watcher?.stop()
+        removeWakeObserver()
         unregisterHotkeys()
         let runOnMain: @MainActor () -> Void = { [statusController, onTerminate] in
             statusController.remove()

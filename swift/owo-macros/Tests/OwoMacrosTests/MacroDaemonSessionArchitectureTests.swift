@@ -26,6 +26,9 @@ final class MacroDaemonSessionArchitectureTests: XCTestCase {
         XCTAssertFalse(runner.contains("struct HotkeySourceBox"), "HotkeySourceBox must be deleted")
         XCTAssertFalse(runner.contains("class PendingPermissionsPublish"), "PendingPermissionsPublish must be deleted")
         XCTAssertFalse(runner.contains("class ReconnectWakeFlag"), "ReconnectWakeFlag must be deleted")
+        XCTAssertFalse(runner.contains("func withMacrosControlClient"), "ephemeral per-click withMacrosControlClient must stay deleted (#695)")
+        XCTAssertTrue(runner.contains("UnixOwoDaemonLifecycle"), "MacroDaemonRunner must use shared OwoDaemonLifecycle (#695)")
+        XCTAssertTrue(runner.contains("OwoSharedRoleClientPoolCache"), "MacroDaemonRunner must use shared OwoRoleClientPool (#695)")
         XCTAssertFalse(main.contains("class OpenResult"), "OpenResult must be deleted")
         XCTAssertFalse(dispatcher.contains("MacroDaemonRunner.logDaemonError"), "dispatcher must not call upward into the runner")
 
@@ -48,11 +51,11 @@ final class MacroDaemonSessionArchitectureTests: XCTestCase {
 
         XCTAssertTrue(main.contains("MacroDaemonSession"), "headless and window modes must construct MacroDaemonSession")
         XCTAssertTrue(
-            runner.contains("method == \"event.emit\" || method == configChangedTopic")
-                || sessionSourceContainsUnifiedRouter(),
-            "config notifications must share one router"
+            runner.contains("OwoNormalizedNotification.normalize"),
+            "notifications must route through shared OwoNormalizedNotification.normalize (#695)"
         )
         let session = try String(contentsOf: sessionURL, encoding: .utf8)
+        XCTAssertFalse(session.contains("func normalizedNotificationTopic"), "dead notification wrapper must stay deleted (#695)")
         let vault = try String(
             contentsOf: coreDir.appendingPathComponent("MacroVault.swift"),
             encoding: .utf8
@@ -60,6 +63,7 @@ final class MacroDaemonSessionArchitectureTests: XCTestCase {
         XCTAssertFalse(runner.contains("owo.theme.changed"), "dead owo.theme.changed topic must stay deleted (#589)")
         XCTAssertFalse(session.contains("themeChangedTopic"), "dead themeChangedTopic router branch must stay deleted (#589)")
         XCTAssertFalse(vault.contains("loadGlobalDisplayConfig"), "dead global/config.json reader must stay deleted (#589)")
+        XCTAssertFalse(runner.contains("if disp == .securityHalted"), "reconnect loops must exhaustively switch on OwoDisconnectDisposition (#695)")
     }
 
     func testLockFreeDispatchAndManualClockTimestamps() throws {
@@ -218,10 +222,126 @@ final class MacroDaemonSessionArchitectureTests: XCTestCase {
         XCTAssertEqual(status["action_failures"], .int(0))
     }
 
-    private func sessionSourceContainsUnifiedRouter() -> Bool {
-        let url = Self.packageRoot.appendingPathComponent("Sources/OwoMacros/Core/MacroDaemonSession.swift")
-        guard let session = try? String(contentsOf: url, encoding: .utf8) else { return false }
-        return session.contains("handleNormalizedNotification")
+    func testHandleNormalizedNotificationDecodesHwInputKeyAcrossAllFourEnvelopes() throws {
+        final class RecordedErrors: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _items: [String] = []
+            var items: [String] { lock.withLock { _items } }
+            func append(_ event: String) { lock.withLock { _items.append(event) } }
+        }
+        final class RecordingSink: ControlPlaneSink, @unchecked Sendable {
+            let clientId: String? = "cli_macros"
+            private let lock = NSLock()
+            private var _calls: [ServiceCallParams] = []
+            var calls: [ServiceCallParams] { lock.withLock { _calls } }
+            func emitObservationLog(_ params: LogEmitParams) throws {}
+            func invokeServiceCall(_ params: ServiceCallParams) throws -> [String: JSONValue] {
+                lock.withLock { _calls.append(params) }
+                return ["ok": .bool(true)]
+            }
+        }
+
+        let clock = ManualClock(initialMs: 2_000)
+        let sink = RecordingSink()
+        let binding = MacroBinding(
+            id: "hw-tap",
+            key: "k1",
+            gesture: .singleTap,
+            action: .serviceCall(serviceId: "buddy", action: "ping", arguments: [:])
+        )
+        let session = MacroDaemonSession(clock: clock, sink: sink, baseBindings: [binding])
+        let permRuntime = MacroPermissionRuntime(
+            adapter: FakeSystemTCCAdapter(accessibilityTrusted: true, inputMonitoring: .granted, automation: .granted),
+            clock: clock,
+            guiCapable: false
+        )
+        let transport = NullOwoCtlTransport()
+        let peer = VerifiedPeer(euid: Darwin.geteuid(), egid: Darwin.getegid(), pid: Darwin.getpid(), pidversion: 1, auditToken: .zero, codeSigning: nil)
+        let client = OwoCtlClient(transport: transport, peer: peer)
+        let host = OwoDaemonHostSession(
+            client: client,
+            hello: HelloResult(
+                daemonVersion: "2.0.0",
+                sessionId: "ses_hw",
+                pingIntervalMs: 0,
+                idleTimeoutMs: 45_000,
+                snapshot: HelloSnapshot(themePreset: "owo_brass", configRev: 1),
+                clientId: "cli_macros",
+                hubEpoch: 1
+            ),
+            cursor: SyncCursor.fromHello(1)
+        )
+        var discoveredLayerIds = Set<String>()
+        var authOnline = false
+        let layerManager = MacroLayerManager(clock: clock)
+        let recordedErrors = RecordedErrors()
+        let logError: MacroDaemonRunner.ErrorLogger = { event, _, _ in
+            recordedErrors.append(event)
+        }
+
+        let envelopes: [(method: String, downParams: [String: JSONValue], upParams: [String: JSONValue])] = [
+            (
+                "event.emit",
+                ["topic": .string("hw.input.key"), "source_service": .string("hw-broker"), "payload": .object(["key_id": .string("k1"), "pressed": .bool(true)])],
+                ["topic": .string("hw.input.key"), "source_service": .string("hw-broker"), "payload": .object(["key_id": .string("k1"), "pressed": .bool(false)])]
+            ),
+            (
+                "events.emit",
+                ["topic": .string("hw.input.key"), "payload": .object(["key_id": .string("k1"), "pressed": .bool(true)])],
+                ["topic": .string("hw.input.key"), "payload": .object(["key_id": .string("k1"), "pressed": .bool(false)])]
+            ),
+            (
+                "events.event",
+                ["topic": .string("hw.input.key"), "payload": .object(["key_id": .string("k1"), "pressed": .bool(true)])],
+                ["topic": .string("hw.input.key"), "payload": .object(["key_id": .string("k1"), "pressed": .bool(false)])]
+            ),
+            (
+                "hw.input.key",
+                ["key_id": .string("k1"), "pressed": .bool(true)],
+                ["key_id": .string("k1"), "pressed": .bool(false)]
+            ),
+        ]
+
+        for env in envelopes {
+            try MacroDaemonRunner.handleNormalizedNotification(
+                method: env.method,
+                params: env.downParams,
+                host: host,
+                dispatcher: session.dispatcher,
+                vault: nil,
+                hidSource: nil,
+                layerManager: layerManager,
+                defaultLayersById: [:],
+                discoveredLayerIds: &discoveredLayerIds,
+                cachedState: [:],
+                authServiceOnline: &authOnline,
+                permissionRuntime: permRuntime,
+                session: session,
+                logError: logError
+            )
+            clock.advance(ms: 20)
+            try MacroDaemonRunner.handleNormalizedNotification(
+                method: env.method,
+                params: env.upParams,
+                host: host,
+                dispatcher: session.dispatcher,
+                vault: nil,
+                hidSource: nil,
+                layerManager: layerManager,
+                defaultLayersById: [:],
+                discoveredLayerIds: &discoveredLayerIds,
+                cachedState: [:],
+                authServiceOnline: &authOnline,
+                permissionRuntime: permRuntime,
+                session: session,
+                logError: logError
+            )
+            clock.advance(ms: 400)
+            _ = try session.dispatcher.tick()
+        }
+
+        XCTAssertTrue(recordedErrors.items.isEmpty, "all 4 hw.input.key envelopes must decode cleanly without hw_input_error")
+        XCTAssertEqual(sink.calls.count, 4, "all 4 hw.input.key envelopes (including direct and omitted source_service) must fire singleTap binding")
     }
 
     private static var packageRoot: URL {
@@ -230,6 +350,13 @@ final class MacroDaemonSessionArchitectureTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
     }
+}
+
+private final class NullOwoCtlTransport: OwoCtlTransport, @unchecked Sendable {
+    func readExact(count: Int) throws -> Data { throw OwoCtlError.invalidFrame("unexpected EOF") }
+    func writeAll(_ data: Data) throws {}
+    func pollReadable(timeoutMs: Int32) throws -> Bool { false }
+    func close() {}
 }
 
 private final class BlockingServiceCallSink: ControlPlaneSink, @unchecked Sendable {
