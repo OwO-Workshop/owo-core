@@ -939,7 +939,7 @@ final class OwoCtlAndSocketTests: XCTestCase {
         let wakeElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - wakeStart) / 1_000_000.0
         XCTAssertGreaterThanOrEqual(wakeElapsedMs, 30.0, "timeoutMs: -1 must actually block rather than busy-return")
 
-        // 2. Infinite timeout wakes immediately on incoming WireFrame via OwoKit.pollSocketOrWake.
+        // 2. Infinite timeout wakes immediately on incoming WireFrame via OwoCtlSwift.pollSocketOrWake.
         let frameDone = expectation(description: "woke on incoming ping frame with timeoutMs = -1")
         let frameErr = LockedErrorBox()
         DispatchQueue.global().async {

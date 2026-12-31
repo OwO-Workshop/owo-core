@@ -110,32 +110,25 @@ public enum FrameCLIOptions: Sendable, Equatable {
 
 // MARK: - Outbound Control Client & Tier 5 Parity Router
 
-/// Outbound `role: .client` call helper so Menu Bar UI and Carbon Hotkeys route through `owod`
-/// without blocking the inbound `role: .product` serve loop.
+private let frameRoleClientPools = OwoSharedRoleClientPoolCache(
+    version: FrameController.canonicalVersion,
+    instancePrefix: "frame-ui"
+)
+
+/// Outbound pooled `role: .client` call helper so Menu Bar UI and Carbon Hotkeys route through `owod`
+/// without blocking the inbound `role: .product` serve loop or dialing a fresh socket per click.
 public func callFrameControl(
     _ call: ServiceCallParams,
     socketPath: String? = nil,
     timeoutMs: UInt64 = HANDSHAKE_TIMEOUT_MS
 ) throws -> [String: JSONValue] {
-    let resolved = try socketPath ?? resolveSocketPath()
-    let transport = try UnixSocketStream.connect(path: resolved, timeoutMs: timeoutMs)
-    let client = OwoCtlClient(
-        transport: transport,
-        peer: transport.peer,
-        authPolicy: .clientDefault,
-        reverifyPeer: { stream, policy in try stream.reverifyPeer(policy: policy) }
+    let pool = try frameRoleClientPools.pool(for: socketPath)
+    return try pool.callService(
+        slot: "ui",
+        call,
+        idempotencyPrefix: "frame",
+        timeoutMs: timeoutMs
     )
-    defer { client.close() }
-    _ = try client.handshake(HelloParams(
-        role: .client,
-        client: ClientIdentity(
-            serviceId: nil,
-            version: FrameController.canonicalVersion,
-            pid: UInt32(Darwin.getpid()),
-            instanceId: "frame-ui-\(UUID().uuidString.lowercased())"
-        )
-    ))
-    return try client.callService(call.withAutoIdempotencyKey(prefix: "frame"))
 }
 
 /// Routes human UI/Hotkey intents through `owod` when connected (Tier 5 Control parity)
@@ -146,6 +139,7 @@ public final class FrameActionRouter: @unchecked Sendable {
 
     private let lock = NSLock()
     private let controller: FrameController
+    private let socketPath: String?
     private var _isConnectedToOwod: Bool
     private let controlCaller: ControlCaller
 
@@ -156,6 +150,7 @@ public final class FrameActionRouter: @unchecked Sendable {
         controlCaller: ControlCaller? = nil
     ) {
         self.controller = controller
+        self.socketPath = socketPath
         self._isConnectedToOwod = isConnectedToOwod
         self.controlCaller = controlCaller ?? { call in
             try callFrameControl(call, socketPath: socketPath)
@@ -167,7 +162,14 @@ public final class FrameActionRouter: @unchecked Sendable {
     }
 
     public func setConnectedToOwod(_ connected: Bool) {
-        lock.withLock { _isConnectedToOwod = connected }
+        let shouldInvalidate: Bool = lock.withLock {
+            let was = _isConnectedToOwod
+            _isConnectedToOwod = connected
+            return was && !connected
+        }
+        if shouldInvalidate {
+            frameRoleClientPools.invalidate(socketPath: socketPath, shutdownInFlight: false)
+        }
     }
 
     /// Dispatches a `frame` action:
@@ -226,8 +228,14 @@ public final class FrameActionRouter: @unchecked Sendable {
 
 // MARK: - Product Daemon Session Loop
 
-/// Dual-socket `owod` product daemon session (`role: .product`) with `ReconnectMachine`,
-/// `kqueue` socket dir watcher, `StateTable` publishing on the serve thread, and clean lifecycle/update handling.
+private struct FrameDaemonClockAdapter: OwoDaemonClock {
+    let clock: any FrameClock
+    func nowMs() -> UInt64 { clock.nowMs() }
+}
+
+/// Product daemon session (`role: .product`) built on [`OwoDaemonLifecycle`] + [`OwoDaemonHost`],
+/// owning `StateTable` publishing on the serve thread, `hub.draining`, sleep-wake recovery,
+/// normalized `config.changed` resync, and deferred quit handling.
 public final class FrameDaemonSession: @unchecked Sendable {
     public typealias ErrorLogger = @Sendable (String, Error) -> Void
     public typealias ConnectionHandler = @Sendable (Bool) -> Void
@@ -243,12 +251,13 @@ public final class FrameDaemonSession: @unchecked Sendable {
     private let onStopped: (@Sendable () -> Void)?
     private let logError: ErrorLogger
     private var _stopRequested = false
+    private var _deferringQuitStop = false
     private var _isRunning = false
     private var _stateDirty = true
-    private var _dirEventPending = false
     private var _pendingLogs: [LogEmitParams] = []
     private var _authServiceOnline = false
-    private var _wakePipe: WakePipe?
+    private var _lifecycle: UnixOwoDaemonLifecycle?
+    private var _wakeSignalsReceived = 0
 
     public init(
         socketPath: String,
@@ -278,33 +287,48 @@ public final class FrameDaemonSession: @unchecked Sendable {
         lock.withLock { _isRunning }
     }
 
+    /// Count of sleep-wake / reconnect wake triggers received by this session (used by diagnostics & tests).
+    public var wakeSignalCount: Int {
+        lock.withLock { _wakeSignalsReceived }
+    }
+
     public func requestStop() {
-        let wake = lock.withLock { () -> WakePipe? in
+        let lifecycle = lock.withLock { () -> UnixOwoDaemonLifecycle? in
+            if _deferringQuitStop { return nil }
             _stopRequested = true
-            return _wakePipe
+            return _lifecycle
         }
-        wake?.signal()
+        lifecycle?.signalStop()
+    }
+
+    /// External sleep-wake trigger (wired from `OwoFrameApp`) accelerating disconnected backoff.
+    public func signalWake() {
+        let lifecycle = lock.withLock { () -> UnixOwoDaemonLifecycle? in
+            _wakeSignalsReceived += 1
+            return _lifecycle
+        }
+        lifecycle?.signalWake()
     }
 
     public func markStateDirty() {
-        let wake = lock.withLock { () -> WakePipe? in
+        let lifecycle = lock.withLock { () -> UnixOwoDaemonLifecycle? in
             _stateDirty = true
-            return _wakePipe
+            return _lifecycle
         }
-        wake?.signal()
+        lifecycle?.signalWork()
     }
 
     /// Enqueues a structured `log.emit` frame for non-blocking emission on the daemon serve thread.
     /// Drops the oldest queued record if the ring exceeds `maxPendingLogs` so faults never grow memory unboundedly.
     public func enqueueLog(_ entry: LogEmitParams) {
-        let wake = lock.withLock { () -> WakePipe? in
+        let lifecycle = lock.withLock { () -> UnixOwoDaemonLifecycle? in
             if _pendingLogs.count >= Self.maxPendingLogs {
                 _pendingLogs.removeFirst()
             }
             _pendingLogs.append(entry)
-            return _wakePipe
+            return _lifecycle
         }
-        wake?.signal()
+        lifecycle?.signalWork()
     }
 
     private func drainPendingLogs() -> [LogEmitParams] {
@@ -328,47 +352,15 @@ public final class FrameDaemonSession: @unchecked Sendable {
         }
     }
 
-    private func markDirEvent() {
-        let wake = lock.withLock { () -> WakePipe? in
-            _dirEventPending = true
-            return _wakePipe
-        }
-        wake?.signal()
-    }
-
-    private func waitForWake(timeoutMs: Int32, wakePipe: WakePipe) {
-        let fd = wakePipe.readFileDescriptor
-        guard fd >= 0 else { return }
-        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-        while true {
-            let rc = Darwin.poll(&pfd, 1, timeoutMs)
-            if rc > 0 {
-                wakePipe.drain()
-                return
-            }
-            if rc == 0 { return }
-            if errno == EINTR { continue }
-            return
-        }
-    }
-
-    private func consumeDirEvent() -> Bool {
-        lock.withLock {
-            let was = _dirEventPending
-            _dirEventPending = false
-            return was
-        }
-    }
-
     /// Runs the product daemon loop until `requestStop()`, `lifecycle.quit`, or fatal host-security halt.
-    /// Connected idle parks at 0 Hz on [`OwoDaemonHost`] plus [`WakePipe`].
+    /// Connected and disconnected idle both park at 0 Hz on [`OwoDaemonLifecycle`]'s [`WakePipe`].
     @discardableResult
     public func run(
         pollIntervalMs: Int32 = 25,
         maxConnectedRequests: Int? = nil,
         onConnected: (@Sendable () -> Void)? = nil
     ) -> Int32 {
-        // Connected idle parks at 0 Hz on OwoDaemonHost; pollIntervalMs is retained for call-site compatibility.
+        // Connected idle parks at 0 Hz on OwoDaemonLifecycle; pollIntervalMs is retained for call-site compatibility.
         _ = pollIntervalMs
         lock.withLock { _isRunning = true }
         defer {
@@ -385,53 +377,46 @@ public final class FrameDaemonSession: @unchecked Sendable {
             self?.onStateChanged?()
         }
 
-        let wakePipe: WakePipe
+        let lifecycle: UnixOwoDaemonLifecycle
         do {
-            wakePipe = try WakePipe()
+            lifecycle = try UnixOwoDaemonLifecycle(
+                seed: UInt64(Darwin.getpid()) ^ 0x4F46_524D,
+                clock: FrameDaemonClockAdapter(clock: controller.clock)
+            )
         } catch {
             logError("wake_pipe_failed", error)
             return 1
         }
-        lock.withLock { _wakePipe = wakePipe }
+        let alreadyStopped: Bool = lock.withLock {
+            _lifecycle = lifecycle
+            return _stopRequested
+        }
+        if alreadyStopped {
+            lifecycle.signalStop()
+        }
         defer {
-            lock.withLock { _wakePipe = nil }
-            wakePipe.close()
+            lock.withLock { _lifecycle = nil }
+            lifecycle.stopDirectoryWatch()
+            _ = lifecycle.disconnect()
+            onConnectionChanged?(false)
         }
 
-        let dirWatcher = SocketDirectoryWatcher(socketPath: socketPath) { [weak self] in
-            self?.markDirEvent()
-        }
-        dirWatcher.start()
-        defer { dirWatcher.stop() }
-
-        var reconnectMachine = ReconnectMachine(
-            seed: UInt64(Darwin.getpid()) ^ 0x4F46_524D
+        lifecycle.startDirectoryWatch(
+            socketPath: socketPath,
+            factory: SocketDirectoryWatcher.factory(queueLabel: "dev.owo.frame.socket-dir-watcher")
         )
-        var syncCursor = SyncCursor()
-        let idempotencyTable = IdempotencyTable()
-        var activeHost: OwoDaemonHost?
-        var nextReconnectAtMs: UInt64 = 0
+
         var handledRequests = 0
 
-        defer {
-            activeHost?.close()
+        func disconnectHost(
+            _ host: OwoDaemonHost,
+            exitReason: String? = nil,
+            error: Error? = nil
+        ) {
+            let disp = lifecycle.disconnect(host: host, exitReason: exitReason, error: error)
             onConnectionChanged?(false)
-        }
-
-        func disconnect(closing host: OwoDaemonHost, error: OwoCtlError? = nil) {
-            syncCursor = host.cursor
-            host.close()
-            activeHost = nil
-            onConnectionChanged?(false)
-            if let error {
-                if let delayMs = reconnectMachine.onError(error) {
-                    nextReconnectAtMs = controller.clock.nowMs() &+ delayMs
-                } else {
-                    logError("reconnect_security_halted", error)
-                }
-            } else {
-                let delayMs = reconnectMachine.onFailure()
-                nextReconnectAtMs = controller.clock.nowMs() &+ delayMs
+            if disp == .securityHalted, let error {
+                logError("reconnect_security_halted", error)
             }
         }
 
@@ -442,70 +427,63 @@ public final class FrameDaemonSession: @unchecked Sendable {
             reportAuthPermIfNeeded(host)
         }
 
-        while !isStopRequested() {
+        while !isStopRequested() && !lifecycle.isStopRequested {
             if let maxConnectedRequests, handledRequests >= maxConnectedRequests {
                 break
             }
 
-            // Reconnect if not currently connected.
-            if activeHost == nil {
-                if consumeDirEvent(), !reconnectMachine.isSecurityHalted {
-                    reconnectMachine.onDirEvent()
-                    if let jitterMs = reconnectMachine.nextWakeJitterMs() {
-                        nextReconnectAtMs = min(nextReconnectAtMs, controller.clock.nowMs() &+ jitterMs)
-                    }
-                }
-                if reconnectMachine.isSecurityHalted {
+            if lifecycle.activeHost == nil {
+                _ = lifecycle.consumeReconnectWakeAndClampDeadline()
+                if lifecycle.isSecurityHalted {
                     if !standaloneFallback { return 1 }
-                    waitForWake(timeoutMs: -1, wakePipe: wakePipe)
+                    do {
+                        _ = try lifecycle.waitWhileDisconnected()
+                    } catch {
+                        if isStopRequested() || lifecycle.isStopRequested { break }
+                        logError("wake_poll_error", error)
+                        return 1
+                    }
                     continue
                 }
-                if controller.clock.nowMs() >= nextReconnectAtMs {
-                    reconnectMachine.onConnectStart()
+                if lifecycle.isReconnectDue(), let attempt = lifecycle.beginConnectAttempt() {
                     do {
                         let host = try connectAndRegister(
-                            cursor: syncCursor,
-                            idempotency: idempotencyTable
+                            cursor: attempt.cursor,
+                            idempotency: attempt.idempotency
                         )
-                        syncCursor = host.cursor
-                        reconnectMachine.onHandshakeComplete()
-                        activeHost = host
+                        lifecycle.adoptConnectedHost(host)
                         _ = consumeStateDirty()
                         onConnectionChanged?(true)
                         onConnected?()
                         continue
-                    } catch let err as OwoCtlError {
-                        if let delayMs = reconnectMachine.onError(err) {
+                    } catch {
+                        let disp = lifecycle.recordConnectFailure(error)
+                        switch disp {
+                        case .securityHalted:
+                            logError("reconnect_security_halted", error)
+                            if !standaloneFallback { return 1 }
+                        case .conflictExit:
+                            logError("connect_conflict", error)
+                            return 0
+                        case .retry, .quit:
                             if !standaloneFallback {
-                                logError("connect_failed", err)
+                                logError("connect_failed", error)
                                 return 1
                             }
-                            nextReconnectAtMs = controller.clock.nowMs() &+ delayMs
-                        } else {
-                            logError("reconnect_security_halted", err)
-                            if !standaloneFallback { return 1 }
                         }
-                    } catch {
-                        if !standaloneFallback {
-                            logError("connect_failed", error)
-                            return 1
-                        }
-                        let delayMs = reconnectMachine.onFailure()
-                        nextReconnectAtMs = controller.clock.nowMs() &+ delayMs
                     }
                 }
-                let nowMs = controller.clock.nowMs()
-                let waitMs: Int32
-                if nextReconnectAtMs > nowMs {
-                    waitMs = Int32(min(nextReconnectAtMs &- nowMs, UInt64(Int32.max)))
-                } else {
-                    waitMs = 0
+                do {
+                    _ = try lifecycle.waitWhileDisconnected()
+                } catch {
+                    if isStopRequested() || lifecycle.isStopRequested { break }
+                    logError("wake_poll_error", error)
+                    return 1
                 }
-                waitForWake(timeoutMs: waitMs, wakePipe: wakePipe)
                 continue
             }
 
-            guard let host = activeHost else { continue }
+            guard let host = lifecycle.activeHost else { continue }
 
             // Publish dirty StateTable entries strictly on the serve thread.
             if consumeStateDirty() {
@@ -516,7 +494,7 @@ public final class FrameDaemonSession: @unchecked Sendable {
                 } catch {
                     markStateDirty()
                     logError("state_publish_transport_error", error)
-                    disconnect(closing: host, error: error as? OwoCtlError)
+                    disconnectHost(host, error: error)
                     continue
                 }
             }
@@ -530,17 +508,17 @@ public final class FrameDaemonSession: @unchecked Sendable {
                     }
                 } catch {
                     logError("log_emit_transport_error", error)
-                    disconnect(closing: host, error: error as? OwoCtlError)
+                    disconnectHost(host, error: error)
                     continue
                 }
             }
 
             let maybeEvent: OwoDaemonHostEvent?
             do {
-                maybeEvent = try host.waitForEvent(timeoutMs: -1, wakeFd: wakePipe.readFileDescriptor)
+                maybeEvent = try lifecycle.waitForEvent(timeoutMs: -1)
             } catch {
                 logError("transport_closed", error)
-                disconnect(closing: host, error: error as? OwoCtlError)
+                disconnectHost(host, error: error)
                 continue
             }
 
@@ -554,80 +532,61 @@ public final class FrameDaemonSession: @unchecked Sendable {
                 if reason == "lifecycle.quit" {
                     _ = try? controller.handleCommand(name: "lifecycle.quit", arguments: [:])
                     requestStop()
-                } else if reason == "hub.draining" {
-                    syncCursor = host.cursor
-                    host.close()
-                    activeHost = nil
-                    onConnectionChanged?(false)
-                    let waitMs = reconnectMachine.onHubDraining(
-                        reconnectAfterMs: host.lastHubDrainingReconnectMs
-                    )
-                    nextReconnectAtMs = controller.clock.nowMs() &+ waitMs
-                } else {
-                    disconnect(closing: host, error: nil)
                 }
+                disconnectHost(host, exitReason: reason)
 
             case .notify(let method, _, _, let params, let sync):
-                if sync == .resyncRequired {
-                    do {
-                        let resync = try host.resyncStateAndConfig()
-                        let rev = resync.configRev ?? host.hello.snapshot.configRev
-                        _ = try host.publishConfigApplied(
-                            serviceId: FrameController.canonicalServiceId,
-                            rev: rev
-                        )
-                    } catch {
-                        logError("resync_error", error)
-                        _ = try? host.publishConfigApplyError(
-                            serviceId: FrameController.canonicalServiceId,
-                            attemptedRev: nil,
-                            error: "\(error)"
-                        )
-                    }
-                } else {
-                    let configPayload: [String: JSONValue]?
-                    if method == "config.changed" {
-                        configPayload = params
-                    } else if (method == "event.emit" || method == "events.emit"),
-                              params["topic"]?.stringValue == "config.changed"
-                    {
-                        configPayload = params["payload"]?.objectValue
-                    } else {
-                        configPayload = nil
-                    }
-                    if let rev = configPayload?["config_rev"]?.uintValue {
-                        _ = try? host.publishUnrelatedConfigRevIfClean(
-                            serviceId: FrameController.canonicalServiceId,
-                            rev: rev
-                        )
-                    }
+                do {
+                    _ = try host.processConfigNotification(
+                        serviceId: FrameController.canonicalServiceId,
+                        method: method,
+                        params: params,
+                        sync: sync,
+                        isRelevantKey: { _ in false },
+                        onReload: { _ in
+                            let resync = try host.resyncStateAndConfig()
+                            return resync.configRev ?? host.hello.snapshot.configRev
+                        },
+                        onReloadError: { _, error in
+                            self.logError("resync_error", error)
+                        }
+                    )
+                } catch {
+                    logError("config_notify_transport_error", error)
+                    disconnectHost(host, error: error)
                 }
                 continue
 
             case .request(let id, let method, let params):
-                let outcome = handleIncomingRequest(host: host, method: method, params: params)
-                let isQuitRequest = Self.isQuitRequest(method: method, params: params)
                 do {
-                    switch outcome {
-                    case .success(let payload):
-                        // Publish updated StateTable before replying so CLI/MCP observers see consistent state.
-                        if consumeStateDirty() {
-                            try publishDirty(host)
+                    let didQuit = try lifecycle.replyWithDeferredQuit(
+                        host: host,
+                        id: id,
+                        method: method,
+                        params: params,
+                        dispatch: { method, params in
+                            // Defer `requestStop()` invoked by controller quit handler until after `replyOk` flushes.
+                            self.lock.withLock { self._deferringQuitStop = true }
+                            defer { self.lock.withLock { self._deferringQuitStop = false } }
+                            return self.handleIncomingRequest(host: host, method: method, params: params)
+                        },
+                        beforeReply: { _, _ in
+                            // Publish updated StateTable before replying so CLI/MCP observers see consistent state.
+                            if self.consumeStateDirty() {
+                                try publishDirty(host)
+                            }
+                        },
+                        onQuit: {
+                            self.requestStop()
                         }
-                        try host.replyOk(id: id, result: payload)
-                        if isQuitRequest {
-                            requestStop()
-                        }
-                    case .failure(let err):
-                        if consumeStateDirty() {
-                            try publishDirty(host)
-                        }
-                        try host.replyErr(id: id, error: err)
-                    }
+                    )
                     handledRequests += 1
+                    if didQuit {
+                        break
+                    }
                 } catch {
                     logError("reply_error", error)
-                    disconnect(closing: host, error: error as? OwoCtlError)
+                    disconnectHost(host, error: error)
                 }
             }
         }
@@ -730,23 +689,15 @@ public final class FrameDaemonSession: @unchecked Sendable {
         }
     }
 
-    private static func isQuitRequest(method: String, params: [String: JSONValue]) -> Bool {
-        if method == "lifecycle.quit" {
-            return true
-        }
-        if method == "service.call", params["action"]?.stringValue == "quit" {
-            return true
-        }
-        return false
-    }
-
     private func handleIncomingRequest(
         host: OwoDaemonHost,
         method: String,
         params: [String: JSONValue]
-    ) -> Result<[String: JSONValue], ErrorObject> {
+    ) -> (outcome: Result<[String: JSONValue], ErrorObject>, executed: Bool) {
         if method == "service.call" {
-            return host.dispatchServiceCall(params: params) { call in
+            var executed = false
+            let outcome = host.dispatchServiceCall(params: params) { call in
+                executed = true
                 do {
                     guard call.serviceId == FrameController.canonicalServiceId else {
                         throw FrameError.invalidArguments("Unexpected target service_id '\(call.serviceId)'")
@@ -756,11 +707,12 @@ public final class FrameDaemonSession: @unchecked Sendable {
                     return .failure(Self.errorObject(for: error))
                 }
             }
+            return (outcome, executed)
         }
         do {
-            return .success(try controller.handleCommand(name: method, arguments: params))
+            return (.success(try controller.handleCommand(name: method, arguments: params)), true)
         } catch {
-            return .failure(Self.errorObject(for: error))
+            return (.failure(Self.errorObject(for: error)), true)
         }
     }
 

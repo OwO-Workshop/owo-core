@@ -107,15 +107,21 @@ public enum MacrosCLIOptions: Sendable, Equatable {
     }
 }
 
-/// Use a separate client role so the daemon stays free to handle the forwarded request.
+private let macrosRoleClientPools = OwoSharedRoleClientPoolCache(
+    version: "2.0.0",
+    instancePrefix: "macros-studio"
+)
+
+/// Routes UI `service.call` mutations over a persistent pooled `role=client` connection so the
+/// product daemon stays free to handle forwarded requests without dialing a fresh socket per click.
 public func callMacrosControl(_ call: ServiceCallParams, socketPath: String? = nil) async throws -> [String: JSONValue] {
-    let keyed = call.withAutoIdempotencyKey(prefix: "macros-ui")
-    return try await withMacrosControlClient(socketPath: socketPath) { client in
-        try client.callService(keyed)
-    }
+    try await Task.detached(priority: .userInitiated) {
+        let pool = try macrosRoleClientPools.pool(for: socketPath)
+        return try pool.callService(slot: "ui", call, idempotencyPrefix: "macros-ui")
+    }.value
 }
 
-/// Sends a single `config.set` mutation over a separate client-role `owod.sock` connection so
+/// Sends a single `config.set` mutation over a persistent pooled `role=client` connection so
 /// the daemon receives `config.changed` and applies the authoritative revision asynchronously.
 public func callMacrosConfigSet(
     key: String,
@@ -123,30 +129,14 @@ public func callMacrosConfigSet(
     expectedRev: UInt64? = nil,
     socketPath: String? = nil
 ) async throws -> [String: JSONValue] {
-    try await withMacrosControlClient(socketPath: socketPath) { client in
-        try client.setConfig(ConfigSetParams(
-            entries: [ConfigSetEntry(key: key, value: value)],
-            clientId: client.clientId,
-            expectedRev: expectedRev
-        ))
-    }
-}
-
-private func withMacrosControlClient<T: Sendable>(
-    socketPath: String?,
-    _ body: @escaping @Sendable (OwoCtlClient<UnixSocketStream>) throws -> T
-) async throws -> T {
     try await Task.detached(priority: .userInitiated) {
-        let client = try OwoCtlClient.connect(path: socketPath)
-        defer { client.close() }
-        _ = try client.handshake(HelloParams(
-            role: .client,
-            client: ClientIdentity(
-                serviceId: nil, version: "2.0.0", pid: UInt32(Darwin.getpid()),
-                instanceId: "macros-studio-\(UUID().uuidString.lowercased())"
-            )
-        ))
-        return try body(client)
+        let pool = try macrosRoleClientPools.pool(for: socketPath)
+        return try pool.setConfig(
+            slot: "config",
+            entries: [ConfigSetEntry(key: key, value: value)],
+            expectedRev: expectedRev,
+            includeClientId: true
+        )
     }.value
 }
 
@@ -982,23 +972,15 @@ public enum MacroDaemonRunner {
         hidSource?.setSeizeWootingUwU(config.seizeWootingUwU)
     }
 
-    static func pollTimeoutMs(
-        dispatcher: MacroDispatcher,
-        nowMs: UInt64,
-        reconnectDeadlineMs: UInt64?
-    ) -> Int32 {
-        var earliest = dispatcher.nextDeadlineMs(nowMs: nowMs)
-        if let reconnectDeadlineMs {
-            let reconnectWait = reconnectDeadlineMs > nowMs ? (reconnectDeadlineMs - nowMs) : 0
-            earliest = earliest.map { min($0, reconnectWait) } ?? reconnectWait
-        }
-        guard let waitMs = earliest else { return -1 }
-        return Int32(min(waitMs, UInt64(Int32.max)))
+    private struct MacroDaemonClockAdapter: OwoDaemonClock {
+        let clock: MacroClock
+        func nowMs() -> UInt64 { clock.nowMs() }
     }
 
-    /// Runs the live `owo-macrosd` session against `socketPath` with optional standalone LKG fallback,
-    /// `IOHIDManager` USB keypad ingestion, dumb `DaemonInputLoop` hosting, `MacroPermissionRuntime` auto-rearm,
-    /// background `ReconnectMachine` with directory/wake acceleration, and live `config.changed` / `permissions` sync.
+    /// Runs the live `owo-macrosd` session against `socketPath` backed by shared [`OwoDaemonLifecycle`]
+    /// + [`OwoDaemonHost`], supporting standalone LKG fallback, `IOHIDManager` USB keypad ingestion,
+    /// `DaemonInputLoop` hosting, `MacroPermissionRuntime` auto-rearm, `hub.draining` + sleep-wake
+    /// + directory-watch reconnect recovery, and normalized `config.changed` / `permissions` sync.
     public static func run(
         socketPath: String,
         once: Bool,
@@ -1068,14 +1050,16 @@ public enum MacroDaemonRunner {
             return 1
         }
 
-        let wakePipe: WakePipe
+        let lifecycle: UnixOwoDaemonLifecycle
         do {
-            wakePipe = try WakePipe()
+            lifecycle = try UnixOwoDaemonLifecycle(
+                seed: UInt64(Darwin.getpid()) ^ 0x4D41_4352_4F53,
+                clock: MacroDaemonClockAdapter(clock: clock)
+            )
         } catch {
             logError("wake_pipe_init_error", error, [:])
             return 1
         }
-        defer { wakePipe.close() }
 
         let procWatcher: KqueueProcessWatcher
         do {
@@ -1102,14 +1086,6 @@ public enum MacroDaemonRunner {
         var discoveredLayerIds = Set<String>()
         var cachedState: [String: StateEntry] = [:]
         var authServiceOnline = false
-        var syncCursor = SyncCursor()
-        let idempotencyTable = IdempotencyTable()
-        var activeHost: OwoDaemonHost? = nil
-        var activeClient: OwoCtlClient<UnixSocketStream>? { activeHost?.client }
-        var reconnectMachine = ReconnectMachine(
-            seed: UInt64(Darwin.getpid()) ^ 0x4D41_4352_4F53
-        )
-        var nextReconnectAtMs: UInt64 = 0
         var startedInStandalone = false
 
         let switchableSink = SwitchableControlPlaneSink(initial: StandaloneControlPlaneSink())
@@ -1180,7 +1156,7 @@ public enum MacroDaemonRunner {
             actionExecutor: resolvedActionExecutor,
             initialConfig: initialLKG
         )
-        daemonSession.attachDeadlineWake { wakePipe.signal() }
+        daemonSession.attachDeadlineWake { lifecycle.signalWork() }
         defer { daemonSession.setWakeHandler(nil) }
 
         let permissionRuntime = MacroPermissionRuntime(
@@ -1193,7 +1169,7 @@ public enum MacroDaemonRunner {
             hasHidSource: hidSource != nil,
             outbound: outboundSink,
             onSnapshotChanged: { snapshot in
-                wakePipe.signal()
+                lifecycle.signalWork()
                 daemonSession.recordPermissionsFromDaemon(snapshot)
             }
         )
@@ -1224,33 +1200,32 @@ public enum MacroDaemonRunner {
         daemonSession.recordConfigFromDaemon(initialLKG)
         let initialPermissions = permissionRuntime.refreshAndNotifyIfChanged(force: true)
 
-        func demoteToStandalone(closing client: OwoCtlClient<UnixSocketStream>, error: OwoCtlError? = nil) {
-            if let currentHost = activeHost {
-                syncCursor = currentHost.cursor
-            }
+        func demoteToStandalone(
+            host: OwoDaemonHost,
+            exitReason: String? = nil,
+            error: Error? = nil
+        ) {
             outboundSink.bind(nil)
-            client.close()
-            activeHost = nil
+            let disp = lifecycle.disconnect(host: host, exitReason: exitReason, error: error)
+            macrosRoleClientPools.invalidate(socketPath: socketPath, shutdownInFlight: false)
             authServiceOnline = false
             permissionRuntime.onSessionReset()
             switchableSink.replace(with: StandaloneControlPlaneSink())
             daemonSession.recordConnectionChanged(false)
-            if let error {
-                if let delayMs = reconnectMachine.onError(error) {
-                    nextReconnectAtMs = clock.nowMs() &+ delayMs
-                } else {
-                    daemonSession.recordSecurityHalted(true)
+            switch disp {
+            case .securityHalted:
+                daemonSession.recordSecurityHalted(true)
+                if let error {
                     logError("reconnect_security_halted", error, [:])
                 }
-            } else {
-                let delayMs = reconnectMachine.onFailure()
-                nextReconnectAtMs = clock.nowMs() &+ delayMs
+            case .conflictExit, .quit, .retry:
+                break
             }
         }
 
-        // Attempt initial connection to `owod.sock` (transactional: never leaves half-open `activeClient`).
+        // Attempt initial connection to `owod.sock` (transactional: never leaves half-open host).
         do {
-            reconnectMachine.onConnectStart()
+            let attempt = lifecycle.beginConnectAttempt()
             let connected = try establishConnectedSession(
                 socketPath: socketPath,
                 dispatcher: dispatcher,
@@ -1266,14 +1241,12 @@ public enum MacroDaemonRunner {
                 outboundSink: outboundSink,
                 initialLKG: initialLKG,
                 syncConfig: syncConfigOnConnect || !initialLKG.standaloneDirtyKeys.isEmpty,
-                cursor: syncCursor,
-                idempotency: idempotencyTable,
+                cursor: attempt?.cursor ?? lifecycle.cursor,
+                idempotency: attempt?.idempotency ?? lifecycle.idempotency,
                 daemonSession: daemonSession,
                 logError: logError
             )
-            syncCursor = connected.host.cursor
-            reconnectMachine.onHandshakeComplete()
-            activeHost = connected.host
+            lifecycle.adoptConnectedHost(connected.host)
             switchableSink.replace(with: OwoCtlControlPlaneSink(client: connected.client))
             daemonSession.recordConnectionChanged(true)
 
@@ -1284,18 +1257,22 @@ public enum MacroDaemonRunner {
                     "service_id": .string(connected.reg.serviceId),
                     "registry_rev": .int(Int64(clamping: connected.reg.registryRev)),
                 ])
-                connected.host.close()
-                activeHost = nil
+                _ = lifecycle.disconnect(host: connected.host, exitReason: "lifecycle.quit")
                 return 0
             }
         } catch let err as OwoCtlError {
-            if !once && standaloneFallback && !isSecurityError(err) {
+            let disp = lifecycle.recordConnectFailure(err)
+            switch disp {
+            case .retry where !once && standaloneFallback:
                 startedInStandalone = true
                 daemonSession.recordConnectionChanged(false)
                 logError("standalone_fallback", err, [:])
-                let delayMs = reconnectMachine.onError(err) ?? 0
-                nextReconnectAtMs = clock.nowMs() &+ delayMs
-            } else {
+            case .conflictExit:
+                logError("connect_conflict", err, [:])
+                return 0
+            case .quit:
+                return 0
+            case .securityHalted, .retry:
                 printJSON([
                     "ok": .bool(false),
                     "code": .string(err.errorCode.rawValue),
@@ -1313,7 +1290,8 @@ public enum MacroDaemonRunner {
         }
 
         defer {
-            activeHost?.close()
+            _ = lifecycle.disconnect()
+            macrosRoleClientPools.invalidate(socketPath: socketPath, shutdownInFlight: false)
         }
 
         let inputQueue = MacroInputEventQueue()
@@ -1323,7 +1301,7 @@ public enum MacroDaemonRunner {
             rearmIntervalSec: rearmIntervalSec,
             onEvent: { event in
                 inputQueue.push(event)
-                wakePipe.signal()
+                lifecycle.signalWork()
             },
             onDevicesChanged: { devices in
                 daemonSession.hostAdapter.publishDevices(devices)
@@ -1343,24 +1321,18 @@ public enum MacroDaemonRunner {
             daemonSession.hostAdapter.publishDevices(hidSource.connectedDevices())
         }
 
-        let reconnectWakeFlag = MacroReconnectWakeFlag()
-        let dirWatcher = SocketDirectoryWatcher(
+        lifecycle.startDirectoryWatch(
             socketPath: socketPath,
-            queueLabel: "dev.owo.macros.socket-dir-watcher"
-        ) {
-            reconnectWakeFlag.mark()
-            wakePipe.signal()
-        }
-        dirWatcher.start()
-        defer { dirWatcher.stop() }
+            factory: SocketDirectoryWatcher.factory(queueLabel: "dev.owo.macros.socket-dir-watcher")
+        )
+        defer { lifecycle.stopDirectoryWatch() }
 
         let wakeObserverToken = wakeNotificationCenter?.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: nil
         ) { _ in
-            reconnectWakeFlag.mark()
-            wakePipe.signal()
+            lifecycle.signalWake()
         }
         defer {
             if let wakeObserverToken {
@@ -1373,8 +1345,8 @@ public enum MacroDaemonRunner {
 
         while true {
             // Drain before inspecting shutdown/queues/flags/deadlines so concurrent producers cannot lose a wakeup.
-            wakePipe.drain()
-            guard shouldContinue?() ?? true else { break }
+            lifecycle.wakePipe.drain()
+            guard shouldContinue?() ?? true, !lifecycle.isStopRequested else { break }
 
             let drained = inputQueue.drain()
             let drops = inputQueue.dropCount
@@ -1403,7 +1375,7 @@ public enum MacroDaemonRunner {
             }
 
             // Flush any queued UI settings changes to `owod` on the daemon loop thread.
-            if let host = activeHost {
+            if let host = lifecycle.activeHost {
                 let client = host.client
                 let entries = daemonSession.drainPendingConfigEntries()
                 if !entries.isEmpty {
@@ -1412,7 +1384,7 @@ public enum MacroDaemonRunner {
                     for attempt in 0..<2 {
                         let curRev = daemonSession.latestConfig.configRev
                         do {
-                            let setRes = try client.setConfig(ConfigSetParams(
+                            let setRes = try host.setConfig(ConfigSetParams(
                                 entries: entries,
                                 clientId: client.clientId,
                                 expectedRev: curRev > 0 ? curRev : nil
@@ -1476,28 +1448,22 @@ public enum MacroDaemonRunner {
             }
 
             // Flush runtime-owned `permissions` StateTable snapshot and `auth.perm_report` on the daemon loop thread.
-            if let client = activeClient {
+            if let host = lifecycle.activeHost {
                 do {
                     try drainRuntimeOutbound(permissionRuntime, logError: logError)
                 } catch {
                     logError("permissions_publish_error", error, [:])
                     if reconnectOnDisconnect || startedInStandalone {
-                        demoteToStandalone(closing: client, error: error as? OwoCtlError)
+                        demoteToStandalone(host: host, error: error)
                         continue
                     }
                 }
             }
 
             // Standalone mode: honor `SocketDirectoryWatcher` / `didWakeNotification` hooks and attempt background promotion.
-            guard let client = activeClient else {
-                if reconnectWakeFlag.consume(), !reconnectMachine.isSecurityHalted {
-                    reconnectMachine.onDirEvent()
-                    if let jitterMs = reconnectMachine.nextWakeJitterMs() {
-                        nextReconnectAtMs = min(nextReconnectAtMs, clock.nowMs() &+ jitterMs)
-                    }
-                }
-                if !reconnectMachine.isSecurityHalted && clock.nowMs() >= nextReconnectAtMs {
-                    reconnectMachine.onConnectStart()
+            guard let host = lifecycle.activeHost else {
+                _ = lifecycle.consumeReconnectWakeAndClampDeadline()
+                if lifecycle.isReconnectDue(), let attempt = lifecycle.beginConnectAttempt() {
                     do {
                         let permSnapshot = permissionRuntime.refreshAndNotifyIfChanged()
                         let connected = try establishConnectedSession(
@@ -1515,37 +1481,38 @@ public enum MacroDaemonRunner {
                             outboundSink: outboundSink,
                             initialLKG: daemonSession.latestConfig,
                             syncConfig: true,
-                            cursor: syncCursor,
-                            idempotency: idempotencyTable,
+                            cursor: attempt.cursor,
+                            idempotency: attempt.idempotency,
                             daemonSession: daemonSession,
                             logError: logError
                         )
-                        syncCursor = connected.host.cursor
-                        reconnectMachine.onHandshakeComplete()
-                        activeHost = connected.host
+                        lifecycle.adoptConnectedHost(connected.host)
                         switchableSink.replace(with: OwoCtlControlPlaneSink(client: connected.client))
                         daemonSession.recordConnectionChanged(true)
                         continue
-                    } catch let err as OwoCtlError {
-                        if let delayMs = reconnectMachine.onError(err) {
-                            nextReconnectAtMs = clock.nowMs() &+ delayMs
-                        } else {
-                            daemonSession.recordSecurityHalted(true)
-                            logError("reconnect_security_halted", err, [:])
-                        }
                     } catch {
-                        let delayMs = reconnectMachine.onFailure()
-                        nextReconnectAtMs = clock.nowMs() &+ delayMs
+                        let disp = lifecycle.recordConnectFailure(error)
+                        switch disp {
+                        case .securityHalted:
+                            daemonSession.recordSecurityHalted(true)
+                            logError("reconnect_security_halted", error, [:])
+                        case .conflictExit:
+                            logError("connect_conflict", error, [:])
+                            daemonSession.hostAdapter.quit()
+                            return 0
+                        case .quit:
+                            daemonSession.hostAdapter.quit()
+                            return 0
+                        case .retry:
+                            break
+                        }
                     }
                 }
-                let timeoutMs = pollTimeoutMs(
-                    dispatcher: dispatcher,
-                    nowMs: clock.nowMs(),
-                    reconnectDeadlineMs: reconnectMachine.isSecurityHalted ? nil : nextReconnectAtMs
-                )
-                onPollWait?(timeoutMs)
                 do {
-                    _ = try pollSocketOrWake(socketFD: nil, wakePipe: wakePipe, timeoutMs: timeoutMs)
+                    _ = try lifecycle.waitWhileDisconnected(
+                        extraDeadlineMs: dispatcher.nextDeadlineMs(nowMs: clock.nowMs()),
+                        onPollWait: onPollWait
+                    )
                 } catch {
                     logError("wake_poll_error", error, [:])
                     return 1
@@ -1553,75 +1520,27 @@ public enum MacroDaemonRunner {
                 continue
             }
 
-            let frame: WireFrame
+            let client = host.client
+            let hostEvent: OwoDaemonHostEvent
             do {
                 let timeoutMs: Int32
-                if !client.hasBufferedIncoming {
-                    timeoutMs = pollTimeoutMs(
-                        dispatcher: dispatcher,
-                        nowMs: clock.nowMs(),
-                        reconnectDeadlineMs: nil
-                    )
-                    onPollWait?(timeoutMs)
+                if !host.hasBufferedEvents {
+                    if let waitMs = dispatcher.nextDeadlineMs(nowMs: clock.nowMs()) {
+                        timeoutMs = Int32(min(waitMs, UInt64(Int32.max)))
+                    } else {
+                        timeoutMs = -1
+                    }
                 } else {
                     timeoutMs = 0
                 }
-                guard let hostEvent = try activeHost?.waitForEvent(
+                guard let nextEvent = try lifecycle.waitForEvent(
                     timeoutMs: timeoutMs,
-                    wakeFd: wakePipe.readFileDescriptor
+                    onPollWait: onPollWait
                 ) else {
                     continue
                 }
                 guard shouldContinue?() ?? true else { break }
-                switch hostEvent {
-                case .ping:
-                    continue
-                case .exit(let reason):
-                    if reason == "lifecycle.quit" {
-                        daemonSession.hostAdapter.quit()
-                        return 0
-                    }
-                    if reconnectOnDisconnect || startedInStandalone {
-                        demoteToStandalone(closing: client, error: nil)
-                        continue
-                    }
-                    return 0
-                case .request(let id, let method, let params):
-                    frame = .control(.req(id: id, method: method, params: params))
-                case .notify(let method, let seq, let tsMs, let params, let sync):
-                    if sync == .resyncRequired, let host = activeHost {
-                        do {
-                            let resync = try host.resyncStateAndConfig(watchFilters: [(nil, nil)])
-                            cachedState.removeAll(keepingCapacity: true)
-                            for entry in resync.stateEntries {
-                                cachedState[stateCacheKey(serviceId: entry.serviceId, key: entry.key)] = entry
-                                try? layerManager.applyStateEntry(entry)
-                            }
-                            let synced = try syncConfigWithOwod(
-                                client: host.client,
-                                vault: vault,
-                                dispatcher: dispatcher,
-                                hidSource: hidSource,
-                                logError: logError
-                            )
-                            daemonSession.recordConfigFromDaemon(synced)
-                            let appliedRev = max(resync.configRev ?? 0, synced.configRev)
-                            _ = try? host.publishConfigApplied(
-                                serviceId: MacroDispatcher.canonicalServiceId,
-                                rev: appliedRev
-                            )
-                        } catch {
-                            logError("resync_error", error, [:])
-                            _ = try? host.publishConfigApplyError(
-                                serviceId: MacroDispatcher.canonicalServiceId,
-                                attemptedRev: nil,
-                                error: "\(error)"
-                            )
-                        }
-                        continue
-                    }
-                    frame = .control(.notify(method: method, seq: seq, tsMs: tsMs, params: params))
-                }
+                hostEvent = nextEvent
             } catch {
                 if case OwoCtlError.ioError("poll(wakePipe)", _, _) = error {
                     logError("wake_poll_error", error, [:])
@@ -1630,33 +1549,125 @@ public enum MacroDaemonRunner {
                 guard shouldContinue?() ?? true else { break }
                 logError("transport_closed", error, [:])
                 if reconnectOnDisconnect || startedInStandalone {
-                    demoteToStandalone(closing: client, error: error as? OwoCtlError)
+                    demoteToStandalone(host: host, error: error)
                     continue
                 }
                 return 0
             }
 
-            switch frame {
-            case .control(.ping(let tsMs)):
-                do {
-                    try client.sendEnvelope(.pong(tsMs: tsMs))
-                } catch {
-                    logError("pong_error", error, [:])
-                    if reconnectOnDisconnect || startedInStandalone {
-                        demoteToStandalone(closing: client, error: error as? OwoCtlError)
-                        continue
-                    }
+            switch hostEvent {
+            case .ping:
+                continue
+
+            case .exit(let reason):
+                if reason == "lifecycle.quit" {
+                    daemonSession.hostAdapter.quit()
                     return 0
                 }
+                if reconnectOnDisconnect || startedInStandalone {
+                    demoteToStandalone(host: host, exitReason: reason)
+                    continue
+                }
+                return 0
 
-            case .control(.notify(let method, _, _, let params))
-                where method == "event.emit" || method == configChangedTopic:
+            case .notify(let method, _, _, let params, let sync):
+                if sync == .resyncRequired {
+                    do {
+                        _ = try host.processConfigNotification(
+                            serviceId: MacroDispatcher.canonicalServiceId,
+                            method: method,
+                            params: params,
+                            sync: sync,
+                            isRelevantKey: { _ in true },
+                            onReload: { _ in
+                                let resync = try host.resyncStateAndConfig(watchFilters: [(nil, nil)])
+                                cachedState.removeAll(keepingCapacity: true)
+                                for entry in resync.stateEntries {
+                                    cachedState[stateCacheKey(serviceId: entry.serviceId, key: entry.key)] = entry
+                                    do {
+                                        try layerManager.applyStateEntry(entry)
+                                    } catch {
+                                        logError("state_snapshot_error", error, [
+                                            "service_id": .string(entry.serviceId),
+                                            "key": .string(entry.key),
+                                        ])
+                                    }
+                                }
+                                let synced = try syncConfigWithOwod(
+                                    client: host.client,
+                                    vault: vault,
+                                    dispatcher: dispatcher,
+                                    hidSource: hidSource,
+                                    logError: logError
+                                )
+                                daemonSession.recordConfigFromDaemon(synced)
+                                return max(resync.configRev ?? 0, synced.configRev)
+                            },
+                            onReloadError: { _, error in
+                                logError("resync_error", error, [:])
+                            }
+                        )
+                    } catch {
+                        logError("resync_transport_error", error, [:])
+                        if reconnectOnDisconnect || startedInStandalone {
+                            demoteToStandalone(host: host, error: error)
+                            continue
+                        }
+                        return 0
+                    }
+                    continue
+                }
+
+                if method == "state.delta" {
+                    var authAppeared = false
+                    do {
+                        let delta = try decodeFromJSONObject(StateDeltaParams.self, from: params)
+                        let cacheKey = stateCacheKey(serviceId: delta.serviceId, key: delta.key)
+                        if delta.removed {
+                            cachedState.removeValue(forKey: cacheKey)
+                            if delta.serviceId == "auth" && delta.key == "permissions.local" {
+                                authServiceOnline = false
+                                permissionRuntime.onAuthOnlineChanged(false)
+                            }
+                        } else {
+                            cachedState[cacheKey] = StateEntry(
+                                serviceId: delta.serviceId,
+                                key: delta.key,
+                                summaryState: delta.summaryState,
+                                payload: delta.payload ?? [:],
+                                updatedAtUnixMs: delta.updatedAtUnixMs,
+                                hostId: delta.hostId
+                            )
+                            if delta.serviceId == "auth" && !authServiceOnline {
+                                authServiceOnline = true
+                                authAppeared = true
+                            }
+                        }
+                        try layerManager.applyStateDelta(delta)
+                    } catch {
+                        logError("state_delta_error", error, [:])
+                    }
+                    if authAppeared {
+                        permissionRuntime.onAuthOnlineChanged(true)
+                        do {
+                            try drainRuntimeOutbound(permissionRuntime, logError: logError)
+                        } catch {
+                            logError("transport_closed", error, [:])
+                            if reconnectOnDisconnect || startedInStandalone {
+                                demoteToStandalone(host: host, error: error)
+                                continue
+                            }
+                            return 0
+                        }
+                    }
+                    continue
+                }
+
                 do {
                     try handleNormalizedNotification(
                         method: method,
                         params: params,
-                        host: activeHost,
-                        client: client,
+                        host: host,
                         dispatcher: dispatcher,
                         vault: vault,
                         hidSource: hidSource,
@@ -1672,108 +1683,60 @@ public enum MacroDaemonRunner {
                 } catch {
                     logError("transport_closed", error, [:])
                     if reconnectOnDisconnect || startedInStandalone {
-                        demoteToStandalone(closing: client, error: error as? OwoCtlError)
+                        demoteToStandalone(host: host, error: error)
                         continue
                     }
                     return 0
                 }
 
-            case .control(.notify("state.delta", _, _, let params)):
-                var authAppeared = false
-                do {
-                    let delta = try decodeFromJSONObject(StateDeltaParams.self, from: params)
-                    let cacheKey = stateCacheKey(serviceId: delta.serviceId, key: delta.key)
-                    if delta.removed {
-                        cachedState.removeValue(forKey: cacheKey)
-                        if delta.serviceId == "auth" && delta.key == "permissions.local" {
-                            authServiceOnline = false
-                            permissionRuntime.onAuthOnlineChanged(false)
-                        }
-                    } else {
-                        cachedState[cacheKey] = StateEntry(
-                            serviceId: delta.serviceId,
-                            key: delta.key,
-                            summaryState: delta.summaryState,
-                            payload: delta.payload ?? [:],
-                            updatedAtUnixMs: delta.updatedAtUnixMs,
-                            hostId: delta.hostId
-                        )
-                        if delta.serviceId == "auth" && !authServiceOnline {
-                            authServiceOnline = true
-                            authAppeared = true
-                        }
-                    }
-                    try layerManager.applyStateDelta(delta)
-                } catch {
-                    logError("state_delta_error", error, [:])
-                }
-                if authAppeared {
-                    permissionRuntime.onAuthOnlineChanged(true)
-                    do {
-                        try drainRuntimeOutbound(permissionRuntime, logError: logError)
-                    } catch {
-                        logError("transport_closed", error, [:])
-                        if reconnectOnDisconnect || startedInStandalone {
-                            demoteToStandalone(closing: client, error: error as? OwoCtlError)
-                            continue
-                        }
-                        return 0
-                    }
-                }
-
-            case .control(.req(let id, "lifecycle.quit", let params)):
-                do {
-                    guard params.isEmpty else {
-                        try client.sendEnvelope(.resErr(
-                            id: id,
-                            error: ErrorObject(code: .invalidParams, message: "lifecycle.quit accepts no arguments")
-                        ))
-                        continue
-                    }
-                    try client.sendEnvelope(.resOk(id: id, result: ["quitting": .bool(true)]))
-                    daemonSession.hostAdapter.quit()
-                    return 0
-                } catch {
-                    logError("lifecycle_quit_reply_error", error, [:])
-                    if reconnectOnDisconnect || startedInStandalone {
-                        demoteToStandalone(closing: client, error: error as? OwoCtlError)
-                        continue
-                    }
-                    return 0
-                }
-
-            case .control(.req(let id, "service.call", let params)):
+            case .request(let id, let method, let params):
                 let actionName = params["action"]?.stringValue ?? ""
-                var executed = false
-                let dispatchResult: Result<[String: JSONValue], ErrorObject>
-                if let host = activeHost {
-                    dispatchResult = host.dispatchServiceCall(params: params) { call in
-                        executed = true
-                        do {
-                            let payload = try daemonSession.handleServiceCall(
-                                action: call.action,
-                                arguments: call.arguments,
-                                callStack: call.callStack,
-                                deferQuitSideEffect: true
-                            )
-                            return .success(payload)
-                        } catch let ctlErr as OwoCtlError {
-                            if case .remoteError(let obj) = ctlErr {
-                                return .failure(obj)
-                            }
-                            return .failure(ErrorObject(code: ctlErr.errorCode, message: ctlErr.description))
-                        } catch {
-                            return .failure(ErrorObject(code: .internalError, message: "\(error)"))
-                        }
-                    }
-                } else {
-                    dispatchResult = .failure(ErrorObject(code: .unavailable, message: "macros host disconnected"))
-                }
-
                 do {
-                    switch dispatchResult {
-                    case .success(let payload):
-                        if executed {
+                    let didQuit = try lifecycle.replyWithDeferredQuit(
+                        host: host,
+                        id: id,
+                        method: method,
+                        params: params,
+                        dispatch: { reqMethod, reqParams in
+                            if reqMethod == "lifecycle.quit" {
+                                guard reqParams.isEmpty else {
+                                    return (
+                                        .failure(ErrorObject(code: .invalidParams, message: "lifecycle.quit accepts no arguments")),
+                                        false
+                                    )
+                                }
+                                return (.success(["quitting": .bool(true)]), true)
+                            }
+                            if reqMethod == "service.call" {
+                                var executed = false
+                                let res = host.dispatchServiceCall(params: reqParams) { call in
+                                    executed = true
+                                    do {
+                                        let payload = try daemonSession.handleServiceCall(
+                                            action: call.action,
+                                            arguments: call.arguments,
+                                            callStack: call.callStack,
+                                            deferQuitSideEffect: true
+                                        )
+                                        return .success(payload)
+                                    } catch let ctlErr as OwoCtlError {
+                                        if case .remoteError(let obj) = ctlErr {
+                                            return .failure(obj)
+                                        }
+                                        return .failure(ErrorObject(code: ctlErr.errorCode, message: ctlErr.description))
+                                    } catch {
+                                        return .failure(ErrorObject(code: .internalError, message: "\(error)"))
+                                    }
+                                }
+                                return (res, executed)
+                            }
+                            return (
+                                .failure(ErrorObject(code: .methodNotFound, message: "unknown macros request method '\(reqMethod)'")),
+                                false
+                            )
+                        },
+                        beforeReply: { isSuccess, executed in
+                            guard isSuccess, executed, method == "service.call" else { return }
                             if actionName == "set_paused" {
                                 let paused = dispatcher.isPaused
                                 daemonSession.hostAdapter.publishPause(paused)
@@ -1781,41 +1744,22 @@ public enum MacroDaemonRunner {
                             } else if actionName == "request_permission" {
                                 try drainRuntimeOutbound(permissionRuntime, logError: logError)
                             }
-                        }
-                        try client.sendEnvelope(.resOk(id: id, result: payload))
-                        if executed && actionName == "quit" {
+                        },
+                        onQuit: {
                             daemonSession.hostAdapter.quit()
-                            return 0
                         }
-                    case .failure(let errorObj):
-                        try client.sendEnvelope(.resErr(id: id, error: errorObj))
+                    )
+                    if didQuit {
+                        return 0
                     }
                 } catch {
-                    logError("service_call_reply_error", error, [:])
+                    logError("service_call_reply_error", error, ["method": .string(method)])
                     if reconnectOnDisconnect || startedInStandalone {
-                        demoteToStandalone(closing: client, error: error as? OwoCtlError)
+                        demoteToStandalone(host: host, error: error)
                         continue
                     }
                     return 0
                 }
-
-            case .control(.req(let id, let method, _)):
-                do {
-                    try client.sendEnvelope(.resErr(
-                        id: id,
-                        error: ErrorObject(code: .methodNotFound, message: "unknown macros request method '\(method)'")
-                    ))
-                } catch {
-                    logError("unknown_req_reply_error", error, ["method": .string(method)])
-                    if reconnectOnDisconnect || startedInStandalone {
-                        demoteToStandalone(closing: client, error: error as? OwoCtlError)
-                        continue
-                    }
-                    return 0
-                }
-
-            default:
-                continue
             }
         }
         return 0
@@ -1825,11 +1769,18 @@ public enum MacroDaemonRunner {
         "\(serviceId)\0\(key)"
     }
 
-    private static func handleNormalizedNotification<Transport: OwoCtlTransport>(
+    private static func isMacrosRelevantConfigKey(_ key: String) -> Bool {
+        key == MacroLKGConfig.chordWindowKey
+            || key == MacroLKGConfig.doubleTapWindowKey
+            || key == MacroLKGConfig.holdThresholdKey
+            || key == MacroLKGConfig.seizeWootingUwUKey
+            || MacroLKGConfig.isDisplayOrAppearanceKey(key)
+    }
+
+    internal static func handleNormalizedNotification<Transport: OwoCtlTransport>(
         method: String,
         params: [String: JSONValue],
-        host: OwoDaemonHost?,
-        client: OwoCtlClient<Transport>,
+        host: OwoDaemonHostSession<Transport>,
         dispatcher: MacroDispatcher,
         vault: MacroVault?,
         hidSource: HidKeypadSource?,
@@ -1840,135 +1791,82 @@ public enum MacroDaemonRunner {
         authServiceOnline: inout Bool,
         permissionRuntime: MacroPermissionRuntime,
         session: MacroDaemonSession,
-        logError: ErrorLogger
+        logError: @escaping ErrorLogger
     ) throws {
-        let topic: String
-        let payload: [String: JSONValue]
-        var hwEvent: EventEmitParams?
-        if method == "event.emit" {
-            let ev = try decodeFromJSONObject(EventEmitParams.self, from: params)
-            topic = ev.topic
-            payload = ev.payload
-            hwEvent = ev
-        } else {
-            topic = method
-            payload = params
+        guard let norm = OwoNormalizedNotification.normalize(method: method, params: params) else {
+            return
         }
 
-        if topic == HwInputKeyParser.topicName, let hwEvent {
+        if norm.topic == HwInputKeyParser.topicName {
             do {
+                let hwEvent = EventEmitParams(
+                    topic: norm.topic,
+                    sourceService: params["source_service"]?.stringValue ?? "hw",
+                    payload: norm.payload,
+                    hubEpoch: params["hub_epoch"]?.uintValue,
+                    seq: params["seq"]?.uintValue
+                )
                 _ = try dispatcher.handleHwInputKeyEvent(hwEvent)
             } catch {
                 logError("hw_input_error", error, [:])
             }
             return
         }
-        if topic == configChangedTopic {
-            let changedKeys = payload["changed_keys"]?.arrayValue?.compactMap { $0.stringValue } ?? []
-            let configRev = payload["config_rev"]?.uintValue
-            try handleConfigChanged(
-                originClientId: payload["origin_client_id"]?.stringValue,
-                changedKeys: changedKeys,
-                configRev: configRev,
-                host: host,
-                client: client,
-                vault: vault,
-                dispatcher: dispatcher,
-                hidSource: hidSource,
-                layerManager: layerManager,
-                defaultLayersById: defaultLayersById,
-                discoveredLayerIds: &discoveredLayerIds,
-                cachedState: cachedState,
-                authServiceOnline: &authServiceOnline,
-                permissionRuntime: permissionRuntime,
-                session: session,
-                logError: logError
-            )
-        }
-    }
 
-    private static func handleConfigChanged<Transport: OwoCtlTransport>(
-        originClientId: String?,
-        changedKeys: [String],
-        configRev: UInt64?,
-        host: OwoDaemonHost?,
-        client: OwoCtlClient<Transport>,
-        vault: MacroVault?,
-        dispatcher: MacroDispatcher,
-        hidSource: HidKeypadSource?,
-        layerManager: MacroLayerManager,
-        defaultLayersById: [String: RegisteredMacroLayer],
-        discoveredLayerIds: inout Set<String>,
-        cachedState: [String: StateEntry],
-        authServiceOnline: inout Bool,
-        permissionRuntime: MacroPermissionRuntime,
-        session: MacroDaemonSession?,
-        logError: ErrorLogger
-    ) throws {
-        if let originClientId, let mine = client.clientId, originClientId == mine {
-            if let rev = configRev {
-                if let session {
-                    session.recordConfigFromDaemon(session.latestConfig.withConfigRev(rev))
-                }
-                _ = try? host?.publishUnrelatedConfigRevIfClean(
-                    serviceId: MacroDispatcher.canonicalServiceId,
-                    rev: rev
-                )
+        if norm.topic == configChangedTopic {
+            var nextDiscoveredLayerIds = discoveredLayerIds
+            var nextAuthOnline = authServiceOnline
+            defer {
+                discoveredLayerIds = nextDiscoveredLayerIds
+                authServiceOnline = nextAuthOnline
             }
-            return
-        }
-        let discoveredAuthOnline = try discoverAndSyncLayers(
-            client: client,
-            layerManager: layerManager,
-            defaultLayersById: defaultLayersById,
-            discoveredLayerIds: &discoveredLayerIds,
-            cachedState: cachedState,
-            replayCachedState: true,
-            errorEvent: "config_changed_discover_error",
-            logError: logError
-        )
-        authServiceOnline = discoveredAuthOnline
-        permissionRuntime.onAuthOnlineChanged(discoveredAuthOnline)
-        if discoveredAuthOnline {
-            try drainRuntimeOutbound(permissionRuntime, logError: logError)
-        }
-        let hasRelevantConfigChange = changedKeys.isEmpty || changedKeys.contains { key in
-            key == MacroLKGConfig.chordWindowKey
-                || key == MacroLKGConfig.doubleTapWindowKey
-                || key == MacroLKGConfig.holdThresholdKey
-                || key == MacroLKGConfig.seizeWootingUwUKey
-                || MacroLKGConfig.isDisplayOrAppearanceKey(key)
-        }
-        if hasRelevantConfigChange {
-            do {
-                let synced = try syncConfigWithOwod(
-                    client: client,
-                    vault: vault,
-                    dispatcher: dispatcher,
-                    hidSource: hidSource,
-                    logError: logError
-                )
-                session?.recordConfigFromDaemon(synced)
-                let rev = max(configRev ?? 0, synced.configRev)
-                _ = try? host?.publishConfigApplied(
-                    serviceId: MacroDispatcher.canonicalServiceId,
-                    rev: rev
-                )
-            } catch {
-                _ = try? host?.publishConfigApplyError(
-                    serviceId: MacroDispatcher.canonicalServiceId,
-                    attemptedRev: configRev,
-                    error: "\(error)"
-                )
-                throw error
-            }
-        } else if let rev = configRev {
-            if let session {
-                session.recordConfigFromDaemon(session.latestConfig.withConfigRev(rev))
-            }
-            _ = try? host?.publishUnrelatedConfigRevIfClean(
+            _ = try host.processConfigNotification(
                 serviceId: MacroDispatcher.canonicalServiceId,
-                rev: rev
+                method: method,
+                params: params,
+                sync: .accepted,
+                isRelevantKey: isMacrosRelevantConfigKey,
+                onSelfEcho: { rev, published in
+                    if published, let rev {
+                        session.recordConfigFromDaemon(session.latestConfig.withConfigRev(rev))
+                    }
+                },
+                onBeforeReloadCheck: { _ in
+                    let discoveredAuth = try discoverAndSyncLayers(
+                        client: host.client,
+                        layerManager: layerManager,
+                        defaultLayersById: defaultLayersById,
+                        discoveredLayerIds: &nextDiscoveredLayerIds,
+                        cachedState: cachedState,
+                        replayCachedState: true,
+                        errorEvent: "config_changed_discover_error",
+                        logError: logError
+                    )
+                    nextAuthOnline = discoveredAuth
+                    permissionRuntime.onAuthOnlineChanged(discoveredAuth)
+                    if discoveredAuth {
+                        try drainRuntimeOutbound(permissionRuntime, logError: logError)
+                    }
+                },
+                onUnrelated: { rev, published in
+                    if published {
+                        session.recordConfigFromDaemon(session.latestConfig.withConfigRev(rev))
+                    }
+                },
+                onReload: { change in
+                    let synced = try syncConfigWithOwod(
+                        client: host.client,
+                        vault: vault,
+                        dispatcher: dispatcher,
+                        hidSource: hidSource,
+                        logError: logError
+                    )
+                    session.recordConfigFromDaemon(synced)
+                    return max(change?.configRev ?? 0, synced.configRev)
+                },
+                onReloadError: { _, error in
+                    throw error
+                }
             )
         }
     }

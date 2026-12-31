@@ -509,14 +509,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     }
 
     public static func isConfigChangedNotification(method: String, params: [String: JSONValue]) -> Bool {
-        if method == "config.changed" {
-            return true
-        }
-        if (method == "events.event" || method == "event.emit" || method == "events.emit"),
-           params["topic"]?.stringValue == "config.changed" {
-            return true
-        }
-        return false
+        OwoConfigChangedNotification.parse(method: method, params: params) != nil
     }
 
     /// Allocates and attaches an unlinked `0600` 4 KiB `rms.f32x32.v1` `shm` slot for `stream.open`.

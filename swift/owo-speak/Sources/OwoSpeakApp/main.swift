@@ -196,7 +196,6 @@ private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
     let triggerStop: @Sendable () -> Void = {
         stack.signalStop()
         coordinator.stop()
-        stack.inboundSession?.close()
     }
     sigintSource.setEventHandler(handler: triggerStop)
     sigtermSource.setEventHandler(handler: triggerStop)
@@ -593,7 +592,6 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             studioHost.reset()
             statusItemController.remove()
             panelHost.hide()
-            stack.inboundSession?.close()
             if app.isRunning {
                 app.stop(nil)
                 if let wakeup = NSEvent.otherEvent(

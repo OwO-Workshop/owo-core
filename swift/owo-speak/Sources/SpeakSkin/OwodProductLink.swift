@@ -83,77 +83,6 @@ public struct SpeakSequencedPublisher: Sendable {
     }
 }
 
-/// Parks reconnect backoff and 0 Hz idle until stop or wake.
-public final class DaemonShutdownGate: @unchecked Sendable {
-    public enum WaitResult {
-        case stopped
-        case woken
-        case timedOut
-    }
-
-    private let condition = NSCondition()
-    private var stopping = false
-    private var wakePending = false
-
-    public init() {}
-
-    public var isStopping: Bool {
-        condition.lock()
-        defer { condition.unlock() }
-        return stopping
-    }
-
-    public func signalStop() {
-        condition.lock()
-        let changed = !stopping
-        stopping = true
-        if changed {
-            condition.broadcast()
-        }
-        condition.unlock()
-    }
-
-    public func signalWake() {
-        condition.lock()
-        if !stopping && !wakePending {
-            wakePending = true
-            condition.broadcast()
-        }
-        condition.unlock()
-    }
-
-    public func waitOrWake(delayMs: UInt64) -> WaitResult {
-        let clampedSec = Double(min(delayMs, UInt64(Int.max / 2))) / 1_000.0
-        let deadline = Date(timeIntervalSinceNow: clampedSec)
-        condition.lock()
-        defer { condition.unlock() }
-        while !stopping && !wakePending {
-            if !condition.wait(until: deadline) {
-                break
-            }
-        }
-        if stopping { return .stopped }
-        if wakePending {
-            wakePending = false
-            return .woken
-        }
-        return .timedOut
-    }
-
-    public func waitOrStopped(delayMs: UInt64) -> Bool {
-        let clampedSec = Double(min(delayMs, UInt64(Int.max / 2))) / 1_000.0
-        let deadline = Date(timeIntervalSinceNow: clampedSec)
-        condition.lock()
-        defer { condition.unlock() }
-        while !stopping {
-            if !condition.wait(until: deadline) {
-                break
-            }
-        }
-        return stopping
-    }
-}
-
 /// Narrow config and permission ports owned by `OwodProductLink`.
 public protocol SpeakControlPlanePort: AnyObject, Sendable {
     var isStandalone: Bool { get }
@@ -202,9 +131,9 @@ final class SpeakPublishQueue: @unchecked Sendable {
     var onError: (@Sendable (any Error) -> Void)?
     var onPublished: (@Sendable (StatePublishParams, UInt64, SpeakPublishGap?) -> Void)?
 
-    init(hostProvider: @escaping () -> OwoDaemonHost?) throws {
+    init(wakePipe: WakePipe, hostProvider: @escaping () -> OwoDaemonHost?) {
+        self.wakePipe = wakePipe
         self.hostProvider = hostProvider
-        self.wakePipe = try WakePipe()
     }
 
     func setHostProvider(_ provider: @escaping () -> OwoDaemonHost?) {
@@ -319,28 +248,24 @@ final class SpeakPublishQueue: @unchecked Sendable {
     }
 }
 
-/// Deep Speak `owod` link: one `OwoDaemonHost`, reconnect, config sync, publish, and UI client.
+/// Deep Speak `owod` link backed by shared [`OwoDaemonLifecycle`], [`OwoDaemonHost`], and
+/// [`OwoRoleClientPool`] for reconnect, `hub.draining`, sleep-wake, config sync, publish, and UI RPCs.
 public final class OwodProductLink: @unchecked Sendable {
     public static let outboundSocketTimeoutMs: UInt64 = 10_000
 
     private let lock = NSLock()
+    private let lifecycle: UnixOwoDaemonLifecycle
+    private let roleClientPool: OwoRoleClientPool
     private let publishQueue: SpeakPublishQueue
     private let rpcTransport: DaemonHostRPCTransport
     private let dynamicBroker: DynamicHardwareOverlayBroker
     private let lkgConfigURL: URL
     private let onStartupWarning: (@Sendable (String) -> Void)?
-    private let shutdownGate = DaemonShutdownGate()
-    private var host: OwoDaemonHost?
-    private var uiHost: OwoDaemonHost?
-    private var configHost: OwoDaemonHost?
     private var helloResult: HelloResult?
     private var registerResult: RegisterResult?
     private var lastMuted: Bool?
     private var appliedConfigRev: UInt64 = 0
     private var pendingFetchedConfigRev: UInt64?
-    private var configApplyTracker = ConfigApplyTracker()
-    private var syncCursor = SyncCursor()
-    private let idempotencyTable: IdempotencyTable
     private var _onQuit: (@Sendable () -> Void)?
 
     public let resolvedSocketPath: String
@@ -355,7 +280,7 @@ public final class OwodProductLink: @unchecked Sendable {
 
     public var hello: HelloResult? { lock.withLock { helloResult } }
     public var registration: RegisterResult? { lock.withLock { registerResult } }
-    public var inboundSession: OwoDaemonHost? { lock.withLock { host } }
+    public var inboundSession: OwoDaemonHost? { lifecycle.activeHost }
     public var isStandalone: Bool { inboundSession == nil }
 
     /// Invoked cleanly AFTER `replyOk(["quitting": true])` flushes on connected `lifecycle.quit`,
@@ -366,6 +291,8 @@ public final class OwodProductLink: @unchecked Sendable {
     }
 
     fileprivate init(
+        lifecycle: UnixOwoDaemonLifecycle,
+        roleClientPool: OwoRoleClientPool,
         publishQueue: SpeakPublishQueue,
         rpcTransport: DaemonHostRPCTransport,
         dynamicBroker: DynamicHardwareOverlayBroker,
@@ -377,9 +304,10 @@ public final class OwodProductLink: @unchecked Sendable {
         controller: SpeakController,
         coordinator: SpeakInteractionCoordinator,
         skinRegistry: SpeakSkinRegistry,
-        dispatcher: SpeakServiceDispatcher,
-        idempotencyTable: IdempotencyTable
+        dispatcher: SpeakServiceDispatcher
     ) {
+        self.lifecycle = lifecycle
+        self.roleClientPool = roleClientPool
         self.publishQueue = publishQueue
         self.rpcTransport = rpcTransport
         self.dynamicBroker = dynamicBroker
@@ -392,7 +320,6 @@ public final class OwodProductLink: @unchecked Sendable {
         self.coordinator = coordinator
         self.skinRegistry = skinRegistry
         self.dispatcher = dispatcher
-        self.idempotencyTable = idempotencyTable
         self.publishQueue.onPublished = { [weak self] params, sequence, gap in
             self?.emitTransitionEvents(params: params, sequence: sequence, gap: gap)
         }
@@ -403,63 +330,58 @@ public final class OwodProductLink: @unchecked Sendable {
     }
 
     private func triggerQuit() {
-        shutdownGate.signalStop()
+        lifecycle.signalStop()
         let handler = lock.withLock { _onQuit }
         handler?()
     }
 
-    private static func isQuitRequest(
-        method: String,
-        params: [String: JSONValue],
-        result: [String: JSONValue]
-    ) -> Bool {
-        guard result["quitting"]?.boolValue == true else { return false }
-        if method == "lifecycle.quit" || method == "speak.quit" {
-            return true
-        }
-        if method == "service.call",
-           let action = params["action"]?.stringValue,
-           action == "quit" || action == "lifecycle.quit"
-        {
-            return true
-        }
-        return false
-    }
-
     public func signalStop() {
-        shutdownGate.signalStop()
-        publishQueue.wakePipe.signal()
-        lock.withLock { host }?.close()
+        lifecycle.signalStop(shutdownActiveTransport: true)
     }
 
     public func signalWake() {
-        shutdownGate.signalWake()
-        publishQueue.wakePipe.signal()
+        lifecycle.signalWake()
     }
 
     public func detachSessions(preserveUIClient: Bool = false) {
+        let detachedHost = teardownSession(preserveUIClient: preserveUIClient, disconnectLifecycle: false)
+        detachedHost?.close()
+    }
+
+    @discardableResult
+    private func teardownSession(
+        preserveUIClient: Bool,
+        disconnectLifecycle: Bool,
+        activeHost: OwoDaemonHost? = nil
+    ) -> OwoDaemonHost? {
         controller.detachAllRmsShmStreams()
         dynamicBroker.setLiveBroker(nil)
         rpcTransport.bind(nil)
-        let old = lock.withLock { () -> (OwoDaemonHost?, OwoDaemonHost?, OwoDaemonHost?) in
-            if let currentHost = host {
-                syncCursor = currentHost.cursor
-            }
-            let prev = (host, preserveUIClient ? nil : uiHost, configHost)
-            host = nil
-            if !preserveUIClient {
-                uiHost = nil
-            }
-            configHost = nil
+        let detachedHost = disconnectLifecycle ? nil : lifecycle.detachActiveHost()
+        lock.withLock {
             helloResult = nil
             registerResult = nil
-            return prev
         }
-        old.0?.close()
-        old.1?.close()
-        old.2?.close()
+        roleClientPool.invalidateAll(
+            preservingSlots: preserveUIClient ? ["ui"] : [],
+            shutdownInFlight: false
+        )
         dispatcher.resetStaleSkinHealGuard()
         dispatcher.resetAuthPermReportGuard()
+        if disconnectLifecycle {
+            _ = lifecycle.disconnect(host: activeHost)
+        }
+        return detachedHost
+    }
+
+    private func attachAndRepublish(_ connected: ConnectedProduct) {
+        attach(connected)
+        dispatcher.resetStaleSkinHealGuard()
+        dispatcher.resetAuthPermReportGuard()
+        dispatcher.applyRuntimeConfig(connected.config)
+        controller.republishCurrentState()
+        dispatcher.publishPermissionsSnapshot()
+        publishAppliedConfigRev(on: connected.host)
     }
 
     public func close() {
@@ -469,9 +391,12 @@ public final class OwodProductLink: @unchecked Sendable {
     }
 
     public func callAsUIClient(_ request: ServiceCallParams) throws -> [String: JSONValue] {
-        let keyed = request.withAutoIdempotencyKey(prefix: "speak-ui")
-        let client = try ensureUIClient(timeoutMs: keyed.timeoutMs ?? 5_000)
-        return try client.callService(keyed)
+        try roleClientPool.callService(
+            slot: "ui",
+            request,
+            idempotencyPrefix: "speak-ui",
+            timeoutMs: request.timeoutMs ?? 5_000
+        )
     }
 
     @discardableResult
@@ -486,13 +411,7 @@ public final class OwodProductLink: @unchecked Sendable {
         do {
             let connected = try connectProduct(socketPath: socketPath ?? resolvedSocketPath)
             machine.onHandshakeComplete()
-            attach(connected)
-            dispatcher.resetStaleSkinHealGuard()
-            dispatcher.resetAuthPermReportGuard()
-            dispatcher.applyRuntimeConfig(connected.config)
-            controller.republishCurrentState()
-            dispatcher.publishPermissionsSnapshot()
-            publishAppliedConfigRev()
+            attachAndRepublish(connected)
             return (connected.host, connected.hello, connected.registration)
         } catch let ctlErr as OwoCtlError {
             _ = machine.onError(ctlErr)
@@ -512,18 +431,23 @@ public final class OwodProductLink: @unchecked Sendable {
         var handled = 0
         let timeout = pollIntervalMs ?? -1
         while maxRequests.map({ handled < $0 }) ?? true {
-            if shutdownGate.isStopping { break }
+            if lifecycle.isStopRequested { break }
             publishQueue.drain()
             let event: OwoDaemonHostEvent?
             do {
                 event = try host.waitForEvent(
                     timeoutMs: timeout,
-                    wakeFd: publishQueue.wakePipe.readFileDescriptor
+                    wakePipe: lifecycle.wakePipe
                 )
-            } catch OwoCtlError.ioError(_, let code, _) where code == ECONNRESET || code == EPIPE || code == EBADF {
+            } catch OwoCtlError.ioError(_, let code, _)
+                where code == ECONNRESET || code == EPIPE || code == EBADF || code == ENOTCONN
+            {
                 break
             } catch OwoCtlError.invalidFrame(let msg) where msg.contains("unexpected EOF") {
                 break
+            } catch {
+                if lifecycle.isStopRequested { break }
+                throw error
             }
             publishQueue.drain()
             guard let event else { continue }
@@ -533,55 +457,61 @@ public final class OwodProductLink: @unchecked Sendable {
             case .exit(let reason):
                 if reason == "lifecycle.quit" {
                     triggerQuit()
+                } else if reason == "hub.draining" {
+                    lifecycle.noteHubDraining(reconnectAfterMs: host.lastHubDrainingReconnectMs)
                 }
                 return
             case .notify(let method, _, _, let params, let sync):
-                let notifyRev = params["payload"]?.objectValue?["config_rev"]?.uintValue
-                    ?? params["config_rev"]?.uintValue
                 if method == "stream.open" {
                     // Handled synchronously inside `OwoCtlClient.onStreamOpenFD` when reading the frame.
                     break
-                } else if sync == .resyncRequired {
-                    do {
-                        _ = try dispatcher.refreshRuntimeConfig()
-                        host.clearCursorResync()
-                        lock.withLock {
-                            let nextRev = max(pendingFetchedConfigRev ?? 0, notifyRev ?? 0)
-                            pendingFetchedConfigRev = nil
-                            if nextRev > 0 {
-                                appliedConfigRev = max(appliedConfigRev, nextRev)
+                }
+                do {
+                    _ = try host.processConfigNotification(
+                        serviceId: SpeakConstants.serviceID,
+                        method: method,
+                        params: params,
+                        sync: sync,
+                        hostId: "local",
+                        isRelevantKey: Self.isSpeakRelevantConfigKey,
+                        onSelfEcho: { rev, published in
+                            if published, let rev {
+                                lock.withLock { appliedConfigRev = max(appliedConfigRev, rev) }
                             }
-                        }
-                        publishAppliedConfigRev()
-                    } catch {
-                        let attempted = lock.withLock { () -> UInt64? in
-                            let r = pendingFetchedConfigRev ?? notifyRev
-                            pendingFetchedConfigRev = nil
-                            return r
-                        }
-                        publishAppliedConfigError(attemptedRev: attempted, error: error)
-                        dispatcher.onConfigRefreshError?(error)
-                    }
-                } else if SpeakServiceDispatcher.isConfigChangedNotification(method: method, params: params) {
-                    do {
-                        _ = try dispatcher.refreshRuntimeConfig()
-                        lock.withLock {
-                            let nextRev = max(pendingFetchedConfigRev ?? 0, notifyRev ?? 0)
-                            pendingFetchedConfigRev = nil
-                            if nextRev > 0 {
-                                appliedConfigRev = max(appliedConfigRev, nextRev)
+                        },
+                        onUnrelated: { rev, published in
+                            if published {
+                                lock.withLock { appliedConfigRev = max(appliedConfigRev, rev) }
                             }
+                        },
+                        onReload: { change in
+                            _ = try dispatcher.refreshRuntimeConfig()
+                            return lock.withLock {
+                                let nextRev = max(pendingFetchedConfigRev ?? 0, change?.configRev ?? 0)
+                                pendingFetchedConfigRev = nil
+                                if nextRev > 0 {
+                                    appliedConfigRev = max(appliedConfigRev, nextRev)
+                                }
+                                return appliedConfigRev
+                            }
+                        },
+                        resolveAttemptedRevOnError: {
+                            lock.withLock { pendingFetchedConfigRev }
+                        },
+                        onReloadError: { _, error in
+                            lock.withLock { pendingFetchedConfigRev = nil }
+                            dispatcher.onConfigRefreshError?(error)
+                        },
+                        publishStateOverride: { [publishQueue] stateParams in
+                            publishQueue.enqueueAsync(stateParams)
                         }
-                        publishAppliedConfigRev()
-                    } catch {
-                        let attempted = lock.withLock { () -> UInt64? in
-                            let r = pendingFetchedConfigRev ?? notifyRev
-                            pendingFetchedConfigRev = nil
-                            return r
-                        }
-                        publishAppliedConfigError(attemptedRev: attempted, error: error)
-                        dispatcher.onConfigRefreshError?(error)
-                    }
+                    )
+                } catch OwoCtlError.remoteError(let errObj) {
+                    dispatcher.onConfigRefreshError?(OwoCtlError.remoteError(errObj))
+                } catch OwoCtlError.invalidParams(let msg) {
+                    dispatcher.onConfigRefreshError?(OwoCtlError.invalidParams(msg))
+                } catch {
+                    throw error
                 }
             case .request(let id, let method, let params):
                 if method == "stream.open" {
@@ -616,60 +546,29 @@ public final class OwodProductLink: @unchecked Sendable {
                             throw error
                         }
                     }
-                } else if method == "service.call" {
-                    var executed = false
-                    let outcome = host.dispatchServiceCall(params: params) { _ in
-                        executed = true
-                        do {
-                            let result = try dispatcher.dispatchRequest(
-                                method: method,
-                                params: params,
-                                deferQuitSideEffect: true
-                            )
-                            return .success(result)
-                        } catch let permErr as SpeakPermissionDeniedError {
-                            return .failure(permErr.errorObject)
-                        } catch let ctlErr as OwoCtlError {
-                            if case .remoteError(let obj) = ctlErr {
-                                return .failure(obj)
-                            }
-                            return .failure(ErrorObject(code: ctlErr.errorCode, message: ctlErr.description, retryable: false))
-                        } catch let muteErr as HardMuteError {
-                            return .failure(ErrorObject(code: .unavailable, message: muteErr.description, retryable: true))
-                        } catch {
-                            return .failure(ErrorObject(code: .internalError, message: String(describing: error), retryable: false))
-                        }
-                    }
-                    switch outcome {
-                    case .success(let result):
-                        try host.replyOk(id: id, result: result)
-                        if executed && Self.isQuitRequest(method: method, params: params, result: result) {
-                            triggerQuit()
-                            return
-                        }
-                    case .failure(let errorObj):
-                        try host.replyErr(id: id, error: errorObj)
-                    }
                 } else {
-                    do {
-                        let result = try dispatcher.dispatchRequest(
-                            method: method,
-                            params: params,
-                            deferQuitSideEffect: true
-                        )
-                        try host.replyOk(id: id, result: result)
-                        if Self.isQuitRequest(method: method, params: params, result: result) {
+                    let didQuit = try lifecycle.replyWithDeferredQuit(
+                        host: host,
+                        id: id,
+                        method: method,
+                        params: params,
+                        dispatch: { reqMethod, reqParams in
+                            if reqMethod == "service.call" {
+                                var executed = false
+                                let outcome = host.dispatchServiceCall(params: reqParams) { _ in
+                                    executed = true
+                                    return dispatchSpeakRequest(method: reqMethod, params: reqParams)
+                                }
+                                return (outcome, executed)
+                            }
+                            return (dispatchSpeakRequest(method: reqMethod, params: reqParams), true)
+                        },
+                        onQuit: {
                             triggerQuit()
-                            return
                         }
-                    } catch let permErr as SpeakPermissionDeniedError {
-                        try host.replyErr(id: id, error: permErr.errorObject)
-                    } catch let ctlErr as OwoCtlError {
-                        try host.replyErr(id: id, error: ErrorObject(code: ctlErr.errorCode, message: ctlErr.description, retryable: false))
-                    } catch let muteErr as HardMuteError {
-                        try host.replyErr(id: id, error: ErrorObject(code: .unavailable, message: muteErr.description, retryable: true))
-                    } catch {
-                        try host.replyErr(id: id, error: ErrorObject(code: .internalError, message: String(describing: error), retryable: false))
+                    )
+                    if didQuit {
+                        return
                     }
                 }
                 handled += 1
@@ -677,79 +576,113 @@ public final class OwodProductLink: @unchecked Sendable {
         }
     }
 
+    private func dispatchSpeakRequest(
+        method: String,
+        params: [String: JSONValue]
+    ) -> Result<[String: JSONValue], ErrorObject> {
+        do {
+            let result = try dispatcher.dispatchRequest(
+                method: method,
+                params: params,
+                deferQuitSideEffect: true
+            )
+            return .success(result)
+        } catch let permErr as SpeakPermissionDeniedError {
+            return .failure(permErr.errorObject)
+        } catch let ctlErr as OwoCtlError {
+            if case .remoteError(let obj) = ctlErr {
+                return .failure(obj)
+            }
+            return .failure(ErrorObject(code: ctlErr.errorCode, message: ctlErr.description, retryable: false))
+        } catch let muteErr as HardMuteError {
+            return .failure(ErrorObject(code: .unavailable, message: muteErr.description, retryable: true))
+        } catch {
+            return .failure(ErrorObject(code: .internalError, message: String(describing: error), retryable: false))
+        }
+    }
+
+    private static func isSpeakRelevantConfigKey(_ key: String) -> Bool {
+        key.hasPrefix("speak.") || key.hasPrefix("display.") || key == "accessibility.reduce_motion"
+    }
+
     public func run(modeLabel: String) {
         let seed = UInt64(max(1, ProcessInfo.processInfo.processIdentifier)) ^ SpeakWallClock.nowUnixMs()
-        var reconnect = ReconnectMachine(config: reconnectBackoff, seed: seed)
-        let dirWatcher = SocketDirectoryWatcher(
+        lifecycle.reconfigureBackoff(reconnectBackoff, seed: seed)
+        lifecycle.startDirectoryWatch(
             socketPath: resolvedSocketPath,
-            queueLabel: "dev.owo-workshop.owo-speak.dir-watcher"
-        ) { [weak self] in
-            self?.signalWake()
-        }
-        dirWatcher.start()
-        defer { dirWatcher.stop() }
+            factory: SocketDirectoryWatcher.factory(queueLabel: "dev.owo-workshop.owo-speak.dir-watcher")
+        )
+        defer { lifecycle.stopDirectoryWatch() }
 
-        var pendingDelayMs: UInt64?
-        if let hello, let registration, inboundSession != nil {
-            reconnect.onHandshakeComplete()
+        func finishSessionAndScheduleReconnect(host activeHost: OwoDaemonHost) {
+            // Keep outbound UI client alive during clean shutdown so an in-flight UI quit RPC
+            // finishes reading its relayed `.resOk` before `close()` drains sessions.
+            _ = teardownSession(
+                preserveUIClient: lifecycle.isStopRequested,
+                disconnectLifecycle: true,
+                activeHost: activeHost
+            )
+        }
+
+        if let hello, let registration, let initialHost = inboundSession {
+            lifecycle.adoptConnectedHost(initialHost)
             print("owo-speak \(modeLabel) connected session=\(hello.sessionId) service=\(registration.serviceId) rev=\(registration.registryRev)")
             do {
                 try serve()
             } catch {
                 FileHandle.standardError.write(Data("Warning: owo-speak \(modeLabel) serve loop disconnected: \(error)\n".utf8))
             }
-            // Keep outbound uiHost alive during clean shutdown so an in-flight UI quit RPC
-            // finishes reading its relayed `.resOk` before `close()` drains sessions.
-            detachSessions(preserveUIClient: shutdownGate.isStopping)
-            pendingDelayMs = reconnect.onFailure()
+            finishSessionAndScheduleReconnect(host: initialHost)
         } else {
             print("owo-speak \(modeLabel) standalone mode (owod.sock unavailable; using LKG config encrypt=\(controller.vault.isEncryptionEnabled) skin=\(skinRegistry.currentSkin.id.rawValue))")
-            pendingDelayMs = reconnect.onFailure()
+            _ = lifecycle.recordConnectFailure(
+                OwoCtlError.ioError(context: "connect", code: ENOENT, message: "owod.sock unavailable")
+            )
         }
 
-        while !shutdownGate.isStopping {
-            if reconnect.isSecurityHalted {
+        while !lifecycle.isStopRequested {
+            if lifecycle.isSecurityHalted {
                 FileHandle.standardError.write(Data("Error: owo-speak \(modeLabel) reconnect halted due to security violation (fail-closed).\n".utf8))
                 return
             }
-            let delayMs = pendingDelayMs ?? reconnect.onFailure()
-            pendingDelayMs = nil
-            switch shutdownGate.waitOrWake(delayMs: delayMs) {
-            case .stopped:
-                return
-            case .woken:
-                reconnect.onDirEvent()
-                if let jitterMs = reconnect.nextWakeJitterMs(), shutdownGate.waitOrStopped(delayMs: jitterMs) {
+            _ = lifecycle.consumeReconnectWakeAndClampDeadline()
+            if !lifecycle.isReconnectDue() {
+                do {
+                    _ = try lifecycle.waitWhileDisconnected()
+                } catch {
+                    if !lifecycle.isStopRequested {
+                        FileHandle.standardError.write(Data("Error: owo-speak \(modeLabel) wake poll failed: \(error)\n".utf8))
+                    }
                     return
                 }
-            case .timedOut:
-                break
+                continue
             }
+            guard lifecycle.beginConnectAttempt() != nil else { return }
             do {
-                let conn = try reconnectToOwod(machine: &reconnect)
-                if shutdownGate.isStopping {
+                let connected = try connectProduct(socketPath: resolvedSocketPath)
+                if lifecycle.isStopRequested {
+                    connected.host.close()
                     detachSessions()
                     return
                 }
-                print("owo-speak \(modeLabel) reconnected session=\(conn.hello.sessionId) service=\(conn.registration.serviceId) rev=\(conn.registration.registryRev)")
+                attachAndRepublish(connected)
+                print("owo-speak \(modeLabel) reconnected session=\(connected.hello.sessionId) service=\(connected.registration.serviceId) rev=\(connected.registration.registryRev)")
                 do {
                     try serve()
                 } catch {
                     FileHandle.standardError.write(Data("Warning: owo-speak \(modeLabel) serve loop disconnected: \(error)\n".utf8))
                 }
-                detachSessions(preserveUIClient: shutdownGate.isStopping)
-                pendingDelayMs = reconnect.onFailure()
-            } catch let err as OwoCtlError {
-                if reconnect.isSecurityHalted {
-                    FileHandle.standardError.write(Data("Error: owo-speak \(modeLabel) reconnect halted fail-closed: \(err)\n".utf8))
-                    return
-                }
-                if case .waitingBackoff(_, let nextDelay) = reconnect.state {
-                    pendingDelayMs = nextDelay
-                }
+                finishSessionAndScheduleReconnect(host: connected.host)
             } catch {
-                if case .waitingBackoff(_, let nextDelay) = reconnect.state {
-                    pendingDelayMs = nextDelay
+                let disp = lifecycle.recordConnectFailure(error)
+                switch disp {
+                case .securityHalted:
+                    FileHandle.standardError.write(Data("Error: owo-speak \(modeLabel) reconnect halted fail-closed: \(error)\n".utf8))
+                    return
+                case .conflictExit, .quit:
+                    return
+                case .retry:
+                    break
                 }
             }
         }
@@ -778,7 +711,15 @@ public final class OwodProductLink: @unchecked Sendable {
             ?? vaultRoot?.appendingPathComponent("lkg-config.json", isDirectory: false)
             ?? SpeakRuntimeConfig.defaultLKGURL(environment: environment)
 
-        let initialIdempotency = IdempotencyTable()
+        let lifecycle = try UnixOwoDaemonLifecycle(
+            seed: UInt64(max(1, ProcessInfo.processInfo.processIdentifier)) ^ SpeakWallClock.nowUnixMs()
+        )
+        let roleClientPool = OwoRoleClientPool.unixSocket(
+            socketPath: resolvedSockPath,
+            version: SpeakConstants.runtimeVersion,
+            instancePrefix: "speak",
+            defaultTimeoutMs: OwodProductLink.outboundSocketTimeoutMs
+        )
         let pendingShmSlotsLock = NSLock()
         var pendingShmSlots: [(UInt32, RmsShmSlot)] = []
         var connected: ConnectedProduct?
@@ -787,8 +728,8 @@ public final class OwodProductLink: @unchecked Sendable {
             connected = try connectProductSession(
                 socketPath: resolvedSockPath,
                 lkgConfigURL: resolvedLKGURL,
-                cursor: SyncCursor(),
-                idempotency: initialIdempotency,
+                cursor: lifecycle.cursor,
+                idempotency: lifecycle.idempotency,
                 onStartupWarning: onStartupWarning,
                 onStreamOpenFD: { _, streamID, kind, ownedFD in
                     guard kind == .shm else { return }
@@ -819,7 +760,7 @@ public final class OwodProductLink: @unchecked Sendable {
         let shmDir = vault.rootDirectory.appendingPathComponent("shm", isDirectory: true)
         let (rmsSlot, _) = try RmsShmSlot.createUnlinked(in: shmDir)
 
-        let publishQueue = try SpeakPublishQueue(hostProvider: { nil })
+        let publishQueue = SpeakPublishQueue(wakePipe: lifecycle.wakePipe, hostProvider: { nil })
         publishQueue.onError = onStatePublishError
         let rpcTransport = DaemonHostRPCTransport(publisher: publishQueue)
         rpcTransport.bind(connected?.host)
@@ -920,6 +861,8 @@ public final class OwodProductLink: @unchecked Sendable {
         }
 
         let link = OwodProductLink(
+            lifecycle: lifecycle,
+            roleClientPool: roleClientPool,
             publishQueue: publishQueue,
             rpcTransport: rpcTransport,
             dynamicBroker: dynamicBroker,
@@ -931,12 +874,10 @@ public final class OwodProductLink: @unchecked Sendable {
             controller: controller,
             coordinator: coordinator,
             skinRegistry: skinRegistry,
-            dispatcher: dispatcher,
-            idempotencyTable: initialIdempotency
+            dispatcher: dispatcher
         )
         publishQueue.setHostProvider { [weak link] in link?.inboundSession }
         if let connected {
-            link.syncCursor = connected.host.cursor
             link.attach(connected)
             let bufferedSlots = pendingShmSlotsLock.withLock { () -> [(UInt32, RmsShmSlot)] in
                 let drained = pendingShmSlots
@@ -947,7 +888,7 @@ public final class OwodProductLink: @unchecked Sendable {
                 _ = controller.attachRmsShmStream(streamID: streamID, slot: slot)
             }
             link.appliedConfigRev = connected.configRev
-            link.publishAppliedConfigRev()
+            link.publishAppliedConfigRev(on: connected.host)
         }
         return link
     }
@@ -961,12 +902,11 @@ public final class OwodProductLink: @unchecked Sendable {
     }
 
     private func connectProduct(socketPath: String) throws -> ConnectedProduct {
-        let cursor = lock.withLock { syncCursor }
         return try Self.connectProductSession(
             socketPath: socketPath,
             lkgConfigURL: lkgConfigURL,
-            cursor: cursor,
-            idempotency: idempotencyTable,
+            cursor: lifecycle.cursor,
+            idempotency: lifecycle.idempotency,
             onStartupWarning: onStartupWarning,
             onStreamOpenFD: makeStreamOpenFDHandler()
         )
@@ -1002,8 +942,6 @@ public final class OwodProductLink: @unchecked Sendable {
             _ fd: OwnedFileDescriptor
         ) throws -> Void)?
     ) throws -> ConnectedProduct {
-        try SafePathPolicy.refuseSymlinksOnAncestors(socketPath)
-        try OwoCtlSwift.verifySocketFile(socketPath)
         let host = try OwoDaemonHost.connect(
             path: socketPath,
             hello: .speakDefault(),
@@ -1044,7 +982,7 @@ public final class OwodProductLink: @unchecked Sendable {
                 onStartupWarning?("Warning: owo-speak failed to subscribe to config.changed: \(error)")
             }
             let manifest = SpeakController.buildAbilityManifest()
-            let registration = try host.client.register(.speakDefault(abilities: manifest))
+            let registration = try host.register(.speakDefault(abilities: manifest))
 
             var hydratedConfig: SpeakRuntimeConfig
             if let rawRemoteConfig {
@@ -1118,15 +1056,12 @@ public final class OwodProductLink: @unchecked Sendable {
 
     private func attach(_ connected: ConnectedProduct) {
         connected.host.setStreamOpenFDHandler(makeStreamOpenFDHandler())
-        let old = lock.withLock { () -> OwoDaemonHost? in
-            let prev = host
-            host = connected.host
+        lifecycle.adoptConnectedHost(connected.host)
+        lock.withLock {
             helloResult = connected.hello
             registerResult = connected.registration
             appliedConfigRev = connected.configRev
-            return prev
         }
-        old?.close()
         rpcTransport.bind(connected.host)
         publishQueue.setHostProvider { [weak self] in self?.inboundSession }
         let liveBroker = OwoCtlHardwareOverlayBroker(
@@ -1135,49 +1070,6 @@ public final class OwodProductLink: @unchecked Sendable {
             onFallbackWarning: onStartupWarning
         )
         dynamicBroker.setLiveBroker(liveBroker)
-    }
-
-    private func ensureUIClient(timeoutMs: UInt64) throws -> OwoDaemonHost {
-        try ensureRoleClient(slot: .ui, timeoutMs: timeoutMs)
-    }
-
-    /// Global `display.*` writes use a second `role=client` host so an in-flight
-    /// `SpeakUIActions` call can wait on `uiHost` while the serve thread writes config.
-    private func ensureConfigClient(timeoutMs: UInt64) throws -> OwoDaemonHost {
-        try ensureRoleClient(slot: .config, timeoutMs: timeoutMs)
-    }
-
-    private enum RoleClientSlot {
-        case ui
-        case config
-    }
-
-    private func ensureRoleClient(slot: RoleClientSlot, timeoutMs: UInt64) throws -> OwoDaemonHost {
-        let existing = lock.withLock { slot == .ui ? uiHost : configHost }
-        if let existing, !existing.client.isPoisoned {
-            return existing
-        }
-        existing?.close()
-        let prefix = slot == .ui ? "speak-ui" : "speak-cfg"
-        let identity = ClientIdentity(
-            serviceId: nil,
-            version: SpeakConstants.runtimeVersion,
-            pid: UInt32(ProcessInfo.processInfo.processIdentifier),
-            instanceId: "\(prefix)-\(UUID().uuidString.prefix(8).lowercased())"
-        )
-        let client = try OwoDaemonHost.connect(
-            path: resolvedSocketPath,
-            hello: HelloParams(role: .client, client: identity),
-            timeoutMs: timeoutMs
-        )
-        lock.withLock {
-            if slot == .ui {
-                uiHost = client
-            } else {
-                configHost = client
-            }
-        }
-        return client
     }
 
     private func emitTransitionEvents(params: StatePublishParams, sequence: UInt64, gap: SpeakPublishGap?) {
@@ -1226,31 +1118,19 @@ public final class OwodProductLink: @unchecked Sendable {
         }
     }
 
-    private func publishAppliedConfigRev() {
-        let payload = lock.withLock { () -> [String: JSONValue] in
-            configApplyTracker.recordApplied(rev: appliedConfigRev)
-        }
-        publishQueue.enqueueAsync(StatePublishParams(
-            serviceId: SpeakConstants.serviceID,
-            key: appliedConfigStateKey(serviceId: SpeakConstants.serviceID),
-            payload: payload,
-            hostId: "local"
-        ))
-    }
-
-    private func publishAppliedConfigError(attemptedRev: UInt64?, error: Error) {
-        let payload = lock.withLock { () -> [String: JSONValue] in
-            configApplyTracker.recordApplyError(
-                attemptedRev: attemptedRev,
-                errorMessage: String(describing: error)
+    private func publishAppliedConfigRev(on activeHost: OwoDaemonHost? = nil) {
+        guard let host = activeHost ?? inboundSession else { return }
+        let rev = lock.withLock { appliedConfigRev }
+        do {
+            let params = try host.recordConfigAppliedParams(
+                serviceId: SpeakConstants.serviceID,
+                rev: rev,
+                hostId: "local"
             )
+            publishQueue.enqueueAsync(params)
+        } catch {
+            publishQueue.onError?(error)
         }
-        publishQueue.enqueueAsync(StatePublishParams(
-            serviceId: SpeakConstants.serviceID,
-            key: appliedConfigStateKey(serviceId: SpeakConstants.serviceID),
-            payload: payload,
-            hostId: "local"
-        ))
     }
 }
 
@@ -1289,12 +1169,13 @@ extension OwodProductLink: SpeakControlPlanePort {
         guard inboundSession != nil else {
             throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod disconnected")
         }
-        let client = try ensureConfigClient(timeoutMs: 5_000)
         let rev = lock.withLock { appliedConfigRev }
-        let res = try Self.setSpeakConfig(
-            host: client,
+        let res = try roleClientPool.setConfig(
+            slot: "config",
             entries: entries,
-            expectedRev: rev > 0 ? rev : nil
+            expectedRev: rev > 0 ? rev : nil,
+            includeClientId: false,
+            timeoutMs: 5_000
         )
         if let nextRev = res["config_rev"]?.uintValue {
             lock.withLock { appliedConfigRev = max(appliedConfigRev, nextRev) }

@@ -791,4 +791,93 @@ final class FrameAppRuntimeAndCommandsTests: XCTestCase {
             }
         }
     }
+
+    @MainActor
+    func testFrameAppRuntimeWiresSleepWakeObserverAndUsesSharedLifecycleWithZeroRawPoll() throws {
+        let controller = FrameController(
+            windowBackend: MockWindowBackend(),
+            permissions: PermissionCoordinator(backend: MockPermissionBackend(accessibilityTrusted: true), guiCapable: true)
+        )
+        let router = FrameActionRouter(controller: controller, isConnectedToOwod: false)
+        let wakeCenter = NotificationCenter()
+        let runtime = FrameAppRuntime(
+            controller: controller,
+            router: router,
+            hotkeySource: MockHotkeySource(),
+            statusController: FrameStatusItemController(installStatusItem: false, accessibilityTrusted: true),
+            socketPath: "/tmp/owo-frame-wake-test-\(UUID().uuidString.prefix(8))/owod.sock",
+            standaloneFallback: true,
+            wakeNotificationCenter: wakeCenter,
+            errorSink: { _ in },
+            onTerminate: {}
+        )
+        runtime.start(startDaemon: false)
+        defer { runtime.stop() }
+
+        let session = try XCTUnwrap(runtime.session)
+        XCTAssertEqual(session.wakeSignalCount, 0)
+        wakeCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        XCTAssertEqual(session.wakeSignalCount, 1, "didWakeNotification must signal FrameDaemonSession wake")
+
+        runtime.stop()
+        wakeCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        XCTAssertEqual(session.wakeSignalCount, 1, "stop() must unsubscribe sleep-wake observer")
+
+        // Calling stop() before start() must never install a late sleep-wake observer.
+        let wakeCenter2 = NotificationCenter()
+        let runtime2 = FrameAppRuntime(
+            controller: controller,
+            router: router,
+            hotkeySource: MockHotkeySource(),
+            statusController: FrameStatusItemController(installStatusItem: false, accessibilityTrusted: true),
+            socketPath: "/tmp/owo-frame-wake-test-\(UUID().uuidString.prefix(8))/owod.sock",
+            standaloneFallback: true,
+            wakeNotificationCenter: wakeCenter2,
+            errorSink: { _ in },
+            onTerminate: {}
+        )
+        runtime2.stop()
+        runtime2.start(startDaemon: false)
+        let session2 = try XCTUnwrap(runtime2.session)
+        wakeCenter2.post(name: NSWorkspace.didWakeNotification, object: nil)
+        XCTAssertEqual(session2.wakeSignalCount, 0, "stop() before start() must prevent late observer registration")
+
+        // shutdownFromSignal() must also unsubscribe sleep-wake observer.
+        let wakeCenter3 = NotificationCenter()
+        let runtime3 = FrameAppRuntime(
+            controller: controller,
+            router: router,
+            hotkeySource: MockHotkeySource(),
+            statusController: FrameStatusItemController(installStatusItem: false, accessibilityTrusted: true),
+            socketPath: "/tmp/owo-frame-wake-test-\(UUID().uuidString.prefix(8))/owod.sock",
+            standaloneFallback: true,
+            wakeNotificationCenter: wakeCenter3,
+            errorSink: { _ in },
+            onTerminate: {}
+        )
+        runtime3.start(startDaemon: false)
+        let session3 = try XCTUnwrap(runtime3.session)
+        wakeCenter3.post(name: NSWorkspace.didWakeNotification, object: nil)
+        XCTAssertEqual(session3.wakeSignalCount, 1)
+        runtime3.shutdownFromSignal()
+        wakeCenter3.post(name: NSWorkspace.didWakeNotification, object: nil)
+        XCTAssertEqual(session3.wakeSignalCount, 1, "shutdownFromSignal() must unsubscribe sleep-wake observer")
+
+        let pkgRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let sessionSource = try String(
+            contentsOf: pkgRoot.appendingPathComponent("Sources/OwoFrameCore/FrameDaemonSession.swift"),
+            encoding: .utf8
+        )
+        let mainSource = try String(
+            contentsOf: pkgRoot.appendingPathComponent("Sources/OwoFrameApp/OwoFrameMain.swift"),
+            encoding: .utf8
+        )
+        XCTAssertFalse(sessionSource.contains("Darwin.poll("), "FrameDaemonSession must delegate polling to OwoDaemonLifecycle")
+        XCTAssertTrue(sessionSource.contains("UnixOwoDaemonLifecycle"), "FrameDaemonSession must use shared OwoDaemonLifecycle")
+        XCTAssertTrue(sessionSource.contains("OwoSharedRoleClientPoolCache"), "callFrameControl must use pooled role=client")
+        XCTAssertTrue(mainSource.contains("NSWorkspace.shared.notificationCenter"), "OwoFrameMain must wire host sleep-wake NotificationCenter")
+    }
 }

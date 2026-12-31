@@ -1,8 +1,7 @@
 import Darwin
 import Foundation
-import OwoCtlSwift
+@testable import OwoCtlSwift
 import XCTest
-@testable import OwoKit
 
 private final class LockedResult<T>: @unchecked Sendable {
     private let lock = NSLock()

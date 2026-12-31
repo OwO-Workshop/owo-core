@@ -406,30 +406,6 @@ public final class MacroDaemonSession: @unchecked Sendable {
         }
         lock.unlock()
     }
-
-    /// Unified notification router for `event.emit` and direct theme/config topics.
-    public static func handleNormalizedNotification(
-        method: String,
-        params: [String: JSONValue]
-    ) -> (topic: String, payload: [String: JSONValue])? {
-        normalizedNotificationTopic(method: method, params: params)
-    }
-
-    /// Normalizes `event.emit` and direct topic notifications onto one router.
-    public static func normalizedNotificationTopic(
-        method: String,
-        params: [String: JSONValue]
-    ) -> (topic: String, payload: [String: JSONValue])? {
-        if method == "event.emit" {
-            guard let topic = params["topic"]?.stringValue else { return nil }
-            let payload = params["payload"]?.objectValue ?? params
-            return (topic, payload)
-        }
-        if method == MacroDaemonRunner.configChangedTopic {
-            return (method, params)
-        }
-        return nil
-    }
 }
 
 /// Bounded input FIFO that counts dropped oldest events.
@@ -473,23 +449,4 @@ final class MacroInputEventQueue: @unchecked Sendable {
 final class HotkeySourceHandle: @unchecked Sendable {
     let source: GlobalHotkeySource
     init(_ source: GlobalHotkeySource) { self.source = source }
-}
-
-final class MacroReconnectWakeFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var triggered = false
-
-    func mark() {
-        lock.lock()
-        triggered = true
-        lock.unlock()
-    }
-
-    func consume() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        let was = triggered
-        triggered = false
-        return was
-    }
 }

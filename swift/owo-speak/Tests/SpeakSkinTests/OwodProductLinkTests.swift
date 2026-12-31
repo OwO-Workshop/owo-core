@@ -57,8 +57,16 @@ final class OwodProductLinkTests: XCTestCase {
         )
         XCTAssertFalse(appMain.contains("runOwodReconnectLoop"), "reconnect loop must leave OwoSpeakApp")
         XCTAssertFalse(appMain.contains("DaemonShutdownGate"), "DaemonShutdownGate must leave OwoSpeakApp")
+        XCTAssertFalse(
+            appMain.contains("inboundSession?.close()"),
+            "OwoSpeakApp/main.swift must rely on stack.signalStop() shutdownTransport() instead of cross-thread close() (#695)"
+        )
+        XCTAssertFalse(blob.contains("class DaemonShutdownGate"), "DaemonShutdownGate shadow gate must stay deleted (#695)")
+        XCTAssertFalse(blob.contains("func ensureRoleClient"), "bespoke ensureRoleClient must stay deleted (#695)")
         XCTAssertTrue(blob.contains("OwodProductLink"), "OwodProductLink must own the Speak owod link")
         XCTAssertTrue(blob.contains("OwoDaemonHost"), "OwodProductLink must use OwoDaemonHost")
+        XCTAssertTrue(blob.contains("UnixOwoDaemonLifecycle"), "OwodProductLink must use shared OwoDaemonLifecycle (#695)")
+        XCTAssertTrue(blob.contains("OwoRoleClientPool"), "OwodProductLink must use shared OwoRoleClientPool (#695)")
     }
 
     func testMainSwiftHasNoReconnectLoop() throws {
