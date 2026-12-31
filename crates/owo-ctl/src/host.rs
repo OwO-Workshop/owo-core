@@ -10,8 +10,8 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Map, Value};
@@ -31,13 +31,257 @@ use crate::reconnect::{SessionExit, parse_hub_draining_reconnect_ms};
 use crate::stream::{StreamFdKind, StreamTransport, drain_stream_fd, recv_stream_fd};
 use crate::{MAX_FRAME_BYTES, MAX_INFLIGHT_REQUESTS};
 
-/// Pre-received `SCM_RIGHTS` stream handoff captured if `stream.open` arrives interleaved
-/// during an outbound [`DaemonHost::call`], preserving the `u32 BE` framing boundary.
+/// Pre-received `SCM_RIGHTS` stream handoff captured on `stream.open` (during either an
+/// interleaved outbound [`DaemonHost::call`] or an idle [`DaemonHost::next_event`]), preserving
+/// the `u32 BE` framing boundary.
 #[derive(Debug)]
 pub struct PendingStreamOpen {
+    /// Validated `stream.open` notification metadata.
     pub notify: StreamOpenNotify,
+    /// Exact 4-byte big-endian `stream_id` tag received alongside the descriptor.
     pub tag: [u8; 4],
+    /// Received `FD_CLOEXEC` file descriptor validated against the declared [`StreamFdKind`].
     pub fd: OwnedFd,
+}
+
+/// Resolves the expected `SCM_RIGHTS` [`StreamFdKind`] from a [`StreamOpenNotify`], returning
+/// `None` for in-band streams that carry no ancillary file descriptor.
+#[must_use]
+pub const fn resolve_stream_fd_kind(notify: &StreamOpenNotify) -> Option<StreamFdKind> {
+    if let Some(fd_kind) = notify.fd_kind {
+        return Some(fd_kind);
+    }
+    match notify.transport {
+        Some(StreamTransport::Shm) => Some(StreamFdKind::Shm),
+        Some(StreamTransport::Fd) => Some(StreamFdKind::Socket),
+        _ => None,
+    }
+}
+
+/// Bounded cap on queued inbound frames/streams buffered while awaiting an outbound `call()` reply.
+pub(crate) const MAX_PENDING_INBOUND_ITEMS: usize = 1_024;
+
+/// FIFO item buffered while an outbound `call()` awaits its correlated reply, preserving exact
+/// wire order between `Envelope` frames and pre-received `SCM_RIGHTS` `stream.open` handoffs.
+#[derive(Debug)]
+pub(crate) enum PendingHostItem {
+    Frame(Envelope),
+    StreamOpen(PendingStreamOpen),
+}
+
+/// Persistent control-plane state carried across `owod.sock` hub reconnects and `hub.draining`
+/// handoffs by [`DaemonHost`], [`crate::ProductDaemonRunner`], and Tokio hosts/runners.
+#[derive(Debug, Default)]
+pub struct DaemonSessionState {
+    /// Monotonic `(hub_epoch, last_seen_seq, resync_required)` transition cursor.
+    pub cursor: SyncCursor,
+    /// Owner-side bounded monotonic-TTL `service.call` idempotency table.
+    pub idempotency: IdempotencyTable,
+    /// Live `<service_id>.applied_config` revision and apply-error drift tracker.
+    pub config_tracker: ConfigApplyTracker,
+    /// Shared handle reused across async Tokio reconnects so live tasks holding
+    /// `IdempotencyAbortGuard` always settle into the active table instead of an orphaned `Arc`.
+    shared_idempotency: Option<Arc<Mutex<IdempotencyTable>>>,
+}
+
+impl DaemonSessionState {
+    /// Creates fresh reconnect state with an empty cursor, default idempotency table, and clean
+    /// config apply tracker.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a persistent shared [`IdempotencyTable`] handle for async Tokio sessions, moving
+    /// any pre-populated `self.idempotency` into the shared handle on first use.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn shared_idempotency_handle(&mut self) -> Arc<Mutex<IdempotencyTable>> {
+        if let Some(ref handle) = self.shared_idempotency {
+            return Arc::clone(handle);
+        }
+        let handle = Arc::new(Mutex::new(std::mem::take(&mut self.idempotency)));
+        self.shared_idempotency = Some(Arc::clone(&handle));
+        handle
+    }
+}
+
+/// Shared pure helpers for `state.publish` (`applied_config`), `state.watch`, `events.subscribe`,
+/// and `config.get` resync so sync [`DaemonHost`] and async `TokioDaemonHost` share one protocol
+/// implementation.
+pub(crate) fn build_applied_config_publish_map(
+    tracker: &ConfigApplyTracker,
+    service_id: &str,
+) -> Result<Map<String, Value>, CtlError> {
+    let pub_params = tracker.state_publish_params(service_id)?;
+    let val = serde_json::to_value(&pub_params)
+        .map_err(|err| CtlError::InvalidFrame(format!("serialize state.publish: {err}")))?;
+    let Value::Object(map) = val else {
+        return Err(CtlError::InvalidFrame(
+            "state.publish params did not serialize to object".into(),
+        ));
+    };
+    Ok(map)
+}
+
+pub(crate) fn build_state_watch_map(
+    service_id: Option<String>,
+    key: Option<String>,
+    host_id: Option<String>,
+    hub_epoch: Option<u64>,
+    since_seq: Option<u64>,
+) -> Result<Map<String, Value>, CtlError> {
+    let watch = StateWatchParams {
+        service_id,
+        key,
+        host_id,
+        hub_epoch: since_seq.and(hub_epoch),
+        since_seq,
+    };
+    watch.validate()?;
+    let val = serde_json::to_value(&watch)
+        .map_err(|err| CtlError::InvalidFrame(format!("serialize state.watch: {err}")))?;
+    let Value::Object(map) = val else {
+        return Err(CtlError::InvalidFrame(
+            "state.watch params did not serialize to object".into(),
+        ));
+    };
+    Ok(map)
+}
+
+pub(crate) fn build_event_subscribe_map(
+    cursor: &SyncCursor,
+    hello_epoch: Option<u64>,
+    topics: Vec<String>,
+) -> Result<Map<String, Value>, CtlError> {
+    let active_epoch = cursor.hub_epoch().or(hello_epoch);
+    let since_seq = cursor.since_seq_for_epoch(active_epoch);
+    let sub = EventSubscribeParams {
+        topics,
+        hub_epoch: since_seq.and(active_epoch),
+        since_seq,
+        extra: Map::new(),
+    };
+    sub.validate()?;
+    let val = serde_json::to_value(&sub)
+        .map_err(|err| CtlError::InvalidFrame(format!("serialize events.subscribe: {err}")))?;
+    let Value::Object(map) = val else {
+        return Err(CtlError::InvalidFrame(
+            "events.subscribe params did not serialize to object".into(),
+        ));
+    };
+    Ok(map)
+}
+
+/// Reduces an `events.subscribe` result against `cursor` while preserving any pre-existing
+/// `cursor.needs_resync()` flag (e.g., from a `hello` `hub_epoch` rollover), since
+/// `events.subscribe` does not itself fetch state or config snapshots.
+pub(crate) fn apply_events_subscribe_result(
+    cursor: &mut SyncCursor,
+    hello_epoch: Option<u64>,
+    raw: Map<String, Value>,
+) -> Result<(EventSubscribeSyncOutcome, Vec<Envelope>), CtlError> {
+    let prior_resync = cursor.needs_resync();
+    let active_epoch = cursor.hub_epoch().or(hello_epoch);
+    let wire_resync_required = raw
+        .get("resync_required")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let replayed: Vec<Map<String, Value>> = raw
+        .get("replayed_events")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(|v| v.as_object().cloned()).collect())
+        .unwrap_or_default();
+    let parsed: EventSubscribeResult = serde_json::from_value(Value::Object(raw))
+        .map_err(|err| CtlError::InvalidFrame(format!("invalid events.subscribe result: {err}")))?;
+    let has_replayed = !replayed.is_empty();
+    let mut queued = Vec::with_capacity(replayed.len());
+    for mut ev in replayed {
+        let ev_seq = ev.get("seq").and_then(Value::as_u64);
+        let ev_ts = ev.get("ts_ms").and_then(Value::as_u64);
+        if !ev.contains_key("hub_epoch")
+            && let Some(ep) = parsed.hub_epoch.or(active_epoch)
+        {
+            ev.insert("hub_epoch".to_owned(), Value::from(ep));
+        }
+        queued.push(Envelope::Notify {
+            method: "event.emit".to_owned(),
+            seq: ev_seq,
+            ts_ms: ev_ts,
+            params: ev,
+        });
+    }
+    let effective_resync = prior_resync || wire_resync_required;
+    if effective_resync {
+        cursor.mark_resync_required();
+    } else if !has_replayed {
+        cursor.observe_snapshot(parsed.hub_epoch.or(active_epoch), parsed.seq);
+    }
+    Ok((
+        EventSubscribeSyncOutcome {
+            result: parsed,
+            resync_required: effective_resync,
+        },
+        queued,
+    ))
+}
+
+pub(crate) fn extract_resync_config(
+    cfg_res: &Map<String, Value>,
+) -> (Option<Map<String, Value>>, Option<u64>) {
+    let config_rev = cfg_res
+        .get("config_rev")
+        .and_then(Value::as_u64)
+        .or_else(|| cfg_res.get("generation").and_then(Value::as_u64));
+    let config = cfg_res.get("config").and_then(Value::as_object).cloned();
+    (config, config_rev)
+}
+
+/// Extra read descriptor registered alongside the control socket in
+/// [`DaemonHost::run_reactor_with_options`] and [`HostRpcSlot::run_reactor_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReactorFd {
+    /// Open non-negative file descriptor registered for `PollInterest::Readable`.
+    pub fd: RawFd,
+    /// Caller-chosen token returned in [`ReactorStep::ExtraFd`].
+    pub token: usize,
+    /// When `true`, automatically drains pending bytes via [`crate::drain_wake_fd`] on readiness
+    /// and deregisters on hangup (used for [`crate::WakePipe`] / [`crate::SignalWake`] FDs).
+    pub drain_wake: bool,
+}
+
+/// Step delivered to [`DaemonHost::run_reactor_with_options`] and
+/// [`HostRpcSlot::run_reactor_with_options`].
+#[derive(Debug)]
+pub enum ReactorStep {
+    /// Called before parking on [`FdPoller`] to flush pending publishes, worker completions, or
+    /// maintenance timers. Return [`StepAction::Wait`] with `None` for `0 Hz` idle blocking.
+    Tick,
+    /// Called for each inbound [`HostEvent`] received from `owod`.
+    Event(HostEvent),
+    /// Called when an extra registered [`ReactorFd`] reports readability or hangup.
+    ExtraFd {
+        /// Caller-chosen [`ReactorFd::token`].
+        token: usize,
+        /// Descriptor that became ready or hung up.
+        fd: RawFd,
+        /// Whether the descriptor is readable.
+        readable: bool,
+        /// Whether the peer closed or errored on the descriptor.
+        hangup: bool,
+    },
+}
+
+/// Configuration for [`DaemonHost::run_reactor_with_options`] and
+/// [`HostRpcSlot::run_reactor_with_options`].
+#[derive(Default)]
+pub struct ReactorOptions<'a> {
+    /// Optional primary wake descriptor (e.g., [`crate::SignalWake::read_fd`]) auto-drained on
+    /// readiness and deregistered on hangup.
+    pub wake_fd: Option<RawFd>,
+    /// Additional read descriptors monitored in the same `kqueue`/`poll(2)` wait.
+    pub extra_fds: &'a [ReactorFd],
+    /// Optional live wakeup counter incremented after every [`FdPoller::wait`] return.
+    pub wakeups_counter: Option<&'a AtomicU64>,
 }
 
 /// High-level inbound event surfaced by [`DaemonHost::next_event`].
@@ -89,15 +333,21 @@ pub enum StepAction {
 /// Outcome returned by [`DaemonHost::watch_state_with_cursor`].
 #[derive(Debug, Clone)]
 pub struct StateWatchSyncOutcome {
+    /// Final validated `state.watch` response (full resync snapshot when `did_resync` is `true`).
     pub result: StateWatchResult,
+    /// Whether `owod` reported `resync_required: true` on the initial incremental watch.
     pub resync_required: bool,
+    /// Whether a full-snapshot `state.watch` (`since_seq: None`) ran to recover from a gap.
     pub did_resync: bool,
 }
 
 /// Outcome returned by [`DaemonHost::subscribe_events_with_cursor`].
 #[derive(Debug, Clone)]
 pub struct EventSubscribeSyncOutcome {
+    /// Validated `events.subscribe` response from `owod`.
     pub result: EventSubscribeResult,
+    /// Whether full state/config resync is required (either from a prior `hello` epoch rollover
+    /// or `resync_required: true` on the subscribe response).
     pub resync_required: bool,
 }
 
@@ -105,15 +355,20 @@ pub struct EventSubscribeSyncOutcome {
 /// hub epoch rollover.
 #[derive(Debug, Clone)]
 pub struct ResyncSnapshot {
+    /// Concatenated `StateEntry` snapshots returned by all requested `watch_filters`.
     pub state_entries: Vec<StateEntry>,
+    /// Full config object returned by `config.get`, if present.
     pub config: Option<Map<String, Value>>,
+    /// Authoritative configuration revision (`config_rev` or canonical `generation`), if present.
     pub config_rev: Option<u64>,
 }
 
-/// Outcome returned by [`DaemonHost::run_reactor`].
+/// Outcome returned by [`DaemonHost::run_reactor`] and [`DaemonHost::run_reactor_with_options`].
 #[derive(Debug)]
 pub struct ReactorOutcome {
+    /// Reason the reactor loop terminated.
     pub exit: SessionExit,
+    /// Total number of `FdPoller::wait` returns observed during the session.
     pub wakeups: u64,
 }
 
@@ -130,8 +385,8 @@ pub struct DaemonHost<S = UnixStream> {
     cursor: SyncCursor,
     max_frame_bytes: usize,
     next_odd_id: u64,
-    pending_inbound: VecDeque<Envelope>,
-    pending_stream_opens: VecDeque<PendingStreamOpen>,
+    pending_items: VecDeque<PendingHostItem>,
+    pending_req_count: usize,
     pending_exit: Option<SessionExit>,
     drain_unexpected_stream_fds: bool,
     idempotency: IdempotencyTable,
@@ -177,6 +432,44 @@ impl DaemonHost<UnixStream> {
         Ok(host)
     }
 
+    /// Connects with `state.cursor` and restores `state.idempotency` and `state.config_tracker`
+    /// only after `hello` succeeds, leaving `state` untouched if connect or handshake fails.
+    pub fn connect_with_state(
+        socket_path: &Path,
+        timeout: Duration,
+        policy: &PeerAuthPolicy,
+        hello: &HelloParams,
+        state: &mut DaemonSessionState,
+    ) -> Result<Self, CtlError> {
+        let mut host = Self::connect(socket_path, timeout, policy, hello, state.cursor.clone())?;
+        host.restore_session_state(state);
+        Ok(host)
+    }
+
+    /// Connects using `state`, runs post-`hello` initialization `init`, and unconditionally saves
+    /// updated `SyncCursor`, `IdempotencyTable`, and `ConfigApplyTracker` back into `state` if
+    /// `init` returns `Err`.
+    pub fn connect_and_init_with_state<R, E>(
+        socket_path: &Path,
+        timeout: Duration,
+        policy: &PeerAuthPolicy,
+        hello: &HelloParams,
+        state: &mut DaemonSessionState,
+        init: impl FnOnce(&mut Self) -> Result<R, E>,
+    ) -> Result<(Self, R), E>
+    where
+        E: From<CtlError>,
+    {
+        let mut host = Self::connect_with_state(socket_path, timeout, policy, hello, state)?;
+        match init(&mut host) {
+            Ok(extra) => Ok((host, extra)),
+            Err(err) => {
+                host.save_session_state(state);
+                Err(err)
+            }
+        }
+    }
+
     /// Attaches the underlying `UnixStream` file descriptor for `FdPoller` and `SCM_RIGHTS` handling
     /// when constructed from `UnixStream::pair()` via [`Self::from_client`].
     #[must_use]
@@ -204,6 +497,16 @@ impl<S: Read + Write> DaemonHost<S> {
         let max_frame_bytes = (session.hello.max_frame_bytes as usize).min(MAX_FRAME_BYTES);
         let next_odd_id = session.client.next_request_id();
         let stream = session.client.into_inner();
+        let pending_req_count = session
+            .buffered_frames
+            .iter()
+            .filter(|e| matches!(e, Envelope::Req { .. }))
+            .count();
+        let pending_items = session
+            .buffered_frames
+            .into_iter()
+            .map(PendingHostItem::Frame)
+            .collect();
         Self {
             stream,
             raw_fd: None,
@@ -212,10 +515,10 @@ impl<S: Read + Write> DaemonHost<S> {
             cursor: session.cursor,
             max_frame_bytes,
             next_odd_id,
-            pending_inbound: VecDeque::from(session.buffered_frames),
-            pending_stream_opens: VecDeque::new(),
+            pending_items,
+            pending_req_count,
             pending_exit: None,
-            drain_unexpected_stream_fds: false,
+            drain_unexpected_stream_fds: true,
             idempotency: IdempotencyTable::default(),
             config_tracker: ConfigApplyTracker::new(),
             clock: UptimeClock,
@@ -223,7 +526,8 @@ impl<S: Read + Write> DaemonHost<S> {
     }
 
     /// Configures whether unexpected `SCM_RIGHTS` `stream.open` file descriptors arriving on the
-    /// control socket are immediately drained (`true` for daemons that do not host binary streams).
+    /// control socket are immediately drained (`true` by default; set `false` for daemons that
+    /// consume [`HostEvent::StreamOpen`]).
     pub fn set_drain_unexpected_stream_fds(&mut self, drain: bool) {
         self.drain_unexpected_stream_fds = drain;
     }
@@ -262,6 +566,60 @@ impl<S: Read + Write> DaemonHost<S> {
     pub fn with_idempotency(mut self, idempotency: IdempotencyTable) -> Self {
         self.idempotency = idempotency;
         self
+    }
+
+    /// Returns the embedded [`ConfigApplyTracker`].
+    #[must_use]
+    pub const fn config_tracker(&self) -> &ConfigApplyTracker {
+        &self.config_tracker
+    }
+
+    /// Mutably borrows the embedded [`ConfigApplyTracker`].
+    pub fn config_tracker_mut(&mut self) -> &mut ConfigApplyTracker {
+        &mut self.config_tracker
+    }
+
+    /// Moves persisted `idempotency` and `config_tracker` out of `state` into this host while
+    /// preserving the post-`hello` reconciled [`SyncCursor`].
+    pub fn restore_session_state(&mut self, state: &mut DaemonSessionState) {
+        if let Some(shared) = state.shared_idempotency.take() {
+            let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            self.idempotency = std::mem::take(&mut *guard);
+        } else {
+            self.idempotency = std::mem::take(&mut state.idempotency);
+        }
+        self.config_tracker = std::mem::take(&mut state.config_tracker);
+    }
+
+    /// Saves updated `cursor`, `idempotency`, and `config_tracker` back into `state` for
+    /// continuity across `hub.draining` and hub restarts.
+    pub fn save_session_state(&mut self, state: &mut DaemonSessionState) {
+        state.cursor = self.cursor.clone();
+        state.idempotency = std::mem::take(&mut self.idempotency);
+        state.config_tracker = std::mem::take(&mut self.config_tracker);
+    }
+
+    /// Runs `f(&mut self)` and unconditionally saves updated [`DaemonSessionState`] back into
+    /// `state` before dropping the host.
+    pub fn run_and_save_state<R>(
+        mut self,
+        state: &mut DaemonSessionState,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let out = f(&mut self);
+        self.save_session_state(state);
+        out
+    }
+
+    /// Takes ownership of the embedded [`IdempotencyTable`], leaving an empty table in place
+    /// (used when a daemon unlocks [`HostRpcSlot`] during re-entrant `service.call` dispatch).
+    pub fn take_idempotency(&mut self) -> IdempotencyTable {
+        std::mem::take(&mut self.idempotency)
+    }
+
+    /// Replaces the embedded [`IdempotencyTable`].
+    pub fn set_idempotency(&mut self, idempotency: IdempotencyTable) {
+        self.idempotency = idempotency;
     }
 
     /// Consumes the host and returns its updated [`SyncCursor`] and [`IdempotencyTable`]
@@ -328,14 +686,7 @@ impl<S: Read + Write> DaemonHost<S> {
     }
 
     fn send_applied_config_state(&mut self, service_id: &str) -> Result<(), CtlError> {
-        let pub_params = self.config_tracker.state_publish_params(service_id)?;
-        let val = serde_json::to_value(&pub_params)
-            .map_err(|err| CtlError::InvalidFrame(format!("serialize state.publish: {err}")))?;
-        let Value::Object(map) = val else {
-            return Err(CtlError::InvalidFrame(
-                "state.publish params did not serialize to object".into(),
-            ));
-        };
+        let map = build_applied_config_publish_map(&self.config_tracker, service_id)?;
         self.send_notify("state.publish", map)
     }
 
@@ -350,21 +701,13 @@ impl<S: Read + Write> DaemonHost<S> {
     ) -> Result<StateWatchSyncOutcome, CtlError> {
         let active_epoch = self.cursor.hub_epoch().or(self.hello.hub_epoch);
         let since_seq = self.cursor.since_seq_for_epoch(active_epoch);
-        let watch = StateWatchParams {
-            service_id: service_id.clone(),
-            key: key.clone(),
-            host_id: host_id.clone(),
-            hub_epoch: since_seq.and(active_epoch),
+        let map = build_state_watch_map(
+            service_id.clone(),
+            key.clone(),
+            host_id.clone(),
+            active_epoch,
             since_seq,
-        };
-        watch.validate()?;
-        let val = serde_json::to_value(&watch)
-            .map_err(|err| CtlError::InvalidFrame(format!("serialize state.watch: {err}")))?;
-        let Value::Object(map) = val else {
-            return Err(CtlError::InvalidFrame(
-                "state.watch params did not serialize to object".into(),
-            ));
-        };
+        )?;
         let raw = self.call("state.watch", map)?;
         let resync_required = raw
             .get("resync_required")
@@ -374,20 +717,7 @@ impl<S: Read + Write> DaemonHost<S> {
             .map_err(|err| CtlError::InvalidFrame(format!("invalid state.watch result: {err}")))?;
 
         if resync_required && since_seq.is_some() {
-            let full = StateWatchParams {
-                service_id,
-                key,
-                host_id,
-                hub_epoch: None,
-                since_seq: None,
-            };
-            let full_val = serde_json::to_value(&full)
-                .map_err(|err| CtlError::InvalidFrame(format!("serialize state.watch: {err}")))?;
-            let Value::Object(full_map) = full_val else {
-                return Err(CtlError::InvalidFrame(
-                    "state.watch params did not serialize to object".into(),
-                ));
-            };
+            let full_map = build_state_watch_map(service_id, key, host_id, None, None)?;
             let full_raw = self.call("state.watch", full_map)?;
             let full_parsed: StateWatchResult = serde_json::from_value(Value::Object(full_raw))
                 .map_err(|err| {
@@ -413,71 +743,20 @@ impl<S: Read + Write> DaemonHost<S> {
 
     /// Executes `events.subscribe` carrying `(hub_epoch, since_seq)` from [`Self::cursor`],
     /// buffers any in-window `replayed_events` into the inbound queue for ordered delivery, and
-    /// updates cursor tracking based on `(hub_epoch, seq, resync_required)`.
+    /// updates cursor tracking based on `(hub_epoch, seq, resync_required)` without clearing a
+    /// pre-existing epoch-rollover `resync_required` flag.
     pub fn subscribe_events_with_cursor(
         &mut self,
         topics: Vec<String>,
     ) -> Result<EventSubscribeSyncOutcome, CtlError> {
-        let active_epoch = self.cursor.hub_epoch().or(self.hello.hub_epoch);
-        let since_seq = self.cursor.since_seq_for_epoch(active_epoch);
-        let sub = EventSubscribeParams {
-            topics,
-            hub_epoch: since_seq.and(active_epoch),
-            since_seq,
-            extra: Map::new(),
-        };
-        sub.validate()?;
-        let val = serde_json::to_value(&sub)
-            .map_err(|err| CtlError::InvalidFrame(format!("serialize events.subscribe: {err}")))?;
-        let Value::Object(map) = val else {
-            return Err(CtlError::InvalidFrame(
-                "events.subscribe params did not serialize to object".into(),
-            ));
-        };
+        let map = build_event_subscribe_map(&self.cursor, self.hello.hub_epoch, topics)?;
         let raw = self.call("events.subscribe", map)?;
-        let resync_required = raw
-            .get("resync_required")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let replayed: Vec<Map<String, Value>> = raw
-            .get("replayed_events")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_object().cloned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let parsed: EventSubscribeResult = serde_json::from_value(Value::Object(raw))
-            .map_err(|err| {
-                CtlError::InvalidFrame(format!("invalid events.subscribe result: {err}"))
-            })?;
-        let has_replayed = !replayed.is_empty();
-        for mut ev in replayed {
-            let ev_seq = ev.get("seq").and_then(Value::as_u64);
-            let ev_ts = ev.get("ts_ms").and_then(Value::as_u64);
-            if !ev.contains_key("hub_epoch")
-                && let Some(ep) = parsed.hub_epoch.or(active_epoch)
-            {
-                ev.insert("hub_epoch".to_owned(), Value::from(ep));
-            }
-            self.pending_inbound.push_back(Envelope::Notify {
-                method: "event.emit".to_owned(),
-                seq: ev_seq,
-                ts_ms: ev_ts,
-                params: ev,
-            });
+        let (outcome, queued) =
+            apply_events_subscribe_result(&mut self.cursor, self.hello.hub_epoch, raw)?;
+        for env in queued {
+            self.push_pending_item(PendingHostItem::Frame(env))?;
         }
-        if resync_required {
-            self.cursor.mark_resync_required();
-        } else if !has_replayed {
-            self.cursor
-                .observe_snapshot(parsed.hub_epoch.or(active_epoch), parsed.seq);
-        }
-        Ok(EventSubscribeSyncOutcome {
-            result: parsed,
-            resync_required,
-        })
+        Ok(outcome)
     }
 
     /// Executes full transition-gap recovery: issues full-snapshot `state.watch` (`since_seq: None`)
@@ -492,21 +771,7 @@ impl<S: Read + Write> DaemonHost<S> {
         let mut latest_seq: Option<u64> = None;
 
         for (svc, key) in watch_filters {
-            let watch = StateWatchParams {
-                service_id: svc.clone(),
-                key: key.clone(),
-                host_id: None,
-                hub_epoch: None,
-                since_seq: None,
-            };
-            watch.validate()?;
-            let val = serde_json::to_value(&watch)
-                .map_err(|err| CtlError::InvalidFrame(format!("serialize state.watch: {err}")))?;
-            let Value::Object(map) = val else {
-                return Err(CtlError::InvalidFrame(
-                    "state.watch params did not serialize to object".into(),
-                ));
-            };
+            let map = build_state_watch_map(svc.clone(), key.clone(), None, None, None)?;
             let raw = self.call("state.watch", map)?;
             let parsed: StateWatchResult = serde_json::from_value(Value::Object(raw))
                 .map_err(|err| {
@@ -525,14 +790,7 @@ impl<S: Read + Write> DaemonHost<S> {
         }
 
         let cfg_res = self.call("config.get", Map::new())?;
-        let config_rev = cfg_res
-            .get("config_rev")
-            .and_then(Value::as_u64)
-            .or_else(|| cfg_res.get("generation").and_then(Value::as_u64));
-        let config = cfg_res
-            .get("config")
-            .and_then(Value::as_object)
-            .cloned();
+        let (config, config_rev) = extract_resync_config(&cfg_res);
 
         // Reset cursor cleanly to the converged snapshot (if no state.watch ran, clear stale seq).
         if watch_filters.is_empty() {
@@ -581,9 +839,41 @@ impl<S: Read + Write> DaemonHost<S> {
     /// exit are waiting to be drained without blocking on the socket.
     #[must_use]
     pub fn has_pending(&self) -> bool {
-        !self.pending_inbound.is_empty()
-            || !self.pending_stream_opens.is_empty()
-            || self.pending_exit.is_some()
+        !self.pending_items.is_empty() || self.pending_exit.is_some()
+    }
+
+    /// Returns `true` when a lifecycle exit (`hub.draining`, `lifecycle.quit`, or peer EOF) was
+    /// recorded during a prior outbound [`Self::call`].
+    #[must_use]
+    pub const fn has_pending_exit(&self) -> bool {
+        self.pending_exit.is_some()
+    }
+
+    /// Takes any pending [`SessionExit`] recorded when an outbound [`Self::call`] was interrupted
+    /// by `hub.draining`, `lifecycle.quit`, or peer EOF, without touching buffered inbound frames.
+    pub fn take_pending_exit(&mut self) -> Option<SessionExit> {
+        self.pending_exit.take()
+    }
+
+    fn push_pending_item(&mut self, item: PendingHostItem) -> Result<(), CtlError> {
+        if self.pending_items.len() >= MAX_PENDING_INBOUND_ITEMS {
+            return Err(CtlError::InvalidFrame(
+                "daemon inbound buffer overflow during outbound RPC".into(),
+            ));
+        }
+        if matches!(item, PendingHostItem::Frame(Envelope::Req { .. })) {
+            self.pending_req_count = self.pending_req_count.saturating_add(1);
+        }
+        self.pending_items.push_back(item);
+        Ok(())
+    }
+
+    fn pop_pending_item(&mut self) -> Option<PendingHostItem> {
+        let item = self.pending_items.pop_front()?;
+        if matches!(item, PendingHostItem::Frame(Envelope::Req { .. })) {
+            self.pending_req_count = self.pending_req_count.saturating_sub(1);
+        }
+        Some(item)
     }
 
     fn allocate_odd_id(&mut self) -> Result<u64, CtlError> {
@@ -666,12 +956,18 @@ impl<S: Read + Write> DaemonHost<S> {
         method: &str,
         params: Map<String, Value>,
     ) -> Result<Map<String, Value>, CtlError> {
+        if self.pending_exit.is_some() {
+            return Err(CtlError::stream(
+                ErrorCode::Unavailable,
+                "control session is exiting",
+            ));
+        }
         let req_id = self.send_request(method, params)?;
         loop {
             let env = match read_frame(&mut self.stream, self.max_frame_bytes) {
                 Ok(frame) => frame,
                 Err(err) if err.is_peer_closed() => {
-                    self.pending_exit = Some(SessionExit::Disconnected);
+                    let _ = self.pending_exit.get_or_insert(SessionExit::Disconnected);
                     return Err(err);
                 }
                 Err(err) => return Err(err),
@@ -710,13 +1006,26 @@ impl<S: Read + Write> DaemonHost<S> {
                     ts_ms,
                     params,
                 } if method == "stream.open" => {
-                    self.handle_interleaved_stream_open(seq, ts_ms, params)?;
+                    match self.process_stream_open(&params)? {
+                        StreamOpenAction::Drained => {}
+                        StreamOpenAction::Received(pending) => {
+                            self.push_pending_item(PendingHostItem::StreamOpen(pending))?;
+                        }
+                        StreamOpenAction::PassThroughNotify => {
+                            self.push_pending_item(PendingHostItem::Frame(Envelope::Notify {
+                                method,
+                                seq,
+                                ts_ms,
+                                params,
+                            }))?;
+                        }
+                    }
                 }
                 req @ Envelope::Req {
                     id: incoming_id, ..
                 } => {
-                    if self.pending_inbound.len() < MAX_INFLIGHT_REQUESTS {
-                        self.pending_inbound.push_back(req);
+                    if self.pending_req_count < MAX_INFLIGHT_REQUESTS {
+                        self.push_pending_item(PendingHostItem::Frame(req))?;
                     } else {
                         self.reply_err(
                             incoming_id,
@@ -728,43 +1037,41 @@ impl<S: Read + Write> DaemonHost<S> {
                     }
                 }
                 other => {
-                    self.pending_inbound.push_back(other);
+                    self.push_pending_item(PendingHostItem::Frame(other))?;
                 }
             }
         }
     }
 
-    fn handle_interleaved_stream_open(
+    fn process_stream_open(
         &mut self,
-        seq: Option<u64>,
-        ts_ms: Option<u64>,
-        params: Map<String, Value>,
-    ) -> Result<(), CtlError> {
+        params: &Map<String, Value>,
+    ) -> Result<StreamOpenAction, CtlError> {
         let Some(fd) = self.raw_fd else {
-            self.pending_inbound.push_back(Envelope::Notify {
-                method: "stream.open".to_owned(),
-                seq,
-                ts_ms,
-                params,
+            return Ok(if self.drain_unexpected_stream_fds {
+                StreamOpenAction::Drained
+            } else {
+                StreamOpenAction::PassThroughNotify
             });
-            return Ok(());
         };
         let notify: StreamOpenNotify = serde_json::from_value(Value::Object(params.clone()))
             .map_err(|err| CtlError::InvalidFrame(format!("invalid stream.open notify: {err}")))?;
         notify.validate()?;
-        if notify.transport == Some(StreamTransport::Inband) {
-            self.pending_inbound.push_back(Envelope::Notify {
-                method: "stream.open".to_owned(),
-                seq,
-                ts_ms,
-                params,
+        let Some(kind) = resolve_stream_fd_kind(&notify) else {
+            return Ok(if self.drain_unexpected_stream_fds {
+                StreamOpenAction::Drained
+            } else {
+                StreamOpenAction::PassThroughNotify
             });
-            return Ok(());
-        }
-        let kind = notify.fd_kind.unwrap_or(StreamFdKind::Socket);
+        };
         if self.drain_unexpected_stream_fds {
-            let _ = drain_stream_fd(fd, kind)?;
-            return Ok(());
+            let drained_id = drain_stream_fd(fd, kind)?;
+            if drained_id != notify.stream_id {
+                return Err(CtlError::InvalidFrame(
+                    "stream.open SCM_RIGHTS tag mismatch".into(),
+                ));
+            }
+            return Ok(StreamOpenAction::Drained);
         }
         let mut tag = [0u8; 4];
         let (n, received_fd) = recv_stream_fd(fd, &mut tag, kind)?;
@@ -773,35 +1080,37 @@ impl<S: Read + Write> DaemonHost<S> {
                 "stream.open SCM_RIGHTS tag mismatch".into(),
             ));
         }
-        self.pending_stream_opens.push_back(PendingStreamOpen {
+        Ok(StreamOpenAction::Received(PendingStreamOpen {
             notify,
             tag,
             fd: received_fd,
-        });
-        Ok(())
+        }))
     }
 
     /// Returns the next buffered or wire [`HostEvent`].
     ///
     /// Automatically responds to `Ping` with `Pong`, ignores `Pong`, tracks `SyncCursor` on
-    /// notifications, and drains unexpected `SCM_RIGHTS` FDs when
-    /// `drain_unexpected_stream_fds` is enabled.
+    /// notifications, and handles `SCM_RIGHTS` `stream.open` handoffs identically to
+    /// [`Self::call`] (draining unexpected FDs when `drain_unexpected_stream_fds` is `true`, or
+    /// delivering tag-verified [`HostEvent::StreamOpen`] otherwise).
     pub fn next_event(&mut self) -> Result<HostEvent, CtlError> {
         loop {
-            if let Some(stream_open) = self.pending_stream_opens.pop_front() {
-                return Ok(HostEvent::StreamOpen(stream_open));
-            }
-            let env = if let Some(queued) = self.pending_inbound.pop_front() {
-                queued
-            } else if let Some(exit) = self.pending_exit.take() {
-                return Ok(HostEvent::Exit(exit));
-            } else {
-                match read_frame(&mut self.stream, self.max_frame_bytes) {
-                    Ok(frame) => frame,
-                    Err(err) if err.is_peer_closed() => {
-                        return Ok(HostEvent::Exit(SessionExit::Disconnected));
+            let env = match self.pop_pending_item() {
+                Some(PendingHostItem::StreamOpen(stream_open)) => {
+                    return Ok(HostEvent::StreamOpen(stream_open));
+                }
+                Some(PendingHostItem::Frame(queued)) => queued,
+                None => {
+                    if let Some(exit) = self.pending_exit.take() {
+                        return Ok(HostEvent::Exit(exit));
                     }
-                    Err(err) => return Err(err),
+                    match read_frame(&mut self.stream, self.max_frame_bytes) {
+                        Ok(frame) => frame,
+                        Err(err) if err.is_peer_closed() => {
+                            return Ok(HostEvent::Exit(SessionExit::Disconnected));
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
             };
 
@@ -831,22 +1140,14 @@ impl<S: Read + Write> DaemonHost<S> {
                     if method == "lifecycle.quit" {
                         return Ok(HostEvent::Exit(SessionExit::Shutdown));
                     }
-                    if method == "stream.open" && self.drain_unexpected_stream_fds {
-                        if let Some(fd) = self.raw_fd {
-                            let is_inband = params
-                                .get("transport")
-                                .and_then(Value::as_str)
-                                .is_some_and(|t| t == "inband");
-                            if !is_inband {
-                                let kind = match params.get("fd_kind").and_then(Value::as_str) {
-                                    Some("shm") => StreamFdKind::Shm,
-                                    Some("blob") => StreamFdKind::Blob,
-                                    _ => StreamFdKind::Socket,
-                                };
-                                let _ = drain_stream_fd(fd, kind)?;
+                    if method == "stream.open" {
+                        match self.process_stream_open(&params)? {
+                            StreamOpenAction::Drained => continue,
+                            StreamOpenAction::Received(pending) => {
+                                return Ok(HostEvent::StreamOpen(pending));
                             }
+                            StreamOpenAction::PassThroughNotify => {}
                         }
-                        continue;
                     }
                     let sync = self.cursor.observe_notify(&method, seq, &params);
                     if matches!(sync, SyncStep::Stale) {
@@ -863,6 +1164,244 @@ impl<S: Read + Write> DaemonHost<S> {
             }
         }
     }
+}
+
+enum StreamOpenAction {
+    Drained,
+    Received(PendingStreamOpen),
+    PassThroughNotify,
+}
+
+trait ReactorHost {
+    fn stream_fd(&mut self) -> Result<RawFd, CtlError>;
+    fn has_pending(&mut self) -> Result<bool, CtlError>;
+    fn next_event(&mut self) -> Result<HostEvent, CtlError>;
+}
+
+impl<S: Read + Write + AsRawFd> ReactorHost for &mut DaemonHost<S> {
+    fn stream_fd(&mut self) -> Result<RawFd, CtlError> {
+        let fd = self.stream.as_raw_fd();
+        if self.raw_fd.is_none() {
+            self.raw_fd = Some(fd);
+        }
+        Ok(fd)
+    }
+
+    fn has_pending(&mut self) -> Result<bool, CtlError> {
+        Ok(DaemonHost::has_pending(self))
+    }
+
+    fn next_event(&mut self) -> Result<HostEvent, CtlError> {
+        DaemonHost::next_event(self)
+    }
+}
+
+impl<S: Read + Write + AsRawFd> ReactorHost for &HostRpcSlot<S> {
+    fn stream_fd(&mut self) -> Result<RawFd, CtlError> {
+        self.with_host(|h| {
+            let fd = h.stream.as_raw_fd();
+            if h.raw_fd.is_none() {
+                h.raw_fd = Some(fd);
+            }
+            fd
+        })
+    }
+
+    fn has_pending(&mut self) -> Result<bool, CtlError> {
+        self.with_host(|h| DaemonHost::has_pending(h))
+    }
+
+    fn next_event(&mut self) -> Result<HostEvent, CtlError> {
+        self.with_host(DaemonHost::next_event)?
+    }
+}
+
+struct ReactorRegistrations {
+    poller: FdPoller,
+    stream_fd: RawFd,
+    active_wake_fd: Option<RawFd>,
+    extra_fds: Vec<Option<ReactorFd>>,
+}
+
+impl Drop for ReactorRegistrations {
+    fn drop(&mut self) {
+        let _ = self.poller.deregister(self.stream_fd);
+        if let Some(wfd) = self.active_wake_fd {
+            let _ = self.poller.deregister(wfd);
+        }
+        for extra in self.extra_fds.iter().flatten() {
+            let _ = self.poller.deregister(extra.fd);
+        }
+    }
+}
+
+fn run_reactor_inner<H, E, FW, FS>(
+    mut host: H,
+    shutdown: &AtomicBool,
+    options: ReactorOptions<'_>,
+    on_waker: FW,
+    mut on_step: FS,
+) -> Result<ReactorOutcome, E>
+where
+    H: ReactorHost,
+    E: From<CtlError>,
+    FW: FnOnce(FdPollerWaker),
+    FS: FnMut(&mut H, ReactorStep) -> Result<StepAction, E>,
+{
+    const TOK_STREAM: usize = 1;
+    const TOK_WAKE: usize = 2;
+    const TOK_EXTRA_BASE: usize = 3;
+    const CLOSED_WAKE_FALLBACK: Duration = Duration::from_millis(50);
+
+    let stream_fd = host.stream_fd()?;
+    if stream_fd < 0 {
+        return Err(E::from(CtlError::InvalidParams(
+            "reactor stream_fd must be non-negative".into(),
+        )));
+    }
+    if let Some(wfd) = options.wake_fd
+        && (wfd < 0 || wfd == stream_fd)
+    {
+        return Err(E::from(CtlError::InvalidParams(
+            "reactor wake_fd must be non-negative and distinct from stream_fd".into(),
+        )));
+    }
+    for (idx, extra) in options.extra_fds.iter().enumerate() {
+        if extra.fd < 0
+            || extra.fd == stream_fd
+            || options.wake_fd == Some(extra.fd)
+            || options.extra_fds[..idx].iter().any(|prev| prev.fd == extra.fd)
+        {
+            return Err(E::from(CtlError::InvalidParams(
+                "reactor extra_fds must be non-negative and pairwise distinct".into(),
+            )));
+        }
+    }
+
+    let poller = FdPoller::new()?;
+    let mut regs = ReactorRegistrations {
+        poller,
+        stream_fd,
+        active_wake_fd: None,
+        extra_fds: Vec::with_capacity(options.extra_fds.len()),
+    };
+    regs.poller.register_read(stream_fd, TOK_STREAM)?;
+    if let Some(wfd) = options.wake_fd {
+        regs.poller.register_read(wfd, TOK_WAKE)?;
+        regs.active_wake_fd = Some(wfd);
+    }
+    for (idx, extra) in options.extra_fds.iter().copied().enumerate() {
+        regs.poller.register_read(extra.fd, TOK_EXTRA_BASE + idx)?;
+        regs.extra_fds.push(Some(extra));
+    }
+    on_waker(regs.poller.waker());
+
+    let mut any_drain_wake_closed = false;
+    let mut events: Vec<PollEvent> = Vec::with_capacity(8 + options.extra_fds.len());
+    let mut ready_extras: Vec<(usize, RawFd, bool, bool)> =
+        Vec::with_capacity(options.extra_fds.len());
+
+    let exit_res: Result<SessionExit, E> = 'reactor: loop {
+        if shutdown.load(Ordering::Acquire) {
+            break Ok(SessionExit::Shutdown);
+        }
+        let mut wait_timeout = match on_step(&mut host, ReactorStep::Tick)? {
+            StepAction::Exit(exit) => break Ok(exit),
+            StepAction::Wait(timeout) => timeout,
+            StepAction::Continue => None,
+        };
+        if host.has_pending()? {
+            match host.next_event() {
+                Ok(HostEvent::Exit(exit)) => break Ok(exit),
+                Ok(ev) => match on_step(&mut host, ReactorStep::Event(ev))? {
+                    StepAction::Exit(exit) => break Ok(exit),
+                    StepAction::Continue | StepAction::Wait(_) => continue,
+                },
+                Err(err) => break Err(E::from(err)),
+            }
+        }
+        if shutdown.load(Ordering::Acquire) {
+            break Ok(SessionExit::Shutdown);
+        }
+        if any_drain_wake_closed {
+            wait_timeout = Some(wait_timeout.map_or(CLOSED_WAKE_FALLBACK, |t| {
+                t.min(CLOSED_WAKE_FALLBACK)
+            }));
+        }
+        if let Err(err) = regs.poller.wait(&mut events, wait_timeout) {
+            break Err(E::from(err));
+        }
+        if let Some(counter) = options.wakeups_counter {
+            counter.fetch_add(1, Ordering::Release);
+        }
+
+        let mut stream_ready = false;
+        ready_extras.clear();
+        for ev in &events {
+            if ev.token == TOK_WAKE {
+                if let Some(wfd) = regs.active_wake_fd {
+                    let _ = drain_wake_fd(wfd);
+                    if ev.hangup {
+                        let _ = regs.poller.deregister(wfd);
+                        regs.active_wake_fd = None;
+                        any_drain_wake_closed = true;
+                    }
+                }
+            } else if ev.token == TOK_STREAM && (ev.readable || ev.hangup) {
+                stream_ready = true;
+            } else if ev.token >= TOK_EXTRA_BASE {
+                let idx = ev.token - TOK_EXTRA_BASE;
+                if let Some(slot) = regs.extra_fds.get_mut(idx)
+                    && let Some(extra) = *slot
+                {
+                    if extra.drain_wake {
+                        let _ = drain_wake_fd(extra.fd);
+                        if ev.hangup {
+                            let _ = regs.poller.deregister(extra.fd);
+                            *slot = None;
+                            any_drain_wake_closed = true;
+                        }
+                    }
+                    ready_extras.push((extra.token, extra.fd, ev.readable, ev.hangup));
+                }
+            }
+        }
+        if shutdown.load(Ordering::Acquire) {
+            break Ok(SessionExit::Shutdown);
+        }
+        for (token, fd, readable, hangup) in ready_extras.drain(..) {
+            match on_step(
+                &mut host,
+                ReactorStep::ExtraFd {
+                    token,
+                    fd,
+                    readable,
+                    hangup,
+                },
+            )? {
+                StepAction::Exit(exit) => break 'reactor Ok(exit),
+                StepAction::Continue | StepAction::Wait(_) => {}
+            }
+        }
+        if shutdown.load(Ordering::Acquire) {
+            break Ok(SessionExit::Shutdown);
+        }
+        if !stream_ready {
+            continue;
+        }
+        match host.next_event() {
+            Ok(HostEvent::Exit(exit)) => break Ok(exit),
+            Ok(ev) => match on_step(&mut host, ReactorStep::Event(ev))? {
+                StepAction::Exit(exit) => break Ok(exit),
+                StepAction::Continue | StepAction::Wait(_) => {}
+            },
+            Err(err) => break Err(E::from(err)),
+        }
+    };
+
+    let wakeups = regs.poller.wakeups();
+    drop(regs);
+    exit_res.map(|exit| ReactorOutcome { exit, wakeups })
 }
 
 impl<S: Read + Write + AsRawFd> DaemonHost<S> {
@@ -889,87 +1428,39 @@ impl<S: Read + Write + AsRawFd> DaemonHost<S> {
         FW: FnOnce(FdPollerWaker),
         FS: FnMut(&mut Self, HostStep) -> Result<StepAction, E>,
     {
-        const TOK_STREAM: usize = 1;
-        const TOK_WAKE: usize = 2;
+        self.run_reactor_with_options(
+            shutdown,
+            ReactorOptions {
+                wake_fd,
+                extra_fds: &[],
+                wakeups_counter: None,
+            },
+            on_waker,
+            |host, step| match step {
+                ReactorStep::Tick => on_step(host, HostStep::Tick),
+                ReactorStep::Event(ev) => on_step(host, HostStep::Event(ev)),
+                ReactorStep::ExtraFd { .. } => Ok(StepAction::Continue),
+            },
+        )
+    }
 
-        let stream_fd = self.stream.as_raw_fd();
-        if self.raw_fd.is_none() {
-            self.raw_fd = Some(stream_fd);
-        }
-
-        let mut poller = FdPoller::new()?;
-        poller.register_read(stream_fd, TOK_STREAM)?;
-        let mut active_wake_fd = wake_fd;
-        if let Some(wfd) = active_wake_fd
-            && let Err(err) = poller.register_read(wfd, TOK_WAKE)
-        {
-            let _ = poller.deregister(stream_fd);
-            return Err(E::from(err));
-        }
-        on_waker(poller.waker());
-
-        let mut events: Vec<PollEvent> = Vec::with_capacity(8);
-        let exit_res: Result<SessionExit, E> = loop {
-            if shutdown.load(Ordering::Acquire) {
-                break Ok(SessionExit::Shutdown);
-            }
-            let wait_timeout = match on_step(self, HostStep::Tick)? {
-                StepAction::Exit(exit) => break Ok(exit),
-                StepAction::Wait(timeout) => timeout,
-                StepAction::Continue => None,
-            };
-            if self.has_pending() {
-                match self.next_event() {
-                    Ok(HostEvent::Exit(exit)) => break Ok(exit),
-                    Ok(ev) => match on_step(self, HostStep::Event(ev))? {
-                        StepAction::Exit(exit) => break Ok(exit),
-                        StepAction::Continue | StepAction::Wait(_) => continue,
-                    },
-                    Err(err) => break Err(E::from(err)),
-                }
-            }
-            if shutdown.load(Ordering::Acquire) {
-                break Ok(SessionExit::Shutdown);
-            }
-            if let Err(err) = poller.wait(&mut events, wait_timeout) {
-                break Err(E::from(err));
-            }
-            let mut stream_ready = false;
-            for ev in &events {
-                if ev.token == TOK_WAKE {
-                    if let Some(wfd) = active_wake_fd {
-                        let _ = drain_wake_fd(wfd);
-                        if ev.hangup {
-                            let _ = poller.deregister(wfd);
-                            active_wake_fd = None;
-                        }
-                    }
-                } else if ev.token == TOK_STREAM && (ev.readable || ev.hangup) {
-                    stream_ready = true;
-                }
-            }
-            if shutdown.load(Ordering::Acquire) {
-                break Ok(SessionExit::Shutdown);
-            }
-            if !stream_ready {
-                continue;
-            }
-            match self.next_event() {
-                Ok(HostEvent::Exit(exit)) => break Ok(exit),
-                Ok(ev) => match on_step(self, HostStep::Event(ev))? {
-                    StepAction::Exit(exit) => break Ok(exit),
-                    StepAction::Continue | StepAction::Wait(_) => {}
-                },
-                Err(err) => break Err(E::from(err)),
-            }
-        };
-
-        let _ = poller.deregister(stream_fd);
-        if let Some(wfd) = active_wake_fd {
-            let _ = poller.deregister(wfd);
-        }
-        let wakeups = poller.wakeups();
-        exit_res.map(|exit| ReactorOutcome { exit, wakeups })
+    /// Drives a persistent zero-wakeup [`FdPoller`] reactor loop supporting extensible extra read
+    /// descriptors ([`ReactorOptions::extra_fds`]) and a live wakeup counter.
+    pub fn run_reactor_with_options<E, FW, FS>(
+        &mut self,
+        shutdown: &AtomicBool,
+        options: ReactorOptions<'_>,
+        on_waker: FW,
+        mut on_step: FS,
+    ) -> Result<ReactorOutcome, E>
+    where
+        E: From<CtlError>,
+        FW: FnOnce(FdPollerWaker),
+        FS: FnMut(&mut Self, ReactorStep) -> Result<StepAction, E>,
+    {
+        run_reactor_inner(self, shutdown, options, on_waker, |host, step| {
+            on_step(*host, step)
+        })
     }
 }
 
@@ -1011,25 +1502,23 @@ impl<S> HostRpcSlot<S> {
 
     /// Installs a connected [`DaemonHost`] into the slot.
     pub fn install(&self, host: DaemonHost<S>) -> Result<(), CtlError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| CtlError::InvalidFrame("host rpc slot mutex poisoned".into()))?;
+        let mut guard = self.inner.lock().map_err(|_| CtlError::LockPoisoned)?;
         *guard = Some(host);
         Ok(())
     }
 
-    /// Removes and returns the currently installed [`DaemonHost`], if any.
+    /// Removes and returns the currently installed [`DaemonHost`], if any, recovering across
+    /// poisoned locks so the underlying socket FD and session state are never leaked.
     pub fn take(&self) -> Option<DaemonHost<S>> {
-        self.inner.lock().ok().and_then(|mut g| g.take())
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// Executes `f` with a mutable borrow of the installed [`DaemonHost`].
     pub fn with_host<R>(&self, f: impl FnOnce(&mut DaemonHost<S>) -> R) -> Result<R, CtlError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| CtlError::InvalidFrame("host rpc slot mutex poisoned".into()))?;
+        let mut guard = self.inner.lock().map_err(|_| CtlError::LockPoisoned)?;
         let host = guard.as_mut().ok_or_else(|| {
             CtlError::stream(
                 ErrorCode::Unavailable,
@@ -1047,10 +1536,7 @@ impl<S: Read + Write> HostRpcSlot<S> {
         method: &str,
         params: Map<String, Value>,
     ) -> Result<Map<String, Value>, CtlError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| CtlError::InvalidFrame("host rpc slot mutex poisoned".into()))?;
+        let mut guard = self.inner.lock().map_err(|_| CtlError::LockPoisoned)?;
         let host = guard.as_mut().ok_or_else(|| {
             CtlError::stream(
                 ErrorCode::Unavailable,
@@ -1058,6 +1544,28 @@ impl<S: Read + Write> HostRpcSlot<S> {
             )
         })?;
         host.call(method, params)
+    }
+}
+
+impl<S: Read + Write + AsRawFd> HostRpcSlot<S> {
+    /// Drives the shared [`FdPoller`] reactor loop while keeping the slot unlocked across
+    /// `on_step` callbacks so synchronous resolvers can execute re-entrant [`Self::call`] RPCs
+    /// on the same thread without deadlocking.
+    pub fn run_reactor_with_options<E, FW, FS>(
+        &self,
+        shutdown: &AtomicBool,
+        options: ReactorOptions<'_>,
+        on_waker: FW,
+        mut on_step: FS,
+    ) -> Result<ReactorOutcome, E>
+    where
+        E: From<CtlError>,
+        FW: FnOnce(FdPollerWaker),
+        FS: FnMut(&Self, ReactorStep) -> Result<StepAction, E>,
+    {
+        run_reactor_inner(self, shutdown, options, on_waker, |slot, step| {
+            on_step(*slot, step)
+        })
     }
 }
 
@@ -1652,5 +2160,775 @@ mod tests {
             required_features: Vec::new(),
         };
         assert!(h.validate().is_ok());
+    }
+
+    #[test]
+    fn unified_stream_open_delivers_host_event_in_both_idle_and_interleaved_call() -> TestResult {
+        let (client_sock, mut server_sock) = UnixStream::pair()?;
+        let server_thread = thread::spawn(move || -> Result<(), CtlError> {
+            let Envelope::Req { id: h_id, .. } = read_frame(&mut server_sock, MAX_FRAME_BYTES)?
+            else {
+                return Err(CtlError::InvalidFrame("expected hello".into()));
+            };
+            write_frame(
+                &mut server_sock,
+                &Envelope::ResOk {
+                    id: h_id,
+                    result: hello_ok_result(40),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+
+            // 1. Idle `stream.open` (no outbound `call` in flight) -> must deliver HostEvent::StreamOpen.
+            let sid1: u32 = 11;
+            write_frame(
+                &mut server_sock,
+                &Envelope::Notify {
+                    method: "stream.open".to_owned(),
+                    seq: None,
+                    ts_ms: None,
+                    params: json!({
+                        "stream_id": sid1,
+                        "purpose": "pty.io",
+                        "transport": "fd",
+                        "fd_kind": "socket"
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+            let (mut s1_a, s1_b) =
+                UnixStream::pair().map_err(|e| CtlError::io("pair1", e))?;
+            s1_a.write_all(b"idle")
+                .map_err(|e| CtlError::io("write idle", e))?;
+            send_stream_fd(server_sock.as_raw_fd(), &sid1.to_be_bytes(), s1_b.as_fd())?;
+
+            // 2. Interleaved `stream.open` during outbound `config.get` -> also HostEvent::StreamOpen.
+            let Envelope::Req { id: cfg_id, .. } = read_frame(&mut server_sock, MAX_FRAME_BYTES)?
+            else {
+                return Err(CtlError::InvalidFrame("expected config.get".into()));
+            };
+            let sid2: u32 = 22;
+            write_frame(
+                &mut server_sock,
+                &Envelope::Notify {
+                    method: "stream.open".to_owned(),
+                    seq: None,
+                    ts_ms: None,
+                    params: json!({
+                        "stream_id": sid2,
+                        "purpose": "pty.io",
+                        "transport": "fd",
+                        "fd_kind": "socket"
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+            let (mut s2_a, s2_b) =
+                UnixStream::pair().map_err(|e| CtlError::io("pair2", e))?;
+            s2_a.write_all(b"call")
+                .map_err(|e| CtlError::io("write call", e))?;
+            send_stream_fd(server_sock.as_raw_fd(), &sid2.to_be_bytes(), s2_b.as_fd())?;
+
+            // 3. Inband `stream.open` (no FD) -> passes through as HostEvent::Notify.
+            write_frame(
+                &mut server_sock,
+                &Envelope::Notify {
+                    method: "stream.open".to_owned(),
+                    seq: None,
+                    ts_ms: None,
+                    params: json!({
+                        "stream_id": 33,
+                        "purpose": "inband.test",
+                        "transport": "inband"
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+            write_frame(
+                &mut server_sock,
+                &Envelope::ResOk {
+                    id: cfg_id,
+                    result: json!({"ok": true})
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+            let _ = read_frame(&mut server_sock, MAX_FRAME_BYTES);
+            drop((s1_a, s2_a));
+            Ok(())
+        });
+
+        let client = CtlClient::from_stream(client_sock, dummy_peer(501, 100, true));
+        let mut host =
+            DaemonHost::from_client(client, &sample_hello(), SyncCursor::new())?.with_unix_fd();
+        host.set_drain_unexpected_stream_fds(false);
+
+        match host.next_event()? {
+            HostEvent::StreamOpen(PendingStreamOpen { notify, tag, fd }) => {
+                assert_eq!(notify.stream_id, 11);
+                assert_eq!(u32::from_be_bytes(tag), 11);
+                let mut sock = UnixStream::from(fd);
+                let mut buf = [0u8; 4];
+                sock.read_exact(&mut buf)?;
+                assert_eq!(&buf, b"idle");
+            }
+            other => return Err(format!("expected idle StreamOpen, got {other:?}").into()),
+        }
+
+        let res = host.call("config.get", Map::new())?;
+        assert_eq!(res.get("ok").and_then(Value::as_bool), Some(true));
+
+        match host.next_event()? {
+            HostEvent::StreamOpen(PendingStreamOpen { notify, tag, fd }) => {
+                assert_eq!(notify.stream_id, 22);
+                assert_eq!(u32::from_be_bytes(tag), 22);
+                let mut sock = UnixStream::from(fd);
+                let mut buf = [0u8; 4];
+                sock.read_exact(&mut buf)?;
+                assert_eq!(&buf, b"call");
+            }
+            other => return Err(format!("expected interleaved StreamOpen, got {other:?}").into()),
+        }
+
+        match host.next_event()? {
+            HostEvent::Notify { method, params, .. } => {
+                assert_eq!(method, "stream.open");
+                assert_eq!(params.get("stream_id").and_then(Value::as_u64), Some(33));
+            }
+            other => return Err(format!("expected inband Notify, got {other:?}").into()),
+        }
+
+        drop(host);
+        server_thread.join().map_err(|_| "server panicked")??;
+        Ok(())
+    }
+
+    #[test]
+    fn reactor_extra_fds_and_rpc_slot_reactor_support_reentrant_calls_and_live_wakeups()
+    -> TestResult {
+        let (client_sock, mut server_sock) = UnixStream::pair()?;
+        let server_thread = thread::spawn(move || -> Result<(), CtlError> {
+            let Envelope::Req { id: h_id, .. } = read_frame(&mut server_sock, MAX_FRAME_BYTES)?
+            else {
+                return Err(CtlError::InvalidFrame("expected hello".into()));
+            };
+            write_frame(
+                &mut server_sock,
+                &Envelope::ResOk {
+                    id: h_id,
+                    result: hello_ok_result(55),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+            // Send an inbound `service.call` whose handler issues a re-entrant outbound `config.get`.
+            write_frame(
+                &mut server_sock,
+                &Envelope::Req {
+                    id: 2,
+                    method: "service.call".to_owned(),
+                    params: json!({"service_id": "testsvc", "action": "probe"})
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+            let Envelope::Req { id: cfg_id, method, .. } =
+                read_frame(&mut server_sock, MAX_FRAME_BYTES)?
+            else {
+                return Err(CtlError::InvalidFrame("expected re-entrant config.get".into()));
+            };
+            assert_eq!(method, "config.get");
+            write_frame(
+                &mut server_sock,
+                &Envelope::ResOk {
+                    id: cfg_id,
+                    result: json!({"from_reentrant": true})
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+            let reply = read_frame(&mut server_sock, MAX_FRAME_BYTES)?;
+            assert!(matches!(reply, Envelope::ResOk { id: 2, .. }));
+            Ok(())
+        });
+
+        let client = CtlClient::from_stream(client_sock, dummy_peer(501, 100, true));
+        let host = DaemonHost::from_client(client, &sample_hello(), SyncCursor::new())?.with_unix_fd();
+        let slot = HostRpcSlot::new();
+        slot.install(host)?;
+
+        let extra_pipe = WakePipe::new()?;
+        let extra_waker = extra_pipe.waker();
+        let live_wakeups = AtomicU64::new(0);
+        let shutdown = AtomicBool::new(false);
+        let mut saw_extra = false;
+        let mut saw_reentrant = false;
+
+        let extra_fds = [ReactorFd {
+            fd: extra_pipe.read_fd(),
+            token: 777,
+            drain_wake: true,
+        }];
+        let outcome = slot.run_reactor_with_options::<CtlError, _, _>(
+            &shutdown,
+            ReactorOptions {
+                wake_fd: None,
+                extra_fds: &extra_fds,
+                wakeups_counter: Some(&live_wakeups),
+            },
+            |_| {},
+            |rpc_slot, step| match step {
+                ReactorStep::Tick => Ok(StepAction::Wait(None)),
+                ReactorStep::Event(HostEvent::Request { id, .. }) => {
+                    let nested = rpc_slot.call("config.get", Map::new())?;
+                    saw_reentrant =
+                        nested.get("from_reentrant").and_then(Value::as_bool) == Some(true);
+                    rpc_slot.with_host(|h| h.reply_ok(id, Map::new()))??;
+                    extra_waker.wake()?;
+                    Ok(StepAction::Continue)
+                }
+                ReactorStep::Event(_) => Ok(StepAction::Continue),
+                ReactorStep::ExtraFd { token, .. } => {
+                    assert_eq!(token, 777);
+                    saw_extra = true;
+                    Ok(StepAction::Exit(SessionExit::Shutdown))
+                }
+            },
+        )?;
+
+        assert!(saw_reentrant);
+        assert!(saw_extra);
+        assert!(matches!(outcome.exit, SessionExit::Shutdown));
+        assert_eq!(live_wakeups.load(Ordering::Acquire), outcome.wakeups);
+        assert!(outcome.wakeups >= 2);
+        let _ = slot.take();
+        server_thread.join().map_err(|_| "server panicked")??;
+        Ok(())
+    }
+
+    #[test]
+    fn session_state_persists_cursor_idempotency_and_config_tracker_across_sessions() -> TestResult
+    {
+        let mut state = DaemonSessionState::new();
+        let (client_sock, mut server_sock) = UnixStream::pair()?;
+        let server_thread = thread::spawn(move || -> Result<(), CtlError> {
+            let Envelope::Req { id: h_id, .. } = read_frame(&mut server_sock, MAX_FRAME_BYTES)?
+            else {
+                return Err(CtlError::InvalidFrame("expected hello".into()));
+            };
+            write_frame(
+                &mut server_sock,
+                &Envelope::ResOk {
+                    id: h_id,
+                    result: hello_ok_result(88),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+            // Consume applied_config publish notifications.
+            let _ = read_frame(&mut server_sock, MAX_FRAME_BYTES)?;
+            let _ = read_frame(&mut server_sock, MAX_FRAME_BYTES)?;
+            Ok(())
+        });
+
+        let client = CtlClient::from_stream(client_sock, dummy_peer(501, 100, true));
+        let mut host = DaemonHost::from_client(client, &sample_hello(), state.cursor.clone())?;
+        host.restore_session_state(&mut state);
+        host.run_and_save_state(&mut state, |h| -> Result<(), CtlError> {
+            let mut params = Map::new();
+            params.insert("service_id".into(), json!("testsvc"));
+            params.insert("action".into(), json!("create"));
+            params.insert("arguments".into(), json!({"name": "alpha"}));
+            params.insert("idempotency_key".into(), json!("ik-persist-1"));
+            let mut runs = 0usize;
+            let res = h
+                .dispatch_service_call(params, |_| {
+                    runs += 1;
+                    Ok(json!({"created": runs}).as_object().cloned().unwrap_or_default())
+                })
+                .map_err(CtlError::Remote)?;
+            assert_eq!(res.get("created").and_then(Value::as_u64), Some(1));
+            h.publish_config_applied("testsvc", 4)?;
+            h.publish_config_apply_error("testsvc", Some(5), "bad value")?;
+            Ok(())
+        })?;
+        server_thread.join().map_err(|_| "server panicked")??;
+
+        assert_eq!(state.cursor.hub_epoch(), Some(88));
+        assert_eq!(state.config_tracker.applied_config_rev(), Some(4));
+        assert_eq!(state.config_tracker.failed_config_rev(), Some(5));
+        assert_eq!(state.config_tracker.config_apply_error(), Some("bad value"));
+
+        // Second session restores state -> replayed idempotency_key executes 0 times, mismatched
+        // args fail closed with Conflict, and unrelated config bump sends zero wire publishes.
+        let (client_sock2, mut server_sock2) = UnixStream::pair()?;
+        let server_thread2 = thread::spawn(move || -> Result<(), CtlError> {
+            let Envelope::Req { id: h_id, .. } = read_frame(&mut server_sock2, MAX_FRAME_BYTES)?
+            else {
+                return Err(CtlError::InvalidFrame("expected hello".into()));
+            };
+            write_frame(
+                &mut server_sock2,
+                &Envelope::ResOk {
+                    id: h_id,
+                    result: hello_ok_result(88),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+            // Must receive EOF directly without any spurious `applied_config` publish.
+            let next = read_frame(&mut server_sock2, MAX_FRAME_BYTES);
+            assert!(
+                matches!(next, Err(ref err) if err.is_peer_closed()),
+                "unrelated config bump during active error must not publish; got {next:?}"
+            );
+            Ok(())
+        });
+        let client2 = CtlClient::from_stream(client_sock2, dummy_peer(501, 100, true));
+        let mut host2 = DaemonHost::from_client(client2, &sample_hello(), state.cursor.clone())?;
+        host2.restore_session_state(&mut state);
+        let mut runs2 = 0usize;
+        let mut replay_params = Map::new();
+        replay_params.insert("service_id".into(), json!("testsvc"));
+        replay_params.insert("action".into(), json!("create"));
+        replay_params.insert("arguments".into(), json!({"name": "alpha"}));
+        replay_params.insert("idempotency_key".into(), json!("ik-persist-1"));
+        let replayed = host2
+            .dispatch_service_call(replay_params, |_| {
+                runs2 += 1;
+                Ok(Map::new())
+            })
+            .map_err(CtlError::Remote)?;
+        assert_eq!(runs2, 0, "idempotency key must replay across reconnects");
+        assert_eq!(replayed.get("created").and_then(Value::as_u64), Some(1));
+
+        let mut conflict_params = Map::new();
+        conflict_params.insert("service_id".into(), json!("testsvc"));
+        conflict_params.insert("action".into(), json!("create"));
+        conflict_params.insert("arguments".into(), json!({"name": "beta"}));
+        conflict_params.insert("idempotency_key".into(), json!("ik-persist-1"));
+        let conflict = host2.dispatch_service_call(conflict_params, |_| Ok(Map::new()));
+        assert!(
+            matches!(conflict, Err(ref err) if err.code == ErrorCode::Conflict),
+            "mismatched args on persisted key must return Conflict, got {conflict:?}"
+        );
+
+        host2.publish_unrelated_config_rev_if_clean("testsvc", 6)?;
+        assert_eq!(host2.config_tracker().applied_config_rev(), Some(4));
+        assert_eq!(
+            host2.config_tracker().config_apply_error(),
+            Some("bad value")
+        );
+        drop(host2);
+        server_thread2.join().map_err(|_| "server2 panicked")??;
+        Ok(())
+    }
+
+    #[test]
+    fn epoch_rollover_resync_fifo_order_burst_notify_pending_exit_and_tag_mismatch() -> TestResult {
+        // 1. Epoch rollover (1 -> 2) preserves resync_required across subscribe_events_with_cursor;
+        //    watch_state_with_cursor auto-resyncs on resync_required=true; call() buffers 64 Notify
+        //    frames + [Req, StreamOpen] in exact FIFO order without starving MAX_INFLIGHT_REQUESTS;
+        //    pending_exit(Draining) survives subsequent call()/EOF; idle drain + tag mismatch work.
+        let (client_sock, mut server_sock) = UnixStream::pair()?;
+        let server_thread = thread::spawn(move || -> Result<(), CtlError> {
+            let Envelope::Req { id: h_id, .. } = read_frame(&mut server_sock, MAX_FRAME_BYTES)?
+            else {
+                return Err(CtlError::InvalidFrame("expected hello".into()));
+            };
+            write_frame(
+                &mut server_sock,
+                &Envelope::ResOk {
+                    id: h_id,
+                    result: hello_ok_result(2),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+
+            // A. events.subscribe replies resync_required=false; host must still report true because
+            //    hello rolled hub_epoch 1 -> 2!
+            let Envelope::Req { id: sub_id, .. } = read_frame(&mut server_sock, MAX_FRAME_BYTES)?
+            else {
+                return Err(CtlError::InvalidFrame("expected events.subscribe".into()));
+            };
+            write_frame(
+                &mut server_sock,
+                &Envelope::ResOk {
+                    id: sub_id,
+                    result: json!({
+                        "subscribed": ["config.changed"],
+                        "hub_epoch": 2,
+                        "seq": 10,
+                        "resync_required": false
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+
+            // B. watch_state_with_cursor with seq=10 gets resync_required=true -> must auto-issue
+            //    a second state.watch with since_seq omitted.
+            let Envelope::Req {
+                id: w1_id,
+                method: w1_method,
+                ..
+            } = read_frame(&mut server_sock, MAX_FRAME_BYTES)?
+            else {
+                return Err(CtlError::InvalidFrame("expected state.watch #1".into()));
+            };
+            assert_eq!(w1_method, "state.watch");
+            write_frame(
+                &mut server_sock,
+                &Envelope::ResOk {
+                    id: w1_id,
+                    result: json!({
+                        "subscribed": true,
+                        "hub_epoch": 2,
+                        "seq": 10,
+                        "resync_required": true,
+                        "snapshot": []
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+            let Envelope::Req {
+                id: w2_id,
+                method: w2_method,
+                params: w2_params,
+            } = read_frame(&mut server_sock, MAX_FRAME_BYTES)?
+            else {
+                return Err(CtlError::InvalidFrame("expected state.watch #2".into()));
+            };
+            assert_eq!(w2_method, "state.watch");
+            assert!(
+                !w2_params.contains_key("since_seq"),
+                "auto-resync state.watch must omit since_seq"
+            );
+            write_frame(
+                &mut server_sock,
+                &Envelope::ResOk {
+                    id: w2_id,
+                    result: json!({
+                        "subscribed": true,
+                        "hub_epoch": 2,
+                        "seq": 12,
+                        "snapshot": []
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+
+            // C. Outbound call("ping.test") interleaved with 40 Notify frames, then Req(id=200),
+            //    then StreamOpen(id=44). Verify FIFO order and zero false TooManyInflight.
+            let Envelope::Req { id: c_id, .. } = read_frame(&mut server_sock, MAX_FRAME_BYTES)?
+            else {
+                return Err(CtlError::InvalidFrame("expected ping.test".into()));
+            };
+            for idx in 0u64..40 {
+                write_frame(
+                    &mut server_sock,
+                    &Envelope::Notify {
+                        method: "event.emit".to_owned(),
+                        seq: Some(13 + idx),
+                        ts_ms: None,
+                        params: json!({"topic": "burst", "n": idx, "hub_epoch": 2})
+                            .as_object()
+                            .cloned()
+                            .unwrap_or_default(),
+                    },
+                    MAX_FRAME_BYTES,
+                )?;
+            }
+            write_frame(
+                &mut server_sock,
+                &Envelope::Req {
+                    id: 200,
+                    method: "service.call".to_owned(),
+                    params: Map::new(),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+            let sid: u32 = 44;
+            write_frame(
+                &mut server_sock,
+                &Envelope::Notify {
+                    method: "stream.open".to_owned(),
+                    seq: None,
+                    ts_ms: None,
+                    params: json!({
+                        "stream_id": sid,
+                        "purpose": "fifo.test",
+                        "transport": "fd",
+                        "fd_kind": "socket"
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+            let (s_a, s_b) = UnixStream::pair().map_err(|e| CtlError::io("fifo pair", e))?;
+            send_stream_fd(server_sock.as_raw_fd(), &sid.to_be_bytes(), s_b.as_fd())?;
+            write_frame(
+                &mut server_sock,
+                &Envelope::ResOk {
+                    id: c_id,
+                    result: Map::new(),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+
+            // D. Second call receives hub.draining { reconnect_after_ms: 333 } then server closes.
+            let Envelope::Req { .. } = read_frame(&mut server_sock, MAX_FRAME_BYTES)? else {
+                return Err(CtlError::InvalidFrame("expected drain call".into()));
+            };
+            write_frame(
+                &mut server_sock,
+                &Envelope::Notify {
+                    method: "hub.draining".to_owned(),
+                    seq: None,
+                    ts_ms: None,
+                    params: json!({"reconnect_after_ms": 333})
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+            drop(s_a);
+            Ok(())
+        });
+
+        let mut old_cursor = SyncCursor::new();
+        old_cursor.observe_snapshot(Some(1), Some(5));
+        let client = CtlClient::from_stream(client_sock, dummy_peer(501, 100, true));
+        let mut host = DaemonHost::from_client(client, &sample_hello(), old_cursor)?.with_unix_fd();
+        host.set_drain_unexpected_stream_fds(false);
+
+        let sub = host.subscribe_events_with_cursor(vec!["config.changed".into()])?;
+        assert!(
+            sub.resync_required,
+            "subscribe_events_with_cursor must preserve prior hello epoch-rollover resync_required"
+        );
+        assert!(host.cursor().needs_resync());
+
+        // Set cursor to epoch 2, seq 10 so watch_state_with_cursor sends incremental since_seq=10.
+        host.cursor_mut().observe_snapshot(Some(2), Some(10));
+        let watch = host.watch_state_with_cursor(None, None, None)?;
+        assert!(watch.resync_required && watch.did_resync);
+        assert_eq!(watch.result.seq, Some(12));
+
+        let _ = host.call("ping.test", Map::new())?;
+        for idx in 0u64..40 {
+            match host.next_event()? {
+                HostEvent::Notify { params, .. } => {
+                    assert_eq!(params.get("n").and_then(Value::as_u64), Some(idx));
+                }
+                other => return Err(format!("expected burst Notify #{idx}, got {other:?}").into()),
+            }
+        }
+        // Req(id=200) MUST arrive BEFORE StreamOpen(id=44) (strict FIFO wire order).
+        assert!(matches!(
+            host.next_event()?,
+            HostEvent::Request { id: 200, .. }
+        ));
+        assert!(matches!(
+            host.next_event()?,
+            HostEvent::StreamOpen(PendingStreamOpen { notify, .. }) if notify.stream_id == 44
+        ));
+
+        let err1 = host.call("after.drain", Map::new());
+        assert!(err1.is_err());
+        assert!(host.has_pending_exit());
+        // Calling again must short-circuit without overwriting Draining with Disconnected!
+        let err2 = host.call("second.call", Map::new());
+        assert!(err2.is_err());
+        assert!(matches!(
+            host.take_pending_exit(),
+            Some(SessionExit::Draining {
+                reconnect_after_ms: 333
+            })
+        ));
+        server_thread.join().map_err(|_| "server panicked")??;
+
+        // 2. Idle unexpected FD drain (default drain_unexpected_stream_fds=true) + tag mismatch fail-closed.
+        let (c_sock, mut s_sock) = UnixStream::pair()?;
+        let srv = thread::spawn(move || -> Result<(), CtlError> {
+            let Envelope::Req { id: h_id, .. } = read_frame(&mut s_sock, MAX_FRAME_BYTES)? else {
+                return Err(CtlError::InvalidFrame("expected hello".into()));
+            };
+            write_frame(
+                &mut s_sock,
+                &Envelope::ResOk {
+                    id: h_id,
+                    result: hello_ok_result(3),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+            // Valid unexpected stream.open -> silently drained, then next Notify delivered intact.
+            let sid_ok: u32 = 71;
+            write_frame(
+                &mut s_sock,
+                &Envelope::Notify {
+                    method: "stream.open".to_owned(),
+                    seq: None,
+                    ts_ms: None,
+                    params: json!({"stream_id": sid_ok, "purpose": "x", "transport": "fd", "fd_kind": "socket"})
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+            let (_a1, b1) = UnixStream::pair().map_err(|e| CtlError::io("p1", e))?;
+            send_stream_fd(s_sock.as_raw_fd(), &sid_ok.to_be_bytes(), b1.as_fd())?;
+            write_frame(
+                &mut s_sock,
+                &Envelope::Notify {
+                    method: "after.drain".to_owned(),
+                    seq: None,
+                    ts_ms: None,
+                    params: Map::new(),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+            // Mismatched tag -> must fail closed!
+            write_frame(
+                &mut s_sock,
+                &Envelope::Notify {
+                    method: "stream.open".to_owned(),
+                    seq: None,
+                    ts_ms: None,
+                    params: json!({"stream_id": 72, "purpose": "x", "transport": "fd", "fd_kind": "socket"})
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+            let (_a2, b2) = UnixStream::pair().map_err(|e| CtlError::io("p2", e))?;
+            send_stream_fd(s_sock.as_raw_fd(), &999u32.to_be_bytes(), b2.as_fd())?;
+            Ok(())
+        });
+        let cli = CtlClient::from_stream(c_sock, dummy_peer(501, 100, true));
+        let mut drain_host = DaemonHost::from_client(cli, &sample_hello(), SyncCursor::new())?.with_unix_fd();
+        assert!(matches!(
+            drain_host.next_event()?,
+            HostEvent::Notify { ref method, .. } if method == "after.drain"
+        ));
+        assert!(matches!(
+            drain_host.next_event(),
+            Err(CtlError::InvalidFrame(_))
+        ));
+        srv.join().map_err(|_| "srv panicked")??;
+        Ok(())
+    }
+
+    #[test]
+    fn reactor_with_options_rejects_duplicate_fds_and_supports_drain_wake_false() -> TestResult {
+        let (client_sock, mut server_sock) = UnixStream::pair()?;
+        let srv = thread::spawn(move || -> Result<(), CtlError> {
+            let Envelope::Req { id: h_id, .. } = read_frame(&mut server_sock, MAX_FRAME_BYTES)?
+            else {
+                return Err(CtlError::InvalidFrame("expected hello".into()));
+            };
+            write_frame(
+                &mut server_sock,
+                &Envelope::ResOk {
+                    id: h_id,
+                    result: hello_ok_result(9),
+                },
+                MAX_FRAME_BYTES,
+            )?;
+            let _ = read_frame(&mut server_sock, MAX_FRAME_BYTES);
+            Ok(())
+        });
+        let client = CtlClient::from_stream(client_sock, dummy_peer(501, 100, true));
+        let mut host =
+            DaemonHost::from_client(client, &sample_hello(), SyncCursor::new())?.with_unix_fd();
+        let shutdown = AtomicBool::new(false);
+
+        // 1. Duplicate FD matching stream_fd must be rejected fail-closed.
+        let dup_extra = [ReactorFd {
+            fd: host.stream().as_raw_fd(),
+            token: 1,
+            drain_wake: false,
+        }];
+        let dup_res = host.run_reactor_with_options::<CtlError, _, _>(
+            &shutdown,
+            ReactorOptions {
+                wake_fd: None,
+                extra_fds: &dup_extra,
+                wakeups_counter: None,
+            },
+            |_| {},
+            |_, _| Ok(StepAction::Wait(None)),
+        );
+        assert!(matches!(dup_res, Err(CtlError::InvalidParams(_))));
+
+        // 2. Direct `DaemonHost::run_reactor_with_options` with `drain_wake: false` extra FD wakes
+        //    once without auto-draining bytes from the FD, preserving 0 Hz idle wakeup count.
+        let (mut extra_tx, mut extra_rx) = UnixStream::pair()?;
+        let extra = [ReactorFd {
+            fd: extra_rx.as_raw_fd(),
+            token: 42,
+            drain_wake: false,
+        }];
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            let _ = extra_tx.write_all(b"Z");
+        });
+        let mut saw_extra = false;
+        let outcome = host.run_reactor_with_options::<CtlError, _, _>(
+            &shutdown,
+            ReactorOptions {
+                wake_fd: None,
+                extra_fds: &extra,
+                wakeups_counter: None,
+            },
+            |_| {},
+            |_, step| match step {
+                ReactorStep::Tick => Ok(StepAction::Wait(None)),
+                ReactorStep::ExtraFd {
+                    token, readable, ..
+                } => {
+                    assert_eq!(token, 42);
+                    assert!(readable);
+                    saw_extra = true;
+                    Ok(StepAction::Exit(SessionExit::Shutdown))
+                }
+                ReactorStep::Event(_) => Ok(StepAction::Continue),
+            },
+        )?;
+        trigger.join().map_err(|_| "trigger panicked")?;
+        assert!(saw_extra);
+        assert_eq!(outcome.wakeups, 1);
+        let mut byte = [0u8; 1];
+        extra_rx.read_exact(&mut byte)?;
+        assert_eq!(&byte, b"Z", "drain_wake: false must leave payload unread");
+
+        drop(host);
+        srv.join().map_err(|_| "srv panicked")??;
+        Ok(())
     }
 }

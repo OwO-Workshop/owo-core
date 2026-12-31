@@ -77,6 +77,48 @@ impl CtlClient<UnixStream> {
     }
 }
 
+/// Validates negotiated protocol version range, frame cap, and feature subset invariants on a
+/// `hello` response against the client's [`HelloParams`].
+pub(crate) fn validate_hello_negotiation(
+    hello: &HelloParams,
+    res: &HelloResult,
+) -> Result<(), CtlError> {
+    res.validate()?;
+    if res.negotiated_protocol_version.major != hello.protocol_version.major
+        || res.negotiated_protocol_version < hello.min_protocol_version
+        || res.negotiated_protocol_version > hello.protocol_version
+    {
+        return Err(CtlError::UnsupportedVersion(UnsupportedVersionData::new(
+            res.server_protocol_version.to_string(),
+            res.server_min_protocol_version.to_string(),
+            hello.protocol_version.to_string(),
+        )));
+    }
+    if res.max_frame_bytes > hello.max_frame_bytes {
+        return Err(CtlError::InvalidFrame(format!(
+            "server raised max_frame_bytes ({}) above client cap ({})",
+            res.max_frame_bytes, hello.max_frame_bytes
+        )));
+    }
+    for feat in &res.features {
+        let requested = hello.features.iter().any(|f| f == feat)
+            || hello.required_features.iter().any(|f| f == feat);
+        if !requested {
+            return Err(CtlError::InvalidFrame(format!(
+                "server negotiated unrequested feature '{feat}'"
+            )));
+        }
+    }
+    for req in &hello.required_features {
+        if !res.features.iter().any(|f| f == req) {
+            return Err(CtlError::InvalidParams(format!(
+                "server omitted required feature '{req}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl<S: Read + Write> CtlClient<S> {
     /// Wraps an already-verified transport stream.
     #[must_use]
@@ -221,43 +263,7 @@ impl<S: Read + Write> CtlClient<S> {
         let result_map = self.call_raw("hello", params, None)?;
         let res: HelloResult = serde_json::from_value(Value::Object(result_map))
             .map_err(|err| CtlError::InvalidFrame(format!("invalid hello result: {err}")))?;
-        res.validate()?;
-        if res.negotiated_protocol_version.major != hello.protocol_version.major
-            || res.negotiated_protocol_version < hello.min_protocol_version
-            || res.negotiated_protocol_version > hello.protocol_version
-        {
-            return Err(CtlError::UnsupportedVersion(UnsupportedVersionData::new(
-                res.server_protocol_version.to_string(),
-                res.server_min_protocol_version.to_string(),
-                hello.protocol_version.to_string(),
-            )));
-        }
-
-        if res.max_frame_bytes > hello.max_frame_bytes {
-            return Err(CtlError::InvalidFrame(format!(
-                "server raised max_frame_bytes ({}) above client cap ({})",
-                res.max_frame_bytes, hello.max_frame_bytes
-            )));
-        }
-
-        // Verify negotiated features[] is a valid subset of requested features and satisfies
-        // all client required_features[].
-        for feat in &res.features {
-            let requested = hello.features.iter().any(|f| f == feat)
-                || hello.required_features.iter().any(|f| f == feat);
-            if !requested {
-                return Err(CtlError::InvalidFrame(format!(
-                    "server negotiated unrequested feature '{feat}'"
-                )));
-            }
-        }
-        for req in &hello.required_features {
-            if !res.features.iter().any(|f| f == req) {
-                return Err(CtlError::InvalidParams(format!(
-                    "server omitted required feature '{req}'"
-                )));
-            }
-        }
+        validate_hello_negotiation(hello, &res)?;
 
         // Wave 1 #27 handoff: after cold launchd activation (uid == 0, pid == 1), re-verify
         // LOCAL_PEERTOKEN + verify_code_signing now that the user-UID daemon has accepted hello.

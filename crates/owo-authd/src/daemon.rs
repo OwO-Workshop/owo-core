@@ -20,9 +20,10 @@ use std::thread;
 use std::time::Duration;
 
 use owo_ctl::{
-    generate_idempotency_key, BackoffConfig, CtlError, DaemonHost, Envelope, HelloParams,
-    HostEvent, HostStep, PeerAuthPolicy, ProductDaemonRunner, RegisterParams, RunnerExit,
-    SessionExit, StepAction, SyncCursor, SyncStep, FEATURE_RPC_CANCEL, RESERVED_HOST_LOCAL,
+    generate_idempotency_key, BackoffConfig, CtlError, DaemonHost, DaemonSessionState,
+    DaemonStepError, Envelope, HelloParams, HostEvent, HostStep, PeerAuthPolicy,
+    ProductDaemonRunner, RegisterParams, RunnerExit, SessionExit, StepAction, SyncStep,
+    FEATURE_RPC_CANCEL, RESERVED_HOST_LOCAL,
 };
 use serde_json::{Map, Value};
 
@@ -118,16 +119,19 @@ impl<K: KeychainBackend> AuthDaemon<K> {
     pub fn connect(
         socket_path: &Path,
         timeout: Duration,
-        service: AuthService<K>,
+        mut service: AuthService<K>,
     ) -> Result<Self, AuthError> {
-        Self::connect_returning_service(
-            socket_path,
-            timeout,
+        let mut session_state = DaemonSessionState::new();
+        let host = connect_host_with_state(socket_path, timeout, &mut service, &mut session_state)?;
+        Ok(Self {
             service,
-            SyncCursor::new(),
-            owo_ctl::IdempotencyTable::default(),
-        )
-        .map_err(|boxed| boxed.2)
+            host,
+            socket_path: socket_path.to_path_buf(),
+            probe_schedule: None,
+            pending_config_gets: HashMap::new(),
+            pending_handoff_calls: HashSet::new(),
+            last_session_wakeups: 0,
+        })
     }
 
     /// Enables running the Zone B2 probe helper (`owo-auth-probe --once`) at daemon startup
@@ -142,25 +146,11 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         publish_state_snapshots_on(&mut self.host, &self.service)
     }
 
-    fn refresh_fleet_health_inputs(&mut self) {
-        refresh_fleet_health_inputs_on(&mut self.host, &mut self.service);
-    }
-
     /// Consumes the live session and returns the owned [`AuthService`] (preserving the open
     /// `authd.db` handle across hub reconnects).
     #[must_use]
     pub fn into_service(self) -> AuthService<K> {
         self.service
-    }
-
-    /// Consumes the live session and returns the owned [`AuthService`], [`SyncCursor`], and
-    /// [`owo_ctl::IdempotencyTable`] so reconnect loops preserve transition state and dedup.
-    #[must_use]
-    fn into_service_cursor_and_idempotency(
-        self,
-    ) -> (AuthService<K>, SyncCursor, owo_ctl::IdempotencyTable) {
-        let (cursor, idem) = self.host.into_cursor_and_idempotency();
-        (self.service, cursor, idem)
     }
 
     /// Number of reactor wait returns observed in the most recent [`Self::run_session`] /
@@ -192,40 +182,24 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         shutdown: &AtomicBool,
         wake_fd: Option<RawFd>,
     ) -> Result<SessionExit, AuthError> {
-        let _scheduler = self.spawn_probe_scheduler()?;
-        let service = &mut self.service;
-        let pending_config_gets = &mut self.pending_config_gets;
-        let pending_handoff_calls = &mut self.pending_handoff_calls;
-
-        let outcome = self.host.run_reactor::<AuthError, _, _>(
+        let mut scratch = AuthSessionPending {
+            config_gets: std::mem::take(&mut self.pending_config_gets),
+            handoff_calls: std::mem::take(&mut self.pending_handoff_calls),
+        };
+        let res = serve_auth_session_on(
+            &mut self.host,
+            &mut self.service,
+            &self.socket_path,
+            self.probe_schedule.as_ref(),
+            &mut scratch,
             shutdown,
             wake_fd,
-            |_| {},
-            |host, step| match step {
-                HostStep::Tick => {
-                    let idle_timeout = if wake_fd.is_some() {
-                        None
-                    } else {
-                        Some(Duration::from_millis(100))
-                    };
-                    Ok(StepAction::Wait(idle_timeout))
-                }
-                HostStep::Event(ev) => {
-                    match handle_host_event(
-                        host,
-                        service,
-                        pending_config_gets,
-                        pending_handoff_calls,
-                        ev,
-                    )? {
-                        Some(exit) => Ok(StepAction::Exit(exit)),
-                        None => Ok(StepAction::Continue),
-                    }
-                }
-            },
-        )?;
-        self.last_session_wakeups = outcome.wakeups;
-        Ok(outcome.exit)
+        );
+        self.pending_config_gets = scratch.config_gets;
+        self.pending_handoff_calls = scratch.handoff_calls;
+        let (exit, wakeups) = res?;
+        self.last_session_wakeups = wakeups;
+        Ok(exit)
     }
 
     /// Runs `owo-authd` with automatic hub reconnection via [`ProductDaemonRunner`], retaining
@@ -244,18 +218,11 @@ impl<K: KeychainBackend> AuthDaemon<K> {
     /// [`owo_ctl::WakePipe`] read descriptor for true `0 Hz` indefinite `kqueue` waits.
     pub fn run_reconnecting_with_wake(
         socket_path: &Path,
-        service: AuthService<K>,
+        mut service: AuthService<K>,
         probe_schedule: Option<ProbeSchedule>,
         shutdown: &AtomicBool,
         wake_fd: Option<RawFd>,
     ) -> Result<(), AuthError> {
-        let service_slot: std::cell::RefCell<Option<AuthService<K>>> =
-            std::cell::RefCell::new(Some(service));
-        let cursor_slot: std::cell::RefCell<SyncCursor> =
-            std::cell::RefCell::new(SyncCursor::new());
-        let idempotency_slot: std::cell::RefCell<owo_ctl::IdempotencyTable> =
-            std::cell::RefCell::new(owo_ctl::IdempotencyTable::default());
-        let fatal_error: std::cell::RefCell<Option<AuthError>> = std::cell::RefCell::new(None);
         let mut last_logged_err: Option<String> = None;
         let mut runner = ProductDaemonRunner::new_uptime(
             BackoffConfig::default(),
@@ -263,78 +230,57 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         )
         .with_socket_path(socket_path);
 
-        let exit = runner.run(
+        let exit = runner.run_stateful(
             shutdown,
-            || {
-                let Some(svc) = service_slot.borrow_mut().take() else {
-                    *fatal_error.borrow_mut() = Some(AuthError::InvalidParams(
-                        "auth service missing during reconnect".into(),
-                    ));
-                    return Ok(None);
-                };
-                let cursor = cursor_slot.borrow().clone();
-                let idem = std::mem::take(&mut *idempotency_slot.borrow_mut());
-                match Self::connect_returning_service(
+            &mut service,
+            |svc, session_state| {
+                match connect_host_with_state(
                     socket_path,
                     Duration::from_secs(2),
                     svc,
-                    cursor,
-                    idem,
+                    session_state,
                 ) {
-                    Ok(mut daemon) => {
+                    Ok(host) => {
                         last_logged_err = None;
-                        if let Some(ref schedule) = probe_schedule {
-                            daemon.set_probe_schedule(schedule.clone());
-                        }
-                        Ok(Some(daemon))
+                        Ok(host)
                     }
-                    Err(boxed) => {
-                        let (svc_back, idem_back, err) = *boxed;
-                        *service_slot.borrow_mut() = Some(svc_back);
-                        *idempotency_slot.borrow_mut() = idem_back;
-                        match err {
-                            AuthError::Ctl(ctl_err) => {
-                                let msg = ctl_err.to_string();
-                                if last_logged_err.as_deref() != Some(msg.as_str()) {
-                                    eprintln!(
-                                        "owo-authd: hub connect/register failed (will retry): {msg}"
-                                    );
-                                    last_logged_err = Some(msg);
-                                }
-                                Err(ctl_err)
-                            }
-                            other => {
-                                *fatal_error.borrow_mut() = Some(other);
-                                Ok(None)
-                            }
+                    Err(AuthError::Ctl(ctl_err)) => {
+                        let msg = ctl_err.to_string();
+                        if last_logged_err.as_deref() != Some(msg.as_str()) {
+                            eprintln!("owo-authd: hub connect/register failed: {msg}");
+                            last_logged_err = Some(msg);
                         }
+                        Err(DaemonStepError::Ctl(ctl_err))
                     }
+                    Err(other) => Err(DaemonStepError::Fatal(other)),
                 }
             },
-            |maybe_daemon| {
-                let Some(mut daemon) = maybe_daemon else {
-                    return SessionExit::Shutdown;
-                };
-                let outcome = match daemon.run_session_with_wake(shutdown, wake_fd) {
-                    Ok(exit) => exit,
-                    Err(AuthError::Ctl(err)) if err.is_peer_closed() => SessionExit::Disconnected,
-                    Err(AuthError::Ctl(err)) => SessionExit::Error(err),
-                    Err(err) => {
-                        *fatal_error.borrow_mut() = Some(err);
-                        SessionExit::Shutdown
+            |svc, session_state, host| {
+                host.run_and_save_state(session_state, |host| {
+                    if let Some(exit) = host.take_pending_exit() {
+                        return Ok(exit);
                     }
-                };
-                let (svc, cursor, idem) = daemon.into_service_cursor_and_idempotency();
-                *service_slot.borrow_mut() = Some(svc);
-                *cursor_slot.borrow_mut() = cursor;
-                *idempotency_slot.borrow_mut() = idem;
-                outcome
+                    let mut pending = AuthSessionPending::default();
+                    match serve_auth_session_on(
+                        host,
+                        svc,
+                        socket_path,
+                        probe_schedule.as_ref(),
+                        &mut pending,
+                        shutdown,
+                        wake_fd,
+                    ) {
+                        Ok((exit, _)) => Ok(exit),
+                        Err(AuthError::Ctl(err)) if err.is_peer_closed() => {
+                            Ok(SessionExit::Disconnected)
+                        }
+                        Err(AuthError::Ctl(err)) => Err(DaemonStepError::Ctl(err)),
+                        Err(err) => Err(DaemonStepError::Fatal(err)),
+                    }
+                })
             },
-        );
+        )?;
 
-        if let Some(err) = fatal_error.into_inner() {
-            return Err(err);
-        }
         if exit == RunnerExit::SecurityHalted {
             return Err(AuthError::Ctl(CtlError::PeerAuth(
                 runner.last_error().map_or_else(
@@ -345,157 +291,184 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         }
         Ok(())
     }
+}
 
-    fn connect_returning_service(
-        socket_path: &Path,
-        timeout: Duration,
-        mut service: AuthService<K>,
-        cursor: SyncCursor,
-        idempotency: owo_ctl::IdempotencyTable,
-    ) -> Result<Self, Box<(AuthService<K>, owo_ctl::IdempotencyTable, AuthError)>> {
-        let hello = HelloParams::product(
-            AUTH_SERVICE_ID,
-            env!("CARGO_PKG_VERSION"),
-            &["state"],
-            &[FEATURE_RPC_CANCEL],
-        );
-        let mut host = match DaemonHost::connect(
-            socket_path,
-            timeout,
-            &PeerAuthPolicy::default(),
-            &hello,
-            cursor,
-        ) {
-            Ok(h) => h.with_idempotency(idempotency),
-            Err(err) => return Err(Box::new((service, idempotency, AuthError::Ctl(err)))),
-        };
-        host.set_drain_unexpected_stream_fds(true);
-        // Subscribe BEFORE initial config.get so writes committed during handshake are never missed.
-        let sub_res = match host.subscribe_events_with_cursor(vec!["config.changed".to_owned()]) {
-            Ok(sub) => sub,
-            Err(err) => {
-                let (_, idem) = host.into_cursor_and_idempotency();
-                return Err(Box::new((service, idem, AuthError::Ctl(err))));
-            }
-        };
-        let applied_rev =
-            match sync_config_from_hub(&mut host, &mut service, sub_res.resync_required) {
+fn connect_host_with_state<K: KeychainBackend>(
+    socket_path: &Path,
+    timeout: Duration,
+    service: &mut AuthService<K>,
+    session_state: &mut DaemonSessionState,
+) -> Result<DaemonHost<UnixStream>, AuthError> {
+    let hello = HelloParams::product(
+        AUTH_SERVICE_ID,
+        env!("CARGO_PKG_VERSION"),
+        &["state"],
+        &[FEATURE_RPC_CANCEL],
+    );
+    let (host, ()) = DaemonHost::connect_and_init_with_state(
+        socket_path,
+        timeout,
+        &PeerAuthPolicy::default(),
+        &hello,
+        session_state,
+        |host| -> Result<(), AuthError> {
+            host.set_drain_unexpected_stream_fds(true);
+            // Subscribe BEFORE initial config.get so writes committed during handshake are never missed.
+            let sub_res = match host.subscribe_events_with_cursor(vec!["config.changed".to_owned()])
+            {
+                Ok(res) => res,
+                Err(_) if host.has_pending_exit() => return Ok(()),
+                Err(err) => return Err(AuthError::Ctl(err)),
+            };
+            let applied_rev = match sync_config_from_hub(host, service, sub_res.resync_required) {
                 Ok(rev) => rev,
-                Err(err) => {
-                    let (_, idem) = host.into_cursor_and_idempotency();
-                    return Err(Box::new((service, idem, err)));
+                Err(_) if host.has_pending_exit() => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            if sub_res.resync_required {
+                host.cursor_mut().clear_resync();
+            }
+            let abilities = auth_ability_manifest()?;
+            let reg = RegisterParams {
+                service_id: AUTH_SERVICE_ID.to_owned(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                pid: std::process::id(),
+                host_id: Some(RESERVED_HOST_LOCAL.to_owned()),
+                capabilities: vec!["state".to_owned()],
+                abilities,
+                extra: Map::new(),
+            };
+            if let Err(err) = host.register(&reg).map(|_| ()) {
+                if host.has_pending_exit() {
+                    return Ok(());
+                }
+                return Err(AuthError::Ctl(err));
+            }
+            if let Err(err) = service.run_startup_perm_audit() {
+                let code = err.error_code();
+                eprintln!(
+                    "owo-authd: startup perm_audit failed ({code}; retaining persisted permissions; fresh installs stay fail-closed)"
+                );
+            }
+            refresh_fleet_health_inputs_on(host, service);
+            if host.has_pending_exit() {
+                return Ok(());
+            }
+            publish_state_snapshots_on(host, service)?;
+            let _ = host.publish_config_applied(AUTH_SERVICE_ID, applied_rev);
+            Ok(())
+        },
+    )?;
+    Ok(host)
+}
+
+#[derive(Default)]
+struct AuthSessionPending {
+    config_gets: HashMap<u64, ConfigSyncKey>,
+    handoff_calls: HashSet<u64>,
+}
+
+fn serve_auth_session_on<K: KeychainBackend>(
+    host: &mut DaemonHost<UnixStream>,
+    service: &mut AuthService<K>,
+    socket_path: &Path,
+    probe_schedule: Option<&ProbeSchedule>,
+    pending: &mut AuthSessionPending,
+    shutdown: &AtomicBool,
+    wake_fd: Option<RawFd>,
+) -> Result<(SessionExit, u64), AuthError> {
+    let _scheduler = spawn_probe_scheduler_for(socket_path, probe_schedule)?;
+    let outcome = host.run_reactor::<AuthError, _, _>(
+        shutdown,
+        wake_fd,
+        |_| {},
+        |host, step| match step {
+            HostStep::Tick => {
+                let idle_timeout = if wake_fd.is_some() {
+                    None
+                } else {
+                    Some(Duration::from_millis(100))
+                };
+                Ok(StepAction::Wait(idle_timeout))
+            }
+            HostStep::Event(ev) => {
+                match handle_host_event(
+                    host,
+                    service,
+                    &mut pending.config_gets,
+                    &mut pending.handoff_calls,
+                    ev,
+                )? {
+                    Some(exit) => Ok(StepAction::Exit(exit)),
+                    None => Ok(StepAction::Continue),
+                }
+            }
+        },
+    )?;
+    Ok((outcome.exit, outcome.wakeups))
+}
+
+fn spawn_probe_scheduler_for(
+    socket_path: &Path,
+    probe_schedule: Option<&ProbeSchedule>,
+) -> Result<Option<ProbeSchedulerGuard>, AuthError> {
+    let Some(schedule) = probe_schedule.cloned() else {
+        return Ok(None);
+    };
+    let socket_path = socket_path.to_path_buf();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let handle = thread::Builder::new()
+        .name("auth-probe-scheduler".to_owned())
+        .spawn(move || {
+            let run_once = |phase: &str| {
+                let helper = match &schedule.helper {
+                    Some(path) => path.clone(),
+                    None => match default_probe_helper_path() {
+                        Ok(path) => path,
+                        Err(err) => {
+                            eprintln!("owo-authd: {phase} probe helper lookup failed: {err}");
+                            return;
+                        }
+                    },
+                };
+                let args = vec![
+                    "--once".to_owned(),
+                    "--socket".to_owned(),
+                    socket_path.to_string_lossy().into_owned(),
+                ];
+                if let Err(err) =
+                    run_helper_bounded(&helper, &args, None, schedule.timeout, Some(&cancel_bg))
+                {
+                    if !(cancel_bg.load(Ordering::Acquire) && err.kind() == ErrorKind::Interrupted)
+                    {
+                        eprintln!(
+                            "owo-authd: {phase} probe failed ({}): {err}",
+                            helper.display()
+                        );
+                    }
                 }
             };
-        if sub_res.resync_required {
-            host.cursor_mut().clear_resync();
-        }
-        let abilities = match auth_ability_manifest() {
-            Ok(a) => a,
-            Err(err) => {
-                let (_, idem) = host.into_cursor_and_idempotency();
-                return Err(Box::new((service, idem, err)));
-            }
-        };
-        let reg = RegisterParams {
-            service_id: AUTH_SERVICE_ID.to_owned(),
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-            pid: std::process::id(),
-            host_id: Some(RESERVED_HOST_LOCAL.to_owned()),
-            capabilities: vec!["state".to_owned()],
-            abilities,
-            extra: Map::new(),
-        };
-        if let Err(err) = host.register(&reg) {
-            let (_, idem) = host.into_cursor_and_idempotency();
-            return Err(Box::new((service, idem, AuthError::Ctl(err))));
-        }
 
-        let mut daemon = Self {
-            service,
-            host,
-            socket_path: socket_path.to_path_buf(),
-            probe_schedule: None,
-            pending_config_gets: HashMap::new(),
-            pending_handoff_calls: HashSet::new(),
-            last_session_wakeups: 0,
-        };
-        if let Err(err) = daemon.service.run_startup_perm_audit() {
-            let code = err.error_code();
-            eprintln!(
-                "owo-authd: startup perm_audit failed ({code}; retaining persisted permissions; fresh installs stay fail-closed)"
-            );
-        }
-        daemon.refresh_fleet_health_inputs();
-        if let Err(err) = daemon.publish_state_snapshots() {
-            let (svc, _, idem) = daemon.into_service_cursor_and_idempotency();
-            return Err(Box::new((svc, idem, err)));
-        }
-        let _ = daemon
-            .host
-            .publish_config_applied(AUTH_SERVICE_ID, applied_rev);
-        Ok(daemon)
-    }
-
-    fn spawn_probe_scheduler(&self) -> Result<Option<ProbeSchedulerGuard>, AuthError> {
-        let Some(schedule) = self.probe_schedule.clone() else {
-            return Ok(None);
-        };
-        let socket_path = self.socket_path.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_bg = Arc::clone(&cancel);
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
-        let handle = thread::Builder::new()
-            .name("auth-probe-scheduler".to_owned())
-            .spawn(move || {
-                let run_once = |phase: &str| {
-                    let helper = match &schedule.helper {
-                        Some(path) => path.clone(),
-                        None => match default_probe_helper_path() {
-                            Ok(path) => path,
-                            Err(err) => {
-                                eprintln!("owo-authd: {phase} probe helper lookup failed: {err}");
-                                return;
-                            }
-                        },
-                    };
-                    let args = vec![
-                        "--once".to_owned(),
-                        "--socket".to_owned(),
-                        socket_path.to_string_lossy().into_owned(),
-                    ];
-                    if let Err(err) =
-                        run_helper_bounded(&helper, &args, None, schedule.timeout, Some(&cancel_bg))
-                    {
-                        if !(cancel_bg.load(Ordering::Acquire)
-                            && err.kind() == ErrorKind::Interrupted)
-                        {
-                            eprintln!(
-                                "owo-authd: {phase} probe failed ({}): {err}",
-                                helper.display()
-                            );
-                        }
-                    }
-                };
-
-                run_once("startup");
-                loop {
-                    if cancel_bg.load(Ordering::Acquire) {
-                        break;
-                    }
-                    match stop_rx.recv_timeout(schedule.interval) {
-                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) => run_once("scheduled"),
-                    }
+            run_once("startup");
+            loop {
+                if cancel_bg.load(Ordering::Acquire) {
+                    break;
                 }
-            })
-            .map_err(|err| AuthError::io("spawn auth-probe-scheduler", err))?;
+                match stop_rx.recv_timeout(schedule.interval) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => run_once("scheduled"),
+                }
+            }
+        })
+        .map_err(|err| AuthError::io("spawn auth-probe-scheduler", err))?;
 
-        Ok(Some(ProbeSchedulerGuard {
-            cancel,
-            stop_tx: Some(stop_tx),
-            handle: Some(handle),
-        }))
-    }
+    Ok(Some(ProbeSchedulerGuard {
+        cancel,
+        stop_tx: Some(stop_tx),
+        handle: Some(handle),
+    }))
 }
 
 fn publish_state_snapshots_on<K: KeychainBackend>(
@@ -686,8 +659,13 @@ fn handle_host_event<K: KeychainBackend>(
             }
         }
         HostEvent::Response(Envelope::ResErr { id, error }) => {
+            let msg = error.message.clone();
+            let ctl = CtlError::Remote(error);
+            if owo_ctl::is_security_error(&ctl) {
+                return Err(AuthError::Ctl(ctl));
+            }
             if pending_config_gets.remove(&id).is_some() {
-                let _ = host.publish_config_apply_error(AUTH_SERVICE_ID, None, &error.message);
+                let _ = host.publish_config_apply_error(AUTH_SERVICE_ID, None, &msg);
             }
             let _ = pending_handoff_calls.remove(&id);
         }
@@ -708,7 +686,13 @@ fn handle_host_event<K: KeychainBackend>(
                         let _ = publish_fleet_health_snapshot_on(host, service);
                         let _ = host.publish_config_applied(AUTH_SERVICE_ID, rev);
                     }
+                    Err(AuthError::Ctl(ctl)) if owo_ctl::is_security_error(&ctl) => {
+                        return Err(AuthError::Ctl(ctl));
+                    }
                     Err(err) => {
+                        if let Some(exit) = host.take_pending_exit() {
+                            return Ok(Some(exit));
+                        }
                         let _ = host.publish_config_apply_error(
                             AUTH_SERVICE_ID,
                             None,

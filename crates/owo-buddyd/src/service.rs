@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,12 +12,12 @@ use std::time::Duration;
 
 use owo_ctl::operate::{IdempotencyDecision, IdempotencyReservation};
 use owo_ctl::{
-    drain_wake_fd, recv_stream_fd, write_frame, AbilityManifest, AudioCmd, Clock, CommandSpec,
-    DaemonHost, Envelope, ErrorCode, EventEmitParams, EventReactor, EventSpec, FdPollerWaker,
-    ForwardedServiceCall, HelloParams, HostEvent, MacroLayerSpec, MacroLayerTrigger,
-    PeerAuthPolicy, PendingStreamOpen, PollEvent, RegisterParams, RiskTier, ServiceCallParams,
-    ShmRegion, StatePublishParams, StreamFdKind, SummaryState, SyncCursor, SyncStep, UptimeClock,
-    FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_STATE_PAYLOAD_BYTES,
+    resolve_stream_fd_kind, write_frame, AbilityManifest, AudioCmd, Clock, CommandSpec, DaemonHost,
+    DaemonSessionState, DaemonStepError, Envelope, ErrorCode, EventEmitParams, EventSpec,
+    FdPollerWaker, ForwardedServiceCall, HelloParams, HostEvent, MacroLayerSpec, MacroLayerTrigger,
+    PeerAuthPolicy, PendingStreamOpen, ReactorOptions, ReactorStep, RegisterParams, RiskTier,
+    ServiceCallParams, ShmRegion, StatePublishParams, StepAction, StreamFdKind, SummaryState,
+    SyncStep, UptimeClock, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_STATE_PAYLOAD_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -1041,7 +1041,7 @@ impl BuddyService {
         self.last_session_wakeups
     }
 
-    /// Computes the exact next timer deadline for [`EventReactor::wait`], returning `None`
+    /// Computes the exact next timer deadline for [`owo_ctl::EventReactor::wait`], returning `None`
     /// (indefinite `kqueue` wait, **0 timer wakeups**) when completely idle.
     #[must_use]
     pub(crate) fn idle_poll_timeout(&self) -> Option<Duration> {
@@ -2798,7 +2798,7 @@ pub fn run_owod_service_loop_with_stop(
     run_owod_service_loop_with_wake(socket_path, service, shutdown, None)
 }
 
-/// Runs `owo-buddyd` against `owod.sock` on a zero-wakeup [`EventReactor`] with an optional
+/// Runs `owo-buddyd` against `owod.sock` on a zero-wakeup [`owo_ctl::EventReactor`] with an optional
 /// async-signal-safe [`owo_ctl::WakePipe`] read descriptor (`0 Hz` indefinite `kqueue` wait
 /// when idle, woken by `owod.sock`, `FSEvents`, `LlmWorker`, `IOPS` power callback, and
 /// `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`).
@@ -2808,8 +2808,7 @@ pub fn run_owod_service_loop_with_wake(
     shutdown: &AtomicBool,
     wake_fd: Option<RawFd>,
 ) -> Result<DaemonExitReason, BuddyError> {
-    let exit_reason = std::cell::Cell::new(DaemonExitReason::ShutdownSignal);
-    let fatal_error: std::cell::RefCell<Option<BuddyError>> = std::cell::RefCell::new(None);
+    let mut exit_reason = DaemonExitReason::ShutdownSignal;
     let mut last_logged_err: Option<String> = None;
     let mut runner = owo_ctl::ProductDaemonRunner::new_uptime(
         owo_ctl::BackoffConfig::default(),
@@ -2817,82 +2816,60 @@ pub fn run_owod_service_loop_with_wake(
     )
     .with_socket_path(socket_path);
 
-    let cursor_slot = std::cell::RefCell::new(SyncCursor::new());
-    let idempotency_slot = std::cell::RefCell::new(owo_ctl::IdempotencyTable::default());
-    let runner_exit = runner.run(
+    let runner_exit = runner.run_stateful(
         shutdown,
-        || {
-            let idem = std::mem::take(&mut *idempotency_slot.borrow_mut());
-            match connect_buddy_session(socket_path, &service, cursor_slot.borrow().clone(), idem) {
-                Ok(live) => {
-                    last_logged_err = None;
-                    Ok(Some(live))
+        &mut exit_reason,
+        |_, session_state| match connect_buddy_session(socket_path, &service, session_state) {
+            Ok(live) => {
+                last_logged_err = None;
+                Ok(live)
+            }
+            Err(BuddyError::Ctl(err)) => {
+                let msg = err.to_string();
+                if last_logged_err.as_deref() != Some(msg.as_str()) {
+                    eprintln!("owo-buddyd: hub connect/register failed: {msg}");
+                    last_logged_err = Some(msg);
                 }
-                Err(boxed) => {
-                    let (err, idem_back) = *boxed;
-                    *idempotency_slot.borrow_mut() = idem_back;
-                    match err {
-                        BuddyError::Ctl(err) => {
-                            let msg = err.to_string();
-                            if last_logged_err.as_deref() != Some(msg.as_str()) {
-                                eprintln!(
-                                    "owo-buddyd: hub connect/register failed (will retry): {msg}"
-                                );
-                                last_logged_err = Some(msg);
-                            }
-                            Err(err)
-                        }
-                        err => {
-                            *fatal_error.borrow_mut() = Some(err);
-                            // Exit via Shutdown branch below once `fatal_error` is recorded.
-                            Ok(None)
-                        }
-                    }
+                Err(DaemonStepError::Ctl(err))
+            }
+            Err(err) => Err(DaemonStepError::Fatal(err)),
+        },
+        |exit_reason, session_state, mut live| {
+            if let Some(exit) = live.host.take_pending_exit() {
+                live.host.save_session_state(session_state);
+                if matches!(exit, owo_ctl::SessionExit::Shutdown) {
+                    *exit_reason = DaemonExitReason::ShutdownSignal;
                 }
+                return Ok(exit);
+            }
+            let res = serve_buddy_session_inner(&mut live, &service, shutdown, wake_fd, exit_reason);
+            live.host.save_session_state(session_state);
+            match res {
+                Ok(exit) => Ok(exit),
+                Err(BuddyError::Ctl(err)) if err.is_peer_closed() => {
+                    Ok(owo_ctl::SessionExit::Disconnected)
+                }
+                Err(BuddyError::Ctl(err)) => Err(DaemonStepError::Ctl(err)),
+                Err(err) => Err(DaemonStepError::Fatal(err)),
             }
         },
-        |session| match session {
-            None => owo_ctl::SessionExit::Shutdown,
-            Some(mut live) => {
-                let mut reason_out = exit_reason.get();
-                let mut fatal_out = None;
-                let res = serve_buddy_session(
-                    &mut live,
-                    &service,
-                    shutdown,
-                    wake_fd,
-                    &mut reason_out,
-                    &mut fatal_out,
-                );
-                let (cursor, idem) = live.host.into_cursor_and_idempotency();
-                *cursor_slot.borrow_mut() = cursor;
-                *idempotency_slot.borrow_mut() = idem;
-                exit_reason.set(reason_out);
-                if let Some(err) = fatal_out {
-                    *fatal_error.borrow_mut() = Some(err);
-                }
-                res
-            }
-        },
-    );
+    )?;
 
-    if let Some(err) = fatal_error.into_inner() {
-        return Err(err);
-    }
-    let final_exit_reason = exit_reason.get();
     if runner_exit == owo_ctl::RunnerExit::SecurityHalted {
-        let err = runner
-            .last_error()
-            .map(|e| BuddyError::InvalidParams(format!("hub peer security check failed: {e}")))
-            .unwrap_or_else(|| BuddyError::InvalidParams("hub peer security check failed".into()));
+        let err = BuddyError::Ctl(owo_ctl::CtlError::PeerAuth(
+            runner.last_error().map_or_else(
+                || "hub peer security check failed".to_owned(),
+                ToString::to_string,
+            ),
+        ));
         return Err(err);
     }
-    if final_exit_reason == DaemonExitReason::ShutdownSignal {
+    if exit_reason == DaemonExitReason::ShutdownSignal {
         if let Ok(mut guard) = service.lock() {
             let _ = guard.shutdown_cleanly();
         }
     }
-    Ok(final_exit_reason)
+    Ok(exit_reason)
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -2967,21 +2944,7 @@ struct BuddyLiveSession {
 fn connect_buddy_session(
     socket_path: &Path,
     service: &Arc<Mutex<BuddyService>>,
-    cursor: SyncCursor,
-    idempotency: owo_ctl::IdempotencyTable,
-) -> Result<BuddyLiveSession, Box<(BuddyError, owo_ctl::IdempotencyTable)>> {
-    let mut idempotency_opt = Some(idempotency);
-    match connect_buddy_session_inner(socket_path, service, cursor, &mut idempotency_opt) {
-        Ok(live) => Ok(live),
-        Err(err) => Err(Box::new((err, idempotency_opt.unwrap_or_default()))),
-    }
-}
-
-fn connect_buddy_session_inner(
-    socket_path: &Path,
-    service: &Arc<Mutex<BuddyService>>,
-    cursor: SyncCursor,
-    idempotency_opt: &mut Option<owo_ctl::IdempotencyTable>,
+    session_state: &mut DaemonSessionState,
 ) -> Result<BuddyLiveSession, BuddyError> {
     let pid = std::process::id().max(1);
     let hello = HelloParams::product(
@@ -2990,125 +2953,205 @@ fn connect_buddy_session_inner(
         &["commands", "state", "events", "config.set"],
         &[FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS],
     );
-    let mut host = DaemonHost::connect(
-        socket_path,
-        Duration::from_secs(5),
-        &PeerAuthPolicy::default(),
-        &hello,
-        cursor,
-    )?;
-    if let Some(idem) = idempotency_opt.take() {
-        host = host.with_idempotency(idem);
-    }
-    let self_client_id = host
-        .hello()
-        .client_id
-        .clone()
-        .unwrap_or_else(|| hello.client.instance_id.clone());
+    let (host, (pending_reqs, self_client_id, last_applied_config_rev, saw_hub_keys)) =
+        DaemonHost::connect_and_init_with_state(
+            socket_path,
+            Duration::from_secs(5),
+            &PeerAuthPolicy::default(),
+            &hello,
+            session_state,
+            |host| -> Result<_, BuddyError> {
+                host.set_drain_unexpected_stream_fds(false);
+                let self_client_id = host
+                    .hello()
+                    .client_id
+                    .clone()
+                    .unwrap_or_else(|| hello.client.instance_id.clone());
 
-    // 1. Subscribe to `config.changed`, `speak.*`, `mux.*`, and `pty.*` BEFORE initial
-    //    `config.get` so writes committed during handshake are never missed.
-    let ev_sub_out = host.subscribe_events_with_cursor(vec![
-        "config.changed".to_owned(),
-        "speak.*".to_owned(),
-        "mux.*".to_owned(),
-        "pty.*".to_owned(),
-    ])?;
+                // 1. Subscribe to `config.changed`, `speak.*`, `mux.*`, and `pty.*` BEFORE initial
+                //    `config.get` so writes committed during handshake are never missed.
+                let ev_sub_out = match host.subscribe_events_with_cursor(vec![
+                    "config.changed".to_owned(),
+                    "speak.*".to_owned(),
+                    "mux.*".to_owned(),
+                    "pty.*".to_owned(),
+                ]) {
+                    Ok(out) => out,
+                    Err(_) if host.has_pending_exit() => {
+                        return Ok((
+                            HashMap::new(),
+                            self_client_id,
+                            host.hello().snapshot.config_rev,
+                            HubObservedKeys::default(),
+                        ));
+                    }
+                    Err(err) => return Err(BuddyError::Ctl(err)),
+                };
 
-    // 2. Fetch initial config before registering so biome / buddy.enabled / brain are live,
-    //    preserving any HW lease release / audio stop effects on reconnect.
-    let mut startup_hw_effects = BuddyEffects::default();
-    let cfg_res = host.call("config.get", Map::new())?;
-    let mut last_applied_config_rev = cfg_res
-        .get("config_rev")
-        .and_then(Value::as_u64)
-        .unwrap_or(host.hello().snapshot.config_rev);
-    let mut saw_hub_keys = HubObservedKeys::default();
-    if let Some(Value::Object(cfg_map)) = cfg_res.get("config") {
-        let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-        let cfg_eff = apply_authoritative_hub_config_map(&mut guard, cfg_map, &mut saw_hub_keys)?;
-        startup_hw_effects.hw_calls.extend(cfg_eff.hw_calls);
-        startup_hw_effects.audio_cmds.extend(cfg_eff.audio_cmds);
-    }
+                // 2. Fetch initial config before registering so biome / buddy.enabled / brain are live,
+                //    preserving any HW lease release / audio stop effects on reconnect.
+                let mut startup_hw_effects = BuddyEffects::default();
+                let cfg_res = match host.call("config.get", Map::new()) {
+                    Ok(res) => res,
+                    Err(_) if host.has_pending_exit() => {
+                        return Ok((
+                            HashMap::new(),
+                            self_client_id,
+                            host.hello().snapshot.config_rev,
+                            HubObservedKeys::default(),
+                        ));
+                    }
+                    Err(err) => return Err(BuddyError::Ctl(err)),
+                };
+                let mut last_applied_config_rev = cfg_res
+                    .get("config_rev")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(host.hello().snapshot.config_rev);
+                let mut saw_hub_keys = HubObservedKeys::default();
+                if let Some(Value::Object(cfg_map)) = cfg_res.get("config") {
+                    let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                    let cfg_eff =
+                        apply_authoritative_hub_config_map(&mut guard, cfg_map, &mut saw_hub_keys)?;
+                    startup_hw_effects.hw_calls.extend(cfg_eff.hw_calls);
+                    startup_hw_effects.audio_cmds.extend(cfg_eff.audio_cmds);
+                }
 
-    // 3. Subscribe to `log.subscribe` with explicit self-log suppression (`exclude_service: "buddy"`).
-    let mut log_sub = Map::new();
-    log_sub.insert(
-        "exclude_service".into(),
-        Value::String(BUDDY_SERVICE_ID.to_owned()),
-    );
-    let _ = host.call("log.subscribe", log_sub)?;
+                let mut log_sub = Map::new();
+                log_sub.insert(
+                    "exclude_service".into(),
+                    Value::String(BUDDY_SERVICE_ID.to_owned()),
+                );
+                match host.call("log.subscribe", log_sub) {
+                    Ok(_) => {}
+                    Err(_) if host.has_pending_exit() => {
+                        return Ok((
+                            HashMap::new(),
+                            self_client_id,
+                            last_applied_config_rev,
+                            saw_hub_keys,
+                        ));
+                    }
+                    Err(err) => return Err(BuddyError::Ctl(err)),
+                }
 
-    // 4. Issue additive targeted `state.watch` filters for `hw` and `speak` via cursor and apply any
-    // pre-existing `hw.display_active` or `speak.*` entries from the initial snapshots.
-    for service_id in ["hw", "speak"] {
-        let watch_out = host.watch_state_with_cursor(Some(service_id.to_owned()), None, None)?;
-        let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-        for entry in &watch_out.result.snapshot {
-            let eff = guard.apply_watched_state_entry(
-                Some(entry.service_id.as_str()),
-                &entry.key,
-                Some(&entry.payload),
-            )?;
-            startup_hw_effects.hw_calls.extend(eff.hw_calls);
-            startup_hw_effects.audio_cmds.extend(eff.audio_cmds);
-        }
-    }
-    if ev_sub_out.resync_required {
-        if let Ok(snap) = host.resync_state_and_config(&[
-            (Some("hw".to_owned()), None),
-            (Some("speak".to_owned()), None),
-        ]) {
-            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-            for entry in &snap.state_entries {
-                let eff = guard.apply_watched_state_entry(
-                    Some(entry.service_id.as_str()),
-                    &entry.key,
-                    Some(&entry.payload),
-                )?;
-                startup_hw_effects.hw_calls.extend(eff.hw_calls);
-                startup_hw_effects.audio_cmds.extend(eff.audio_cmds);
-            }
-            if let Some(cfg_map) = snap.config.as_ref() {
-                let cfg_eff =
-                    apply_authoritative_hub_config_map(&mut guard, cfg_map, &mut saw_hub_keys)?;
-                startup_hw_effects.hw_calls.extend(cfg_eff.hw_calls);
-                startup_hw_effects.audio_cmds.extend(cfg_eff.audio_cmds);
-            }
-            if let Some(rev) = snap.config_rev {
-                last_applied_config_rev = last_applied_config_rev.max(rev);
-            }
-        }
-    }
+                for service_id in ["hw", "speak"] {
+                    let watch_out = match host.watch_state_with_cursor(
+                        Some(service_id.to_owned()),
+                        None,
+                        None,
+                    ) {
+                        Ok(out) => out,
+                        Err(_) if host.has_pending_exit() => {
+                            return Ok((
+                                HashMap::new(),
+                                self_client_id,
+                                last_applied_config_rev,
+                                saw_hub_keys,
+                            ));
+                        }
+                        Err(err) => return Err(BuddyError::Ctl(err)),
+                    };
+                    let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                    for entry in &watch_out.result.snapshot {
+                        let eff = guard.apply_watched_state_entry(
+                            Some(entry.service_id.as_str()),
+                            &entry.key,
+                            Some(&entry.payload),
+                        )?;
+                        startup_hw_effects.hw_calls.extend(eff.hw_calls);
+                        startup_hw_effects.audio_cmds.extend(eff.audio_cmds);
+                    }
+                }
+                if ev_sub_out.resync_required {
+                    match host.resync_state_and_config(&[
+                        (Some("hw".to_owned()), None),
+                        (Some("speak".to_owned()), None),
+                    ]) {
+                        Ok(snap) => {
+                            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                            for entry in &snap.state_entries {
+                                let eff = guard.apply_watched_state_entry(
+                                    Some(entry.service_id.as_str()),
+                                    &entry.key,
+                                    Some(&entry.payload),
+                                )?;
+                                startup_hw_effects.hw_calls.extend(eff.hw_calls);
+                                startup_hw_effects.audio_cmds.extend(eff.audio_cmds);
+                            }
+                            if let Some(cfg_map) = snap.config.as_ref() {
+                                let cfg_eff = apply_authoritative_hub_config_map(
+                                    &mut guard,
+                                    cfg_map,
+                                    &mut saw_hub_keys,
+                                )?;
+                                startup_hw_effects.hw_calls.extend(cfg_eff.hw_calls);
+                                startup_hw_effects.audio_cmds.extend(cfg_eff.audio_cmds);
+                            }
+                            if let Some(rev) = snap.config_rev {
+                                last_applied_config_rev = last_applied_config_rev.max(rev);
+                            }
+                        }
+                        Err(_) if host.has_pending_exit() => {
+                            return Ok((
+                                HashMap::new(),
+                                self_client_id,
+                                last_applied_config_rev,
+                                saw_hub_keys,
+                            ));
+                        }
+                        Err(err) if owo_ctl::is_security_error(&err) => {
+                            return Err(BuddyError::Ctl(err));
+                        }
+                        Err(_) => {}
+                    }
+                }
 
-    // 5. Register `service_id = "buddy"` + `AbilityManifest` LAST so `service.call` cannot race
-    // with the startup `host.call(...)` exchanges above.
-    let reg = RegisterParams {
-        service_id: BUDDY_SERVICE_ID.to_owned(),
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-        abilities: build_ability_manifest(),
-        capabilities: vec![
-            "commands".into(),
-            "state".into(),
-            "events".into(),
-            "config.set".into(),
-        ],
-        pid,
-        host_id: None,
-        extra: Map::new(),
-    };
-    let _ = host.register(&reg)?;
+                // 5. Register `service_id = "buddy"` + `AbilityManifest` LAST so `service.call` cannot race
+                // with the startup `host.call(...)` exchanges above.
+                let reg = RegisterParams {
+                    service_id: BUDDY_SERVICE_ID.to_owned(),
+                    version: env!("CARGO_PKG_VERSION").to_owned(),
+                    abilities: build_ability_manifest(),
+                    capabilities: vec![
+                        "commands".into(),
+                        "state".into(),
+                        "events".into(),
+                        "config.set".into(),
+                    ],
+                    pid,
+                    host_id: None,
+                    extra: Map::new(),
+                };
+                if let Err(err) = host.register(&reg).map(|_| ()) {
+                    if host.has_pending_exit() {
+                        return Ok((
+                            HashMap::new(),
+                            self_client_id,
+                            last_applied_config_rev,
+                            saw_hub_keys,
+                        ));
+                    }
+                    return Err(BuddyError::Ctl(err));
+                }
 
-    let mut pending_reqs: HashMap<u64, PendingOutboundReq> = HashMap::new();
+                let mut pending_reqs: HashMap<u64, PendingOutboundReq> = HashMap::new();
 
-    // Publish initial bounded `< 4 KiB` state projections, `buddy.applied_config`, and any startup HW lease acquire.
-    let max_frame_bytes = host.max_frame_bytes();
-    {
-        let guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-        publish_all_states(host.stream_mut(), &guard, max_frame_bytes)?;
-    }
-    let _ = host.publish_config_applied(BUDDY_SERVICE_ID, last_applied_config_rev);
-    flush_effects(&mut host, service, &startup_hw_effects, &mut pending_reqs)?;
+                let max_frame_bytes = host.max_frame_bytes();
+                {
+                    let guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                    publish_all_states(host.stream_mut(), &guard, max_frame_bytes)?;
+                }
+                let _ = host.publish_config_applied(BUDDY_SERVICE_ID, last_applied_config_rev);
+                flush_effects(host, service, &startup_hw_effects, &mut pending_reqs)?;
+
+                Ok((
+                    pending_reqs,
+                    self_client_id,
+                    last_applied_config_rev,
+                    saw_hub_keys,
+                ))
+            },
+        )?;
 
     Ok(BuddyLiveSession {
         host,
@@ -3117,25 +3160,6 @@ fn connect_buddy_session_inner(
         last_applied_config_rev,
         saw_hub_keys,
     })
-}
-
-fn serve_buddy_session(
-    session: &mut BuddyLiveSession,
-    service: &Arc<Mutex<BuddyService>>,
-    shutdown: &AtomicBool,
-    wake_fd: Option<RawFd>,
-    exit_reason: &mut DaemonExitReason,
-    fatal_error: &mut Option<BuddyError>,
-) -> owo_ctl::SessionExit {
-    match serve_buddy_session_inner(session, service, shutdown, wake_fd, exit_reason) {
-        Ok(exit) => exit,
-        Err(BuddyError::Ctl(err)) if err.is_peer_closed() => owo_ctl::SessionExit::Disconnected,
-        Err(BuddyError::Ctl(err)) => owo_ctl::SessionExit::Error(err),
-        Err(err) => {
-            *fatal_error = Some(err);
-            owo_ctl::SessionExit::Shutdown
-        }
-    }
 }
 
 fn send_clean_self_stop(host: &mut DaemonHost<std::os::unix::net::UnixStream>) {
@@ -3235,578 +3259,525 @@ fn serve_buddy_session_inner(
     let self_client_id = session.self_client_id.as_str();
     let last_applied_config_rev = &mut session.last_applied_config_rev;
     let saw_hub_keys = &mut session.saw_hub_keys;
-    const TOK_STREAM: usize = 1;
-    const TOK_WAKE: usize = 2;
-
-    let stream_fd = host.raw_fd().ok_or_else(|| {
-        BuddyError::Ctl(owo_ctl::CtlError::InvalidFrame(
-            "missing buddy socket fd".into(),
-        ))
-    })?;
-    let mut reactor = EventReactor::new()?;
-    reactor.register_read(stream_fd, TOK_STREAM)?;
-    if let Some(wfd) = wake_fd {
-        reactor.register_read(wfd, TOK_WAKE)?;
-    }
 
     let power_dirty = Arc::new(AtomicBool::new(true));
     #[cfg(target_os = "macos")]
-    let _power_watcher = crate::llm_worker::macos_power_and_pressure::PowerSourceWatcher::start(
-        reactor.waker(),
-        Arc::clone(&power_dirty),
-    );
-    {
-        let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-        guard.set_event_waker(Some(reactor.waker()));
-    }
+    let mut _power_watcher: Option<
+        crate::llm_worker::macos_power_and_pressure::PowerSourceWatcher,
+    > = None;
 
-    struct SessionReactorGuard<'a> {
-        reactor: EventReactor,
-        stream_fd: RawFd,
-        wake_fd: Option<RawFd>,
-        service: &'a Arc<Mutex<BuddyService>>,
+    struct WakerCleanupGuard<'a>(&'a Arc<Mutex<BuddyService>>);
+    impl Drop for WakerCleanupGuard<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.0.lock() {
+                guard.set_event_waker(None);
+            }
+        }
     }
-    impl Drop for SessionReactorGuard<'_> {
+    let session_wakeups = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    struct WakeupsRecordGuard<'a> {
+        service: &'a Arc<Mutex<BuddyService>>,
+        counter: Arc<std::sync::atomic::AtomicU64>,
+    }
+    impl Drop for WakeupsRecordGuard<'_> {
         fn drop(&mut self) {
             if let Ok(mut guard) = self.service.lock() {
-                guard.set_event_waker(None);
-                guard.last_session_wakeups = self.reactor.wakeups();
-            }
-            let _ = self.reactor.deregister(self.stream_fd);
-            if let Some(wfd) = self.wake_fd {
-                let _ = self.reactor.deregister(wfd);
+                guard.last_session_wakeups = self.counter.load(Ordering::Acquire);
             }
         }
     }
-    let mut reactor_guard = SessionReactorGuard {
-        reactor,
-        stream_fd,
-        wake_fd,
+    let _wakeups_guard = WakeupsRecordGuard {
         service,
+        counter: Arc::clone(&session_wakeups),
     };
+    let _waker_cleanup = WakerCleanupGuard(service);
 
-    let mut events: Vec<PollEvent> = Vec::with_capacity(8);
-    while !shutdown.load(Ordering::Acquire) {
-        let tick_effects = {
-            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-            if power_dirty.swap(false, Ordering::AcqRel) {
-                guard.refresh_battery_status();
+    let mut lifecycle_quit = false;
+    let outcome = host.run_reactor_with_options::<BuddyError, _, _>(
+        shutdown,
+        ReactorOptions {
+            wake_fd,
+            extra_fds: &[],
+            wakeups_counter: Some(&session_wakeups),
+        },
+        |waker| {
+            #[cfg(target_os = "macos")]
+            {
+                _power_watcher =
+                    crate::llm_worker::macos_power_and_pressure::PowerSourceWatcher::start(
+                        waker.clone(),
+                        Arc::clone(&power_dirty),
+                    );
             }
-            guard.tick()?
-        };
-        flush_effects(host, service, &tick_effects, pending_reqs)?;
-
-        if !host.has_pending() {
-            let poll_timeout = {
-                let guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                guard.idle_poll_timeout()
-            };
-            let effective_timeout = if reactor_guard.wake_fd.is_some() {
-                poll_timeout
-            } else {
-                let cap = Duration::from_millis(50);
-                Some(poll_timeout.map_or(cap, |t| t.min(cap)))
-            };
-
-            reactor_guard
-                .reactor
-                .wait(&mut events, effective_timeout)
-                .map_err(BuddyError::Ctl)?;
-
-            let mut stream_readable = false;
-            let mut stream_hangup = false;
-            for ev in &events {
-                if ev.token == TOK_WAKE {
-                    if let Some(wfd) = reactor_guard.wake_fd {
-                        let _ = drain_wake_fd(wfd);
-                        if ev.hangup {
-                            let _ = reactor_guard.reactor.deregister(wfd);
-                            reactor_guard.wake_fd = None;
-                        }
-                    }
-                } else if ev.token == TOK_STREAM {
-                    if ev.readable {
-                        stream_readable = true;
-                    }
-                    if ev.hangup {
-                        stream_hangup = true;
-                    }
-                }
+            if let Ok(mut guard) = service.lock() {
+                guard.set_event_waker(Some(waker));
             }
-            if shutdown.load(Ordering::Acquire) {
-                break;
-            }
-            if !stream_readable {
-                if stream_hangup {
-                    return Ok(owo_ctl::SessionExit::Disconnected);
-                }
-                continue;
-            }
-        }
-
-        let host_ev = match host.next_event() {
-            Ok(ev) => ev,
-            Err(err) if err.is_peer_closed() => return Ok(owo_ctl::SessionExit::Disconnected),
-            Err(err) => return Err(BuddyError::Ctl(err)),
-        };
-
-        match host_ev {
-            HostEvent::Exit(owo_ctl::SessionExit::Shutdown) => {
-                let (_, shut_effects) = {
+        },
+        |host, step| match step {
+            ReactorStep::Tick => {
+                let tick_effects = {
                     let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                    guard.shutdown_cleanly()?
-                };
-                let _ = flush_effects(host, service, &shut_effects, pending_reqs);
-                *exit_reason = DaemonExitReason::ShutdownSignal;
-                return Ok(owo_ctl::SessionExit::Shutdown);
-            }
-            HostEvent::Exit(exit) => return Ok(exit),
-            HostEvent::StreamOpen(PendingStreamOpen { notify, fd, .. }) => {
-                let kind = notify.fd_kind.unwrap_or(StreamFdKind::Shm);
-                if kind == StreamFdKind::Shm {
-                    if let Ok(region) = ShmRegion::map_from_fd(&fd, true) {
-                        let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                        let _ = guard.attach_shm_stream(notify.stream_id, region);
+                    if power_dirty.swap(false, Ordering::AcqRel) {
+                        guard.refresh_battery_status();
                     }
+                    guard.tick()?
+                };
+                flush_effects(host, service, &tick_effects, pending_reqs)?;
+                let poll_timeout = {
+                    let guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                    guard.idle_poll_timeout()
+                };
+                let effective_timeout = if wake_fd.is_some() {
+                    poll_timeout
                 } else {
-                    drop(fd);
-                }
+                    let cap = Duration::from_millis(50);
+                    Some(poll_timeout.map_or(cap, |t| t.min(cap)))
+                };
+                Ok(StepAction::Wait(effective_timeout))
             }
-            HostEvent::Notify {
-                method,
-                params,
-                sync,
-                ..
-            } => {
-                if method == "stream.open" {
-                    handle_incoming_stream_open(host.stream_mut(), &params, service)?;
-                } else if matches!(sync, SyncStep::ResyncRequired) {
-                    let snap = host.resync_state_and_config(&[
-                        (Some("hw".to_owned()), None),
-                        (Some("speak".to_owned()), None),
-                    ])?;
-                    let mut resync_effects = BuddyEffects::default();
-                    {
-                        let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                        for entry in &snap.state_entries {
-                            let eff = guard.apply_watched_state_entry(
-                                Some(entry.service_id.as_str()),
-                                &entry.key,
-                                Some(&entry.payload),
-                            )?;
-                            resync_effects.hw_calls.extend(eff.hw_calls);
-                            resync_effects.audio_cmds.extend(eff.audio_cmds);
+            ReactorStep::ExtraFd { .. } => Ok(StepAction::Continue),
+            ReactorStep::Event(host_ev) => match host_ev {
+                HostEvent::Exit(exit) => {
+                    if matches!(exit, owo_ctl::SessionExit::Shutdown) {
+                        lifecycle_quit = true;
+                    }
+                    Ok(StepAction::Exit(exit))
+                }
+                HostEvent::StreamOpen(PendingStreamOpen { notify, fd, .. }) => {
+                    if resolve_stream_fd_kind(&notify) == Some(StreamFdKind::Shm) {
+                        if let Ok(region) = ShmRegion::map_from_fd(&fd, true) {
+                            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                            let _ = guard.attach_shm_stream(notify.stream_id, region);
                         }
-                        if let Some(cfg_map) = snap.config.as_ref() {
-                            match apply_authoritative_hub_config_map(
-                                &mut guard,
-                                cfg_map,
-                                saw_hub_keys,
-                            ) {
-                                Ok(cfg_eff) => {
-                                    resync_effects.hw_calls.extend(cfg_eff.hw_calls);
-                                    resync_effects.audio_cmds.extend(cfg_eff.audio_cmds);
-                                    resync_effects.state_dirty |= cfg_eff.state_dirty;
-                                    if let Some(rev) = snap.config_rev {
-                                        *last_applied_config_rev =
-                                            (*last_applied_config_rev).max(rev);
-                                        let _ = host.publish_config_applied(
+                    } else {
+                        drop(fd);
+                    }
+                    Ok(StepAction::Continue)
+                }
+                HostEvent::Notify {
+                    method,
+                    params,
+                    sync,
+                    ..
+                } => {
+                    if method == "stream.open" {
+                        return Ok(StepAction::Continue);
+                    }
+                    if matches!(sync, SyncStep::ResyncRequired) {
+                        let snap = host.resync_state_and_config(&[
+                            (Some("hw".to_owned()), None),
+                            (Some("speak".to_owned()), None),
+                        ])?;
+                        let mut resync_effects = BuddyEffects::default();
+                        {
+                            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                            for entry in &snap.state_entries {
+                                let eff = guard.apply_watched_state_entry(
+                                    Some(entry.service_id.as_str()),
+                                    &entry.key,
+                                    Some(&entry.payload),
+                                )?;
+                                resync_effects.hw_calls.extend(eff.hw_calls);
+                                resync_effects.audio_cmds.extend(eff.audio_cmds);
+                            }
+                            if let Some(cfg_map) = snap.config.as_ref() {
+                                match apply_authoritative_hub_config_map(
+                                    &mut guard,
+                                    cfg_map,
+                                    saw_hub_keys,
+                                ) {
+                                    Ok(cfg_eff) => {
+                                        resync_effects.hw_calls.extend(cfg_eff.hw_calls);
+                                        resync_effects.audio_cmds.extend(cfg_eff.audio_cmds);
+                                        resync_effects.state_dirty |= cfg_eff.state_dirty;
+                                        if let Some(rev) = snap.config_rev {
+                                            *last_applied_config_rev =
+                                                (*last_applied_config_rev).max(rev);
+                                            let _ = host.publish_config_applied(
+                                                BUDDY_SERVICE_ID,
+                                                *last_applied_config_rev,
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let _ = host.publish_config_apply_error(
                                             BUDDY_SERVICE_ID,
-                                            *last_applied_config_rev,
+                                            snap.config_rev,
+                                            &err.to_string(),
                                         );
                                     }
                                 }
-                                Err(err) => {
-                                    let _ = host.publish_config_apply_error(
-                                        BUDDY_SERVICE_ID,
-                                        snap.config_rev,
-                                        &err.to_string(),
-                                    );
-                                }
+                            } else if let Some(rev) = snap.config_rev {
+                                *last_applied_config_rev = (*last_applied_config_rev).max(rev);
+                                let _ = host.publish_config_applied(
+                                    BUDDY_SERVICE_ID,
+                                    *last_applied_config_rev,
+                                );
                             }
-                        } else if let Some(rev) = snap.config_rev {
-                            *last_applied_config_rev = (*last_applied_config_rev).max(rev);
-                            let _ = host.publish_config_applied(
-                                BUDDY_SERVICE_ID,
-                                *last_applied_config_rev,
-                            );
                         }
+                        flush_effects(host, service, &resync_effects, pending_reqs)?;
+                    } else if is_self_config_changed_echo(
+                        &method,
+                        &params,
+                        self_client_id,
+                        *last_applied_config_rev,
+                    ) {
+                        return Ok(StepAction::Continue);
+                    } else {
+                        let effects = {
+                            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                            guard.handle_notify(&method, &params)?
+                        };
+                        flush_effects(host, service, &effects, pending_reqs)?;
                     }
-                    flush_effects(host, service, &resync_effects, pending_reqs)?;
-                } else if is_self_config_changed_echo(
-                    &method,
-                    &params,
-                    self_client_id,
-                    *last_applied_config_rev,
-                ) {
-                    continue;
-                } else {
-                    let effects = {
-                        let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                        guard.handle_notify(&method, &params)?
-                    };
-                    if effects.hub_draining {
-                        return Ok(owo_ctl::SessionExit::Draining {
-                            reconnect_after_ms: owo_ctl::parse_hub_draining_reconnect_ms(&params),
-                        });
-                    }
-                    flush_effects(host, service, &effects, pending_reqs)?;
+                    Ok(StepAction::Continue)
                 }
-            }
-            HostEvent::Request { id, method, params } => {
-                if method == "service.call" {
-                    let call = match ForwardedServiceCall::from_params_map(params) {
-                        Ok(c) => c,
-                        Err(err) => {
-                            host.reply_err(id, err.to_error_object())?;
-                            continue;
-                        }
-                    };
-                    let now_mono_ms = UptimeClock::new().now_ms();
-                    let idem_token: Option<IdempotencyReservation> =
-                        if let Some(key) = call.idempotency_key.as_deref() {
-                            match host.idempotency_mut().begin(
-                                &call.caller_identity(),
-                                &call.action,
-                                key,
-                                &call.arguments,
-                                now_mono_ms,
-                            ) {
-                                IdempotencyDecision::Execute(tok) => Some(tok),
-                                IdempotencyDecision::ReplayOk(cached) => {
-                                    host.reply_ok(id, cached)?;
-                                    continue;
+                HostEvent::Request { id, method, params } => {
+                    if method == "service.call" {
+                        let call = match ForwardedServiceCall::from_params_map(params) {
+                            Ok(c) => c,
+                            Err(err) => {
+                                host.reply_err(id, err.to_error_object())?;
+                                return Ok(StepAction::Continue);
+                            }
+                        };
+                        let now_mono_ms = UptimeClock::new().now_ms();
+                        let idem_token: Option<IdempotencyReservation> =
+                            if let Some(key) = call.idempotency_key.as_deref() {
+                                match host.idempotency_mut().begin(
+                                    &call.caller_identity(),
+                                    &call.action,
+                                    key,
+                                    &call.arguments,
+                                    now_mono_ms,
+                                ) {
+                                    IdempotencyDecision::Execute(tok) => Some(tok),
+                                    IdempotencyDecision::ReplayOk(cached) => {
+                                        host.reply_ok(id, cached)?;
+                                        return Ok(StepAction::Continue);
+                                    }
+                                    IdempotencyDecision::ReplayErr(err_obj)
+                                    | IdempotencyDecision::Conflict(err_obj)
+                                    | IdempotencyDecision::InFlight(err_obj) => {
+                                        host.reply_err(id, err_obj)?;
+                                        return Ok(StepAction::Continue);
+                                    }
                                 }
-                                IdempotencyDecision::ReplayErr(err_obj)
-                                | IdempotencyDecision::Conflict(err_obj)
-                                | IdempotencyDecision::InFlight(err_obj) => {
+                            } else {
+                                None
+                            };
+
+                        // Validate and commit hub-owned `buddy.*` config BEFORE mutating local
+                        // brain/weights or `buddy.db` (`PROG-064`) so a rejected `config.set` leaves
+                        // local state completely untouched and never triggers spurious model unloads.
+                        let pre_config_entries =
+                            match validate_owner_config_write(&call.action, &call.arguments) {
+                                Ok(entries) => entries,
+                                Err(err) => {
+                                    let err_obj = err.to_error_object();
+                                    if let Some(tok) = idem_token {
+                                        host.idempotency_mut().complete_err(
+                                            tok,
+                                            err_obj.clone(),
+                                            now_mono_ms,
+                                        );
+                                    }
                                     host.reply_err(id, err_obj)?;
-                                    continue;
+                                    return Ok(StepAction::Continue);
+                                }
+                            };
+                        let mut need_config_resync = false;
+                        if !pre_config_entries.is_empty() {
+                            let mut attempted_rev = (*last_applied_config_rev > 0)
+                                .then_some(*last_applied_config_rev);
+                            let mut config_set_res = None;
+                            for attempt in 0..2u8 {
+                                let cfg_params = build_owner_config_set_params(
+                                    &pre_config_entries,
+                                    self_client_id,
+                                    attempted_rev,
+                                );
+                                match host.call("config.set", cfg_params) {
+                                    Ok(cfg_res) => {
+                                        config_set_res = Some(Ok(cfg_res));
+                                        break;
+                                    }
+                                    Err(owo_ctl::CtlError::Remote(err_obj))
+                                        if err_obj.code == ErrorCode::Conflict && attempt == 0 =>
+                                    {
+                                        // Only retry when Conflict supplies a concrete `current_rev`;
+                                        // never fall back to unguarded `expected_rev: None`.
+                                        let Some(cur_rev) = err_obj
+                                            .data
+                                            .as_ref()
+                                            .and_then(|d| d.get("current_rev"))
+                                            .and_then(Value::as_u64)
+                                        else {
+                                            config_set_res = Some(Err(owo_ctl::CtlError::Remote(
+                                                err_obj.with_retryable(true),
+                                            )));
+                                            break;
+                                        };
+                                        attempted_rev = Some(cur_rev);
+                                        need_config_resync = true;
+                                    }
+                                    Err(err) => {
+                                        config_set_res = Some(Err(err));
+                                        break;
+                                    }
                                 }
                             }
-                        } else {
-                            None
+                            match config_set_res.unwrap_or_else(|| {
+                                Err(owo_ctl::CtlError::Remote(owo_ctl::ErrorObject::new(
+                                    ErrorCode::Conflict,
+                                    "config.set conflict",
+                                )))
+                            }) {
+                                Ok(cfg_res) => {
+                                    saw_hub_keys.brain = true;
+                                    if let Some(rev) =
+                                        cfg_res.get("config_rev").and_then(Value::as_u64)
+                                    {
+                                        let prev_rev = *last_applied_config_rev;
+                                        *last_applied_config_rev = prev_rev.max(rev);
+                                        if rev > prev_rev.saturating_add(1)
+                                            || pending_reqs
+                                                .values()
+                                                .any(|p| matches!(p, PendingOutboundReq::ConfigGet))
+                                        {
+                                            need_config_resync = true;
+                                        }
+                                    }
+                                }
+                                Err(owo_ctl::CtlError::Remote(err_obj)) => {
+                                    let security_ctl = owo_ctl::CtlError::Remote(err_obj.clone());
+                                    if owo_ctl::is_security_error(&security_ctl) {
+                                        if let Some(tok) = idem_token {
+                                            host.idempotency_mut().abort(tok);
+                                        }
+                                        return Err(BuddyError::Ctl(security_ctl));
+                                    }
+                                    if let Some(tok) = idem_token {
+                                        host.idempotency_mut().complete_err(
+                                            tok,
+                                            err_obj.clone(),
+                                            now_mono_ms,
+                                        );
+                                    }
+                                    host.reply_err(id, err_obj)?;
+                                    return Ok(StepAction::Continue);
+                                }
+                                Err(err) => {
+                                    if let Some(tok) = idem_token {
+                                        host.idempotency_mut().abort(tok);
+                                    }
+                                    if let Some(exit) = host.take_pending_exit() {
+                                        if matches!(exit, owo_ctl::SessionExit::Shutdown) {
+                                            lifecycle_quit = true;
+                                        }
+                                        return Ok(StepAction::Exit(exit));
+                                    }
+                                    return Err(BuddyError::Ctl(err));
+                                }
+                            }
+                        }
+
+                        let dispatch_res = match service.lock() {
+                            Ok(mut guard) => guard.dispatch_action(&call.action, &call.arguments),
+                            Err(_) => {
+                                if let Some(tok) = idem_token {
+                                    host.idempotency_mut().abort(tok);
+                                }
+                                return Err(BuddyError::LockPoisoned);
+                            }
                         };
 
-                    // Validate and commit hub-owned `buddy.*` config BEFORE mutating local
-                    // brain/weights or `buddy.db` (`PROG-064`) so a rejected `config.set` leaves
-                    // local state completely untouched and never triggers spurious model unloads.
-                    let pre_config_entries =
-                        match validate_owner_config_write(&call.action, &call.arguments) {
-                            Ok(entries) => entries,
+                        let done_ms = UptimeClock::new().now_ms();
+                        match dispatch_res {
+                            Ok(mut outcome) => {
+                                // Commit idempotency immediately after state mutation succeeds so an
+                                // outbound write/disconnect error in `flush_effects` cannot leave an
+                                // un-evictable `InFlight` reservation across reconnects.
+                                if let Some(tok) = idem_token {
+                                    host.idempotency_mut().complete_ok(
+                                        tok,
+                                        outcome.result.clone(),
+                                        done_ms,
+                                    );
+                                }
+                                if !pre_config_entries.is_empty() {
+                                    let _ = host.publish_config_applied(
+                                        BUDDY_SERVICE_ID,
+                                        *last_applied_config_rev,
+                                    );
+                                }
+                                if need_config_resync {
+                                    outcome.effects.refresh_config = true;
+                                }
+                                flush_effects(host, service, &outcome.effects, pending_reqs)?;
+                                host.reply_ok(id, outcome.result)?;
+                            }
                             Err(err) => {
                                 let err_obj = err.to_error_object();
                                 if let Some(tok) = idem_token {
                                     host.idempotency_mut().complete_err(
                                         tok,
                                         err_obj.clone(),
-                                        now_mono_ms,
+                                        done_ms,
                                     );
                                 }
                                 host.reply_err(id, err_obj)?;
-                                continue;
-                            }
-                        };
-                    let mut need_config_resync = false;
-                    if !pre_config_entries.is_empty() {
-                        let mut attempted_rev = (*last_applied_config_rev > 0)
-                            .then_some(*last_applied_config_rev);
-                        let mut config_set_res = None;
-                        for attempt in 0..2u8 {
-                            let cfg_params = build_owner_config_set_params(
-                                &pre_config_entries,
-                                self_client_id,
-                                attempted_rev,
-                            );
-                            match host.call("config.set", cfg_params) {
-                                Ok(cfg_res) => {
-                                    config_set_res = Some(Ok(cfg_res));
-                                    break;
-                                }
-                                Err(owo_ctl::CtlError::Remote(err_obj))
-                                    if err_obj.code == ErrorCode::Conflict && attempt == 0 =>
-                                {
-                                    // Only retry when Conflict supplies a concrete `current_rev`;
-                                    // never fall back to unguarded `expected_rev: None`.
-                                    let Some(cur_rev) = err_obj
-                                        .data
-                                        .as_ref()
-                                        .and_then(|d| d.get("current_rev"))
-                                        .and_then(Value::as_u64)
-                                    else {
-                                        config_set_res = Some(Err(owo_ctl::CtlError::Remote(
-                                            err_obj.with_retryable(true),
-                                        )));
-                                        break;
-                                    };
-                                    attempted_rev = Some(cur_rev);
-                                    need_config_resync = true;
-                                }
-                                Err(err) => {
-                                    config_set_res = Some(Err(err));
-                                    break;
-                                }
                             }
                         }
-                        match config_set_res.unwrap_or_else(|| {
-                            Err(owo_ctl::CtlError::Remote(owo_ctl::ErrorObject::new(
-                                ErrorCode::Conflict,
-                                "config.set conflict",
-                            )))
-                        }) {
-                            Ok(cfg_res) => {
-                                saw_hub_keys.brain = true;
-                                if let Some(rev) =
-                                    cfg_res.get("config_rev").and_then(Value::as_u64)
-                                {
-                                    let prev_rev = *last_applied_config_rev;
-                                    *last_applied_config_rev = prev_rev.max(rev);
-                                    if rev > prev_rev.saturating_add(1)
-                                        || pending_reqs
-                                            .values()
-                                            .any(|p| matches!(p, PendingOutboundReq::ConfigGet))
-                                    {
-                                        need_config_resync = true;
-                                    }
-                                }
-                            }
-                            Err(owo_ctl::CtlError::Remote(err_obj)) => {
-                                if let Some(tok) = idem_token {
-                                    host.idempotency_mut().complete_err(
-                                        tok,
-                                        err_obj.clone(),
-                                        now_mono_ms,
-                                    );
-                                }
-                                host.reply_err(id, err_obj)?;
-                                continue;
-                            }
-                            Err(err) => {
-                                if let Some(tok) = idem_token {
-                                    host.idempotency_mut().abort(tok);
-                                }
-                                if host.has_pending() {
-                                    if let Ok(HostEvent::Exit(exit)) = host.next_event() {
-                                        if matches!(exit, owo_ctl::SessionExit::Shutdown) {
-                                            let (_, shut_effects) = {
-                                                let mut guard = service
-                                                    .lock()
-                                                    .map_err(|_| BuddyError::LockPoisoned)?;
-                                                guard.shutdown_cleanly()?
-                                            };
-                                            let _ = flush_effects(
-                                                host,
-                                                service,
-                                                &shut_effects,
-                                                pending_reqs,
-                                            );
-                                            *exit_reason = DaemonExitReason::ShutdownSignal;
-                                        }
-                                        return Ok(exit);
-                                    }
-                                }
-                                return Err(BuddyError::Ctl(err));
-                            }
-                        }
+                    } else {
+                        host.reply_err(
+                            id,
+                            owo_ctl::ErrorObject::new(
+                                ErrorCode::MethodNotFound,
+                                format!("owo-buddyd does not handle direct method '{method}'"),
+                            ),
+                        )?;
                     }
-
-                    let dispatch_res = {
-                        let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                        guard.dispatch_action(&call.action, &call.arguments)
-                    };
-
-                    let done_ms = UptimeClock::new().now_ms();
-                    match dispatch_res {
-                        Ok(mut outcome) => {
-                            if !pre_config_entries.is_empty() {
+                    Ok(StepAction::Continue)
+                }
+                HostEvent::Response(Envelope::ResOk { id, result }) => {
+                    match pending_reqs.remove(&id) {
+                        Some(PendingOutboundReq::ConfigGet) => {
+                            let rev = result.get("config_rev").and_then(Value::as_u64);
+                            if rev.is_some_and(|r| r < *last_applied_config_rev) {
+                                // A concurrent external change may sit between `r` and our partial owner
+                                // `config.set`; re-fetch once at `>= last_applied_config_rev` so no
+                                // external key is ever dropped.
+                                if !pending_reqs
+                                    .values()
+                                    .any(|p| matches!(p, PendingOutboundReq::ConfigGet))
+                                {
+                                    let req_id = host.send_request("config.get", Map::new())?;
+                                    pending_reqs.insert(req_id, PendingOutboundReq::ConfigGet);
+                                }
+                                return Ok(StepAction::Continue);
+                            }
+                            if let Some(Value::Object(cfg_map)) = result.get("config") {
+                                let apply_res = {
+                                    let mut guard =
+                                        service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                                    apply_authoritative_hub_config_map(
+                                        &mut guard,
+                                        cfg_map,
+                                        saw_hub_keys,
+                                    )
+                                };
+                                match apply_res {
+                                    Ok(effects) => {
+                                        if let Some(r) = rev {
+                                            *last_applied_config_rev =
+                                                (*last_applied_config_rev).max(r);
+                                            let _ = host.publish_config_applied(
+                                                BUDDY_SERVICE_ID,
+                                                *last_applied_config_rev,
+                                            );
+                                        }
+                                        flush_effects(host, service, &effects, pending_reqs)?;
+                                    }
+                                    Err(err) => {
+                                        let _ = host.publish_config_apply_error(
+                                            BUDDY_SERVICE_ID,
+                                            rev,
+                                            &err.to_string(),
+                                        );
+                                    }
+                                }
+                            } else if let Some(r) = rev {
+                                *last_applied_config_rev = (*last_applied_config_rev).max(r);
                                 let _ = host.publish_config_applied(
                                     BUDDY_SERVICE_ID,
                                     *last_applied_config_rev,
                                 );
                             }
-                            if need_config_resync {
-                                outcome.effects.refresh_config = true;
-                            }
-                            flush_effects(host, service, &outcome.effects, pending_reqs)?;
-                            if let Some(tok) = idem_token {
-                                host.idempotency_mut().complete_ok(
-                                    tok,
-                                    outcome.result.clone(),
-                                    done_ms,
-                                );
-                            }
-                            host.reply_ok(id, outcome.result)?;
                         }
-                        Err(err) => {
-                            let err_obj = err.to_error_object();
-                            if let Some(tok) = idem_token {
-                                host.idempotency_mut().complete_err(
-                                    tok,
-                                    err_obj.clone(),
-                                    done_ms,
-                                );
-                            }
-                            host.reply_err(id, err_obj)?;
-                        }
-                    }
-                } else {
-                    host.reply_err(
-                        id,
-                        owo_ctl::ErrorObject::new(
-                            ErrorCode::MethodNotFound,
-                            format!("owo-buddyd does not handle direct method '{method}'"),
-                        ),
-                    )?;
-                }
-            }
-            HostEvent::Response(Envelope::ResOk { id, result }) => match pending_reqs.remove(&id) {
-                Some(PendingOutboundReq::ConfigGet) => {
-                    let rev = result.get("config_rev").and_then(Value::as_u64);
-                    if rev.is_some_and(|r| r < *last_applied_config_rev) {
-                        // A concurrent external change may sit between `r` and our partial owner
-                        // `config.set`; re-fetch once at `>= last_applied_config_rev` so no
-                        // external key is ever dropped.
-                        if !pending_reqs
-                            .values()
-                            .any(|p| matches!(p, PendingOutboundReq::ConfigGet))
-                        {
-                            let req_id = host.send_request("config.get", Map::new())?;
-                            pending_reqs.insert(req_id, PendingOutboundReq::ConfigGet);
-                        }
-                        continue;
-                    }
-                    if let Some(Value::Object(cfg_map)) = result.get("config") {
-                        let apply_res = {
-                            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                            apply_authoritative_hub_config_map(&mut guard, cfg_map, saw_hub_keys)
-                        };
-                        match apply_res {
-                            Ok(effects) => {
-                                if let Some(r) = rev {
-                                    *last_applied_config_rev = (*last_applied_config_rev).max(r);
-                                    let _ = host.publish_config_applied(
-                                        BUDDY_SERVICE_ID,
-                                        *last_applied_config_rev,
-                                    );
-                                }
+                        Some(PendingOutboundReq::HwLeaseAcquire { tier, generation }) => {
+                            if let Some(lease_id) = result.get("lease_id").and_then(Value::as_str) {
+                                let resolved_tier = result
+                                    .get("tier")
+                                    .and_then(Value::as_u64)
+                                    .and_then(|v| u8::try_from(v).ok())
+                                    .unwrap_or(tier);
+                                let effects = {
+                                    let mut guard =
+                                        service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                                    guard.handle_hw_reply(HwReply::LeaseAcquired {
+                                        requested_tier: tier,
+                                        resolved_tier,
+                                        lease_id: lease_id.to_owned(),
+                                        generation,
+                                    })?
+                                };
                                 flush_effects(host, service, &effects, pending_reqs)?;
                             }
-                            Err(err) => {
-                                let _ = host.publish_config_apply_error(
-                                    BUDDY_SERVICE_ID,
-                                    rev,
-                                    &err.to_string(),
-                                );
-                            }
                         }
-                    } else if let Some(r) = rev {
-                        *last_applied_config_rev = (*last_applied_config_rev).max(r);
-                        let _ = host.publish_config_applied(
-                            BUDDY_SERVICE_ID,
-                            *last_applied_config_rev,
-                        );
+                        Some(
+                            PendingOutboundReq::HwAssetUpload { .. }
+                            | PendingOutboundReq::HwDraw { .. }
+                            | PendingOutboundReq::HwLeaseRelease,
+                        )
+                        | None => {}
                     }
+                    Ok(StepAction::Continue)
                 }
-                Some(PendingOutboundReq::HwLeaseAcquire { tier, generation }) => {
-                    if let Some(lease_id) = result.get("lease_id").and_then(Value::as_str) {
-                        let resolved_tier = result
-                            .get("tier")
-                            .and_then(Value::as_u64)
-                            .and_then(|v| u8::try_from(v).ok())
-                            .unwrap_or(tier);
-                        let effects = {
+                HostEvent::Response(Envelope::ResErr { id, error }) => {
+                    let security_ctl = owo_ctl::CtlError::Remote(error.clone());
+                    if owo_ctl::is_security_error(&security_ctl) {
+                        return Err(BuddyError::Ctl(security_ctl));
+                    }
+                    match pending_reqs.remove(&id) {
+                        Some(PendingOutboundReq::HwAssetUpload { digest }) => {
                             let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                            guard.handle_hw_reply(HwReply::LeaseAcquired {
+                            let _ = guard.handle_hw_reply(HwReply::AssetUploadFailed { digest })?;
+                        }
+                        Some(PendingOutboundReq::HwLeaseAcquire { tier, generation }) => {
+                            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                            let _ = guard.handle_hw_reply(HwReply::LeaseAcquireFailed {
                                 requested_tier: tier,
-                                resolved_tier,
-                                lease_id: lease_id.to_owned(),
                                 generation,
-                            })?
-                        };
-                        flush_effects(host, service, &effects, pending_reqs)?;
+                            })?;
+                        }
+                        Some(PendingOutboundReq::HwDraw { lease_id }) => {
+                            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                            let _ = guard.handle_hw_reply(HwReply::DrawFailed { lease_id })?;
+                        }
+                        Some(PendingOutboundReq::ConfigGet) => {
+                            let _ = host.publish_config_apply_error(
+                                BUDDY_SERVICE_ID,
+                                None,
+                                &error.message,
+                            );
+                        }
+                        Some(PendingOutboundReq::HwLeaseRelease) | None => {}
                     }
+                    Ok(StepAction::Continue)
                 }
-                Some(
-                    PendingOutboundReq::HwAssetUpload { .. }
-                    | PendingOutboundReq::HwDraw { .. }
-                    | PendingOutboundReq::HwLeaseRelease,
-                )
-                | None => {}
+                HostEvent::Response(_) => Ok(StepAction::Continue),
             },
-            HostEvent::Response(Envelope::ResErr { id, .. }) => match pending_reqs.remove(&id) {
-                Some(PendingOutboundReq::HwAssetUpload { digest }) => {
-                    let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                    let _ = guard.handle_hw_reply(HwReply::AssetUploadFailed { digest })?;
-                }
-                Some(PendingOutboundReq::HwLeaseAcquire { tier, generation }) => {
-                    let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                    let _ = guard.handle_hw_reply(HwReply::LeaseAcquireFailed {
-                        requested_tier: tier,
-                        generation,
-                    })?;
-                }
-                Some(PendingOutboundReq::HwDraw { lease_id }) => {
-                    let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                    let _ = guard.handle_hw_reply(HwReply::DrawFailed { lease_id })?;
-                }
-                Some(PendingOutboundReq::ConfigGet | PendingOutboundReq::HwLeaseRelease) | None => {
-                }
-            },
-            HostEvent::Response(_) => {}
+        },
+    )?;
+
+    session_wakeups.store(outcome.wakeups, Ordering::Release);
+    drop(_wakeups_guard);
+
+    if matches!(outcome.exit, owo_ctl::SessionExit::Shutdown) {
+        if let Ok((_, shut_effects)) = service
+            .lock()
+            .map_err(|_| BuddyError::LockPoisoned)
+            .and_then(|mut guard| guard.shutdown_cleanly())
+        {
+            let _ = flush_effects(host, service, &shut_effects, pending_reqs);
         }
+        if !lifecycle_quit && shutdown.load(Ordering::Acquire) {
+            send_clean_self_stop(host);
+        }
+        *exit_reason = DaemonExitReason::ShutdownSignal;
     }
-
-    if let Ok((_, shut_effects)) = service
-        .lock()
-        .map_err(|_| BuddyError::LockPoisoned)
-        .and_then(|mut guard| guard.shutdown_cleanly())
-    {
-        let _ = flush_effects(host, service, &shut_effects, pending_reqs);
-    }
-    send_clean_self_stop(host);
-    *exit_reason = DaemonExitReason::ShutdownSignal;
-    Ok(owo_ctl::SessionExit::Shutdown)
-}
-
-fn handle_incoming_stream_open(
-    stream: &mut std::os::unix::net::UnixStream,
-    params: &Map<String, Value>,
-    service: &Arc<Mutex<BuddyService>>,
-) -> Result<(), BuddyError> {
-    let stream_id = params
-        .get("stream_id")
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .ok_or_else(|| BuddyError::InvalidParams("stream.open notify missing stream_id".into()))?;
-    let fd_kind_str = params
-        .get("fd_kind")
-        .and_then(Value::as_str)
-        .unwrap_or("shm");
-    let expected_kind = match fd_kind_str {
-        "shm" => StreamFdKind::Shm,
-        "socket" => StreamFdKind::Socket,
-        "blob" => StreamFdKind::Blob,
-        _ => return Ok(()),
-    };
-
-    // Always drain the 4-byte stream tag + 1 FD via `SCM_RIGHTS` so non-`shm` handoffs never
-    // desync subsequent `read_frame()` boundaries.
-    let mut tag = [0u8; 4];
-    let (n, fd) = recv_stream_fd(stream.as_raw_fd(), &mut tag, expected_kind)?;
-    if n != 4 || u32::from_be_bytes(tag) != stream_id {
-        return Ok(());
-    }
-    if expected_kind != StreamFdKind::Shm {
-        drop(fd);
-        return Ok(());
-    }
-
-    // Reject undersized or over-cap `shm` regions cleanly without crashing the daemon.
-    if let Ok(region) = ShmRegion::map_from_fd(&fd, true) {
-        let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-        let _ = guard.attach_shm_stream(stream_id, region);
-    }
-    Ok(())
+    Ok(outcome.exit)
 }
 
 fn flush_effects<S: io::Read + io::Write>(
@@ -4083,7 +4054,7 @@ mod tests {
         let host = DaemonHost::from_client(
             CtlClient::from_stream(client_sock, peer),
             &hello,
-            SyncCursor::new(),
+            owo_ctl::SyncCursor::new(),
         )?;
         let peer_sock = server_thread.join().map_err(|_| "server panicked")??;
         peer_sock.set_nonblocking(true)?;

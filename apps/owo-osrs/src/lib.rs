@@ -8,7 +8,6 @@
 
 pub mod bridge_stdio;
 pub mod capture;
-pub mod ctl_transport;
 pub mod daemon;
 pub mod error;
 pub mod launcher;

@@ -4,8 +4,7 @@
 //! `report_perm_oneshot`, and `connect_and_run`) backed by `owo_ctl::tokio_host::TokioDaemonHost`
 //! and `owo_ctl::ReconnectMachine`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::future::Future;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -14,30 +13,25 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::client::{SyncCursor, SyncStep};
-use owo_ctl::clock::{Clock, UptimeClock};
 use owo_ctl::error::{CtlError, ErrorCode, ErrorObject};
+use owo_ctl::host::{DaemonSessionState, HostEvent, PendingStreamOpen};
 use owo_ctl::model::{
-    Envelope, EventEmitParams, EventSubscribeParams, FEATURE_SCM_RIGHTS, HelloParams, PeerRole,
-    RegisterParams, RegisterResult, StatePublishParams, compiled_build_commit,
+    Envelope, EventEmitParams, FEATURE_SCM_RIGHTS, HelloParams, PeerRole, RegisterParams,
+    StatePublishParams, compiled_build_commit,
 };
-use owo_ctl::operate::{
-    ConfigApplyTracker, ForwardedServiceCall, IdempotencyDecision, IdempotencyReservation,
-    IdempotencyTable,
-};
+use owo_ctl::operate::{ForwardedServiceCall, IdempotencyTable};
 use owo_ctl::peer::{CallerOrigin, PeerAuthPolicy, VerifiedPeer};
-use owo_ctl::reconnect::{
-    ReconnectMachine, SessionExit, parse_hub_draining_reconnect_ms,
-};
+use owo_ctl::reconnect::{DaemonStepError, RunnerExit, SessionExit};
 use owo_ctl::stream::StreamFdKind;
 use owo_ctl::tokio_host::{
-    AsyncFrameReader, AsyncReconnectDisposition, TokioDaemonHost, classify_async_reconnect_error,
-    drain_unexpected_stream_open_async, resolve_stream_fd_kind, try_ctl_read_async,
-    wait_backoff_or_dir_event_async, write_envelope_async,
+    ConnectOutcome, TokioDaemonDriver, TokioDaemonHost, TokioDaemonRunner,
+    default_peer_auth_policy_async as ctl_default_peer_auth_policy_async,
+    dispatch_service_call_async, resolve_stream_fd_kind,
 };
 use owo_ctl::{MAX_INFLIGHT_REQUESTS, StreamOpenNotify, is_security_error};
 use serde_json::{Map, Value};
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
@@ -69,10 +63,6 @@ pub use crate::service::MAX_CAMERA_SHM_STREAMS;
 const OWO_CTL_CAPABILITIES: [&str; 3] = ["commands", "events.emit", "state.publish"];
 /// Upper byte bound for error message text embedded in `ResErr` envelopes.
 const MAX_ERROR_MESSAGE_BYTES: usize = 1_024;
-/// Bound for receiving or draining an inbound `stream.open` `SCM_RIGHTS` FD.
-const STREAM_FD_RECV_TIMEOUT: Duration = Duration::from_secs(2);
-/// First client-initiated odd request ID allocated after `hello` (`1`) completes.
-const REGISTER_REQUEST_ID: u64 = 3;
 /// Maximum in-session retry attempts for `auth.perm_report` when `owo-authd` returns `UNAVAILABLE`.
 const MAX_PERM_REPORT_UNAVAILABLE_RETRIES: u8 = 3;
 /// Delay between bounded in-session `auth.perm_report` retries when `owo-authd` is starting up.
@@ -233,9 +223,7 @@ pub fn default_peer_auth_policy() -> Result<PeerAuthPolicy, DaemonError> {
 }
 
 async fn default_peer_auth_policy_async() -> Result<PeerAuthPolicy, DaemonError> {
-    tokio::task::spawn_blocking(default_peer_auth_policy)
-        .await
-        .map_err(|err| DaemonError::Protocol(format!("peer-auth policy task join error: {err}")))?
+    Ok(ctl_default_peer_auth_policy_async().await?)
 }
 
 fn generate_instance_id(pid: u32) -> String {
@@ -467,6 +455,7 @@ fn build_status_transition_event_envelope(
     })
 }
 
+#[cfg(test)]
 fn decode_stream_open_notify(params: Map<String, Value>) -> Result<StreamOpenNotify, DaemonError> {
     let notify: StreamOpenNotify = serde_json::from_value(Value::Object(params))
         .map_err(|err| CtlError::InvalidParams(format!("malformed stream.open notify: {err}")))?;
@@ -491,96 +480,45 @@ fn parse_print_camera_target(notify: &StreamOpenNotify) -> Option<Option<String>
     Some(explicit)
 }
 
-async fn handle_inbound_stream_open(
-    stream: &UnixStream,
-    params: Map<String, Value>,
-    service: &Arc<PrintService>,
-    shutdown: &mut watch::Receiver<bool>,
-) -> Result<(), DaemonError> {
-    let notify = decode_stream_open_notify(params.clone())?;
+fn attach_received_camera_stream(stream_open: PendingStreamOpen, service: &Arc<PrintService>) {
+    let PendingStreamOpen { notify, fd, .. } = stream_open;
     let stream_id = notify.stream_id;
-    let Some(expected_kind) = resolve_stream_fd_kind(&notify) else {
-        return Ok(());
-    };
-
-    let target = if expected_kind == StreamFdKind::Shm {
-        match parse_print_camera_target(&notify) {
-            Some(printer_id) if service.has_printers() => {
-                if service.can_accept_camera_stream(stream_id) {
-                    Some(printer_id)
-                } else {
-                    eprintln!(
-                        "owo-printd: rejecting stream.open stream_id={stream_id} (max {MAX_CAMERA_SHM_STREAMS} concurrent SHM camera streams reached)"
-                    );
-                    None
-                }
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-
-    let Some(printer_id) = target else {
-        let drain_res = tokio::select! {
-            biased;
-            () = wait_shutdown(shutdown) => return Ok(()),
-            res = drain_unexpected_stream_open_async(stream, params, STREAM_FD_RECV_TIMEOUT) => res,
-        };
-        drain_res?;
-        return Ok(());
-    };
-
-    let mut tag = [0u8; 4];
-    let recv_res = tokio::select! {
-        biased;
-        () = wait_shutdown(shutdown) => return Ok(()),
-        res = tokio::time::timeout(
-            STREAM_FD_RECV_TIMEOUT,
-            try_ctl_read_async(stream, |fd| {
-                owo_ctl::stream::recv_stream_fd(fd, &mut tag, StreamFdKind::Shm)
-            }),
-        ) => res,
-    };
-    let (n, fd) = match recv_res {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(err)) => return Err(err.into()),
-        Err(_) => {
-            return Err(DaemonError::Protocol(format!(
-                "timed out waiting for SCM_RIGHTS FD on stream.open stream_id={stream_id}"
-            )));
-        }
-    };
-
-    if n != 4 {
+    let Some(StreamFdKind::Shm) = resolve_stream_fd_kind(&notify) else {
         drop(fd);
-        return Err(DaemonError::Protocol(format!(
-            "expected 4-byte stream_id tag on stream.open stream_id={stream_id}, got {n} bytes"
-        )));
-    }
-    if u32::from_be_bytes(tag) != stream_id {
+        return;
+    };
+    let Some(printer_id) = parse_print_camera_target(&notify) else {
         drop(fd);
-        return Ok(());
+        return;
+    };
+    if !service.has_printers() {
+        drop(fd);
+        return;
     }
-
+    if !service.can_accept_camera_stream(stream_id) {
+        drop(fd);
+        eprintln!(
+            "owo-printd: rejecting stream.open stream_id={stream_id} (max {MAX_CAMERA_SHM_STREAMS} concurrent SHM camera streams reached)"
+        );
+        return;
+    }
     let writer = match ShmCameraWriter::from_received_fd(fd) {
         Ok(w) => Arc::new(w),
         Err(err) => {
             eprintln!("owo-printd: rejecting invalid SHM FD for stream_id={stream_id}: {err}");
-            return Ok(());
+            return;
         }
     };
-
     let resolved = match service.resolve_camera_printer_id(printer_id.as_deref()) {
         Ok(id) => id,
         Err(err) => {
             eprintln!("owo-printd: failed starting camera stream for stream_id={stream_id}: {err}");
-            return Ok(());
+            return;
         }
     };
     if let Err(err) = service.reserve_camera_shm_stream(stream_id, resolved, writer) {
         eprintln!("owo-printd: failed reserving camera stream for stream_id={stream_id}: {err}");
-        return Ok(());
+        return;
     }
     let service = Arc::clone(service);
     tokio::spawn(async move {
@@ -588,7 +526,6 @@ async fn handle_inbound_stream_open(
             eprintln!("owo-printd: failed starting camera stream for stream_id={stream_id}: {err}");
         }
     });
-    Ok(())
 }
 
 /// Parses an inbound `service.call` payload, tolerating unit-test frames that omit `service_id`
@@ -632,45 +569,16 @@ async fn dispatch_service_call(
             };
         }
     };
-    let clock = UptimeClock::new();
-    let now_ms = clock.now_ms();
-    let token: Option<IdempotencyReservation> = if let Some(key) = call.idempotency_key.as_deref() {
-        let mut guard = idempotency.lock().unwrap_or_else(PoisonError::into_inner);
-        match guard.begin(
-            &call.caller_identity(),
-            &call.action,
-            key,
-            &call.arguments,
-            now_ms,
-        ) {
-            IdempotencyDecision::Execute(tok) => Some(tok),
-            IdempotencyDecision::ReplayOk(cached) => return Envelope::ResOk { id, result: cached },
-            IdempotencyDecision::ReplayErr(err_obj)
-            | IdempotencyDecision::Conflict(err_obj)
-            | IdempotencyDecision::InFlight(err_obj) => {
-                return Envelope::ResErr { id, error: err_obj };
-            }
-        }
-    } else {
-        None
-    };
-
-    let mut abort_guard = owo_ctl::IdempotencyAbortGuard::new(Arc::clone(idempotency), token);
-
-    let outcome = service.handle_call(&call.action, &call.arguments).await;
-    let done_ms = clock.now_ms();
-    match outcome {
-        Ok(result) => {
-            abort_guard.complete_ok(result.clone(), done_ms);
-            Envelope::ResOk { id, result }
-        }
-        Err(err) => {
-            let msg = err.to_string();
-            let err_obj = ErrorObject::new(err.error_code(), truncate_error_message(&msg));
-            abort_guard.complete_err(err_obj.clone(), done_ms);
-            Envelope::ResErr { id, error: err_obj }
-        }
-    }
+    dispatch_service_call_async(idempotency, id, call, |call| async move {
+        service
+            .handle_call(&call.action, &call.arguments)
+            .await
+            .map_err(|err| {
+                let msg = err.to_string();
+                ErrorObject::new(err.error_code(), truncate_error_message(&msg))
+            })
+    })
+    .await
 }
 
 async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
@@ -681,17 +589,6 @@ async fn wait_optional_deadline(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
-    }
-}
-
-async fn sleep_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
-    if *shutdown.borrow() {
-        return true;
-    }
-    tokio::select! {
-        biased;
-        () = wait_shutdown(shutdown) => true,
-        () = tokio::time::sleep(delay) => false,
     }
 }
 
@@ -762,18 +659,13 @@ impl Drop for PanicReplyGuard {
     }
 }
 
-/// Consolidated non-blocking `owod` control-plane session for `owo-printd`.
+/// Consolidated non-blocking `owod` control-plane session for `owo-printd`, backed directly
+/// by [`TokioDaemonHost`].
 pub struct PrintControlSession {
-    stream: UnixStream,
-    reader: AsyncFrameReader,
-    max_frame_bytes: usize,
-    next_odd_id: u64,
-    pending_inbound: VecDeque<Envelope>,
+    host: TokioDaemonHost,
     service: Arc<PrintService>,
     perm_reports: PermReportHandle,
-    idempotency: Arc<Mutex<IdempotencyTable>>,
     initial_config_rev: u64,
-    config_tracker: ConfigApplyTracker,
     pending_config_sub_id: Option<u64>,
     pending_config_get_id: Option<u64>,
 }
@@ -786,152 +678,47 @@ enum HandshakeOutcome {
     EarlyExit(SessionExit),
 }
 
-/// Sends `service.register` (`id = 3`) directly over the post-`hello` stream, buffering any
-/// interleaved inbound `Req`/`Notify` frames so none are dropped and returning `EarlyExit`
-/// immediately if `hub.draining` or `lifecycle.quit` arrives mid-registration.
-async fn register_over_stream(
-    stream: &mut UnixStream,
-    reader: &mut AsyncFrameReader,
-    cursor: &mut SyncCursor,
-    max_frame_bytes: usize,
-    register: &RegisterParams,
-) -> Result<Result<VecDeque<Envelope>, SessionExit>, DaemonError> {
-    register.validate()?;
-    let Value::Object(reg_map) = serde_json::to_value(register)? else {
-        return Err(DaemonError::Protocol(
-            "register params did not serialize to object".to_owned(),
-        ));
-    };
-    let req = Envelope::Req {
-        id: REGISTER_REQUEST_ID,
-        method: "service.register".to_owned(),
-        params: reg_map,
-    };
-    if write_result_or_disconnected(write_envelope_async(stream, &req, max_frame_bytes).await)? {
-        return Ok(Err(SessionExit::Disconnected));
-    }
-
-    let mut pending_inbound = VecDeque::new();
-    loop {
-        let env = match reader.next_envelope(stream).await {
-            Ok(Some(env)) => env,
-            Ok(None) => return Ok(Err(SessionExit::Disconnected)),
-            Err(err) if err.is_peer_closed() => return Ok(Err(SessionExit::Disconnected)),
-            Err(err) => return Err(err.into()),
-        };
-        match env {
-            Envelope::ResOk {
-                id: REGISTER_REQUEST_ID,
-                result,
-            } => {
-                let _parsed: RegisterResult = serde_json::from_value(Value::Object(result))
-                    .map_err(|err| {
-                        DaemonError::Ctl(CtlError::InvalidFrame(format!(
-                            "invalid register result: {err}"
-                        )))
-                    })?;
-                return Ok(Ok(pending_inbound));
-            }
-            Envelope::ResErr {
-                id: REGISTER_REQUEST_ID,
-                error,
-            } => return Err(CtlError::Remote(error).into()),
-            Envelope::Ping { ts_ms } => {
-                if write_result_or_disconnected(
-                    write_envelope_async(stream, &Envelope::Pong { ts_ms }, max_frame_bytes).await,
-                )? {
-                    return Ok(Err(SessionExit::Disconnected));
-                }
-            }
-            Envelope::Pong { .. } => {}
-            Envelope::Notify {
-                ref method,
-                ref params,
-                ..
-            } if method == "hub.draining" => {
-                return Ok(Err(SessionExit::Draining {
-                    reconnect_after_ms: parse_hub_draining_reconnect_ms(params),
-                }));
-            }
-            Envelope::Notify { ref method, .. } if method == "lifecycle.quit" => {
-                return Ok(Err(SessionExit::Shutdown));
-            }
-            Envelope::Notify {
-                ref method,
-                params,
-                ..
-            } if method == "stream.open" => {
-                drain_unexpected_stream_open_async(stream, params, STREAM_FD_RECV_TIMEOUT).await?;
-            }
-            Envelope::Notify {
-                method,
-                seq,
-                ts_ms,
-                params,
-            } => {
-                let _ = cursor.observe_notify(&method, seq, &params);
-                pending_inbound.push_back(Envelope::Notify {
-                    method,
-                    seq,
-                    ts_ms,
-                    params,
-                });
-            }
-            req @ Envelope::Req {
-                id: incoming_id, ..
-            } => {
-                if pending_inbound.len() < MAX_INFLIGHT_REQUESTS {
-                    pending_inbound.push_back(req);
-                } else {
-                    let busy = Envelope::ResErr {
-                        id: incoming_id,
-                        error: ErrorObject::new(
-                            ErrorCode::TooManyInflight,
-                            "daemon inbound request queue full",
-                        ),
-                    };
-                    if write_result_or_disconnected(
-                        write_envelope_async(stream, &busy, max_frame_bytes).await,
-                    )? {
-                        return Ok(Err(SessionExit::Disconnected));
-                    }
-                }
-            }
-            other => pending_inbound.push_back(other),
-        }
-    }
-}
-
 impl PrintControlSession {
     async fn finish_handshake_from_host(
-        host: TokioDaemonHost,
+        mut host: TokioDaemonHost,
         register: &RegisterParams,
         service: Arc<PrintService>,
         perm_reports: PermReportHandle,
-        idempotency: Arc<Mutex<IdempotencyTable>>,
-        cursor: &mut SyncCursor,
+        session_state: &mut DaemonSessionState,
     ) -> Result<HandshakeOutcome, DaemonError> {
         let initial_config_rev = host.hello().snapshot.config_rev;
-        let (mut stream, mut reader, next_cursor, max_frame_bytes) = host.into_parts();
-        *cursor = next_cursor;
-        match register_over_stream(&mut stream, &mut reader, cursor, max_frame_bytes, register)
-            .await?
-        {
-            Ok(pending_inbound) => Ok(HandshakeOutcome::Ready(Box::new(Self {
-                stream,
-                reader,
-                max_frame_bytes,
-                next_odd_id: REGISTER_REQUEST_ID + 2,
-                pending_inbound,
+        host.set_drain_unexpected_stream_fds(false);
+        let reg_res = {
+            let mut guard = host.state_save_guard(session_state);
+            match guard.register(register).await {
+                Ok(_) => {
+                    guard.disarm();
+                    Ok(())
+                }
+                Err(err) => {
+                    let pending_exit = guard.take_pending_exit();
+                    Err((err, pending_exit))
+                }
+            }
+        };
+        match reg_res {
+            Ok(()) => Ok(HandshakeOutcome::Ready(Box::new(Self {
+                host,
                 service,
                 perm_reports,
-                idempotency,
                 initial_config_rev,
-                config_tracker: ConfigApplyTracker::new(),
                 pending_config_sub_id: None,
                 pending_config_get_id: None,
             }))),
-            Err(exit) => Ok(HandshakeOutcome::EarlyExit(exit)),
+            Err((err, pending_exit)) => {
+                if let Some(exit) = pending_exit {
+                    return Ok(HandshakeOutcome::EarlyExit(exit));
+                }
+                if err.is_peer_closed() {
+                    return Ok(HandshakeOutcome::EarlyExit(SessionExit::Disconnected));
+                }
+                Err(err.into())
+            }
         }
     }
 
@@ -941,8 +728,7 @@ impl PrintControlSession {
         policy: &PeerAuthPolicy,
         service: Arc<PrintService>,
         perm_reports: PermReportHandle,
-        idempotency: Arc<Mutex<IdempotencyTable>>,
-        cursor: &mut SyncCursor,
+        session_state: &mut DaemonSessionState,
     ) -> Result<HandshakeOutcome, DaemonError> {
         let bounded_timeout = connect_timeout.max(Duration::from_millis(1));
         let pid = std::process::id();
@@ -951,12 +737,12 @@ impl PrintControlSession {
         let register = build_product_register_params(pid, version);
 
         let handshake = async {
-            let host = TokioDaemonHost::connect(
+            let host = TokioDaemonHost::connect_with_state(
                 socket_path,
                 bounded_timeout,
                 policy,
                 &hello,
-                cursor.clone(),
+                session_state,
             )
             .await?;
             Self::finish_handshake_from_host(
@@ -964,8 +750,7 @@ impl PrintControlSession {
                 &register,
                 service,
                 perm_reports,
-                idempotency,
-                cursor,
+                session_state,
             )
             .await
         };
@@ -990,50 +775,97 @@ impl PrintControlSession {
         perm_reports: PermReportHandle,
         cursor: &mut SyncCursor,
     ) -> Result<Self, DaemonError> {
-        match Self::from_stream_attempt(stream, peer, policy, service, perm_reports, cursor).await?
-        {
-            HandshakeOutcome::Ready(session) => Ok(*session),
-            HandshakeOutcome::EarlyExit(exit) => Err(DaemonError::Protocol(format!(
-                "owod ended session during handshake: {exit:?}"
-            ))),
+        let mut session_state = DaemonSessionState::new();
+        session_state.cursor = cursor.clone();
+        let res = Self::from_stream_attempt_with_state(
+            stream,
+            peer,
+            policy,
+            service,
+            perm_reports,
+            &mut session_state,
+        )
+        .await;
+        match res? {
+            HandshakeOutcome::Ready(session) => {
+                *cursor = session.host.cursor().clone();
+                Ok(*session)
+            }
+            HandshakeOutcome::EarlyExit(exit) => {
+                *cursor = session_state.cursor;
+                Err(DaemonError::Protocol(format!(
+                    "owod ended session during handshake: {exit:?}"
+                )))
+            }
         }
     }
 
-    async fn from_stream_attempt(
+    async fn from_stream_attempt_with_state(
         stream: UnixStream,
         peer: VerifiedPeer,
         policy: &PeerAuthPolicy,
         service: Arc<PrintService>,
         perm_reports: PermReportHandle,
-        cursor: &mut SyncCursor,
+        session_state: &mut DaemonSessionState,
     ) -> Result<HandshakeOutcome, DaemonError> {
         let pid = std::process::id();
         let version = env!("CARGO_PKG_VERSION");
         let hello = build_product_hello_params(pid, version, generate_instance_id(pid));
         let register = build_product_register_params(pid, version);
 
-        let host =
-            TokioDaemonHost::from_stream(stream, peer, policy, &hello, cursor.clone()).await?;
-        Self::finish_handshake_from_host(
-            host,
-            &register,
-            service,
-            perm_reports,
-            Arc::new(Mutex::new(IdempotencyTable::default())),
-            cursor,
+        let host = TokioDaemonHost::from_stream_with_state(
+            stream,
+            peer,
+            policy,
+            &hello,
+            session_state,
         )
-        .await
+        .await?;
+        Self::finish_handshake_from_host(host, &register, service, perm_reports, session_state)
+            .await
     }
 
     /// Runs the active non-blocking control-plane loop until shutdown, `hub.draining`,
     /// `lifecycle.quit`, disconnect, or protocol error.
     pub async fn run(
-        mut self,
+        self,
         cursor: &mut SyncCursor,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<SessionExit, DaemonError> {
+        let mut state = DaemonSessionState::new();
+        state.cursor = cursor.clone();
+        let res = self.run_with_state(&mut state, shutdown).await;
+        *cursor = state.cursor;
+        res
+    }
+
+    async fn run_with_state(
+        self,
+        session_state: &mut DaemonSessionState,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<SessionExit, DaemonError> {
+        struct SavePrintStateOnDrop<'a> {
+            session: PrintControlSession,
+            state: &'a mut DaemonSessionState,
+        }
+        impl Drop for SavePrintStateOnDrop<'_> {
+            fn drop(&mut self) {
+                self.session.host.save_session_state(self.state);
+            }
+        }
+        let mut guard = SavePrintStateOnDrop {
+            session: self,
+            state: session_state,
+        };
+        guard.session.run_inner(shutdown).await
+    }
+
+    async fn run_inner(
+        &mut self,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<SessionExit, DaemonError> {
         if *shutdown.borrow() {
-            let _ = self.stream.shutdown().await;
+            self.host.shutdown().await;
             return Ok(SessionExit::Shutdown);
         }
 
@@ -1073,9 +905,7 @@ impl PrintControlSession {
             .unwrap_or_else(|| build_print_view_state_payload("default", "Printer", None));
         let default_env =
             build_state_publish_envelope(PRINT_STATUS_STATE_KEY.to_owned(), default_payload)?;
-        if write_result_or_disconnected(
-            write_envelope_async(&mut self.stream, &default_env, self.max_frame_bytes).await,
-        )? {
+        if write_result_or_disconnected(self.host.send_envelope(&default_env).await)? {
             return Ok(SessionExit::Disconnected);
         }
 
@@ -1085,9 +915,7 @@ impl PrintControlSession {
                 print_status_state_key(&printer_id),
                 payload.clone(),
             )?;
-            if write_result_or_disconnected(
-                write_envelope_async(&mut self.stream, &env, self.max_frame_bytes).await,
-            )? {
+            if write_result_or_disconnected(self.host.send_envelope(&env).await)? {
                 return Ok(SessionExit::Disconnected);
             }
             publisher.record_initial(printer_id, payload, telemetry.as_ref());
@@ -1095,11 +923,21 @@ impl PrintControlSession {
 
         // Publish `print.applied_config` and subscribe to `config.changed` asynchronously via
         // cursor so config drift and transition gaps are observable without blocking startup.
-        if self.publish_applied_config_rev(self.initial_config_rev).await? {
+        if write_result_or_disconnected(
+            self.host
+                .publish_config_applied(PRINT_SERVICE_ID, self.initial_config_rev)
+                .await,
+        )? {
             return Ok(SessionExit::Disconnected);
         }
-        if self.send_config_subscribe(cursor).await? {
-            return Ok(SessionExit::Disconnected);
+        match self
+            .host
+            .send_events_subscribe_with_cursor(vec!["config.changed".to_owned()])
+            .await
+        {
+            Ok(req_id) => self.pending_config_sub_id = Some(req_id),
+            Err(err) if err.is_peer_closed() => return Ok(SessionExit::Disconnected),
+            Err(err) => return Err(err.into()),
         }
 
         // Fan in all printer telemetry watches into one coalescing dirty-set + Notify.
@@ -1123,14 +961,7 @@ impl PrintControlSession {
         // Over-session `auth.perm_report` state: replay latest latched status on every new session.
         let mut perm = PermReportSessionState::new(self.perm_reports.subscribe());
         if let Some(status) = perm.latest_status()
-            && perm
-                .send(
-                    &mut self.stream,
-                    self.max_frame_bytes,
-                    &mut self.next_odd_id,
-                    status,
-                )
-                .await?
+            && perm.send(&mut self.host, status).await?
         {
             telem_watchers.abort_all();
             while telem_watchers.join_next().await.is_some() {}
@@ -1141,66 +972,47 @@ impl PrintControlSession {
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<Envelope>(MAX_INFLIGHT_REQUESTS);
         let mut inflight = InflightDispatch::new(outbound_tx);
 
-        // Drain any inbound frames interleaved during `service.register` before entering `select!`.
-        let mut early_exit: Option<SessionExit> = None;
-        while let Some(env) = self.pending_inbound.pop_front() {
-            if let Some(exit) = self
-                .handle_inbound_envelope(env, cursor, shutdown, &mut inflight, &mut perm)
-                .await?
-            {
-                early_exit = Some(exit);
-                break;
+        let loop_res: Result<SessionExit, DaemonError> = async {
+            // Drain any inbound frames interleaved during `service.register` before entering `select!`.
+            while self.host.has_pending() {
+                let ev = match self.host.next_event().await {
+                    Ok(ev) => ev,
+                    Err(err) if err.is_peer_closed() => return Ok(SessionExit::Disconnected),
+                    Err(err) => return Err(err.into()),
+                };
+                if let Some(exit) = self
+                    .handle_host_event(ev, &mut inflight, &mut perm)
+                    .await?
+                {
+                    return Ok(exit);
+                }
             }
-        }
 
-        let exit = if let Some(exit) = early_exit {
-            exit
-        } else {
             loop {
                 let next_stale_deadline = publisher.next_freshness_deadline();
                 let perm_retry_deadline = perm.retry_deadline;
                 tokio::select! {
                     biased;
                     () = wait_shutdown(shutdown) => {
-                        let _ = self.stream.shutdown().await;
-                        break SessionExit::Shutdown;
+                        self.host.shutdown().await;
+                        return Ok(SessionExit::Shutdown);
                     }
                     Some(reply) = outbound_rx.recv() => {
-                        if write_service_reply_or_disconnected(
-                            &mut self.stream,
-                            &reply,
-                            self.max_frame_bytes,
-                        )
-                        .await?
-                        {
-                            break SessionExit::Disconnected;
+                        if write_result_or_disconnected(self.host.write_service_reply(&reply).await)? {
+                            return Ok(SessionExit::Disconnected);
                         }
                         reap_finished_tasks(&mut inflight.tasks);
                     }
                     Ok(()) = perm.rx.changed() => {
                         perm.clear_retry();
-                        if perm
-                            .send_latest_if_needed(
-                                &mut self.stream,
-                                self.max_frame_bytes,
-                                &mut self.next_odd_id,
-                            )
-                            .await?
-                        {
-                            break SessionExit::Disconnected;
+                        if perm.send_latest_if_needed(&mut self.host).await? {
+                            return Ok(SessionExit::Disconnected);
                         }
                     }
                     () = wait_optional_deadline(perm_retry_deadline) => {
                         perm.retry_deadline = None;
-                        if perm
-                            .send_latest_if_needed(
-                                &mut self.stream,
-                                self.max_frame_bytes,
-                                &mut self.next_odd_id,
-                            )
-                            .await?
-                        {
-                            break SessionExit::Disconnected;
+                        if perm.send_latest_if_needed(&mut self.host).await? {
+                            return Ok(SessionExit::Disconnected);
                         }
                     }
                     () = dirty_notify.notified() => {
@@ -1211,92 +1023,70 @@ impl PrintControlSession {
                             std::mem::take(&mut *guard).into_iter().collect()
                         };
                         if publisher
-                            .publish_changed(
-                                &changed_ids,
-                                &self.service,
-                                &mut self.stream,
-                                self.max_frame_bytes,
-                            )
+                            .publish_changed(&changed_ids, &self.service, &mut self.host)
                             .await?
                         {
-                            break SessionExit::Disconnected;
+                            return Ok(SessionExit::Disconnected);
                         }
                     }
                     () = wait_optional_deadline(next_stale_deadline) => {
                         let expired_ids = publisher.take_expired(tokio::time::Instant::now());
                         if publisher
-                            .publish_changed(
-                                &expired_ids,
-                                &self.service,
-                                &mut self.stream,
-                                self.max_frame_bytes,
-                            )
+                            .publish_changed(&expired_ids, &self.service, &mut self.host)
                             .await?
                         {
-                            break SessionExit::Disconnected;
+                            return Ok(SessionExit::Disconnected);
                         }
                     }
-                    env_res = self.reader.next_envelope(&mut self.stream) => {
-                        let env = match env_res {
-                            Ok(Some(env)) => env,
-                            Ok(None) => break SessionExit::Disconnected,
-                            Err(err) if err.is_peer_closed() => break SessionExit::Disconnected,
+                    ev_res = self.host.next_event() => {
+                        let ev = match ev_res {
+                            Ok(ev) => ev,
+                            Err(err) if err.is_peer_closed() => return Ok(SessionExit::Disconnected),
                             Err(err) => return Err(err.into()),
                         };
                         if let Some(exit) = self
-                            .handle_inbound_envelope(env, cursor, shutdown, &mut inflight, &mut perm)
+                            .handle_host_event(ev, &mut inflight, &mut perm)
                             .await?
                         {
-                            break exit;
+                            return Ok(exit);
                         }
                     }
                 }
             }
-        };
+        }
+        .await;
 
         inflight.tasks.abort_all();
         telem_watchers.abort_all();
-        // Join aborted tasks before returning so RAII guards (such as `StartJobReservation`)
-        // drop deterministically prior to any reconnect.
+        // Join aborted tasks before returning on both Ok and Err exits so RAII guards
+        // (`StartJobReservation`, `IdempotencyAbortGuard`) drop deterministically before reconnect.
         while inflight.tasks.join_next().await.is_some() {}
         while telem_watchers.join_next().await.is_some() {}
-        Ok(exit)
+        loop_res
     }
 
-    async fn handle_inbound_envelope(
+    async fn handle_host_event(
         &mut self,
-        env: Envelope,
-        cursor: &mut SyncCursor,
-        shutdown: &mut watch::Receiver<bool>,
+        event: HostEvent,
         inflight: &mut InflightDispatch,
         perm: &mut PermReportSessionState,
     ) -> Result<Option<SessionExit>, DaemonError> {
-        match env {
-            Envelope::Ping { ts_ms } => {
-                if write_result_or_disconnected(
-                    write_envelope_async(
-                        &mut self.stream,
-                        &Envelope::Pong { ts_ms },
-                        self.max_frame_bytes,
-                    )
-                    .await,
-                )? {
-                    return Ok(Some(SessionExit::Disconnected));
+        match event {
+            HostEvent::Exit(exit) => {
+                if matches!(exit, SessionExit::Shutdown) {
+                    self.host.shutdown().await;
                 }
+                return Ok(Some(exit));
             }
-            Envelope::Pong { .. } => {}
-            Envelope::Notify {
+            HostEvent::StreamOpen(stream_open) => {
+                attach_received_camera_stream(stream_open, &self.service);
+            }
+            HostEvent::Notify {
                 method,
-                seq,
                 params,
+                sync,
                 ..
             } => {
-                let sync = cursor.observe_notify(&method, seq, &params);
-                if matches!(sync, SyncStep::Stale)
-                    && !matches!(method.as_str(), "stream.open" | "hub.draining" | "lifecycle.quit")
-                {
-                    return Ok(None);
-                }
                 if matches!(sync, SyncStep::ResyncRequired)
                     && method != "stream.open"
                     && self.send_config_get().await?
@@ -1305,45 +1095,32 @@ impl PrintControlSession {
                 }
                 if let Some(payload) = owo_ctl::extract_config_changed_payload(&method, &params) {
                     if let Some(rev) = payload.get("config_rev").and_then(Value::as_u64)
-                        && self.publish_unrelated_config_rev_if_clean(rev).await?
+                        && write_result_or_disconnected(
+                            self.host
+                                .publish_unrelated_config_rev_if_clean(PRINT_SERVICE_ID, rev)
+                                .await,
+                        )?
                     {
                         return Ok(Some(SessionExit::Disconnected));
                     }
                     return Ok(None);
                 }
-                match method.as_str() {
-                    "stream.open" => {
-                        handle_inbound_stream_open(&self.stream, params, &self.service, shutdown)
-                            .await?;
-                    }
-                    "stream.close" => {
-                        if let Some(stream_id) = params
-                            .get("stream_id")
-                            .and_then(Value::as_u64)
-                            .and_then(|v| u32::try_from(v).ok())
-                        {
-                            self.service.close_camera_stream(stream_id);
-                        }
-                    }
-                    "hub.draining" => {
-                        return Ok(Some(SessionExit::Draining {
-                            reconnect_after_ms: parse_hub_draining_reconnect_ms(&params),
-                        }));
-                    }
-                    "lifecycle.quit" => {
-                        let _ = self.stream.shutdown().await;
-                        return Ok(Some(SessionExit::Shutdown));
-                    }
-                    _ => {}
+                if method == "stream.close"
+                    && let Some(stream_id) = params
+                        .get("stream_id")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                {
+                    self.service.close_camera_stream(stream_id);
                 }
             }
-            Envelope::Req { id, method, params } => {
+            HostEvent::Request { id, method, params } => {
                 reap_finished_tasks(&mut inflight.tasks);
                 if method == "service.call" {
                     match Arc::clone(&inflight.sem).try_acquire_owned() {
                         Ok(permit) => {
                             let svc = Arc::clone(&self.service);
-                            let idem = Arc::clone(&self.idempotency);
+                            let idem = self.host.idempotency_handle();
                             let tx = inflight.outbound_tx.clone();
                             inflight.tasks.spawn(async move {
                                 let _permit = permit;
@@ -1354,15 +1131,15 @@ impl PrintControlSession {
                             });
                         }
                         Err(_) => {
-                            let busy = Envelope::ResErr {
-                                id,
-                                error: ErrorObject::new(
-                                    ErrorCode::TooManyInflight,
-                                    "too many in-flight print requests",
-                                ),
-                            };
                             if write_result_or_disconnected(
-                                write_envelope_async(&mut self.stream, &busy, self.max_frame_bytes)
+                                self.host
+                                    .reply_err(
+                                        id,
+                                        ErrorObject::new(
+                                            ErrorCode::TooManyInflight,
+                                            "too many in-flight print requests",
+                                        ),
+                                    )
                                     .await,
                             )? {
                                 return Ok(Some(SessionExit::Disconnected));
@@ -1371,22 +1148,22 @@ impl PrintControlSession {
                     }
                 } else {
                     let msg = format!("unsupported inbound method '{method}'");
-                    let err_env = Envelope::ResErr {
-                        id,
-                        error: ErrorObject::new(
-                            ErrorCode::MethodNotFound,
-                            truncate_error_message(&msg),
-                        ),
-                    };
                     if write_result_or_disconnected(
-                        write_envelope_async(&mut self.stream, &err_env, self.max_frame_bytes)
+                        self.host
+                            .reply_err(
+                                id,
+                                ErrorObject::new(
+                                    ErrorCode::MethodNotFound,
+                                    truncate_error_message(&msg),
+                                ),
+                            )
                             .await,
                     )? {
                         return Ok(Some(SessionExit::Disconnected));
                     }
                 }
             }
-            resp @ (Envelope::ResOk { .. } | Envelope::ResErr { .. }) => {
+            HostEvent::Response(resp) => {
                 let (id, res_opt, err_opt) = match resp {
                     Envelope::ResOk { id, result } => (id, Some(result), None),
                     Envelope::ResErr { id, error } => (id, None, Some(error)),
@@ -1394,40 +1171,17 @@ impl PrintControlSession {
                 };
                 if self.pending_config_sub_id == Some(id) {
                     self.pending_config_sub_id = None;
-                    if let Some(ref res) = res_opt {
-                        let resync_req = res
-                            .get("resync_required")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let epoch = res.get("hub_epoch").and_then(Value::as_u64);
-                        let seq = res.get("seq").and_then(Value::as_u64);
-                        if resync_req {
-                            if self.send_config_get().await? {
-                                return Ok(Some(SessionExit::Disconnected));
-                            }
-                        } else {
-                            if let Some(replayed) =
-                                res.get("replayed_events").and_then(Value::as_array)
-                            {
-                                let max_replayed_rev = replayed
-                                    .iter()
-                                    .filter(|ev| {
-                                        ev.get("topic").and_then(Value::as_str)
-                                            == Some("config.changed")
-                                    })
-                                    .filter_map(|ev| {
-                                        ev.get("payload")
-                                            .and_then(|p| p.get("config_rev"))
-                                            .and_then(Value::as_u64)
-                                    })
-                                    .max();
-                                if let Some(rev) = max_replayed_rev
-                                    && self.publish_unrelated_config_rev_if_clean(rev).await?
-                                {
-                                    return Ok(Some(SessionExit::Disconnected));
-                                }
-                            }
-                            cursor.observe_snapshot(epoch.or_else(|| cursor.hub_epoch()), seq);
+                    if let Some(err) = err_opt {
+                        let ctl = CtlError::Remote(err);
+                        if is_security_error(&ctl) {
+                            return Err(DaemonError::SecurityHalted(ctl));
+                        }
+                        return Ok(None);
+                    }
+                    if let Some(res) = res_opt {
+                        let outcome = self.host.handle_events_subscribe_result(res)?;
+                        if outcome.resync_required && self.send_config_get().await? {
+                            return Ok(Some(SessionExit::Disconnected));
                         }
                     }
                     return Ok(None);
@@ -1435,122 +1189,55 @@ impl PrintControlSession {
                 if self.pending_config_get_id == Some(id) {
                     self.pending_config_get_id = None;
                     if let Some(err) = err_opt {
-                        let _ = self.config_tracker.record_apply_error(None, &err.message);
-                        if self.publish_config_tracker_state().await? {
+                        let msg = err.message.clone();
+                        let ctl = CtlError::Remote(err);
+                        if is_security_error(&ctl) {
+                            return Err(DaemonError::SecurityHalted(ctl));
+                        }
+                        if write_result_or_disconnected(
+                            self.host
+                                .publish_config_apply_error(PRINT_SERVICE_ID, None, &msg)
+                                .await,
+                        )? {
                             return Ok(Some(SessionExit::Disconnected));
                         }
                         return Ok(None);
                     }
-                    cursor.clear_resync();
+                    self.host.cursor_mut().clear_resync();
                     if let Some(rev) = res_opt
                         .as_ref()
                         .and_then(|r| r.get("config_rev"))
                         .and_then(Value::as_u64)
-                        && self.publish_applied_config_rev(rev).await?
+                        && write_result_or_disconnected(
+                            self.host
+                                .publish_config_applied(PRINT_SERVICE_ID, rev)
+                                .await,
+                        )?
                     {
                         return Ok(Some(SessionExit::Disconnected));
                     }
                     return Ok(None);
                 }
-                if perm
-                    .handle_response(
-                        id,
-                        err_opt,
-                        &mut self.stream,
-                        self.max_frame_bytes,
-                        &mut self.next_odd_id,
-                    )
-                    .await?
-                {
+                if perm.handle_response(id, err_opt, &mut self.host).await? {
                     return Ok(Some(SessionExit::Disconnected));
                 }
             }
-            _ => {}
         }
         Ok(None)
-    }
-
-    async fn publish_config_tracker_state(&mut self) -> Result<bool, DaemonError> {
-        let pub_params = self.config_tracker.state_publish_params(PRINT_SERVICE_ID)?;
-        let Value::Object(map) = serde_json::to_value(pub_params)? else {
-            return Err(DaemonError::Protocol(
-                "state.publish params did not serialize to object".to_owned(),
-            ));
-        };
-        let env = Envelope::Notify {
-            method: "state.publish".to_owned(),
-            seq: None,
-            ts_ms: None,
-            params: map,
-        };
-        write_result_or_disconnected(
-            write_envelope_async(&mut self.stream, &env, self.max_frame_bytes).await,
-        )
-    }
-
-    async fn publish_applied_config_rev(&mut self, rev: u64) -> Result<bool, DaemonError> {
-        let _ = self.config_tracker.record_applied(rev);
-        self.publish_config_tracker_state().await
-    }
-
-    async fn publish_unrelated_config_rev_if_clean(
-        &mut self,
-        rev: u64,
-    ) -> Result<bool, DaemonError> {
-        if self.config_tracker.record_unrelated_rev_if_clean(rev).is_some() {
-            return self.publish_config_tracker_state().await;
-        }
-        Ok(false)
-    }
-
-    async fn send_config_subscribe(&mut self, cursor: &SyncCursor) -> Result<bool, DaemonError> {
-        let req_id = self.next_odd_id;
-        self.next_odd_id = req_id.saturating_add(2);
-        let active_epoch = cursor.hub_epoch();
-        let since_seq = cursor.since_seq_for_epoch(active_epoch);
-        let sub = EventSubscribeParams {
-            topics: vec!["config.changed".to_owned()],
-            hub_epoch: since_seq.and(active_epoch),
-            since_seq,
-            extra: Map::new(),
-        };
-        let Value::Object(map) = serde_json::to_value(sub)? else {
-            return Err(DaemonError::Protocol(
-                "events.subscribe params did not serialize to object".to_owned(),
-            ));
-        };
-        let env = Envelope::Req {
-            id: req_id,
-            method: "events.subscribe".to_owned(),
-            params: map,
-        };
-        if write_result_or_disconnected(
-            write_envelope_async(&mut self.stream, &env, self.max_frame_bytes).await,
-        )? {
-            return Ok(true);
-        }
-        self.pending_config_sub_id = Some(req_id);
-        Ok(false)
     }
 
     async fn send_config_get(&mut self) -> Result<bool, DaemonError> {
         if self.pending_config_get_id.is_some() {
             return Ok(false);
         }
-        let req_id = self.next_odd_id;
-        self.next_odd_id = req_id.saturating_add(2);
-        let env = Envelope::Req {
-            id: req_id,
-            method: "config.get".to_owned(),
-            params: Map::new(),
-        };
-        if write_result_or_disconnected(
-            write_envelope_async(&mut self.stream, &env, self.max_frame_bytes).await,
-        )? {
-            return Ok(true);
+        match self.host.send_request("config.get", Map::new()).await {
+            Ok(req_id) => {
+                self.pending_config_get_id = Some(req_id);
+                Ok(false)
+            }
+            Err(err) if err.is_peer_closed() => Ok(true),
+            Err(err) => Err(err.into()),
         }
-        self.pending_config_get_id = Some(req_id);
-        Ok(false)
     }
 }
 
@@ -1608,8 +1295,7 @@ impl PublishTracker {
         &mut self,
         printer_ids: &[String],
         service: &PrintService,
-        stream: &mut UnixStream,
-        max_frame_bytes: usize,
+        host: &mut TokioDaemonHost,
     ) -> Result<bool, DaemonError> {
         for printer_id in printer_ids {
             let Some((next_payload, telemetry)) = service.status_snapshot_for_printer(printer_id)
@@ -1631,9 +1317,7 @@ impl PublishTracker {
                 print_status_state_key(printer_id),
                 next_payload.clone(),
             )?;
-            if write_result_or_disconnected(
-                write_envelope_async(stream, &per_device_env, max_frame_bytes).await,
-            )? {
+            if write_result_or_disconnected(host.send_envelope(&per_device_env).await)? {
                 return Ok(true);
             }
 
@@ -1642,9 +1326,7 @@ impl PublishTracker {
                     PRINT_STATUS_STATE_KEY.to_owned(),
                     next_payload.clone(),
                 )?;
-                if write_result_or_disconnected(
-                    write_envelope_async(stream, &alias_env, max_frame_bytes).await,
-                )? {
+                if write_result_or_disconnected(host.send_envelope(&alias_env).await)? {
                     return Ok(true);
                 }
             }
@@ -1657,9 +1339,7 @@ impl PublishTracker {
                     .unwrap_or("offline");
                 let event_env =
                     build_status_transition_event_envelope(printer_id, prev_state, &next_payload)?;
-                if write_result_or_disconnected(
-                    write_envelope_async(stream, &event_env, max_frame_bytes).await,
-                )? {
+                if write_result_or_disconnected(host.send_envelope(&event_env).await)? {
                     return Ok(true);
                 }
                 self.last_coarse.insert(printer_id.clone(), next_coarse);
@@ -1718,43 +1398,31 @@ impl PermReportSessionState {
 
     async fn send(
         &mut self,
-        stream: &mut UnixStream,
-        max_frame_bytes: usize,
-        next_odd_id: &mut u64,
+        host: &mut TokioDaemonHost,
         status: LocalNetworkStatus,
     ) -> Result<bool, DaemonError> {
-        let req_id = *next_odd_id;
-        *next_odd_id = req_id
-            .checked_add(2)
-            .ok_or_else(|| DaemonError::Protocol("client request id overflow".to_owned()))?;
-        let env = Envelope::Req {
-            id: req_id,
-            method: "service.call".to_owned(),
-            params: build_auth_perm_report_service_call_params(
-                status,
-                PERM_REPORT_SERVICE_CALL_TIMEOUT_MS,
-            ),
-        };
-        if write_result_or_disconnected(write_envelope_async(stream, &env, max_frame_bytes).await)?
-        {
-            return Ok(true);
+        let params =
+            build_auth_perm_report_service_call_params(status, PERM_REPORT_SERVICE_CALL_TIMEOUT_MS);
+        match host.send_request("service.call", params).await {
+            Ok(req_id) => {
+                self.pending = Some((req_id, status));
+                Ok(false)
+            }
+            Err(err) if err.is_peer_closed() => Ok(true),
+            Err(err) => Err(err.into()),
         }
-        self.pending = Some((req_id, status));
-        Ok(false)
     }
 
     async fn send_latest_if_needed(
         &mut self,
-        stream: &mut UnixStream,
-        max_frame_bytes: usize,
-        next_odd_id: &mut u64,
+        host: &mut TokioDaemonHost,
     ) -> Result<bool, DaemonError> {
         let latest = self.latest_status();
         if self.pending.is_none()
             && let Some(status) = latest
             && self.last_reported != Some(status)
         {
-            return self.send(stream, max_frame_bytes, next_odd_id, status).await;
+            return self.send(host, status).await;
         }
         Ok(false)
     }
@@ -1763,9 +1431,7 @@ impl PermReportSessionState {
         &mut self,
         id: u64,
         err_opt: Option<ErrorObject>,
-        stream: &mut UnixStream,
-        max_frame_bytes: usize,
-        next_odd_id: &mut u64,
+        host: &mut TokioDaemonHost,
     ) -> Result<bool, DaemonError> {
         let Some((pending_id, sent_status)) = self.pending else {
             return Ok(false);
@@ -1780,11 +1446,14 @@ impl PermReportSessionState {
                 self.clear_retry();
             }
             Some(err) => {
-                eprintln!(
-                    "owo-printd: auth.perm_report failed ({}: {})",
-                    err.code, err.message
-                );
-                if err.code == ErrorCode::Unavailable
+                let code = err.code;
+                let msg = err.message.clone();
+                let ctl = CtlError::Remote(err);
+                if is_security_error(&ctl) {
+                    return Err(DaemonError::SecurityHalted(ctl));
+                }
+                eprintln!("owo-printd: auth.perm_report failed ({code}: {msg})");
+                if code == ErrorCode::Unavailable
                     && self.retry_count < MAX_PERM_REPORT_UNAVAILABLE_RETRIES
                 {
                     self.retry_count = self.retry_count.saturating_add(1);
@@ -1798,39 +1467,9 @@ impl PermReportSessionState {
             && next_status != sent_status
         {
             self.clear_retry();
-            return self
-                .send(stream, max_frame_bytes, next_odd_id, next_status)
-                .await;
+            return self.send(host, next_status).await;
         }
         Ok(false)
-    }
-}
-
-/// Writes a `service.call` reply, translating per-request [`CtlError::FrameTooLarge`] into a
-/// `ResErr(FRAME_TOO_LARGE)` on the same request ID without tearing down the control session.
-async fn write_service_reply_or_disconnected(
-    stream: &mut UnixStream,
-    reply: &Envelope,
-    max_frame_bytes: usize,
-) -> Result<bool, DaemonError> {
-    match write_envelope_async(stream, reply, max_frame_bytes).await {
-        Ok(()) => Ok(false),
-        Err(CtlError::FrameTooLarge { len, max }) => {
-            let id = match reply {
-                Envelope::ResOk { id, .. } | Envelope::ResErr { id, .. } => *id,
-                _ => return Err(CtlError::FrameTooLarge { len, max }.into()),
-            };
-            let err_env = Envelope::ResErr {
-                id,
-                error: ErrorObject::new(
-                    ErrorCode::FrameTooLarge,
-                    format!("response payload ({len} bytes) exceeds max_frame_bytes ({max})"),
-                ),
-            };
-            write_result_or_disconnected(write_envelope_async(stream, &err_env, max_frame_bytes).await)
-        }
-        Err(err) if err.is_peer_closed() => Ok(true),
-        Err(err) => Err(err.into()),
     }
 }
 
@@ -1870,148 +1509,97 @@ pub async fn run_daemon_session(
     Ok(())
 }
 
-/// Unified reconnect loop driven by [`ReconnectMachine`] + optional `EVFILT_VNODE` wake.
-/// Accepts a connector closure so Tier 3 paused-clock simulations can inject a pure-async
-/// transport without `spawn_blocking`.
-async fn connect_and_run_loop<F, Fut>(
-    socket_path_for_watch: Option<&Path>,
-    backoff: BackoffConfig,
-    reconnect_seed: u64,
-    mut shutdown: watch::Receiver<bool>,
-    mut attempt: F,
-) -> Result<(), DaemonError>
-where
-    F: FnMut(SyncCursor, watch::Receiver<bool>) -> Fut,
-    Fut: Future<Output = (SyncCursor, Result<(bool, SessionExit), DaemonError>)>,
-{
-    let mut machine = ReconnectMachine::new(backoff, reconnect_seed);
-    let mut cursor = SyncCursor::new();
-
-    while !*shutdown.borrow() && !machine.is_security_halted() {
-        machine.on_connect_start();
-        let (next_cursor, outcome) = attempt(cursor, shutdown.clone()).await;
-        cursor = next_cursor;
-        let ctl_err = match outcome {
-            Ok((handshaken, exit)) => {
-                if handshaken {
-                    machine.on_handshake_complete();
-                }
-                match exit {
-                    SessionExit::Shutdown => return Ok(()),
-                    SessionExit::Draining { reconnect_after_ms } => {
-                        let wait = Duration::from_millis(reconnect_after_ms)
-                            .saturating_add(machine.next_wake_jitter().unwrap_or(Duration::ZERO));
-                        if sleep_or_shutdown(wait, &mut shutdown).await {
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                    SessionExit::Disconnected => {
-                        let delay = machine.on_failure();
-                        if wait_backoff_or_dir_event_async(
-                            &mut machine,
-                            delay,
-                            socket_path_for_watch,
-                            &mut shutdown,
-                        )
-                        .await
-                        {
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                    SessionExit::Error(err) => err,
-                }
-            }
-            Err(err) => err.into_ctl_error(),
-        };
-
-        match classify_async_reconnect_error(&mut machine, &ctl_err) {
-            AsyncReconnectDisposition::SecurityHalted => {
-                eprintln!("owo-printd: security halt on owod control session: {ctl_err}");
-                return Err(DaemonError::SecurityHalted(ctl_err));
-            }
-            AsyncReconnectDisposition::ConflictCleanExit => {
-                eprintln!(
-                    "owo-printd: duplicate service registration conflict; exiting cleanly ({ctl_err})"
-                );
-                return Ok(());
-            }
-            AsyncReconnectDisposition::RetryAfter(delay) => {
-                eprintln!(
-                    "owo-printd: owod control session failed ({ctl_err}); reconnecting in {}ms",
-                    delay.as_millis()
-                );
-                if wait_backoff_or_dir_event_async(
-                    &mut machine,
-                    delay,
-                    socket_path_for_watch,
-                    &mut shutdown,
-                )
-                .await
-                {
-                    return Ok(());
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
 async fn connect_and_run_inner(
     socket_path: &Path,
     service: Arc<PrintService>,
     options: DaemonConnectOptions,
     policy: PeerAuthPolicy,
-    shutdown: watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), DaemonError> {
     owo_ctl::transport::validate_socket_path(socket_path)?;
-    let perm_reports = options.perm_reports.unwrap_or_default();
-    let connect_timeout = options.connect_timeout.max(Duration::from_millis(1));
-    let idempotency = Arc::new(Mutex::new(IdempotencyTable::default()));
 
-    connect_and_run_loop(
-        Some(socket_path),
-        options.backoff,
-        options.reconnect_seed,
-        shutdown,
-        |mut cursor, mut shutdown| {
-            let service = Arc::clone(&service);
-            let perm_reports = perm_reports.clone();
-            let policy = policy.clone();
-            let idempotency = Arc::clone(&idempotency);
-            async move {
-                let res = async {
-                    let connect_res = tokio::select! {
-                        biased;
-                        () = wait_shutdown(&mut shutdown) => {
-                            return Ok((false, SessionExit::Shutdown));
-                        }
-                        res = PrintControlSession::connect_attempt(
-                            socket_path,
-                            connect_timeout,
-                            &policy,
-                            service,
-                            perm_reports,
-                            idempotency,
-                            &mut cursor,
-                        ) => res?,
-                    };
-                    match connect_res {
-                        HandshakeOutcome::EarlyExit(exit) => Ok((false, exit)),
-                        HandshakeOutcome::Ready(session) => {
-                            let exit = session.run(&mut cursor, &mut shutdown).await?;
-                            Ok((true, exit))
-                        }
-                    }
+    struct PrintDriver {
+        socket_path: PathBuf,
+        connect_timeout: Duration,
+        policy: PeerAuthPolicy,
+        service: Arc<PrintService>,
+        perm_reports: PermReportHandle,
+    }
+
+    impl TokioDaemonDriver for PrintDriver {
+        type Session = Box<PrintControlSession>;
+        type Error = DaemonError;
+
+        async fn connect(
+            &mut self,
+            session_state: &mut DaemonSessionState,
+            shutdown: &mut watch::Receiver<bool>,
+        ) -> Result<ConnectOutcome<Self::Session>, DaemonStepError<Self::Error>> {
+            let connect_res = tokio::select! {
+                biased;
+                () = wait_shutdown(shutdown) => {
+                    return Ok(ConnectOutcome::EarlyExit(SessionExit::Shutdown));
                 }
-                .await;
-                (cursor, res)
+                res = PrintControlSession::connect_attempt(
+                    &self.socket_path,
+                    self.connect_timeout,
+                    &self.policy,
+                    Arc::clone(&self.service),
+                    self.perm_reports.clone(),
+                    session_state,
+                ) => res,
+            };
+            match connect_res {
+                Ok(HandshakeOutcome::Ready(session)) => Ok(ConnectOutcome::Connected(session)),
+                Ok(HandshakeOutcome::EarlyExit(exit)) => Ok(ConnectOutcome::EarlyExit(exit)),
+                Err(err) => {
+                    let ctl_err = err.into_ctl_error();
+                    eprintln!("owo-printd: owod control connect failed: {ctl_err}");
+                    Err(DaemonStepError::Ctl(ctl_err))
+                }
             }
-        },
-    )
-    .await
+        }
+
+        async fn serve(
+            &mut self,
+            session_state: &mut DaemonSessionState,
+            session: Self::Session,
+            shutdown: &mut watch::Receiver<bool>,
+        ) -> Result<SessionExit, DaemonStepError<Self::Error>> {
+            match session.run_with_state(session_state, shutdown).await {
+                Ok(exit) => Ok(exit),
+                Err(err) => {
+                    let ctl_err = err.into_ctl_error();
+                    eprintln!("owo-printd: owod control session failed: {ctl_err}");
+                    Err(DaemonStepError::Ctl(ctl_err))
+                }
+            }
+        }
+    }
+
+    let mut runner = TokioDaemonRunner::new(options.backoff, options.reconnect_seed)
+        .with_socket_path(socket_path);
+    let mut driver = PrintDriver {
+        socket_path: socket_path.to_path_buf(),
+        connect_timeout: options.connect_timeout.max(Duration::from_millis(1)),
+        policy,
+        service,
+        perm_reports: options.perm_reports.unwrap_or_default(),
+    };
+
+    let exit = runner.run_driver(&mut shutdown, &mut driver).await?;
+
+    if exit == RunnerExit::SecurityHalted {
+        let ctl_err = runner.take_last_error().unwrap_or_else(|| {
+            CtlError::PeerAuth("hub peer security check failed".to_owned())
+        });
+        eprintln!("owo-printd: security halt on owod control session: {ctl_err}");
+        return Err(DaemonError::SecurityHalted(ctl_err));
+    }
+    if runner.exited_on_conflict() {
+        eprintln!("owo-printd: duplicate service registration conflict; exiting cleanly");
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -2141,7 +1729,7 @@ mod tests {
     use crate::service::PrinterEntry;
     use owo_ctl::peer::PeerCodeSigningIdentity;
     use owo_ctl::reconnect::{WAKE_JITTER_MAX_MS, WAKE_JITTER_MIN_MS};
-    use owo_ctl::tokio_host::write_json_frame_async;
+    use owo_ctl::tokio_host::{AsyncFrameReader, write_json_frame_async};
     use owo_ctl::{PROTOCOL_NAME, PROTOCOL_VERSION_STR};
     use serde_json::json;
     use std::fs::File;
@@ -2492,14 +2080,14 @@ mod tests {
             let (mut hub, client) = UnixStream::pair()?;
             let svc_clone = Arc::clone(&svc);
             let attempt_task = tokio::spawn(async move {
-                let mut cursor = SyncCursor::new();
-                PrintControlSession::from_stream_attempt(
+                let mut state = DaemonSessionState::new();
+                PrintControlSession::from_stream_attempt_with_state(
                     client,
                     local_pair_peer(),
                     &PeerAuthPolicy::default(),
                     svc_clone,
                     PermReportHandle::new(),
-                    &mut cursor,
+                    &mut state,
                 )
                 .await
             });
@@ -2653,61 +2241,92 @@ mod tests {
         let dir = ScratchDirGuard::new("sim-clk")?;
         let models = ModelLibrary::open(dir.path().join("models"))?;
         let svc = Arc::new(PrintService::new(models));
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let (conn_tx, mut conn_rx) = mpsc::channel::<UnixStream>(8);
         let wall_start = std::time::Instant::now();
         let connect_timeout = Duration::from_millis(350);
 
         let daemon_task = tokio::spawn(async move {
-            connect_and_run_loop(
-                None,
+            struct SimDriver {
+                conn_tx: mpsc::Sender<UnixStream>,
+                svc: Arc<PrintService>,
+                connect_timeout: Duration,
+            }
+
+            impl TokioDaemonDriver for SimDriver {
+                type Session = Box<PrintControlSession>;
+                type Error = DaemonError;
+
+                async fn connect(
+                    &mut self,
+                    session_state: &mut DaemonSessionState,
+                    _shutdown: &mut watch::Receiver<bool>,
+                ) -> Result<ConnectOutcome<Self::Session>, DaemonStepError<Self::Error>> {
+                    let (hub, client) = UnixStream::pair().map_err(|e| {
+                        DaemonStepError::Ctl(CtlError::io("UnixStream::pair", e))
+                    })?;
+                    self.conn_tx.send(hub).await.map_err(|e| {
+                        DaemonStepError::Fatal(DaemonError::Protocol(e.to_string()))
+                    })?;
+                    let policy = PeerAuthPolicy::default();
+                    let handshake = PrintControlSession::from_stream_attempt_with_state(
+                        client,
+                        local_pair_peer(),
+                        &policy,
+                        Arc::clone(&self.svc),
+                        PermReportHandle::new(),
+                        session_state,
+                    );
+                    let outcome = tokio::time::timeout(self.connect_timeout, handshake)
+                        .await
+                        .map_err(|_| {
+                            DaemonStepError::Ctl(CtlError::Timeout(
+                                "simulated connect_timeout".into(),
+                            ))
+                        })?
+                        .map_err(|e| DaemonStepError::Ctl(e.into_ctl_error()))?;
+                    match outcome {
+                        HandshakeOutcome::EarlyExit(exit) => Ok(ConnectOutcome::EarlyExit(exit)),
+                        HandshakeOutcome::Ready(session) => Ok(ConnectOutcome::Connected(session)),
+                    }
+                }
+
+                async fn serve(
+                    &mut self,
+                    session_state: &mut DaemonSessionState,
+                    session: Self::Session,
+                    shutdown: &mut watch::Receiver<bool>,
+                ) -> Result<SessionExit, DaemonStepError<Self::Error>> {
+                    session
+                        .run_with_state(session_state, shutdown)
+                        .await
+                        .map_err(|e| DaemonStepError::Ctl(e.into_ctl_error()))
+                }
+            }
+
+            let mut runner = TokioDaemonRunner::new(
                 BackoffConfig {
                     initial_ms: 400,
                     max_ms: 2_000,
                     jitter_pct: 25,
                 },
                 0x0062_0620,
-                shutdown_rx,
-                |mut cursor, mut shutdown| {
-                    let svc = Arc::clone(&svc);
-                    let tx = conn_tx.clone();
-                    async move {
-                        let res = async {
-                            let (hub, client) = UnixStream::pair()?;
-                            tx.send(hub)
-                                .await
-                                .map_err(|e| DaemonError::Protocol(e.to_string()))?;
-                            let policy = PeerAuthPolicy::default();
-                            let handshake = PrintControlSession::from_stream_attempt(
-                                client,
-                                local_pair_peer(),
-                                &policy,
-                                svc,
-                                PermReportHandle::new(),
-                                &mut cursor,
-                            );
-                            let outcome = tokio::time::timeout(connect_timeout, handshake)
-                                .await
-                                .map_err(|_| {
-                                    DaemonError::Ctl(CtlError::Timeout(
-                                        "simulated connect_timeout".into(),
-                                    ))
-                                })??;
-                            match outcome {
-                                HandshakeOutcome::EarlyExit(exit) => Ok((false, exit)),
-                                HandshakeOutcome::Ready(session) => {
-                                    let exit = session.run(&mut cursor, &mut shutdown).await?;
-                                    Ok((true, exit))
-                                }
-                            }
-                        }
-                        .await;
-                        (cursor, res)
-                    }
-                },
-            )
-            .await
+            );
+            let mut driver = SimDriver {
+                conn_tx,
+                svc,
+                connect_timeout,
+            };
+            let exit = runner.run_driver(&mut shutdown_rx, &mut driver).await?;
+            if exit == RunnerExit::SecurityHalted {
+                return Err(DaemonError::SecurityHalted(
+                    runner
+                        .take_last_error()
+                        .unwrap_or_else(|| CtlError::PeerAuth("security halted".into())),
+                ));
+            }
+            Ok(())
         });
 
         let mut accept_times: Vec<tokio::time::Instant> = Vec::new();
@@ -2877,6 +2496,113 @@ mod tests {
 
         drop(hub);
         session.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handshake_cancel_preserves_session_state_and_security_res_err_halts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = ScratchDirGuard::new("hs-cancel-sec")?;
+        let models = ModelLibrary::open(dir.path().join("models"))?;
+        let svc = Arc::new(PrintService::new(models));
+
+        // 1. Cancelling `from_stream_attempt_with_state` mid-`service.register` must preserve
+        //    `session_state.config_tracker` via `SessionStateSaveGuard`.
+        let mut session_state = DaemonSessionState::new();
+        let _ = session_state.config_tracker.record_applied(11);
+        let _ = session_state
+            .config_tracker
+            .record_apply_error(Some(12), "prior drift");
+
+        let (mut hub, client) = UnixStream::pair()?;
+        let hub_task = tokio::spawn(async move {
+            let hello = read_frame(&mut hub).await?.ok_or("missing hello")?;
+            write_frame(
+                &mut hub,
+                &json!({ "type": "res", "id": hello["id"], "ok": true, "result": valid_hello_ok(7, MAX_FRAME_BYTES) }),
+            )
+            .await?;
+            let _reg = read_frame(&mut hub).await?.ok_or("missing register")?;
+            // Hold `service.register` open so caller's timeout cancels the future mid-await.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        });
+
+        let policy = PeerAuthPolicy::default();
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(60),
+            PrintControlSession::from_stream_attempt_with_state(
+                client,
+                local_pair_peer(),
+                &policy,
+                Arc::clone(&svc),
+                PermReportHandle::new(),
+                &mut session_state,
+            ),
+        )
+        .await;
+        assert!(timed_out.is_err(), "expected timeout mid-register");
+        hub_task.abort();
+        assert_eq!(session_state.cursor.hub_epoch(), Some(7));
+        assert_eq!(session_state.config_tracker.applied_config_rev(), Some(11));
+        assert_eq!(
+            session_state.config_tracker.config_apply_error(),
+            Some("prior drift")
+        );
+
+        // 2. Inbound `ResErr(Unauthorized)` on `events.subscribe` must return `SecurityHalted`.
+        let (mut hub2, client2) = UnixStream::pair()?;
+        let (_tx, mut rx) = watch::channel(false);
+        let sess_task = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move {
+                let mut cursor = SyncCursor::new();
+                let session = PrintControlSession::from_stream(
+                    client2,
+                    local_pair_peer(),
+                    &PeerAuthPolicy::default(),
+                    svc,
+                    PermReportHandle::new(),
+                    &mut cursor,
+                )
+                .await?;
+                session.run(&mut cursor, &mut rx).await
+            }
+        });
+        let hello = read_frame(&mut hub2).await?.ok_or("missing hello2")?;
+        write_frame(
+            &mut hub2,
+            &json!({ "type": "res", "id": hello["id"], "ok": true, "result": valid_hello_ok(7, MAX_FRAME_BYTES) }),
+        )
+        .await?;
+        let reg = read_frame(&mut hub2).await?.ok_or("missing reg2")?;
+        write_frame(
+            &mut hub2,
+            &json!({ "type": "res", "id": reg["id"], "ok": true, "result": valid_register_ok() }),
+        )
+        .await?;
+        // Drain initial state.publish frames until events.subscribe arrives.
+        let sub_id = loop {
+            let f = read_frame(&mut hub2).await?.ok_or("missing sub req")?;
+            if f["type"] == "req" && f["method"] == "events.subscribe" {
+                break f["id"].as_u64().ok_or("missing id")?;
+            }
+        };
+        write_frame(
+            &mut hub2,
+            &json!({
+                "type": "res",
+                "id": sub_id,
+                "ok": false,
+                "error": { "code": "UNAUTHORIZED", "message": "peer revoked" }
+            }),
+        )
+        .await?;
+        let run_res = tokio::time::timeout(Duration::from_secs(2), sess_task).await??;
+        assert!(
+            matches!(run_res, Err(DaemonError::SecurityHalted(_))),
+            "expected SecurityHalted on Unauthorized ResErr, got {run_res:?}"
+        );
         Ok(())
     }
 }

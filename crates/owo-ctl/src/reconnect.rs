@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 
 use crate::clock::{Clock, UptimeClock};
 use crate::error::{CtlError, ErrorCode};
+use crate::host::DaemonSessionState;
 use crate::io_poll::DirWatcher;
 
 /// Minimum reconnect wake jitter in milliseconds to stagger simultaneous client reconnects
@@ -22,7 +23,9 @@ pub const WAKE_JITTER_MAX_MS: u64 = 300;
 /// Configuration for jittered exponential backoff (`SPEC.md` §1: `250 ms`..`10 s`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackoffConfig {
+    /// Initial retry delay in milliseconds before exponential growth (`>= 1`, default `250`).
     pub initial_ms: u64,
+    /// Maximum capped retry delay in milliseconds (`>= initial_ms`, default `10_000`).
     pub max_ms: u64,
     /// Symmetric jitter percentage (`0..=50`, default `25` -> `+/- 25%`).
     pub jitter_pct: u8,
@@ -42,10 +45,20 @@ impl Default for BackoffConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReconnectState {
+    /// Not connected and ready to attempt the next dial immediately.
     Disconnected,
-    WaitingBackoff { attempt: u32, delay: Duration },
+    /// Waiting for an exponential backoff timer (or `EVFILT_VNODE` socket-dir event).
+    WaitingBackoff {
+        /// Consecutive failure attempt counter (1-based).
+        attempt: u32,
+        /// Jittered sleep duration scheduled for this attempt.
+        delay: Duration,
+    },
+    /// Actively dialing `owod.sock` and performing pre-`hello` peer auth.
     Connecting,
+    /// Transport connected; executing `hello` and post-`hello` re-verification.
     Handshaking,
+    /// Handshake complete and serving the active control-plane session.
     Connected,
     /// Terminal fail-closed state entered on host-security errors; never schedules retries.
     SecurityHalted,
@@ -290,15 +303,41 @@ const MAX_DRAIN_RECONNECT_MS: u64 = 10_000;
 /// Default poll slice used for shutdown-interruptible backoff sleeps.
 const DEFAULT_POLL_SLICE: Duration = Duration::from_millis(50);
 
-/// Extracts and clamps `reconnect_after_ms` from `hub.draining` notification params,
-/// defaulting to [`DEFAULT_DRAIN_RECONNECT_MS`] when absent or non-integer.
+/// Clamps a `hub.draining` reconnect wait in milliseconds to `10..=10_000 ms`.
+#[must_use]
+pub(crate) fn clamp_drain_reconnect_ms(ms: u64) -> u64 {
+    ms.clamp(MIN_DRAIN_RECONNECT_MS, MAX_DRAIN_RECONNECT_MS)
+}
+
+/// Extracts and clamps `reconnect_after_ms` (or legacy `reconnect_ms`) from `hub.draining`
+/// notification params, defaulting to [`DEFAULT_DRAIN_RECONNECT_MS`] when absent or non-integer.
 #[must_use]
 pub fn parse_hub_draining_reconnect_ms(params: &Map<String, Value>) -> u64 {
-    params
-        .get("reconnect_after_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_DRAIN_RECONNECT_MS)
-        .clamp(MIN_DRAIN_RECONNECT_MS, MAX_DRAIN_RECONNECT_MS)
+    clamp_drain_reconnect_ms(
+        params
+            .get("reconnect_after_ms")
+            .or_else(|| params.get("reconnect_ms"))
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_DRAIN_RECONNECT_MS),
+    )
+}
+
+/// Error returned by a connect or session step inside [`ProductDaemonRunner::run_stateful`] or
+/// Tokio's `TokioDaemonRunner::run_driver`.
+#[derive(Debug)]
+pub enum DaemonStepError<E> {
+    /// Control-plane error classified by [`ReconnectMachine`]: security errors halt
+    /// (`SecurityHalted`), `CONFLICT` exits cleanly (`Shutdown`), and transient errors back off.
+    Ctl(CtlError),
+    /// Non-retryable daemon-local fatal error (e.g., poisoned lock or local DB corruption) that
+    /// immediately terminates the reconnect runner and returns `Err(E)`.
+    Fatal(E),
+}
+
+impl<E> From<CtlError> for DaemonStepError<E> {
+    fn from(err: CtlError) -> Self {
+        Self::Ctl(err)
+    }
 }
 
 /// Outcome returned by a single connected product-daemon session inside [`ProductDaemonRunner`].
@@ -327,8 +366,10 @@ pub enum RunnerExit {
 }
 
 /// Reusable reconnect loop for first-party product daemons (`ptyd`, `buddyd`, `hw-broker`,
-/// `stats`, `authd`), wrapping [`ReconnectMachine`], optional `EVFILT_VNODE` [`DirWatcher`],
-/// `hub.draining.reconnect_after_ms`, injectable [`Clock`], and an [`AtomicBool`] shutdown flag.
+/// `stats`, `authd`), wrapping [`ReconnectMachine`], persistent [`DaemonSessionState`]
+/// (`SyncCursor`, `IdempotencyTable`, `ConfigApplyTracker`), optional `EVFILT_VNODE`
+/// [`DirWatcher`], `hub.draining.reconnect_after_ms`, injectable [`Clock`], and an [`AtomicBool`]
+/// shutdown flag.
 pub struct ProductDaemonRunner<C: Clock = UptimeClock> {
     machine: ReconnectMachine,
     clock: C,
@@ -336,6 +377,7 @@ pub struct ProductDaemonRunner<C: Clock = UptimeClock> {
     poll_slice: Duration,
     last_error: Option<CtlError>,
     exited_on_conflict: bool,
+    session_state: Option<DaemonSessionState>,
 }
 
 impl ProductDaemonRunner<UptimeClock> {
@@ -357,7 +399,14 @@ impl<C: Clock> ProductDaemonRunner<C> {
             poll_slice: DEFAULT_POLL_SLICE,
             last_error: None,
             exited_on_conflict: false,
+            session_state: None,
         }
+    }
+
+    /// Returns the persisted [`DaemonSessionState`] if initialized.
+    #[must_use]
+    pub const fn session_state(&self) -> Option<&DaemonSessionState> {
+        self.session_state.as_ref()
     }
 
     /// Configures the `owod.sock` path so backoff waits wake early via `EVFILT_VNODE` [`DirWatcher`].
@@ -407,63 +456,95 @@ impl<C: Clock> ProductDaemonRunner<C> {
         FC: FnMut() -> Result<S, CtlError>,
         FS: FnMut(S) -> SessionExit,
     {
+        let mut ctx = ();
+        match self.run_stateful::<(), S, std::convert::Infallible, _, _>(
+            shutdown,
+            &mut ctx,
+            |(), _| connect().map_err(DaemonStepError::Ctl),
+            |(), _, session| Ok(serve(session)),
+        ) {
+            Ok(exit) => exit,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Runs the connect -> serve -> backoff/drain reconnect loop while passing mutable daemon
+    /// state `ctx` and runner-owned [`DaemonSessionState`] (`SyncCursor`, `IdempotencyTable`,
+    /// `ConfigApplyTracker`) across hub reconnects, terminating immediately on
+    /// [`DaemonStepError::Fatal`], `CONFLICT`, or `SecurityHalted`.
+    pub fn run_stateful<D, S, E, FC, FS>(
+        &mut self,
+        shutdown: &AtomicBool,
+        ctx: &mut D,
+        mut connect: FC,
+        mut serve: FS,
+    ) -> Result<RunnerExit, E>
+    where
+        FC: FnMut(&mut D, &mut DaemonSessionState) -> Result<S, DaemonStepError<E>>,
+        FS: FnMut(&mut D, &mut DaemonSessionState, S) -> Result<SessionExit, DaemonStepError<E>>,
+    {
         self.exited_on_conflict = false;
+        let mut session_state = self.session_state.take().unwrap_or_default();
         let mut dir_watcher = self
             .socket_path
             .as_deref()
             .and_then(Path::parent)
             .and_then(|dir| DirWatcher::new(dir).ok());
 
-        while !shutdown.load(Ordering::Acquire) && !self.machine.is_security_halted() {
+        let result: Result<RunnerExit, E> = loop {
+            if shutdown.load(Ordering::Acquire) || self.machine.is_security_halted() {
+                break Ok(if self.machine.is_security_halted() {
+                    RunnerExit::SecurityHalted
+                } else {
+                    RunnerExit::Shutdown
+                });
+            }
             self.machine.on_connect_start();
-            match connect() {
+            match connect(ctx, &mut session_state) {
                 Ok(session) => {
                     self.machine.on_handshake_complete();
-                    match serve(session) {
-                        SessionExit::Shutdown => return RunnerExit::Shutdown,
-                        SessionExit::Draining { reconnect_after_ms } => {
+                    match serve(ctx, &mut session_state, session) {
+                        Ok(SessionExit::Shutdown) => break Ok(RunnerExit::Shutdown),
+                        Ok(SessionExit::Draining { reconnect_after_ms }) => {
                             if shutdown.load(Ordering::Acquire) {
-                                return RunnerExit::Shutdown;
+                                break Ok(RunnerExit::Shutdown);
                             }
-                            let base_wait = Duration::from_millis(
-                                reconnect_after_ms
-                                    .clamp(MIN_DRAIN_RECONNECT_MS, MAX_DRAIN_RECONNECT_MS),
-                            );
+                            let base_wait =
+                                Duration::from_millis(clamp_drain_reconnect_ms(reconnect_after_ms));
                             let jitter = self
                                 .machine
                                 .next_wake_jitter()
                                 .unwrap_or(Duration::ZERO);
                             self.sleep_interruptible(base_wait.saturating_add(jitter), shutdown);
                         }
-                        SessionExit::Disconnected => {
+                        Ok(SessionExit::Disconnected) => {
                             if shutdown.load(Ordering::Acquire) {
-                                return RunnerExit::Shutdown;
+                                break Ok(RunnerExit::Shutdown);
                             }
                             let delay = self.machine.on_failure();
                             self.wait_backoff_interruptible(delay, &mut dir_watcher, shutdown);
                         }
-                        SessionExit::Error(err) => {
+                        Ok(SessionExit::Error(err)) | Err(DaemonStepError::Ctl(err)) => {
                             if let Some(exit) =
                                 self.handle_run_error(err, &mut dir_watcher, shutdown)
                             {
-                                return exit;
+                                break Ok(exit);
                             }
                         }
+                        Err(DaemonStepError::Fatal(err)) => break Err(err),
                     }
                 }
-                Err(err) => {
+                Err(DaemonStepError::Ctl(err)) => {
                     if let Some(exit) = self.handle_run_error(err, &mut dir_watcher, shutdown) {
-                        return exit;
+                        break Ok(exit);
                     }
                 }
+                Err(DaemonStepError::Fatal(err)) => break Err(err),
             }
-        }
+        };
 
-        if self.machine.is_security_halted() {
-            RunnerExit::SecurityHalted
-        } else {
-            RunnerExit::Shutdown
-        }
+        self.session_state = Some(session_state);
+        result
     }
 
     fn handle_run_error(
@@ -841,6 +922,91 @@ mod tests {
             parse_hub_draining_reconnect_ms(&Map::new()),
             DEFAULT_DRAIN_RECONNECT_MS
         );
+        let mut legacy = Map::new();
+        legacy.insert("reconnect_ms".into(), Value::from(125));
+        assert_eq!(parse_hub_draining_reconnect_ms(&legacy), 125);
+        Ok(())
+    }
+
+    #[test]
+    fn product_daemon_runner_run_stateful_persists_state_and_handles_fatal() -> TestResult {
+        use crate::operate::{CallerIdentity, IdempotencyDecision};
+        use crate::sim::SimClock;
+
+        let clock = SimClock::new(10_000);
+        let shutdown = AtomicBool::new(false);
+        let mut runner = ProductDaemonRunner::new(
+            BackoffConfig {
+                initial_ms: 10,
+                max_ms: 100,
+                jitter_pct: 0,
+            },
+            0x694,
+            clock,
+        );
+
+        let mut sessions = 0usize;
+        let caller = CallerIdentity::default();
+        let exit = runner
+            .run_stateful::<usize, usize, &'static str, _, _>(
+                &shutdown,
+                &mut sessions,
+                |count, state| {
+                    *count += 1;
+                    if *count == 1 {
+                        state.cursor.observe_snapshot(Some(7), Some(42));
+                        if let IdempotencyDecision::Execute(tok) = state.idempotency.begin(
+                            &caller,
+                            "create",
+                            "ik-1",
+                            &Map::new(),
+                            1_000,
+                        ) {
+                            let mut ok = Map::new();
+                            ok.insert("id".into(), Value::from(99));
+                            state.idempotency.complete_ok(tok, ok, 1_000);
+                        }
+                        let _ = state.config_tracker.record_applied(3);
+                        let _ = state.config_tracker.record_apply_error(Some(4), "bad cfg");
+                    }
+                    Ok(*count)
+                },
+                |_count, state, n| {
+                    if n == 1 {
+                        Ok(SessionExit::Disconnected)
+                    } else {
+                        assert_eq!(state.cursor.hub_epoch(), Some(7));
+                        assert_eq!(state.cursor.last_seen_seq(), Some(42));
+                        assert!(matches!(
+                            state.idempotency.begin(&caller, "create", "ik-1", &Map::new(), 1_100),
+                            IdempotencyDecision::ReplayOk(ref m) if m.get("id") == Some(&Value::from(99))
+                        ));
+                        assert_eq!(state.config_tracker.applied_config_rev(), Some(3));
+                        assert_eq!(state.config_tracker.config_apply_error(), Some("bad cfg"));
+                        Ok(SessionExit::Shutdown)
+                    }
+                },
+            )
+            .map_err(|e| format!("unexpected fatal: {e}"))?;
+        assert_eq!(exit, RunnerExit::Shutdown);
+        assert_eq!(sessions, 2);
+        let saved = runner.session_state().ok_or("missing persisted state")?;
+        assert_eq!(saved.cursor.hub_epoch(), Some(7));
+        assert_eq!(saved.config_tracker.applied_config_rev(), Some(3));
+
+        // Fatal error terminates immediately with zero retry.
+        let mut attempts = 0usize;
+        let fatal_res = runner.run_stateful::<usize, (), &'static str, _, _>(
+            &shutdown,
+            &mut attempts,
+            |n, _| {
+                *n += 1;
+                Err(DaemonStepError::Fatal("db corrupt"))
+            },
+            |_, _, ()| Ok(SessionExit::Shutdown),
+        );
+        assert_eq!(fatal_res, Err("db corrupt"));
+        assert_eq!(attempts, 1);
         Ok(())
     }
 }
