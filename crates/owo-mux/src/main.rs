@@ -16,6 +16,7 @@ use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::headless::{resolve_owo_home, CaptureModal, CapturePopover, HeadlessCaptureState};
 use owo_mux::live_data::{resolve_release_current_binary, BinaryWatch};
 use owo_mux::metal_renderer::MetalSceneRenderer;
+use owo_mux::mux_controller::MuxController;
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{MuxRenderTarget, RenderError, RenderScene, RenderedFrame};
 use owo_mux::runtime_bridge::{run_owod_mux_reconnecting_loop, MuxRuntime};
@@ -249,7 +250,6 @@ mod macos_window {
     use std::time::{Duration, Instant};
 
     use owo_ctl::{InjectBatchParams, InjectEvent, UptimeClock};
-    use owo_mux::atlas_cache::BuddyPose;
     use owo_mux::audio_queue::CoreAudioBackend;
     use owo_mux::drop_stage::{
         cleanup_promise_dir, is_transient_screenshot_path, prepare_promise_dir,
@@ -258,25 +258,25 @@ mod macos_window {
     };
     use owo_mux::fps_overlay::{append_fps_overlay_with_usage, FpsHistory, ProcessUsageSampler};
     use owo_mux::frame_pacing::{
-        compute_frame_demand, ActivityDemand, FrameAction, FunAmbientState, PresentDriver,
-        PresentWakeContext, PtyFdWakeup, WindowOcclusionState, PROMOTION_MAX_HZ, PTY_BURST_HOLD_MS,
-        STANDARD_REFRESH_HZ,
+        ActivityDemand, PresentDriver, PtyFdWakeup, WindowOcclusionState, PROMOTION_MAX_HZ,
+        PTY_BURST_HOLD_MS, STANDARD_REFRESH_HZ,
     };
     use owo_mux::headless::resolve_owo_home;
-    use owo_mux::left_rail::KeybarKeyId;
     use owo_mux::live_data::BinaryWatch;
     use owo_mux::metal_renderer::{
         MetalSceneRenderer, SharedMetalRenderTarget, MAX_METAL_DRAWABLE_COUNT,
         MTL_PIXEL_FORMAT_BGRA8_UNORM,
     };
     use owo_mux::monitor_wire::MuxFrameStats;
-    use owo_mux::mux_controller::{HostEffect, HostEffectExecutor, MuxController};
+    use owo_mux::mux_controller::{
+        FramePrepareParams, HostEffect, HostEffectExecutor, InputWakeAction, MuxController,
+        PresentScheduleInput, SystemPowerEvent, WakeHint, WindowLifecycleEvent,
+    };
     use owo_mux::pty_pool::PtyWorkerPool;
     use owo_mux::render_target::{
         Rect, RenderError, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
     };
-    use owo_mux::runtime_bridge::MuxRuntime;
-    use owo_mux::shell::{MuxCursorKind, PanelFocus, RefreshRequest, ShellInjectOutcome};
+    use owo_mux::shell::{MuxCursorKind, RefreshRequest};
     use owo_mux::text_editor::{
         extract_file_url_paths, format_dropped_payload, resolve_dropped_payload, DroppedPayload,
     };
@@ -509,8 +509,8 @@ mod macos_window {
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
-                    if let Ok(mut rt) = ui.runtime.lock() {
-                        let _ = rt.purge_display_atlases();
+                    if let Ok(mut ctrl) = ui.controller.lock() {
+                        let _ = ctrl.purge_display_atlases();
                     }
                     // Keep purged atlases `Empty` until the next organic frame; the last
                     // presented drawable stays composited by WindowServer without re-faulting.
@@ -1232,8 +1232,8 @@ mod macos_window {
             slot.lock().ok().is_some_and(|mut guard| {
                 guard.as_mut().is_some_and(|ui| {
                     ui.sched.dirty = true;
-                    if let Ok(rt) = ui.runtime.lock() {
-                        ui.sched.sync_pty_fds(&rt, false);
+                    if let Ok(ctrl) = ui.controller.lock() {
+                        ui.sched.sync_pty_fds(&ctrl, false);
                     }
                     ui.sched
                         .display_link
@@ -1399,20 +1399,38 @@ mod macos_window {
 
         fn sync_pty_fds(
             &self,
-            rt: &MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
+            ctrl: &MuxController<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
             rearm: bool,
-        ) {
+        ) -> usize {
             if self.pty_pool.is_some() {
                 // `PtyWorkerPool` shards monitor their own PTY FDs via persistent `FdPoller`
                 // and invoke `schedule_pty_ready_on_main_queue` strictly for the active tab (#463).
-                return;
+                return 0;
             }
+            let (fds, epoch, pending_outbound) = ctrl.pty_fd_sync_info();
             if let Some(ref wakeup) = self.pty_wakeup {
-                let fds = rt.attached_pty_fds();
-                wakeup.sync_fds(&fds, rt.pty_attachment_epoch());
+                wakeup.sync_fds(&fds, epoch);
                 if rearm {
                     wakeup.rearm();
                 }
+            }
+            pending_outbound
+        }
+
+        fn schedule_input(
+            &self,
+            now: Instant,
+            display_hz: u32,
+            pty_fd_wakeup_armed: bool,
+        ) -> PresentScheduleInput {
+            PresentScheduleInput {
+                now_ns: self.now_ns(),
+                display_hz,
+                dirty: self.dirty,
+                pty_burst_active: self.is_pty_burst_active(now),
+                pending_resize_ms: self.pending_resize_remaining_ms(now),
+                live_resizing: self.live_resizing,
+                pty_fd_wakeup_armed,
             }
         }
 
@@ -1541,7 +1559,7 @@ mod macos_window {
 
         fn wake_for_dirty(
             &mut self,
-            rt: &MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
+            ctrl: &MuxController<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
             record_activity: bool,
         ) {
             self.dirty = true;
@@ -1549,18 +1567,9 @@ mod macos_window {
             if record_activity {
                 self.last_activity_at = Some(now);
             }
-            self.sync_pty_fds(rt, false);
-            let driver = rt.pacer().select_present_driver(
-                self.now_ns(),
-                ActivityDemand::DiscreteDirty,
-                PresentWakeContext {
-                    pty_burst_active: self.is_pty_burst_active(now),
-                    pending_resize_ms: self.pending_resize_remaining_ms(now),
-                    has_pending_chords: rt.has_pending_chords(),
-                    live_resizing: self.live_resizing,
-                    pty_fd_wakeup_armed: self.pty_fd_wakeup_armed(),
-                },
-            );
+            let _ = self.sync_pty_fds(ctrl, false);
+            let input = self.schedule_input(now, 0, self.pty_fd_wakeup_armed());
+            let driver = ctrl.select_wake_driver(input, ActivityDemand::DiscreteDirty);
             self.apply_present_driver(driver, false);
         }
 
@@ -1570,7 +1579,7 @@ mod macos_window {
         /// `WouldBlock` left outbound bytes queued (`EVFILT_READ`-only kqueue cannot wake on write).
         fn record_pty_input_activity(
             &mut self,
-            rt: &MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
+            ctrl: &MuxController<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
         ) {
             let now = Instant::now();
             self.last_activity_at = Some(now);
@@ -1578,25 +1587,11 @@ mod macos_window {
                 .display_link
                 .as_ref()
                 .is_some_and(CvDisplayLink::is_running);
-            self.sync_pty_fds(rt, !dl_running);
-            let pending_outbound = if self.pty_pool.is_some() {
-                // Shards arm on-demand `EVFILT_WRITE` directly; main thread never needs a poll driver.
-                0
-            } else {
-                rt.terminal_pending_outbound_len()
-            };
+            let pending_outbound = self.sync_pty_fds(ctrl, !dl_running);
             if needs_pty_poll_driver(self.pty_fd_wakeup_armed(), pending_outbound) {
-                let driver = rt.pacer().select_present_driver(
-                    self.now_ns(),
-                    ActivityDemand::Idle,
-                    PresentWakeContext {
-                        pty_burst_active: self.is_pty_burst_active(now),
-                        pending_resize_ms: self.pending_resize_remaining_ms(now),
-                        has_pending_chords: rt.has_pending_chords(),
-                        live_resizing: self.live_resizing,
-                        pty_fd_wakeup_armed: self.pty_fd_wakeup_armed() && pending_outbound == 0,
-                    },
-                );
+                let input =
+                    self.schedule_input(now, 0, self.pty_fd_wakeup_armed() && pending_outbound == 0);
+                let driver = ctrl.select_wake_driver(input, ActivityDemand::Idle);
                 self.apply_present_driver(driver, false);
             }
         }
@@ -1609,7 +1604,7 @@ mod macos_window {
     }
 
     struct ActiveWindowUi {
-        runtime: Arc<Mutex<MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>>>,
+        controller: Arc<Mutex<MuxController<WindowCaptureTarget, UptimeClock, CoreAudioBackend>>>,
         surface: AppKitWindowSurface,
         app_ptr: usize,
         display_hz: u32,
@@ -1659,8 +1654,8 @@ mod macos_window {
             ui.surface
                 .query_stage_telemetry(ui.app_ptr, ui.miniaturizing, ui.entering_fullscreen)
         {
-            if let Ok(mut rt) = ui.runtime.lock() {
-                rt.update_window_stage_telemetry(telemetry);
+            if let Ok(mut ctrl) = ui.controller.lock() {
+                ctrl.update_window_stage_telemetry(telemetry);
             }
         }
     }
@@ -1669,27 +1664,6 @@ mod macos_window {
     static IME_STATE: OnceLock<Mutex<ImeCompositionState>> = OnceLock::new();
     static MUX_TARGET_CLS: OnceLock<Result<usize, String>> = OnceLock::new();
     static MUX_VIEW_CLS: OnceLock<Result<usize, String>> = OnceLock::new();
-
-    fn resolve_fun_ambient_state(
-        rt: &MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
-        now_ms: u64,
-    ) -> FunAmbientState {
-        if !rt.habitat_active() || rt.reduce_motion() {
-            return FunAmbientState::Inactive;
-        }
-        if let Some(roam_state) = rt.screensaver_roam_pacing(now_ms) {
-            return roam_state;
-        }
-        if rt.habitat_is_moving() {
-            return FunAmbientState::Active;
-        }
-        let (pose, _) = rt.habitat_buddy_pose_and_col(now_ms);
-        if pose == BuddyPose::Snoozing {
-            FunAmbientState::Snoozing
-        } else {
-            FunAmbientState::Active
-        }
-    }
 
     fn stop_runloop(app: NonNull<c_void>) {
         if let Ok(sel_stop) = get_sel(c"stop:") {
@@ -1745,7 +1719,7 @@ mod macos_window {
         binary_watch: &BinaryWatch,
         reload_target: &mut Option<PathBuf>,
         dirty: &mut bool,
-        rt: &mut MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
+        ctrl: &mut MuxController<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
         logical_w: u32,
         logical_h: u32,
         req: RefreshRequest,
@@ -1763,23 +1737,15 @@ mod macos_window {
             return false;
         }
         if req == RefreshRequest::LiveRefresh {
-            rt.set_viewport_size(logical_w, logical_h);
-            let (cols, rows) = rt.terminal_grid_for_current_state(logical_w, logical_h);
-            let cur_cols = rt.terminal_cols();
-            let cur_rows = rt.terminal_rows();
-            if cols != cur_cols || rows != cur_rows {
-                if let Err(err) = rt.resize_active_terminal(cols, rows) {
-                    eprintln!("owo-mux refresh resize warning: {err}");
-                }
-            } else {
-                let _ = rt.sync_terminal_grid_for_viewport(logical_w, logical_h);
+            if let Err(err) = ctrl.apply_live_refresh(logical_w, logical_h) {
+                eprintln!("owo-mux refresh resize warning: {err}");
             }
             *dirty = true;
         }
         false
     }
 
-    /// Lock-free AppKit actions deferred until `ui.runtime` and `ACTIVE_MUX_UI` locks drop.
+    /// Lock-free AppKit actions deferred until `ui.controller` and `ACTIVE_MUX_UI` locks drop.
     #[derive(Default)]
     struct DeferredAppKitHostEffects {
         external_activate_pid: Option<u32>,
@@ -1804,7 +1770,7 @@ mod macos_window {
         pending_link: Option<(u16, u16, String, String)>,
         pending_refresh: Option<RefreshRequest>,
         external_activate_pid: Option<u32>,
-        needs_terminal_grid_resize: bool,
+        pending_terminal_grid_resize: Option<(u16, u16)>,
     }
 
     impl AppKitHostEffectExecutor {
@@ -1814,28 +1780,23 @@ mod macos_window {
                 pending_link: None,
                 pending_refresh: None,
                 external_activate_pid: None,
-                needs_terminal_grid_resize: false,
+                pending_terminal_grid_resize: None,
             }
         }
 
-        fn apply_runtime_effects(
+        fn apply_controller_effects(
             self,
-            rt: &mut MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
+            ctrl: &mut MuxController<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
             binary_watch: &BinaryWatch,
             reload_target: &mut Option<PathBuf>,
             dirty: &mut bool,
-            logical_w: u32,
-            logical_h: u32,
+            viewport: (u32, u32),
+            allow_terminal_grid_resize: bool,
         ) -> DeferredAppKitHostEffects {
-            if self.needs_terminal_grid_resize {
-                rt.set_viewport_size(logical_w, logical_h);
-                let (cols, rows) = rt.terminal_grid_for_current_state(logical_w, logical_h);
-                if let Err(err) = rt.resize_active_terminal(cols, rows) {
-                    eprintln!("owo-mux terminal-grid resize warning: {err}");
-                }
-            }
+            let (logical_w, logical_h) = viewport;
+            // Resolve hyperlink coordinates before any VT grid reflow shifts cell rows/cols.
             if let Some((row, column, session, url)) = self.pending_link {
-                if let Some(request) = rt.link_request_for_open(row, column, session, url) {
+                if let Some(request) = ctrl.link_request_for_open(row, column, session, url) {
                     if let Err(err) = std::thread::Builder::new()
                         .name("mux-link".into())
                         .spawn(move || {
@@ -1848,12 +1809,22 @@ mod macos_window {
                     }
                 }
             }
+            if allow_terminal_grid_resize {
+                if let Some((cols, rows)) = self.pending_terminal_grid_resize {
+                    if let Err(err) =
+                        ctrl.commit_terminal_resize(logical_w, logical_h, Some((cols, rows)))
+                    {
+                        eprintln!("owo-mux terminal-grid resize warning: {err}");
+                    }
+                    *dirty = true;
+                }
+            }
             let reload_triggered = match self.pending_refresh {
                 Some(req) => apply_refresh_request(
                     binary_watch,
                     reload_target,
                     dirty,
-                    rt,
+                    ctrl,
                     logical_w,
                     logical_h,
                     req,
@@ -1884,6 +1855,7 @@ mod macos_window {
                 } if self.allow_hyperlink_open => {
                     self.pending_link = Some((row, column, session, url));
                 }
+                HostEffect::HyperlinkOpen { .. } => {}
                 HostEffect::ReloadBinary => {
                     self.pending_refresh = Some(RefreshRequest::ForceBinaryReload);
                 }
@@ -1892,14 +1864,9 @@ mod macos_window {
                         self.pending_refresh = Some(RefreshRequest::LiveRefresh);
                     }
                 }
-                HostEffect::TerminalGridResize { .. } => {
-                    self.needs_terminal_grid_resize = true;
+                HostEffect::TerminalGridResize { cols, rows } => {
+                    self.pending_terminal_grid_resize = Some((cols, rows));
                 }
-                HostEffect::HyperlinkOpen { .. }
-                | HostEffect::Shutdown
-                | HostEffect::AudioCue { .. }
-                | HostEffect::Caffeine { .. }
-                | HostEffect::PresentScene => {}
             }
         }
     }
@@ -1915,13 +1882,11 @@ mod macos_window {
         if let Ok(mut guard) = slot.lock() {
             if let Some(ref mut ui) = *guard {
                 let (w, h) = ui.surface.logical_size();
-                if let Ok(mut rt) = ui.runtime.lock() {
-                    if let Err(err) =
-                        MuxController::apply_window_scroll(&mut rt, x, y, dx, dy, w, h)
-                    {
+                if let Ok(mut ctrl) = ui.controller.lock() {
+                    if let Err(err) = ctrl.handle_window_scroll(x, y, dx, dy, w, h) {
                         eprintln!("owo-mux scrollWheel warning: {err}");
                     } else {
-                        ui.sched.wake_for_dirty(&rt, true);
+                        ui.sched.wake_for_dirty(&ctrl, true);
                     }
                 }
             }
@@ -2062,20 +2027,16 @@ mod macos_window {
             .and_then(|slot| slot.lock().ok())
             .and_then(|guard| {
                 let ui = guard.as_ref()?;
-                let mut rt = ui.runtime.lock().ok()?;
-                rt.set_cmd_held(cmd_down);
-                rt.set_shift_held(shift_down);
-                rt.set_alt_held(alt_down);
-                rt.set_ctrl_held(ctrl_down);
+                let mut ctrl = ui.controller.lock().ok()?;
+                let mods = ctrl.sync_modifiers(cmd_down, shift_down, alt_down, ctrl_down);
                 let opt_acts_as_alt = option_flags_act_as_alt(
                     flags,
-                    rt.left_option_as_alt(),
-                    rt.right_option_as_alt(),
+                    mods.left_option_as_alt,
+                    mods.right_option_as_alt,
                 );
-                let pty_focused = rt.any_pty_input_active();
                 Some(KeyDownContext {
                     opt_acts_as_alt,
-                    pty_focused,
+                    pty_focused: mods.pty_input_active,
                 })
             })
             .unwrap_or_default()
@@ -2088,121 +2049,13 @@ mod macos_window {
         !pty_fd_wakeup_armed || pending_outbound_len > 0
     }
 
-    /// Lightweight O(1) snapshot of local shell/terminal UI state captured before and after
-    /// `inject_window_input` to distinguish pure attached-PTY keystream writes from local visual changes.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) struct LocalUiInputSnapshot {
-        pub(super) attached: bool,
-        pub(super) scroll_offset: usize,
-        pub(super) overlay_fp: u64,
-        pub(super) focused_panel: Option<PanelFocus>,
-        pub(super) cursor_blink_visible: bool,
-        pub(super) hold_delete_active: bool,
-        pub(super) pressed_keycap: Option<KeybarKeyId>,
-        pub(super) right_panel_open: bool,
-        pub(super) term_generation: u64,
-        pub(super) has_pending_chords: bool,
-        pub(super) display_awake_active: bool,
-        pub(super) screensaver_phase: owo_mux::screensaver::ScreensaverPhase,
-    }
-
-    impl LocalUiInputSnapshot {
-        fn capture(rt: &MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>) -> Self {
-            let now_ms = rt.now_ms();
-            Self {
-                attached: rt.any_pty_input_active() || rt.terminal_is_attached(),
-                scroll_offset: rt.terminal_scroll_offset(),
-                overlay_fp: rt.terminal_overlay_fingerprint(),
-                focused_panel: rt.focused_panel(),
-                cursor_blink_visible: rt.is_terminal_cursor_blink_visible(now_ms),
-                hold_delete_active: rt.hold_delete_active(),
-                pressed_keycap: rt.pressed_keycap(),
-                right_panel_open: rt.right_panel_open(),
-                term_generation: rt.terminal_generation(),
-                has_pending_chords: rt.has_pending_chords(),
-                display_awake_active: rt.display_awake_active(),
-                screensaver_phase: rt.screensaver().phase(),
-            }
-        }
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum InputWakeAction {
-        MarkDirty,
-        RecordPtyActivityOnly,
-        NoOp,
-    }
-
-    fn is_pure_pty_key_action(action: &str) -> bool {
-        matches!(
-            action,
-            "text:pty_stream" | "text:ctx_agent_terminal" | "text:helper_terminal"
-        ) || action.ends_with("->pty")
-            || action.ends_with("->pty_kill_line")
-            || action.ends_with("->ctx_agent_terminal")
-            || action.ends_with("->helper_terminal")
-    }
-
-    pub(super) fn classify_input_wake_action(
-        events: &[InjectEvent],
-        outcome: &ShellInjectOutcome,
-        before: LocalUiInputSnapshot,
-        after: LocalUiInputSnapshot,
-        kitty_report_event_types: bool,
-    ) -> InputWakeAction {
-        if before != after || !after.attached || outcome.dispatched.is_empty() {
-            return InputWakeAction::MarkDirty;
-        }
-        if events
-            .iter()
-            .all(|e| matches!(e, InjectEvent::KeyUp { .. }))
-            && outcome
-                .dispatched
-                .iter()
-                .all(|d| d.action.starts_with("key_up:"))
-        {
-            let has_cmd = events.iter().any(|e| {
-                matches!(
-                    e,
-                    InjectEvent::KeyUp { modifiers, .. }
-                        if modifiers.iter().any(|m| m.eq_ignore_ascii_case("cmd"))
-                )
-            });
-            return if kitty_report_event_types && !has_cmd {
-                InputWakeAction::RecordPtyActivityOnly
-            } else {
-                InputWakeAction::NoOp
-            };
-        }
-        let all_key_down_or_text = events.iter().all(|e| {
-            matches!(
-                e,
-                InjectEvent::Text { .. } | InjectEvent::KeyTap { .. } | InjectEvent::KeyDown { .. }
-            )
-        });
-        if all_key_down_or_text
-            && outcome
-                .dispatched
-                .iter()
-                .all(|d| is_pure_pty_key_action(&d.action) || d.action == "key_down:escape")
-            && outcome
-                .dispatched
-                .iter()
-                .any(|d| is_pure_pty_key_action(&d.action))
-        {
-            return InputWakeAction::RecordPtyActivityOnly;
-        }
-        InputWakeAction::MarkDirty
-    }
-
     fn sync_ime_preedit_to_runtime(preedit: Option<String>) {
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
-                    if let Ok(mut rt) = ui.runtime.lock() {
-                        if rt.ime_preedit() != preedit.as_deref() {
-                            rt.set_ime_preedit(preedit);
-                            ui.sched.wake_for_dirty(&rt, true);
+                    if let Ok(mut ctrl) = ui.controller.lock() {
+                        if ctrl.sync_ime_preedit(preedit) {
+                            ui.sched.wake_for_dirty(&ctrl, true);
                         }
                     }
                 }
@@ -2266,64 +2119,36 @@ mod macos_window {
                     events,
                     extra: Map::new(),
                 };
-                if let Ok(mut rt) = ui.runtime.lock() {
-                    let before = LocalUiInputSnapshot::capture(&rt);
+                if let Ok(mut ctrl) = ui.controller.lock() {
                     let was_dirty = ui.sched.dirty;
                     let release = batch
                         .events
                         .iter()
                         .any(|e| matches!(e, InjectEvent::PointerUp { .. }));
                     let mut executor = AppKitHostEffectExecutor::new(release);
-                    let result = MuxController::apply_window_input_with_executor(
-                        &mut rt,
-                        &batch,
-                        w,
-                        h,
-                        auto_repeat,
-                        &mut executor,
-                    );
-                    if let Err(err) = &result {
+                    let input_outcome =
+                        ctrl.handle_input(&batch, w, h, auto_repeat, &mut executor);
+                    if let Err(err) = &input_outcome.result {
                         eprintln!("owo-mux ui input dispatch warning: {err}");
                     }
-                    deferred = executor.apply_runtime_effects(
-                        &mut rt,
+                    deferred = executor.apply_controller_effects(
+                        &mut ctrl,
                         &ui.binary_watch,
                         &mut ui.reload_target,
                         &mut ui.sched.dirty,
-                        w,
-                        h,
+                        (w, h),
+                        true,
                     );
-                    if rt.right_panel_open() != before.right_panel_open {
-                        rt.set_viewport_size(w, h);
-                        let (cols, rows) = rt.terminal_grid_for_current_state(w, h);
-                        if let Err(err) = rt.resize_active_terminal(cols, rows) {
-                            eprintln!("owo-mux panel-toggle resize warning: {err}");
-                        }
-                    }
                     if !deferred.reload_triggered {
-                        let after = LocalUiInputSnapshot::capture(&rt);
                         let wake_action = if !was_dirty && ui.sched.dirty {
                             InputWakeAction::MarkDirty
                         } else {
-                            match &result {
-                                Ok(outcome) => {
-                                    let kitty_report_events = rt.any_pty_input_active()
-                                        && rt.any_pty_report_event_types();
-                                    classify_input_wake_action(
-                                        &batch.events,
-                                        outcome,
-                                        before,
-                                        after,
-                                        kitty_report_events,
-                                    )
-                                }
-                                Err(_) => InputWakeAction::MarkDirty,
-                            }
+                            input_outcome.wake_action
                         };
                         match wake_action {
-                            InputWakeAction::MarkDirty => ui.sched.wake_for_dirty(&rt, true),
+                            InputWakeAction::MarkDirty => ui.sched.wake_for_dirty(&ctrl, true),
                             InputWakeAction::RecordPtyActivityOnly => {
-                                ui.sched.record_pty_input_activity(&rt);
+                                ui.sched.record_pty_input_activity(&ctrl);
                             }
                             InputWakeAction::NoOp => {}
                         }
@@ -2402,7 +2227,7 @@ mod macos_window {
         let flags: usize = unsafe { msg_send!(ev, sel_flags => usize) };
         let cmd_down = (flags & NS_EVENT_MODIFIER_COMMAND) != 0;
         let shift_down = (flags & NS_EVENT_MODIFIER_SHIFT) != 0;
-        // Keep raw Option state via `rt.set_alt_held` so Option+Drag block selection and
+        // Keep raw Option state via `ctrl.sync_modifiers` so Option+Drag block selection and
         // Option+Click PTY mouse modifiers continue working regardless of keyboard Option-as-Alt.
         let alt_down = (flags & NS_EVENT_MODIFIER_OPTION) != 0;
         let ctrl_down = (flags & NS_EVENT_MODIFIER_CONTROL) != 0;
@@ -2410,13 +2235,12 @@ mod macos_window {
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
-                    if let Ok(mut rt) = ui.runtime.lock() {
-                        rt.set_shift_held(shift_down);
-                        rt.set_alt_held(alt_down);
-                        rt.set_ctrl_held(ctrl_down);
-                        if rt.cmd_held() != cmd_down {
-                            rt.set_cmd_held(cmd_down);
-                            ui.sched.wake_for_dirty(&rt, false);
+                    if let Ok(mut ctrl) = ui.controller.lock() {
+                        if ctrl
+                            .sync_modifiers(cmd_down, shift_down, alt_down, ctrl_down)
+                            .cmd_changed
+                        {
+                            ui.sched.wake_for_dirty(&ctrl, false);
                         }
                     }
                 }
@@ -2435,11 +2259,8 @@ mod macos_window {
             if let Some(slot) = ACTIVE_MUX_UI.get() {
                 if let Ok(mut guard) = slot.lock() {
                     if let Some(ref mut ui) = *guard {
-                        if let Ok(mut rt) = ui.runtime.lock() {
-                            rt.set_cmd_held(cmd_down);
-                            rt.set_shift_held(shift_down);
-                            rt.set_alt_held(alt_down);
-                            rt.set_ctrl_held(ctrl_down);
+                        if let Ok(mut ctrl) = ui.controller.lock() {
+                            let _ = ctrl.sync_modifiers(cmd_down, shift_down, alt_down, ctrl_down);
                         }
                     }
                 }
@@ -2642,10 +2463,10 @@ mod macos_window {
             .and_then(|slot| slot.lock().ok())
             .and_then(|guard| {
                 guard.as_ref().and_then(|ui| {
-                    ui.runtime
+                    ui.controller
                         .lock()
                         .ok()
-                        .and_then(|rt| rt.cursor_viewport_rect())
+                        .and_then(|ctrl| ctrl.cursor_viewport_rect())
                 })
             })
             .unwrap_or_else(|| {
@@ -2797,8 +2618,8 @@ mod macos_window {
             let copied = ACTIVE_MUX_UI.get().and_then(|slot| {
                 let guard = slot.lock().ok()?;
                 let ui = guard.as_ref()?;
-                let rt = ui.runtime.lock().ok()?;
-                rt.copy_selection()
+                let ctrl = ui.controller.lock().ok()?;
+                ctrl.copy_selection()
             });
             if let Some(selected) = copied {
                 if !write_clipboard_string(&selected) {
@@ -2813,9 +2634,9 @@ mod macos_window {
             let cut = ACTIVE_MUX_UI.get().and_then(|slot| {
                 let mut guard = slot.lock().ok()?;
                 let ui = guard.as_mut()?;
-                let mut rt = ui.runtime.lock().ok()?;
-                let text = rt.cut_selection()?;
-                ui.sched.wake_for_dirty(&rt, true);
+                let mut ctrl = ui.controller.lock().ok()?;
+                let text = ctrl.cut_selection()?;
+                ui.sched.wake_for_dirty(&ctrl, true);
                 Some(text)
             });
             if let Some(selected) = cut {
@@ -2838,7 +2659,7 @@ mod macos_window {
             let target = slot
                 .lock()
                 .ok()
-                .and_then(|ui| ui.as_ref()?.runtime.lock().ok()?.paste_destination());
+                .and_then(|ui| ui.as_ref()?.controller.lock().ok()?.paste_destination());
             let Some(target) = target else {
                 return;
             };
@@ -2852,18 +2673,18 @@ mod macos_window {
             let Some(ui) = guard.as_mut() else {
                 return;
             };
-            let Ok(mut rt) = ui.runtime.lock() else {
-                eprintln!("owo-mux paste cancelled: runtime unavailable");
+            let Ok(mut ctrl) = ui.controller.lock() else {
+                eprintln!("owo-mux paste cancelled: controller unavailable");
                 return;
             };
-            if rt.paste_destination().as_ref() != Some(&target) {
+            if ctrl.paste_destination().as_ref() != Some(&target) {
                 eprintln!("owo-mux paste cancelled: focus changed");
                 return;
             }
-            if let Err(err) = rt.paste_clipboard(&clip) {
+            if let Err(err) = ctrl.paste_clipboard(&clip) {
                 eprintln!("owo-mux cmd+v paste warning: {err}");
             }
-            ui.sched.wake_for_dirty(&rt, true);
+            ui.sched.wake_for_dirty(&ctrl, true);
             return;
         }
 
@@ -3087,20 +2908,9 @@ mod macos_window {
         };
         let key_up_opt_alt = slot.lock().ok().and_then(|guard| {
             let ui = guard.as_ref()?;
-            let rt = ui.runtime.lock().ok()?;
-            let kitty_report_events = rt.any_pty_input_active()
-                && !has_cmd
-                && rt.any_pty_report_event_types();
-            let hold_delete_active = rt.hold_delete_active();
-            let has_pressed_keycap = rt.pressed_keycap().is_some();
-            if !(kitty_report_events || hold_delete_active || has_pressed_keycap) {
-                return None;
-            }
-            Some(option_flags_act_as_alt(
-                flags,
-                rt.left_option_as_alt(),
-                rt.right_option_as_alt(),
-            ))
+            let ctrl = ui.controller.lock().ok()?;
+            let (left_opt, right_opt) = ctrl.key_up_context(has_cmd)?;
+            Some(option_flags_act_as_alt(flags, left_opt, right_opt))
         });
         let Some(opt_acts_as_alt) = key_up_opt_alt else {
             return;
@@ -3148,10 +2958,10 @@ mod macos_window {
         ACTIVE_MUX_UI.get().is_some_and(|slot| {
             slot.lock().ok().is_some_and(|guard| {
                 guard.as_ref().is_some_and(|ui| {
-                    ui.runtime
+                    ui.controller
                         .lock()
                         .ok()
-                        .is_some_and(|rt| rt.terminal_pointer_captured())
+                        .is_some_and(|ctrl| ctrl.pointer_capture_state().0)
                 })
             })
         })
@@ -3161,10 +2971,10 @@ mod macos_window {
         ACTIVE_MUX_UI.get().is_some_and(|slot| {
             slot.lock().ok().is_some_and(|guard| {
                 guard.as_ref().is_some_and(|ui| {
-                    ui.runtime
+                    ui.controller
                         .lock()
                         .ok()
-                        .is_some_and(|rt| rt.terminal_mouse_button_down().is_some())
+                        .is_some_and(|ctrl| ctrl.pointer_capture_state().1)
                 })
             })
         })
@@ -3390,27 +3200,14 @@ mod macos_window {
             if let Some(ref mut ui) = *guard {
                 let (w, h) = ui.surface.logical_size();
                 let mut desired_cursor = None;
-                if let Ok(mut rt) = ui.runtime.lock() {
-                    let prev_hover = rt.hovered_id().map(str::to_owned);
-                    let prev_overlay_fp = rt.terminal_overlay_fingerprint();
-                    let prev_display_awake = rt.display_awake_active();
-                    let prev_screensaver_phase = rt.screensaver().phase();
-                    let batch = InjectBatchParams {
-                        surface: Some("mux".into()),
-                        events: vec![InjectEvent::PointerMove { x: pt.x, y: pt.y }],
-                        extra: Map::new(),
-                    };
-                    if let Err(err) = MuxController::apply_viewport_input(&mut rt, &batch, w, h) {
+                if let Ok(mut ctrl) = ui.controller.lock() {
+                    let (outcome, err) = ctrl.handle_pointer_move((pt.x, pt.y), (w, h));
+                    if let Some(err) = err {
                         eprintln!("owo-mux mouseMoved warning: {err}");
                     }
-                    desired_cursor = Some(rt.cursor_kind_at((pt.x, pt.y), (w, h)));
-                    let changed = rt.hovered_id() != prev_hover.as_deref()
-                        || rt.terminal_overlay_fingerprint() != prev_overlay_fp
-                        || rt.display_awake_active() != prev_display_awake
-                        || rt.screensaver().phase() != prev_screensaver_phase
-                        || rt.dragged_session_id().is_some();
-                    if changed {
-                        ui.sched.wake_for_dirty(&rt, false);
+                    desired_cursor = Some(outcome.cursor_kind);
+                    if outcome.dirty {
+                        ui.sched.wake_for_dirty(&ctrl, false);
                     }
                 }
                 if let Some(cursor_kind) = desired_cursor {
@@ -3435,9 +3232,13 @@ mod macos_window {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
                     let (w, h) = ui.surface.logical_size();
-                    let kind = ui.runtime.lock().ok().map_or(MuxCursorKind::Arrow, |rt| {
-                        rt.cursor_kind_at((pt.x, pt.y), (w, h))
-                    });
+                    let kind = ui
+                        .controller
+                        .lock()
+                        .ok()
+                        .map_or(MuxCursorKind::Arrow, |ctrl| {
+                            ctrl.cursor_kind_at((pt.x, pt.y), (w, h))
+                        });
                     set_ui_cursor_kind(ui, kind, true);
                 }
             }
@@ -3459,9 +3260,13 @@ mod macos_window {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
                     let (w, h) = ui.surface.logical_size();
-                    let kind = ui.runtime.lock().ok().map_or(MuxCursorKind::Arrow, |rt| {
-                        rt.cursor_kind_at((pt.x, pt.y), (w, h))
-                    });
+                    let kind = ui
+                        .controller
+                        .lock()
+                        .ok()
+                        .map_or(MuxCursorKind::Arrow, |ctrl| {
+                            ctrl.cursor_kind_at((pt.x, pt.y), (w, h))
+                        });
                     set_ui_cursor_kind(ui, kind, true);
                 }
             }
@@ -3478,9 +3283,9 @@ mod macos_window {
         };
         if let Ok(mut guard) = slot.lock() {
             if let Some(ref mut ui) = *guard {
-                if let Ok(mut rt) = ui.runtime.lock() {
-                    if rt.clear_hover() {
-                        ui.sched.wake_for_dirty(&rt, false);
+                if let Ok(mut ctrl) = ui.controller.lock() {
+                    if ctrl.clear_hover() {
+                        ui.sched.wake_for_dirty(&ctrl, false);
                     }
                 }
                 set_ui_cursor_kind(ui, MuxCursorKind::Arrow, false);
@@ -3761,9 +3566,9 @@ mod macos_window {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
                     let (w, h) = ui.surface.logical_size();
-                    if let Ok(mut rt) = ui.runtime.lock() {
-                        let _ = rt.handle_dropped_payload(&payload, delivery.drop_point, w, h);
-                        ui.sched.wake_for_dirty(&rt, true);
+                    if let Ok(mut ctrl) = ui.controller.lock() {
+                        let _ = ctrl.handle_dropped_payload(&payload, delivery.drop_point, w, h);
+                        ui.sched.wake_for_dirty(&ctrl, true);
                     }
                 }
             }
@@ -4317,9 +4122,9 @@ mod macos_window {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
                     let (w, h) = ui.surface.logical_size();
-                    if let Ok(mut rt) = ui.runtime.lock() {
-                        if rt.set_file_drag_hover(true, pt, w, h) {
-                            ui.sched.wake_for_dirty(&rt, false);
+                    if let Ok(mut ctrl) = ui.controller.lock() {
+                        if ctrl.set_file_drag_hover(true, pt, w, h) {
+                            ui.sched.wake_for_dirty(&ctrl, false);
                         }
                     }
                 }
@@ -4362,9 +4167,9 @@ mod macos_window {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
                     let (w, h) = ui.surface.logical_size();
-                    if let Ok(mut rt) = ui.runtime.lock() {
-                        if rt.set_file_drag_hover(false, None, w, h) {
-                            ui.sched.wake_for_dirty(&rt, false);
+                    if let Ok(mut ctrl) = ui.controller.lock() {
+                        if ctrl.set_file_drag_hover(false, None, w, h) {
+                            ui.sched.wake_for_dirty(&ctrl, false);
                         }
                     }
                 }
@@ -4392,24 +4197,25 @@ mod macos_window {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
                     let (w, h) = ui.surface.logical_size();
-                    if let Ok(mut rt) = ui.runtime.lock() {
+                    if let Ok(mut ctrl) = ui.controller.lock() {
                         match resolution {
                             Some(DropResolution::Immediate(ref drop_payload))
                                 if format_dropped_payload(drop_payload).is_some() =>
                             {
-                                let _ = rt.handle_dropped_payload(drop_payload, (pt.x, pt.y), w, h);
-                                ui.sched.wake_for_dirty(&rt, true);
+                                let _ =
+                                    ctrl.handle_dropped_payload(drop_payload, (pt.x, pt.y), w, h);
+                                ui.sched.wake_for_dirty(&ctrl, true);
                                 return 1;
                             }
                             Some(DropResolution::PromisedAsync) => {
-                                if rt.set_file_drag_hover(false, None, w, h) {
-                                    ui.sched.wake_for_dirty(&rt, false);
+                                if ctrl.set_file_drag_hover(false, None, w, h) {
+                                    ui.sched.wake_for_dirty(&ctrl, false);
                                 }
                                 return 1;
                             }
                             _ => {
-                                if rt.set_file_drag_hover(false, None, w, h) {
-                                    ui.sched.wake_for_dirty(&rt, false);
+                                if ctrl.set_file_drag_hover(false, None, w, h) {
+                                    ui.sched.wake_for_dirty(&ctrl, false);
                                 }
                                 return 0;
                             }
@@ -4439,9 +4245,9 @@ mod macos_window {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
                     set_ui_cursor_kind(ui, MuxCursorKind::Arrow, true);
-                    if let Ok(mut rt) = ui.runtime.lock() {
-                        if rt.on_window_focus() {
-                            ui.sched.wake_for_dirty(&rt, false);
+                    if let Ok(mut ctrl) = ui.controller.lock() {
+                        if ctrl.on_window_lifecycle(WindowLifecycleEvent::Focus) {
+                            ui.sched.wake_for_dirty(&ctrl, false);
                         }
                     }
                     sync_window_stage_telemetry(ui);
@@ -4467,9 +4273,9 @@ mod macos_window {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
                     set_ui_cursor_kind(ui, MuxCursorKind::Arrow, true);
-                    if let Ok(mut rt) = ui.runtime.lock() {
-                        if rt.on_window_blur() {
-                            ui.sched.wake_for_dirty(&rt, false);
+                    if let Ok(mut ctrl) = ui.controller.lock() {
+                        if ctrl.on_window_lifecycle(WindowLifecycleEvent::Blur) {
+                            ui.sched.wake_for_dirty(&ctrl, false);
                         }
                     }
                     sync_window_stage_telemetry(ui);
@@ -4567,9 +4373,11 @@ mod macos_window {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
                     let _ = ui.surface.sync_bounds_and_scale();
-                    if let Ok(mut rt) = ui.runtime.lock() {
-                        let _ = rt.sync_display_scale(ui.surface.backing_scale());
-                        ui.sched.wake_for_dirty(&rt, false);
+                    if let Ok(mut ctrl) = ui.controller.lock() {
+                        let _ = ctrl.on_window_lifecycle(WindowLifecycleEvent::BackingScale(
+                            ui.surface.backing_scale(),
+                        ));
+                        ui.sched.wake_for_dirty(&ctrl, false);
                     }
                     sync_window_stage_telemetry(ui);
                 }
@@ -4588,13 +4396,9 @@ mod macos_window {
                 if let Some(ref mut ui) = *guard {
                     let occ = ui.surface.query_occlusion();
                     let occluded = occ == WindowOcclusionState::Occluded;
-                    let was_occluded = if let Ok(mut rt) = ui.runtime.lock() {
-                        let prev = rt.pacer().is_occluded();
-                        rt.set_window_occluded(occluded);
-                        prev
-                    } else {
-                        false
-                    };
+                    let was_occluded = ui.controller.lock().ok().is_some_and(|mut ctrl| {
+                        ctrl.on_window_lifecycle(WindowLifecycleEvent::Occluded(occluded))
+                    });
                     if occluded {
                         ui.sched.park_for_occlusion();
                         ui.surface.mark_gpu_resources_volatile();
@@ -4613,8 +4417,8 @@ mod macos_window {
                                     .as_ref()
                                     .is_none_or(|dl| !dl.is_running()))
                         {
-                            if let Ok(rt) = ui.runtime.lock() {
-                                ui.sched.wake_for_dirty(&rt, false);
+                            if let Ok(ctrl) = ui.controller.lock() {
+                                ui.sched.wake_for_dirty(&ctrl, false);
                             }
                         }
                     }
@@ -4655,9 +4459,11 @@ mod macos_window {
                     {
                         dl.set_display(display_id);
                     }
-                    if let Ok(mut rt) = ui.runtime.lock() {
-                        rt.pacer_mut().set_display_max_hz(ui.display_hz);
-                        ui.sched.wake_for_dirty(&rt, false);
+                    if let Ok(mut ctrl) = ui.controller.lock() {
+                        let _ = ctrl.on_window_lifecycle(WindowLifecycleEvent::DisplayHz(
+                            ui.display_hz,
+                        ));
+                        ui.sched.wake_for_dirty(&ctrl, false);
                     }
                     sync_window_stage_telemetry(ui);
                 }
@@ -4675,52 +4481,46 @@ mod macos_window {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
                     let resized = ui.surface.sync_bounds_and_scale();
+                    let mut has_external = false;
                     if resized {
                         ui.display_hz = ui.surface.query_display_max_hz();
                         let (w, h) = ui.surface.logical_size();
-                        let live_scene = if let Ok(mut rt) = ui.runtime.lock() {
-                            rt.pacer_mut().set_display_max_hz(ui.display_hz);
-                            let (cols, rows) = rt.terminal_grid_for_current_state(w, h);
-                            // Defer background-tab reflow out of live drag frames (`#350`).
-                            if let Err(err) = rt.resize_active_local_terminal_grid(cols, rows) {
-                                eprintln!("owo-mux live resize warning: {err}");
+                        let scale = ui.surface.backing_scale();
+                        let live_outcome = if let Ok(mut ctrl) = ui.controller.lock() {
+                            let outcome = ctrl.on_window_live_resize(
+                                w,
+                                h,
+                                scale,
+                                ui.display_hz,
+                                ui.sched.live_resizing,
+                                |hz| ui.surface.current_mux_frame_stats(hz, hz),
+                            );
+                            ui.sched.pending_resize =
+                                Some((outcome.cols, outcome.rows, Instant::now()));
+                            if !ui.sched.live_resizing {
+                                ui.sched.wake_for_dirty(&ctrl, false);
                             }
-                            ui.sched.pending_resize = Some((cols, rows, Instant::now()));
-                            if ui.sched.live_resizing {
-                                let scale = ui.surface.backing_scale();
-                                if rt.monitor_wire_inspector_open() {
-                                    rt.set_mux_frame_stats(
-                                        ui.surface
-                                            .current_mux_frame_stats(ui.display_hz, ui.display_hz),
-                                    );
-                                }
-                                match rt.build_scene(w, h, scale) {
-                                    Ok((scene, _rects)) => Some(scene),
-                                    Err(err) => {
-                                        eprintln!("owo-mux live resize render warning: {err}");
-                                        None
-                                    }
-                                }
-                            } else {
-                                ui.sched.wake_for_dirty(&rt, false);
-                                None
-                            }
+                            Some(outcome)
                         } else {
                             None
                         };
-                        if let Some(mut scene) = live_scene {
-                            // Present synchronously inside Apple's live-resize CATransaction with `runtime` unlocked.
-                            if let Err(err) = ui.surface.present_scene(&mut scene) {
-                                eprintln!("owo-mux live resize render warning: {err}");
+                        if let Some(outcome) = live_outcome {
+                            has_external = outcome.has_external_views;
+                            if let Some(mut scene) = outcome.scene {
+                                // Present synchronously inside Apple's live-resize CATransaction with `controller` unlocked.
+                                if let Err(err) = ui.surface.present_scene(&mut scene) {
+                                    eprintln!("owo-mux live resize render warning: {err}");
+                                }
+                                ui.sched.dirty = false;
                             }
-                            ui.sched.dirty = false;
                         }
+                    } else {
+                        has_external = ui
+                            .controller
+                            .lock()
+                            .ok()
+                            .is_some_and(|ctrl| ctrl.has_external_views());
                     }
-                    let has_external = ui
-                        .runtime
-                        .lock()
-                        .ok()
-                        .is_some_and(|rt| rt.has_external_views());
                     if !ui.sched.live_resizing || has_external {
                         sync_window_stage_telemetry(ui);
                     }
@@ -4743,16 +4543,31 @@ mod macos_window {
                     set_ui_cursor_kind(ui, MuxCursorKind::Arrow, true);
                     let _ = ui.surface.sync_bounds_and_scale();
                     let (w, h) = ui.surface.logical_size();
-                    if let Ok(mut rt) = ui.runtime.lock() {
+                    if let Ok(mut ctrl) = ui.controller.lock() {
                         ui.sched.pending_resize = None;
-                        rt.set_viewport_size(w, h);
-                        let (cols, rows) = rt.terminal_grid_for_current_state(w, h);
-                        if let Err(err) = rt.resize_active_terminal(cols, rows) {
+                        if let Err(err) = ctrl.commit_terminal_resize(w, h, None) {
                             eprintln!("owo-mux end-live-resize warning: {err}");
                         }
-                        ui.sched.wake_for_dirty(&rt, false);
+                        ui.sched.wake_for_dirty(&ctrl, false);
                     }
                     sync_window_stage_telemetry(ui);
+                }
+            }
+        }
+    }
+
+    fn dispatch_power_event(event: SystemPowerEvent, mark_gpu_volatile: bool) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    if let Ok(mut ctrl) = ui.controller.lock() {
+                        ctrl.on_system_power_event(event);
+                        ui.sched.wake_for_dirty(&ctrl, false);
+                    }
+                    if mark_gpu_volatile {
+                        ui.surface.mark_gpu_resources_volatile();
+                    }
                 }
             }
         }
@@ -4763,18 +4578,7 @@ mod macos_window {
         _cmd: NonNull<c_void>,
         _notif: Option<NonNull<c_void>>,
     ) {
-        let _pool = AutoreleasePool::push();
-        if let Some(slot) = ACTIVE_MUX_UI.get() {
-            if let Ok(mut guard) = slot.lock() {
-                if let Some(ref mut ui) = *guard {
-                    if let Ok(mut rt) = ui.runtime.lock() {
-                        rt.request_box_wake();
-                        rt.on_display_woke();
-                        ui.sched.wake_for_dirty(&rt, false);
-                    }
-                }
-            }
-        }
+        dispatch_power_event(SystemPowerEvent::WorkspaceWake, false);
     }
 
     unsafe extern "C" fn on_workspace_screens_did_sleep(
@@ -4782,18 +4586,7 @@ mod macos_window {
         _cmd: NonNull<c_void>,
         _notif: Option<NonNull<c_void>>,
     ) {
-        let _pool = AutoreleasePool::push();
-        if let Some(slot) = ACTIVE_MUX_UI.get() {
-            if let Ok(mut guard) = slot.lock() {
-                if let Some(ref mut ui) = *guard {
-                    if let Ok(mut rt) = ui.runtime.lock() {
-                        rt.on_display_slept();
-                        ui.sched.wake_for_dirty(&rt, false);
-                    }
-                    ui.surface.mark_gpu_resources_volatile();
-                }
-            }
-        }
+        dispatch_power_event(SystemPowerEvent::ScreensSlept, true);
     }
 
     unsafe extern "C" fn on_workspace_screens_did_wake(
@@ -4801,17 +4594,7 @@ mod macos_window {
         _cmd: NonNull<c_void>,
         _notif: Option<NonNull<c_void>>,
     ) {
-        let _pool = AutoreleasePool::push();
-        if let Some(slot) = ACTIVE_MUX_UI.get() {
-            if let Ok(mut guard) = slot.lock() {
-                if let Some(ref mut ui) = *guard {
-                    if let Ok(mut rt) = ui.runtime.lock() {
-                        rt.on_display_woke();
-                        ui.sched.wake_for_dirty(&rt, false);
-                    }
-                }
-            }
-        }
+        dispatch_power_event(SystemPowerEvent::ScreensWoke, false);
     }
 
     unsafe extern "C" fn on_screen_did_lock(
@@ -4819,18 +4602,7 @@ mod macos_window {
         _cmd: NonNull<c_void>,
         _notif: Option<NonNull<c_void>>,
     ) {
-        let _pool = AutoreleasePool::push();
-        if let Some(slot) = ACTIVE_MUX_UI.get() {
-            if let Ok(mut guard) = slot.lock() {
-                if let Some(ref mut ui) = *guard {
-                    if let Ok(mut rt) = ui.runtime.lock() {
-                        rt.on_screen_locked();
-                        ui.sched.wake_for_dirty(&rt, false);
-                    }
-                    ui.surface.mark_gpu_resources_volatile();
-                }
-            }
-        }
+        dispatch_power_event(SystemPowerEvent::ScreenLocked, true);
     }
 
     unsafe extern "C" fn on_screen_did_unlock(
@@ -4838,17 +4610,7 @@ mod macos_window {
         _cmd: NonNull<c_void>,
         _notif: Option<NonNull<c_void>>,
     ) {
-        let _pool = AutoreleasePool::push();
-        if let Some(slot) = ACTIVE_MUX_UI.get() {
-            if let Ok(mut guard) = slot.lock() {
-                if let Some(ref mut ui) = *guard {
-                    if let Ok(mut rt) = ui.runtime.lock() {
-                        rt.on_screen_unlocked();
-                        ui.sched.wake_for_dirty(&rt, false);
-                    }
-                }
-            }
-        }
+        dispatch_power_event(SystemPowerEvent::ScreenUnlocked, false);
     }
 
     unsafe extern "C" fn on_frame_timer(
@@ -4861,36 +4623,15 @@ mod macos_window {
 
     fn finish_frame_schedule(
         sched: &mut FrameSchedule,
-        rt: &MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
+        ctrl: &MuxController<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
         display_hz: u32,
-        fast_motion: bool,
-        fun_ambient: FunAmbientState,
-        has_blinking: bool,
     ) {
         let post_now = Instant::now();
-        let post_demand = compute_frame_demand(
-            rt.habitat_active(),
-            display_hz,
-            rt.reduce_motion(),
-            rt.minigame_active() || fast_motion,
-            fun_ambient,
-            has_blinking,
-            sched.dirty,
-        );
-        let driver = rt.pacer().select_present_driver(
-            sched.now_ns(),
-            post_demand,
-            PresentWakeContext {
-                pty_burst_active: sched.is_pty_burst_active(post_now),
-                pending_resize_ms: sched.pending_resize_remaining_ms(post_now),
-                has_pending_chords: rt.has_pending_chords(),
-                live_resizing: sched.live_resizing,
-                pty_fd_wakeup_armed: sched.pty_fd_wakeup_armed(),
-            },
-        );
+        let input = sched.schedule_input(post_now, display_hz, sched.pty_fd_wakeup_armed());
+        let driver = ctrl.select_present_driver(input);
         // Only re-arm EV_DISPATCH when leaving CVDisplayLink (Parked/OneShotTimer)
         // so sustained PTY bursts pace to vblank without spinning kqueue.
-        sched.sync_pty_fds(rt, !matches!(driver, PresentDriver::DisplayLink));
+        sched.sync_pty_fds(ctrl, !matches!(driver, PresentDriver::DisplayLink));
         sched.apply_present_driver(driver, true);
     }
 
@@ -4924,10 +4665,9 @@ mod macos_window {
                     }
 
                     let occ = ui.surface.query_occlusion();
-                    let occluded = occ == WindowOcclusionState::Occluded;
-                    if occluded {
-                        if let Ok(mut rt) = ui.runtime.lock() {
-                            rt.set_window_occluded(true);
+                    if occ == WindowOcclusionState::Occluded {
+                        if let Ok(mut ctrl) = ui.controller.lock() {
+                            let _ = ctrl.on_window_lifecycle(WindowLifecycleEvent::Occluded(true));
                         }
                         ui.sched.park_for_occlusion();
                         ui.surface.mark_gpu_resources_volatile();
@@ -4937,183 +4677,95 @@ mod macos_window {
                     let resized = ui.surface.sync_bounds_and_scale();
                     let (w, h) = ui.surface.logical_size();
                     let now_ns = ui.sched.now_ns();
-                    let pending_present = if let Ok(mut rt) = ui.runtime.lock() {
+                    let pending_present = if let Ok(mut ctrl) = ui.controller.lock() {
+                        if resized {
+                            ui.display_hz = ui.surface.query_display_max_hz();
+                            let (cols, rows) =
+                                ctrl.on_window_tick_resize(w, h, ui.surface.scale, ui.display_hz);
+                            ui.sched.pending_resize = Some((cols, rows, Instant::now()));
+                            ui.sched.dirty = true;
+                        }
+                        if let Some((cols, rows, at)) = ui.sched.pending_resize {
+                            if !ui.sched.live_resizing
+                                && at.elapsed() >= Duration::from_millis(RESIZE_DEBOUNCE_MS)
+                            {
+                                ui.sched.pending_resize = None;
+                                if let Err(err) =
+                                    ctrl.commit_terminal_resize(w, h, Some((cols, rows)))
+                                {
+                                    eprintln!("owo-mux debounced resize warning: {err}");
+                                }
+                                ui.sched.dirty = true;
+                            }
+                        }
+                        let tick_effects = ctrl.handle_tick(w, h);
+                        match tick_effects.wake {
+                            WakeHint::PtyActivity => {
+                                ui.sched.dirty = true;
+                                ui.sched.last_activity_at = Some(Instant::now());
+                            }
+                            WakeHint::Dirty => {
+                                ui.sched.dirty = true;
+                            }
+                            WakeHint::Idle => {}
+                        }
                         let mut executor = AppKitHostEffectExecutor::new(true);
-                        let _ = MuxController::drain_host_effects_with(&mut rt, &mut executor);
-                        deferred = executor.apply_runtime_effects(
-                            &mut rt,
+                        for effect in tick_effects.host {
+                            executor.execute_host_effect(effect);
+                        }
+                        deferred = executor.apply_controller_effects(
+                            &mut ctrl,
                             &ui.binary_watch,
                             &mut ui.reload_target,
                             &mut ui.sched.dirty,
-                            w,
-                            h,
+                            (w, h),
+                            !ui.sched.live_resizing && ui.sched.pending_resize.is_none(),
                         );
                         if deferred.reload_triggered {
                             None
                         } else {
-                            let now_ms = rt.now_ms();
-                            if rt.poll_pending_chords(now_ms) {
-                                ui.sched.dirty = true;
-                            }
-                            let fast_motion = rt.tick_animations(now_ms);
-                            if rt.take_animation_dirty() {
-                                ui.sched.dirty = true;
-                            }
-                            if resized {
-                                ui.display_hz = ui.surface.query_display_max_hz();
-                                rt.pacer_mut().set_display_max_hz(ui.display_hz);
-                                let _ = rt.sync_display_scale(ui.surface.scale);
-                                rt.set_viewport_size(w, h);
-                                let (cols, rows) = rt.terminal_grid_for_current_state(w, h);
-                                if let Err(err) = rt.resize_active_local_terminal_grid(cols, rows) {
-                                    eprintln!("owo-mux tick resize warning: {err}");
+                            let scale = ui.surface.backing_scale();
+                            match ctrl.prepare_frame(
+                                FramePrepareParams {
+                                    now_ns,
+                                    display_hz: ui.display_hz,
+                                    width: w,
+                                    height: h,
+                                    scale,
+                                    dirty: ui.sched.dirty,
+                                },
+                                |target_hz| {
+                                    ui.surface
+                                        .current_mux_frame_stats(ui.display_hz, target_hz)
+                                },
+                            ) {
+                                Ok(Some(scene)) => Some(scene),
+                                Ok(None) => {
+                                    finish_frame_schedule(&mut ui.sched, &ctrl, ui.display_hz);
+                                    None
                                 }
-                                ui.sched.pending_resize = Some((cols, rows, Instant::now()));
-                                ui.sched.dirty = true;
-                            }
-                            if let Some((cols, rows, at)) = ui.sched.pending_resize {
-                                if !ui.sched.live_resizing
-                                    && at.elapsed() >= Duration::from_millis(RESIZE_DEBOUNCE_MS)
-                                {
-                                    ui.sched.pending_resize = None;
-                                    rt.set_viewport_size(w, h);
-                                    if let Err(err) = rt.resize_active_terminal(cols, rows) {
-                                        eprintln!("owo-mux debounced resize warning: {err}");
-                                    }
-                                    ui.sched.dirty = true;
+                                Err(err) => {
+                                    eprintln!("owo-mux tick render warning: {err}");
+                                    ui.sched.dirty = false;
+                                    let _missed_deadline = ctrl.finish_frame(ui.sched.now_ns());
+                                    finish_frame_schedule(&mut ui.sched, &ctrl, ui.display_hz);
+                                    None
                                 }
-                            }
-                            let was_attached = rt.terminal_is_attached() || rt.terminal_is_pooled();
-                            match rt.poll_terminal_result() {
-                                Ok(res) => {
-                                    if res.active_bytes > 0 {
-                                        rt.record_cursor_activity(now_ms);
-                                        ui.sched.dirty = true;
-                                        ui.sched.last_activity_at = Some(Instant::now());
-                                    } else if res.status_changed
-                                        || rt.terminal_is_attached() != was_attached
-                                    {
-                                        // Discrete status/title/attach repaint without waking 120 Hz CVDisplayLink burst.
-                                        ui.sched.dirty = true;
-                                    }
-                                }
-                                Err(_) => {
-                                    if rt.terminal_is_attached() != was_attached {
-                                        ui.sched.dirty = true;
-                                    }
-                                }
-                            }
-                            if rt.poll_live_data() {
-                                ui.sched.dirty = true;
-                            }
-
-                            rt.set_window_occluded(false);
-                            let fun_ambient = resolve_fun_ambient_state(&rt, now_ms);
-                            let has_blinking =
-                                rt.has_blinking_status_pip() || rt.has_blinking_terminal_cursor();
-                            let ambient_enabled = rt.habitat_active();
-                            let demand = compute_frame_demand(
-                                ambient_enabled,
-                                ui.display_hz,
-                                rt.reduce_motion(),
-                                rt.minigame_active() || fast_motion,
-                                fun_ambient,
-                                has_blinking,
-                                ui.sched.dirty,
-                            );
-                            // Always poll the pacer (never short-circuit on `ui.sched.dirty`) so
-                            // `finish_frame()` records accurate deadlines and metrics.
-                            let action = rt.pacer_mut().poll_frame(now_ns, demand);
-                            if matches!(action, FrameAction::RenderNow { .. }) {
-                                let scale = ui.surface.backing_scale();
-                                if rt.monitor_wire_inspector_open() {
-                                    // Brief ~320ms Screensaver poof/hop bursts cannot fill a 1.0s
-                                    // 60 FPS rolling window; keep them in calm demand-paced mode.
-                                    let calm_ambient = match fun_ambient {
-                                        FunAmbientState::ScreensaverBurst => {
-                                            FunAmbientState::ScreensaverRoam
-                                        }
-                                        other => other,
-                                    };
-                                    let steady_demand =
-                                        if matches!(demand, ActivityDemand::DiscreteDirty)
-                                            || matches!(
-                                                fun_ambient,
-                                                FunAmbientState::ScreensaverBurst
-                                            )
-                                        {
-                                            compute_frame_demand(
-                                                ambient_enabled,
-                                                ui.display_hz,
-                                                rt.reduce_motion(),
-                                                false,
-                                                calm_ambient,
-                                                has_blinking,
-                                                false,
-                                            )
-                                        } else {
-                                            demand
-                                        };
-                                    let target_hz = rt.pacer().effective_target_hz(steady_demand);
-                                    rt.set_mux_frame_stats(
-                                        ui.surface
-                                            .current_mux_frame_stats(ui.display_hz, target_hz),
-                                    );
-                                }
-                                match rt.build_scene(w, h, scale) {
-                                    Ok((scene, _rects)) => Some((scene, fast_motion)),
-                                    Err(err) => {
-                                        eprintln!("owo-mux tick render warning: {err}");
-                                        ui.sched.dirty = false;
-                                        let _missed_deadline =
-                                            rt.pacer_mut().finish_frame(ui.sched.now_ns());
-                                        finish_frame_schedule(
-                                            &mut ui.sched,
-                                            &rt,
-                                            ui.display_hz,
-                                            fast_motion,
-                                            fun_ambient,
-                                            has_blinking,
-                                        );
-                                        None
-                                    }
-                                }
-                            } else {
-                                finish_frame_schedule(
-                                    &mut ui.sched,
-                                    &rt,
-                                    ui.display_hz,
-                                    fast_motion,
-                                    fun_ambient,
-                                    has_blinking,
-                                );
-                                None
                             }
                         }
                     } else {
                         None
                     };
-                    // Keep `ui.runtime` unlocked across Metal drawable acquisition so `owod`/`caffeine` never stall.
-                    if let Some((mut scene, fast_motion)) = pending_present {
+                    // Keep `ui.controller` unlocked across Metal drawable acquisition so `owod`/`caffeine` never stall.
+                    if let Some(mut scene) = pending_present {
                         if let Err(err) = ui.surface.present_scene(&mut scene) {
                             eprintln!("owo-mux tick render warning: {err}");
                         }
                         let finished_ns = ui.sched.now_ns();
                         ui.sched.dirty = false;
-                        if let Ok(mut rt) = ui.runtime.lock() {
-                            let _missed_deadline = rt.pacer_mut().finish_frame(finished_ns);
-                            let post_now_ms = rt.now_ms();
-                            let fun_ambient = resolve_fun_ambient_state(&rt, post_now_ms);
-                            let has_blinking =
-                                rt.has_blinking_status_pip() || rt.has_blinking_terminal_cursor();
-                            finish_frame_schedule(
-                                &mut ui.sched,
-                                &rt,
-                                ui.display_hz,
-                                fast_motion,
-                                fun_ambient,
-                                has_blinking,
-                            );
+                        if let Ok(mut ctrl) = ui.controller.lock() {
+                            let _missed_deadline = ctrl.finish_frame(finished_ns);
+                            finish_frame_schedule(&mut ui.sched, &ctrl, ui.display_hz);
                         }
                     }
                 }
@@ -6122,7 +5774,7 @@ mod macos_window {
     }
 
     pub fn run_live_appkit_window(
-        runtime: Arc<Mutex<MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>>>,
+        controller: Arc<Mutex<MuxController<WindowCaptureTarget, UptimeClock, CoreAudioBackend>>>,
         shared_renderer: Arc<Mutex<MetalSceneRenderer>>,
         shutdown: Arc<AtomicBool>,
         binary_watch: BinaryWatch,
@@ -6411,17 +6063,9 @@ mod macos_window {
             scale,
             presents_with_transaction: false,
         };
-        let initial_scene = if let Ok(mut rt) = runtime.lock() {
-            rt.pacer_mut().set_display_max_hz(display_hz);
-            rt.sample_local_telemetry();
-            let _ = rt.sync_display_scale(scale);
-            rt.set_viewport_size(w, h);
-            let (cols, rows) = rt.terminal_grid_for_current_state(w, h);
-            if let Err(err) = rt.resize_active_terminal(cols, rows) {
-                eprintln!("owo-mux initial resize warning: {err}");
-            }
-            match rt.build_scene(w, h, scale) {
-                Ok((scene, _rects)) => Some(scene),
+        let initial_scene = if let Ok(mut ctrl) = controller.lock() {
+            match ctrl.bootstrap_window(w, h, scale, display_hz) {
+                Ok(scene) => Some(scene),
                 Err(err) => {
                     eprintln!("owo-mux initial render warning: {err}");
                     None
@@ -6443,17 +6087,17 @@ mod macos_window {
                 .map_err(|_| RenderError::CommandExecution("ui mutex poisoned".into()))?;
             let display_id = surface.query_display_id();
             let display_link = CvDisplayLink::new(display_id);
-            let pty_pool = runtime
+            let pty_pool = controller
                 .lock()
                 .ok()
-                .and_then(|rt| rt.pty_worker_pool().cloned());
+                .and_then(|ctrl| ctrl.pty_worker_pool());
             let pty_wakeup = if pty_pool.is_some() {
                 None
             } else {
                 PtyFdWakeup::new(schedule_pty_ready_on_main_queue).ok()
             };
             let mut ui = ActiveWindowUi {
-                runtime,
+                controller,
                 surface,
                 app_ptr: app.as_ptr() as usize,
                 display_hz,
@@ -6478,8 +6122,8 @@ mod macos_window {
                 miniaturizing: false,
                 entering_fullscreen: false,
             };
-            if let Ok(rt) = ui.runtime.lock() {
-                ui.sched.sync_pty_fds(&rt, false);
+            if let Ok(ctrl) = ui.controller.lock() {
+                ui.sched.sync_pty_fds(&ctrl, false);
             }
             sync_window_stage_telemetry(&mut ui);
             ui.sched.schedule_one_shot(Duration::ZERO, true);
@@ -6619,12 +6263,12 @@ impl MuxRenderTarget for CaptureRenderTarget {
     }
 }
 
-fn build_capture_runtime<C: Clock + Send + Sync + 'static>(
+fn build_capture_controller<C: Clock + Send + Sync + 'static>(
     opts: &CliOpts,
     clock: C,
     target: CaptureRenderTarget,
     use_demo_workspace: bool,
-) -> Result<MuxRuntime<CaptureRenderTarget, C, MockAudioBackend>, RenderError> {
+) -> Result<MuxController<CaptureRenderTarget, C, MockAudioBackend>, RenderError> {
     let now_ms = clock.now_ms();
     let mut rt = if use_demo_workspace {
         MuxRuntime::new_demo(clock, target, MockAudioBackend::new())?
@@ -6641,7 +6285,7 @@ fn build_capture_runtime<C: Clock + Send + Sync + 'static>(
         rt = rt.with_owo_home(home);
     }
     rt.apply_capture_state(&opts.capture_state, now_ms);
-    Ok(rt)
+    Ok(MuxController::new(rt))
 }
 
 /// Resolves the enclosing or installed `OwO Mux.app` bundle for a `Cmd+R` LaunchServices relaunch.
@@ -6813,8 +6457,8 @@ fn main() -> ExitCode {
         };
         let res = target_res
             .and_then(|(target, parity_mad_bits)| {
-                let mut rt = build_capture_runtime(&opts, UptimeClock::new(), target, true)?;
-                let mut cap = rt.capture(&req)?;
+                let mut ctrl = build_capture_controller(&opts, UptimeClock::new(), target, true)?;
+                let mut cap = ctrl.capture(&req)?;
                 if let Some(mad_bits) = parity_mad_bits {
                     let mad = f64::from_bits(mad_bits.load(Ordering::Acquire));
                     if let Some(num) = serde_json::Number::from_f64(mad) {
@@ -6858,12 +6502,12 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let rt = match build_capture_runtime(&opts, UptimeClock::new(), target, false) {
-            Ok(mut r) => {
-                r.set_host_effect_executor(Some(Arc::new(Mutex::new(
-                    owo_mux::mux_controller::HeadlessHostEffectExecutor,
-                ))));
-                Arc::new(Mutex::new(r))
+        let controller = match build_capture_controller(&opts, UptimeClock::new(), target, false) {
+            Ok(mut ctrl) => {
+                ctrl.set_host_effect_executor(Some(Arc::new(
+                    Mutex::new(owo_mux::mux_controller::HeadlessHostEffectExecutor),
+                )));
+                Arc::new(Mutex::new(ctrl))
             }
             Err(err) => {
                 eprintln!("owo-mux headless init error: {err}");
@@ -6871,7 +6515,7 @@ fn main() -> ExitCode {
             }
         };
         let shutdown = Arc::new(AtomicBool::new(false));
-        return match run_owod_mux_reconnecting_loop(&sock, rt, shutdown) {
+        return match run_owod_mux_reconnecting_loop(&sock, controller, shutdown) {
             RunnerExit::Shutdown => ExitCode::SUCCESS,
             RunnerExit::SecurityHalted => {
                 eprintln!("owo-mux headless loop halted on OwO Control security error");
@@ -6942,13 +6586,13 @@ fn main() -> ExitCode {
                 Err(err) => eprintln!("owo-mux: PtyWorkerPool init fallback: {err}"),
             }
             let edits = rt.install_caffeine(Box::new(owo_mux::caffeine::macos::MacPower));
-            let rt_arc = Arc::new(Mutex::new(rt));
+            let controller = Arc::new(Mutex::new(MuxController::new(rt)));
             let shutdown = Arc::new(AtomicBool::new(false));
             let caffeine = {
                 let socket = socket.clone();
-                let runtime = Arc::clone(&rt_arc);
+                let ctrl = Arc::clone(&controller);
                 let stop = Arc::clone(&shutdown);
-                thread::spawn(move || MuxRuntime::run_caffeine(runtime, socket, edits, stop))
+                thread::spawn(move || MuxController::run_caffeine(ctrl, socket, edits, stop))
             };
             let explicit_sock = opts.socket.is_some();
             let worker = socket.and_then(|sock| {
@@ -6958,12 +6602,12 @@ fn main() -> ExitCode {
                         sock.display()
                     );
                 }
-                let worker_rt = Arc::clone(&rt_arc);
+                let worker_ctrl = Arc::clone(&controller);
                 let worker_stop = Arc::clone(&shutdown);
                 thread::Builder::new()
                     .name("owo-mux-owod".to_owned())
                     .spawn(move || {
-                        if run_owod_mux_reconnecting_loop(&sock, worker_rt, worker_stop)
+                        if run_owod_mux_reconnecting_loop(&sock, worker_ctrl, worker_stop)
                             == RunnerExit::SecurityHalted
                         {
                             eprintln!("owo-mux owod loop halted on security error");
@@ -6976,7 +6620,7 @@ fn main() -> ExitCode {
                 resolve_release_current_binary(opts.owo_home.as_deref()),
             );
             let res = macos_window::run_live_appkit_window(
-                Arc::clone(&rt_arc),
+                Arc::clone(&controller),
                 shared_renderer,
                 Arc::clone(&shutdown),
                 binary_watch,
@@ -6990,7 +6634,7 @@ fn main() -> ExitCode {
             if caffeine.join().is_err() {
                 eprintln!("Caffeine worker failed");
             }
-            drop(rt_arc);
+            drop(controller);
             return match res {
                 Ok(macos_window::WindowExit::Quit) => ExitCode::SUCCESS,
                 Ok(macos_window::WindowExit::ReloadBinary(target)) => {
@@ -7543,279 +7187,6 @@ mod tests {
         assert!(macos_window::needs_pty_poll_driver(true, 1));
         assert!(macos_window::needs_pty_poll_driver(false, 0));
         assert!(macos_window::needs_pty_poll_driver(false, 8));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn classify_input_wake_action_defers_pre_echo_for_pure_pty_and_marks_dirty_on_local_ui_delta() {
-        use owo_ctl::InjectEvent;
-        use owo_mux::headless::DispatchedInput;
-        use owo_mux::left_rail::KeybarKeyId;
-        use owo_mux::shell::{PanelFocus, ShellInjectOutcome};
-        use owo_mux::MonitorOverlay;
-
-        let base_snap = macos_window::LocalUiInputSnapshot {
-            attached: true,
-            scroll_offset: 0,
-            overlay_fp: 42,
-            focused_panel: None,
-            cursor_blink_visible: true,
-            hold_delete_active: false,
-            pressed_keycap: None,
-            right_panel_open: false,
-            term_generation: 10,
-            has_pending_chords: false,
-            display_awake_active: false,
-            screensaver_phase: owo_mux::screensaver::ScreensaverPhase::Inactive,
-        };
-        let make_outcome = |actions: &[&str]| ShellInjectOutcome {
-            dispatched: actions
-                .iter()
-                .map(|a| DispatchedInput {
-                    timestamp_ms: 1,
-                    action: (*a).to_owned(),
-                    hit_target_id: Some("terminal_viewport".to_owned()),
-                    point: None,
-                })
-                .collect(),
-            end_clock_ms: 1,
-            focused_id: Some("terminal_viewport".to_owned()),
-            monitor_overlay: MonitorOverlay::Closed,
-            settings_open: false,
-            command_palette_open: false,
-            helper_modal_open: false,
-            session_picker_open: false,
-            buddy_picker_open: false,
-            ticket_modal_open: false,
-            auth_popover_open: false,
-            right_panel_open: false,
-            hold_delete_triggered: false,
-        };
-
-        let text_ev = [InjectEvent::Text {
-            text: "a".to_owned(),
-        }];
-        for action in [
-            "text:pty_stream",
-            "text:ctx_agent_terminal",
-            "text:helper_terminal",
-        ] {
-            assert_eq!(
-                macos_window::classify_input_wake_action(
-                    &text_ev,
-                    &make_outcome(&[action]),
-                    base_snap,
-                    base_snap,
-                    false,
-                ),
-                macos_window::InputWakeAction::RecordPtyActivityOnly,
-                "pure PTY text action {action} must defer pre-echo dirty repaint"
-            );
-        }
-        let tap_ev = [InjectEvent::KeyTap {
-            key: "Enter".to_owned(),
-            modifiers: Vec::new(),
-            count: 1,
-        }];
-        for action in [
-            "key_tap:enter->pty",
-            "key_tap:backspace->pty",
-            "ctrl:c->pty",
-            "alt:b->pty",
-            "chord:cmd+backspace->pty_kill_line",
-            "key_tap:enter->ctx_agent_terminal",
-            "ctrl:c->helper_terminal",
-        ] {
-            assert_eq!(
-                macos_window::classify_input_wake_action(
-                    &tap_ev,
-                    &make_outcome(&[action]),
-                    base_snap,
-                    base_snap,
-                    false,
-                ),
-                macos_window::InputWakeAction::RecordPtyActivityOnly,
-                "pure PTY action {action} must defer pre-echo dirty repaint"
-            );
-        }
-        let esc_ev = [
-            InjectEvent::KeyDown {
-                key: "Escape".to_owned(),
-                modifiers: Vec::new(),
-            },
-            InjectEvent::KeyTap {
-                key: "Escape".to_owned(),
-                modifiers: Vec::new(),
-                count: 1,
-            },
-        ];
-        assert_eq!(
-            macos_window::classify_input_wake_action(
-                &esc_ev,
-                &make_outcome(&["key_down:escape", "key_tap:escape->pty"]),
-                base_snap,
-                base_snap,
-                false,
-            ),
-            macos_window::InputWakeAction::RecordPtyActivityOnly
-        );
-
-        let key_up_ev = [InjectEvent::KeyUp {
-            key: "a".to_owned(),
-            modifiers: Vec::new(),
-        }];
-        assert_eq!(
-            macos_window::classify_input_wake_action(
-                &key_up_ev,
-                &make_outcome(&["key_up:a"]),
-                base_snap,
-                base_snap,
-                true,
-            ),
-            macos_window::InputWakeAction::RecordPtyActivityOnly
-        );
-        assert_eq!(
-            macos_window::classify_input_wake_action(
-                &key_up_ev,
-                &make_outcome(&["key_up:a"]),
-                base_snap,
-                base_snap,
-                false,
-            ),
-            macos_window::InputWakeAction::NoOp
-        );
-        let cmd_key_up_ev = [InjectEvent::KeyUp {
-            key: "k".to_owned(),
-            modifiers: vec!["cmd".to_owned()],
-        }];
-        assert_eq!(
-            macos_window::classify_input_wake_action(
-                &cmd_key_up_ev,
-                &make_outcome(&["key_up:k"]),
-                base_snap,
-                base_snap,
-                true,
-            ),
-            macos_window::InputWakeAction::NoOp
-        );
-
-        let mutated_snapshots = [
-            (
-                "overlay_fp",
-                macos_window::LocalUiInputSnapshot {
-                    overlay_fp: 99,
-                    ..base_snap
-                },
-            ),
-            (
-                "scroll_offset",
-                macos_window::LocalUiInputSnapshot {
-                    scroll_offset: 12,
-                    ..base_snap
-                },
-            ),
-            (
-                "cursor_blink",
-                macos_window::LocalUiInputSnapshot {
-                    cursor_blink_visible: false,
-                    ..base_snap
-                },
-            ),
-            (
-                "focused_panel",
-                macos_window::LocalUiInputSnapshot {
-                    focused_panel: Some(PanelFocus::LeftRail),
-                    ..base_snap
-                },
-            ),
-            (
-                "detached",
-                macos_window::LocalUiInputSnapshot {
-                    attached: false,
-                    ..base_snap
-                },
-            ),
-            (
-                "hold_delete",
-                macos_window::LocalUiInputSnapshot {
-                    hold_delete_active: true,
-                    ..base_snap
-                },
-            ),
-            (
-                "pressed_keycap",
-                macos_window::LocalUiInputSnapshot {
-                    pressed_keycap: Some(KeybarKeyId::CmdK),
-                    ..base_snap
-                },
-            ),
-            (
-                "display_awake",
-                macos_window::LocalUiInputSnapshot {
-                    display_awake_active: true,
-                    ..base_snap
-                },
-            ),
-            (
-                "screensaver_phase",
-                macos_window::LocalUiInputSnapshot {
-                    screensaver_phase: owo_mux::screensaver::ScreensaverPhase::Active,
-                    ..base_snap
-                },
-            ),
-        ];
-        for (label, changed) in mutated_snapshots {
-            assert_eq!(
-                macos_window::classify_input_wake_action(
-                    &text_ev,
-                    &make_outcome(&["text:pty_stream"]),
-                    base_snap,
-                    changed,
-                    false,
-                ),
-                macos_window::InputWakeAction::MarkDirty,
-                "local UI change '{label}' must force MarkDirty"
-            );
-        }
-
-        assert_eq!(
-            macos_window::classify_input_wake_action(
-                &text_ev,
-                &make_outcome(&["text:command_palette"]),
-                base_snap,
-                base_snap,
-                false,
-            ),
-            macos_window::InputWakeAction::MarkDirty
-        );
-        assert_eq!(
-            macos_window::classify_input_wake_action(
-                &tap_ev,
-                &make_outcome(&["key_tap:pageup->scroll"]),
-                base_snap,
-                base_snap,
-                false,
-            ),
-            macos_window::InputWakeAction::MarkDirty
-        );
-        let click_ev = [InjectEvent::PointerClick {
-            x: 10.0,
-            y: 10.0,
-            button: Some("left".to_owned()),
-            count: 1,
-            target_id: None,
-            meta: false,
-        }];
-        assert_eq!(
-            macos_window::classify_input_wake_action(
-                &click_ev,
-                &make_outcome(&["text:pty_stream"]),
-                base_snap,
-                base_snap,
-                false,
-            ),
-            macos_window::InputWakeAction::MarkDirty
-        );
     }
 
     #[cfg(target_os = "macos")]

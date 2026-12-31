@@ -48,12 +48,13 @@ fn run_font_size_parity_trace(
         .demo_mode(true)
         .with_runtime_setup(|app| {
             app.shell_mut().sync_terminal_grid_for_viewport(1_440, 900);
-            assert!((app.terminal_font_size() - 13.0).abs() < 1e-6);
+            assert!((app.shell().terminal_font_size() - 13.0).abs() < 1e-6);
             Ok(())
         })
         .spawn()?;
     let (initial_cols, initial_rows) = {
-        let g = fixture.runtime().lock().map_err(|_| "Mux lock")?;
+        let g = fixture.controller().lock().map_err(|_| "Mux lock")?;
+        let g = g.runtime();
         (
             g.shell().terminal().with_vt(|vt| vt.cols()),
             g.shell().terminal().with_vt(|vt| vt.rows()),
@@ -94,8 +95,9 @@ fn run_font_size_parity_trace(
     until(|| {
         let cfg = fixture.hub().config_get()?;
         let persisted_size = cfg["config"]["mux.font_size"].as_f64();
-        let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
-        let live_size = guard.terminal_font_size();
+        let guard = fixture.controller().lock().map_err(|_| "Mux lock")?;
+        let guard = guard.runtime();
+        let live_size = guard.shell().terminal_font_size();
         let cols_shrunk = guard.shell().terminal().with_vt(|vt| vt.cols()) < initial_cols;
         let rows_shrunk = guard.shell().terminal().with_vt(|vt| vt.rows()) < initial_rows;
         Ok(persisted_size.is_some_and(|v| (v - 15.0).abs() < 1e-6)
@@ -129,19 +131,20 @@ fn run_font_size_parity_trace(
             .hub()
             .inject_real_config_bounce("mux.font_size", json!(14.0), json!(15.0))?;
         until(|| {
-            let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
-            Ok((guard.terminal_font_size() - 15.0).abs() < 1e-6)
+            let guard = fixture.controller().lock().map_err(|_| "Mux lock")?;
+            Ok((guard.runtime().shell().terminal_font_size() - 15.0).abs() < 1e-6)
         })?;
     }
 
     let cfg = fixture.hub().config_get()?;
     let rpc_status = fixture.status()?;
     let trace = {
-        let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
+        let guard = fixture.controller().lock().map_err(|_| "Mux lock")?;
+        let guard = guard.runtime();
         let metrics = guard.shell().terminal_cell_metrics();
         json!({
             "persisted_size": cfg["config"]["mux.font_size"].as_f64(),
-            "live_size": guard.terminal_font_size(),
+            "live_size": guard.shell().terminal_font_size(),
             "status_size": rpc_status["font_size"].as_f64(),
             "status_cell_width": rpc_status["cell_width"].as_f64(),
             "status_line_height": rpc_status["line_height"].as_f64(),
@@ -165,7 +168,7 @@ fn run_font_family_parity_trace(
         .demo_mode(true)
         .with_runtime_setup(|app| {
             app.shell_mut().sync_terminal_grid_for_viewport(1_440, 900);
-            assert_eq!(app.terminal_font_family(), "0xProto");
+            assert_eq!(app.shell().terminal_font_family(), "0xProto");
             Ok(())
         })
         .spawn()?;
@@ -213,8 +216,8 @@ fn run_font_family_parity_trace(
     until(|| {
         let cfg = fixture.hub().config_get()?;
         let persisted = cfg["config"]["mux.font_family"] == json!("Menlo");
-        let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
-        Ok(persisted && guard.terminal_font_family() == "Menlo")
+        let guard = fixture.controller().lock().map_err(|_| "Mux lock")?;
+        Ok(persisted && guard.runtime().shell().terminal_font_family() == "Menlo")
     })?;
 
     if !matches!(entry, ParityEntry::Ui) {
@@ -231,18 +234,19 @@ fn run_font_family_parity_trace(
             .hub()
             .inject_real_config_bounce("mux.font_family", json!("0xProto"), json!("Menlo"))?;
         until(|| {
-            let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
-            Ok(guard.terminal_font_family() == "Menlo")
+            let guard = fixture.controller().lock().map_err(|_| "Mux lock")?;
+            Ok(guard.runtime().shell().terminal_font_family() == "Menlo")
         })?;
     }
 
     let cfg = fixture.hub().config_get()?;
     let rpc_status = fixture.status()?;
     let trace = {
-        let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
+        let guard = fixture.controller().lock().map_err(|_| "Mux lock")?;
+        let guard = guard.runtime();
         json!({
             "persisted_family": cfg["config"]["mux.font_family"],
-            "live_family": guard.terminal_font_family(),
+            "live_family": guard.shell().terminal_font_family(),
             "status_family": rpc_status["font_family"],
             "cols": guard.shell().terminal().with_vt(|vt| vt.cols()),
             "rows": guard.shell().terminal().with_vt(|vt| vt.rows()),

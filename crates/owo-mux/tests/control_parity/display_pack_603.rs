@@ -88,7 +88,8 @@ fn observe_mux(fixture: &MuxControlFixture) -> Result<(Value, Value)> {
     let cap = fixture.capture_sized(Some(1440), Some(900), None, true)?;
     let status = fixture.status()?;
     let (scene_skin, ornaments, resolved_palette_id) = {
-        let mut guard = fixture.runtime().lock().map_err(|_| "Mux lock poisoned")?;
+        let mut ctrl = fixture.controller().lock().map_err(|_| "Mux lock poisoned")?;
+        let guard = ctrl.runtime_mut();
         let (scene, _) = guard.build_scene(1440, 900, 1.0)?;
         let ornaments = scene
             .quads
@@ -173,9 +174,11 @@ fn run_biome_trace(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
     until_with(LIMIT, || {
         let (rev, cfg) = read_config(&hub)?;
         let synced = fixture
-            .runtime()
+            .controller()
             .lock()
             .map_err(|_| "Mux lock")?
+            .runtime()
+            .shell()
             .active_biome_id()
             == "ancient-temple";
         Ok(rev == rev0 + 1
@@ -195,9 +198,11 @@ fn run_biome_trace(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
         )?;
         until_with(LIMIT, || {
             Ok(fixture
-                .runtime()
+                .controller()
                 .lock()
                 .map_err(|_| "Mux lock")?
+                .runtime()
+                .shell()
                 .active_biome_id()
                 == "ancient-temple")
         })?;
@@ -212,9 +217,11 @@ fn run_biome_trace(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
             let _ = fixture.click_target("top_bar_palette_picker")?;
             let res = fixture.click_target("palette_opt_../../etc/passwd");
             let unchanged = fixture
-                .runtime()
+                .controller()
                 .lock()
                 .map_err(|_| "Mux lock")?
+                .runtime()
+                .shell()
                 .active_biome_id()
                 == "ancient-temple";
             res.is_err() && unchanged
@@ -268,9 +275,11 @@ fn run_skin_trace(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
     until_with(LIMIT, || {
         let (rev, _) = read_config(&hub)?;
         let synced = fixture
-            .runtime()
+            .controller()
             .lock()
             .map_err(|_| "Mux lock")?
+            .runtime()
+            .shell()
             .active_biome_id()
             == "ancient-temple";
         Ok(rev == rev0 + 1 && synced)

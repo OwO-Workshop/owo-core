@@ -715,12 +715,13 @@ fn live_owod_osrs_session_hydration_mux_stage_publish_and_close_call(
             Ok(())
         })
         .spawn()?;
-    let runtime = Arc::clone(fixture.runtime());
+    let runtime = Arc::clone(fixture.controller());
 
     // 1. Wait for owo-mux to hydrate osrs.session from startup state.watch.
     until_with(Duration::from_secs(5), || {
-        Ok(runtime.lock().ok().is_some_and(|rt| {
-            rt.shell()
+        Ok(runtime.lock().ok().is_some_and(|ctrl| {
+            ctrl.runtime()
+                .shell()
                 .left_rail()
                 .sessions()
                 .iter()
@@ -728,8 +729,9 @@ fn live_owod_osrs_session_hydration_mux_stage_publish_and_close_call(
         }))
     })?;
     {
-        let rt = runtime.lock().map_err(|_| "runtime lock")?;
-        let tile = rt
+        let ctrl = runtime.lock().map_err(|_| "runtime lock")?;
+        let tile = ctrl
+            .runtime()
             .shell()
             .left_rail()
             .sessions()

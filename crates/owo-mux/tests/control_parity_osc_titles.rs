@@ -61,13 +61,14 @@ fn ticket_450_control_parity_osc_titles_and_manual_rename_pinning_via_cli_mcp_an
         .use_live_host_probe()
         .initial_cwd(work_dir.clone())
         .spawn()?;
-    let mux_rt = Arc::clone(fixture.runtime());
+    let mux_rt = Arc::clone(fixture.controller());
 
     let outcome = (|| -> TestResult {
         until("mux connected to owod", || {
             Ok(mux_rt
                 .lock()
                 .map_err(|_| "lock")?
+                .runtime()
                 .is_session_control_connected())
         })?;
 
@@ -117,8 +118,9 @@ fn ticket_450_control_parity_osc_titles_and_manual_rename_pinning_via_cli_mcp_an
 
         // Verify live MuxRuntime displays the dynamic OSC title for the unpinned session.
         until("MuxRuntime displays dynamic OSC title", || {
-            let g = mux_rt.lock().map_err(|_| "lock")?;
-            Ok(g.shell().left_rail().effective_title_for_id(sid) == Some("Parity OSC Title"))
+            let c = mux_rt.lock().map_err(|_| "lock")?;
+            Ok(c.runtime().shell().left_rail().effective_title_for_id(sid)
+                == Some("Parity OSC Title"))
         })?;
 
         // 2. Rename via MCP (`owo_ptyd_session_rename`) -> pins session across MCP, CLI, and Mux.
@@ -131,7 +133,8 @@ fn ticket_450_control_parity_osc_titles_and_manual_rename_pinning_via_cli_mcp_an
         assert_eq!(mcp_renamed["title_pinned"], json!(true));
 
         until("MuxRuntime applies external MCP rename and pins session", || {
-            let g = mux_rt.lock().map_err(|_| "lock")?;
+            let c = mux_rt.lock().map_err(|_| "lock")?;
+            let g = c.runtime();
             Ok(g.shell().left_rail().effective_title_for_id(sid) == Some("MCP Pinned Title")
                 && g.shell().left_rail().is_session_title_pinned(sid))
         })?;
@@ -164,7 +167,7 @@ fn ticket_450_control_parity_osc_titles_and_manual_rename_pinning_via_cli_mcp_an
         {
             let g = mux_rt.lock().map_err(|_| "lock")?;
             assert_eq!(
-                g.shell().left_rail().effective_title_for_id(sid),
+                g.runtime().shell().left_rail().effective_title_for_id(sid),
                 Some("MCP Pinned Title"),
                 "passive OSC 2 must never clobber externally pinned title in MuxRuntime"
             );
@@ -180,7 +183,8 @@ fn ticket_450_control_parity_osc_titles_and_manual_rename_pinning_via_cli_mcp_an
         assert_eq!(cli_renamed["title_pinned"], json!(true));
         until("MuxRuntime applies external CLI rename", || {
             let g = mux_rt.lock().map_err(|_| "lock")?;
-            Ok(g.shell().left_rail().effective_title_for_id(sid) == Some("CLI Pinned Title"))
+            Ok(g.runtime().shell().left_rail().effective_title_for_id(sid)
+                == Some("CLI Pinned Title"))
         })?;
 
         let _ = hub.invoke_cli("ptyd", "session_close", json!({ "session_id": sid }));

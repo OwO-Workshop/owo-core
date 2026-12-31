@@ -106,9 +106,10 @@ fn spawn_osc133_fixture(prefix: &str, cols: u16, rows: u16, feed: &[u8]) -> Resu
         .spawn()?;
     until(|| {
         let connected = fixture
-            .runtime()
+            .controller()
             .lock()
             .map_err(|_| "mux lock")?
+            .runtime()
             .is_session_control_connected();
         Ok(connected)
     })?;
@@ -151,7 +152,7 @@ fn exercise_prompt_jump(
         &osc133_fixture_bytes(),
     )?;
     let socket = fixture.socket().to_path_buf();
-    let mux = Arc::clone(fixture.runtime());
+    let mux = Arc::clone(fixture.controller());
     let mut observer = fixture.hub().connect_client()?;
     assert_eq!(read_scroll(&mut observer)?, 0);
 
@@ -160,6 +161,7 @@ fn exercise_prompt_jump(
         let batch = key_tap("up", &["shift", "cmd"]);
         mux.lock()
             .map_err(|_| "mux lock")?
+            .runtime_mut()
             .inject_window_input(&batch, 1440, 900, true)?;
         thread::sleep(Duration::from_millis(80));
         assert_eq!(read_scroll(&mut observer)?, 0, "auto-repeat must not jump");
@@ -173,7 +175,8 @@ fn exercise_prompt_jump(
         let reply = if matches!(entry, Entry::Simulator) {
             let key = if dir == "prev" { "up" } else { "down" };
             let batch = key_tap(key, &["shift", "cmd"]);
-            let mut rt = mux.lock().map_err(|_| "mux lock")?;
+            let mut ctrl = mux.lock().map_err(|_| "mux lock")?;
+            let rt = ctrl.runtime_mut();
             let local_before = rt.shell().terminal().with_vt(|vt| vt.scroll_offset());
             rt.inject_window_input(&batch, 1440, 900, false)?;
             assert_eq!(
@@ -212,8 +215,8 @@ fn exercise_prompt_jump(
 
     // Resize narrow (28x6) to trigger reflow, scroll to bottom, then jump prev again.
     {
-        let mut rt = mux.lock().map_err(|_| "mux lock")?;
-        let screen = rt.shell_mut().terminal_mut();
+        let mut ctrl = mux.lock().map_err(|_| "mux lock")?;
+        let screen = ctrl.runtime_mut().shell_mut().terminal_mut();
         screen.with_vt_mut(|vt| vt.scroll_to_bottom());
         screen.resize(28, 6)?;
     }
@@ -278,8 +281,8 @@ fn exercise_prompt_jump(
 
     // Plain non-OSC-133 screen must fail closed (jumped: false, zero scroll mutation).
     {
-        let mut rt = mux.lock().map_err(|_| "mux lock")?;
-        let screen = rt.shell_mut().terminal_mut();
+        let mut ctrl = mux.lock().map_err(|_| "mux lock")?;
+        let screen = ctrl.runtime_mut().shell_mut().terminal_mut();
         screen.surface_mut().clear_scrollback();
         screen.feed_bytes(
             b"plain-0\r\nplain-1\r\nplain-2\r\nplain-3\r\nplain-4\r\nplain-5\r\nplain-6\r\nplain-7\r\n",
@@ -339,7 +342,7 @@ fn exercise_select_output(
         &osc133_fixture_bytes(),
     )?;
     let socket = fixture.socket().to_path_buf();
-    let mux = Arc::clone(fixture.runtime());
+    let mux = Arc::clone(fixture.controller());
     let mut observer = fixture.hub().connect_client()?;
     assert_eq!(read_selection(&mut observer)?, None);
 
@@ -347,7 +350,8 @@ fn exercise_select_output(
     let r_latest = if matches!(entry, Entry::Simulator) {
         let batch = key_tap("a", &["shift", "cmd"]);
         {
-            let mut rt = mux.lock().map_err(|_| "mux lock")?;
+            let mut ctrl = mux.lock().map_err(|_| "mux lock")?;
+            let rt = ctrl.runtime_mut();
             rt.inject_window_input(&batch, 1440, 900, false)?;
             assert_eq!(
                 rt.shell().terminal_copy_selection(),
@@ -386,8 +390,8 @@ fn exercise_select_output(
     // 2. Narrow reflow (28x6) + jump to previous prompt, then row-targeted single-click
     //    (`Shift+Cmd+Click` on visible row 1) vs CLI/MCP `select_output {"row": 1}`.
     {
-        let mut rt = mux.lock().map_err(|_| "mux lock")?;
-        let shell = rt.shell_mut();
+        let mut ctrl = mux.lock().map_err(|_| "mux lock")?;
+        let shell = ctrl.runtime_mut().shell_mut();
         shell.terminal_mut().resize(28, 6)?;
         shell.terminal_mut().surface_mut().clear_selection();
     }
@@ -401,8 +405,8 @@ fn exercise_select_output(
     assert_eq!(read_selection(&mut observer)?, None);
 
     let (row0_pt, row1_pt) = {
-        let mut rt = mux.lock().map_err(|_| "mux lock")?;
-        let (scene, _) = rt.build_scene(1440, 900, 1.0)?;
+        let mut ctrl = mux.lock().map_err(|_| "mux lock")?;
+        let (scene, _) = ctrl.runtime_mut().build_scene(1440, 900, 1.0)?;
         let r0 = scene
             .texts
             .iter()
@@ -419,7 +423,8 @@ fn exercise_select_output(
     let r_row = if matches!(entry, Entry::Simulator) {
         let click_batch = shift_cmd_click_batch(row1_pt.0, row1_pt.1);
         {
-            let mut rt = mux.lock().map_err(|_| "mux lock")?;
+            let mut ctrl = mux.lock().map_err(|_| "mux lock")?;
+            let rt = ctrl.runtime_mut();
             rt.inject_window_input(&click_batch, 1440, 900, false)?;
             assert_eq!(
                 rt.shell().terminal_copy_selection(),
@@ -475,12 +480,10 @@ fn exercise_select_output(
     //    across ALL three surfaces (UI Shift+Cmd+Click, CLI, MCP)!
     let r_prompt_row = if matches!(entry, Entry::Simulator) {
         let click_prompt = shift_cmd_click_batch(row0_pt.0, row0_pt.1);
-        mux.lock().map_err(|_| "mux lock")?.inject_window_input(
-            &click_prompt,
-            1440,
-            900,
-            false,
-        )?;
+        mux.lock()
+            .map_err(|_| "mux lock")?
+            .runtime_mut()
+            .inject_window_input(&click_prompt, 1440, 900, false)?;
         thread::sleep(Duration::from_millis(80));
         assert_eq!(
             read_selection(&mut observer)?.as_deref(),
@@ -511,6 +514,7 @@ fn exercise_select_output(
     {
         mux.lock()
             .map_err(|_| "mux lock")?
+            .runtime_mut()
             .shell_mut()
             .terminal_mut()
             .surface_mut()
@@ -569,8 +573,8 @@ fn exercise_select_output(
         }
         big.push_str("\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
         {
-            let mut rt = mux.lock().map_err(|_| "mux lock")?;
-            let screen = rt.shell_mut().terminal_mut();
+            let mut ctrl = mux.lock().map_err(|_| "mux lock")?;
+            let screen = ctrl.runtime_mut().shell_mut().terminal_mut();
             screen.resize(80, 12)?;
             screen.surface_mut().clear_scrollback();
             screen.feed_bytes(big.as_bytes());

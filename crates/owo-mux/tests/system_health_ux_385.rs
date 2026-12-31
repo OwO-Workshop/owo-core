@@ -416,13 +416,13 @@ fn live_owod_generic_settings_persist_undo_and_fun_mode_starts_buddy() -> TestRe
         .clock_ms(100)
         .staged_packs(true)
         .spawn()?;
-    let rt = Arc::clone(fixture.runtime());
+    let rt = Arc::clone(fixture.controller());
 
     // Wait for Mux to connect to owod.
     until_with(Duration::from_secs(5), || {
         Ok(rt
             .lock()
-            .map(|g| g.is_session_control_connected())
+            .map(|g| g.runtime().is_session_control_connected())
             .unwrap_or(false))
     })?;
 
@@ -430,6 +430,7 @@ fn live_owod_generic_settings_persist_undo_and_fun_mode_starts_buddy() -> TestRe
     // `slate-dark -> ancient-temple` via Settings (cold-starting `owo-buddyd`).
     {
         let mut guard = rt.lock().map_err(|_| "rt lock poisoned")?;
+        let guard = guard.runtime_mut();
         let _ = guard
             .shell_mut()
             .settings_mut()
@@ -475,6 +476,7 @@ fn live_owod_generic_settings_persist_undo_and_fun_mode_starts_buddy() -> TestRe
     // verify `owod` `config.undo` reverts it!
     {
         let mut guard = rt.lock().map_err(|_| "rt lock poisoned")?;
+        let guard = guard.runtime_mut();
         let _ = guard
             .shell_mut()
             .settings_mut()
@@ -934,19 +936,21 @@ fn cmd_m_live_owod_dispatches_update_restart_permission_and_handles_utf8_and_res
         .attach_to_hub(&hub)
         .clock_ms(3_000)
         .spawn()?;
-    let live_rt = Arc::clone(fixture.runtime());
+    let live_rt = Arc::clone(fixture.controller());
 
     // Wait for Mux to connect, then open ⌘M with skew + permission and click both live buttons.
     until_with(Duration::from_secs(4), || {
         Ok(live_rt
             .lock()
             .map(|g| {
-                g.hub_connection_state() == owo_mux::runtime_bridge::HubConnectionState::Connected
+                g.runtime().hub_connection_state()
+                    == owo_mux::runtime_bridge::HubConnectionState::Connected
             })
             .unwrap_or(false))
     })?;
     {
         let mut g = live_rt.lock().map_err(|_| "live_rt poisoned")?;
+        let g = g.runtime_mut();
         let u = json!({ "running": false, "cutting-edge": true, "installed_commits": {} });
         g.apply_state_delta(Some("updater"), "status", false, u.as_object());
         let hp = json!({

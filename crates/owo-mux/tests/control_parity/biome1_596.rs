@@ -69,7 +69,8 @@ fn read_display_config(hub: &IsolatedHub) -> Result<(u64, Map<String, Value>)> {
 
 fn capture_connected_mux(fixture: &MuxControlFixture) -> Result<Value> {
     let cap = fixture.capture_sized(Some(1440), Some(900), None, true)?;
-    let mut guard = fixture.runtime().lock().map_err(|_| "Mux lock poisoned")?;
+    let mut ctrl = fixture.controller().lock().map_err(|_| "Mux lock poisoned")?;
+    let guard = ctrl.runtime_mut();
     let (scene, _) = guard.build_scene(1440, 900, 1.0)?;
     let has_metrics_header = scene.texts.iter().any(|t| t.text == "SYSTEM METRICS");
     let has_placeholder = scene.texts.iter().any(|t| {
@@ -138,9 +139,10 @@ fn run_entry_trace(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
     until_with(LIMIT, || {
         let (rev, cfg) = read_display_config(&hub)?;
         let mux_synced = fixture
-            .runtime()
+            .controller()
             .lock()
             .map_err(|_| "Mux lock")?
+            .runtime()
             .shell()
             .active_color_scheme()
             == "nord-clean";
@@ -165,9 +167,10 @@ fn run_entry_trace(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
         )?;
         until_with(LIMIT, || {
             Ok(fixture
-                .runtime()
+                .controller()
                 .lock()
                 .map_err(|_| "Mux lock")?
+                .runtime()
                 .shell()
                 .active_color_scheme()
                 == "nord-clean")
@@ -187,10 +190,10 @@ fn run_entry_trace(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
             let _ = fixture.click_target("top_bar_palette_picker")?;
             let _ = fixture.click_target("palette_scheme_customize")?;
             {
-                let mut guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
+                let mut ctrl = fixture.controller().lock().map_err(|_| "Mux lock")?;
                 for (k, v) in custom.as_object().ok_or("custom obj")? {
                     if let Some(hex) = v.as_str() {
-                        guard
+                        ctrl.runtime_mut()
                             .shell_mut()
                             .settings_mut()
                             .set_custom_palette_draft_token(k, hex);
@@ -216,8 +219,8 @@ fn run_entry_trace(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
 
     until_with(LIMIT, || {
         let (rev, cfg) = read_display_config(&hub)?;
-        let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
-        let theme = guard.shell().resolved_theme();
+        let ctrl = fixture.controller().lock().map_err(|_| "Mux lock")?;
+        let theme = ctrl.runtime().shell().resolved_theme();
         Ok(rev == rev_after_preset + 1
             && cfg.get("display.color_scheme") == Some(&json!("custom"))
             && cfg.get("display.custom_palette") == Some(&custom)
@@ -239,7 +242,8 @@ fn run_entry_trace(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
             let _ = fixture.click_target("top_bar_palette_picker")?;
             let _ = fixture.click_target("palette_scheme_customize")?;
             let ui_rev_before = {
-                let mut guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
+                let mut ctrl = fixture.controller().lock().map_err(|_| "Mux lock")?;
+                let guard = ctrl.runtime_mut();
                 let rev = guard.shell().settings().config_rev();
                 guard
                     .shell_mut()
@@ -252,14 +256,15 @@ fn run_entry_trace(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
                 rev
             };
             let _ = fixture.click_target("settings_custom_palette_apply")?;
-            let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
+            let ctrl = fixture.controller().lock().map_err(|_| "Mux lock")?;
+            let guard = ctrl.runtime();
             let err_shown = guard
                 .shell()
                 .settings()
                 .custom_palette_error()
                 .is_some();
             let rev_unchanged = guard.shell().settings().config_rev() == ui_rev_before;
-            drop(guard);
+            drop(ctrl);
             let _ = fixture.click_target("settings_close")?;
             err_shown && rev_unchanged
         }

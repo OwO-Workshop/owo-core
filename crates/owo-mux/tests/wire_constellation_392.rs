@@ -654,7 +654,7 @@ fn mcp_call(socket: &Path, tool: &str, args: Value) -> TestResult<Value> {
 fn wire_constellation_tier5_human_cli_mcp_parity_through_owod() -> TestResult {
     let fixture = MuxControlFixture::builder("owo-392-parity").spawn()?;
     let socket = fixture.socket().to_path_buf();
-    let mux = Arc::clone(fixture.runtime());
+    let mux = Arc::clone(fixture.controller());
 
     let mut cli = fixture.hub().connect_client()?;
     until_with(Duration::from_secs(4), || {
@@ -682,6 +682,7 @@ fn wire_constellation_tier5_human_cli_mcp_parity_through_owod() -> TestResult {
         )?;
         let g = mux.lock().map_err(|_| "mux lock")?;
         let ingested = g
+            .runtime()
             .shell()
             .monitor_wire()
             .wire_frames()
@@ -695,6 +696,7 @@ fn wire_constellation_tier5_human_cli_mcp_parity_through_owod() -> TestResult {
     assert_eq!(
         mux.lock()
             .map_err(|_| "mux lock")?
+            .runtime()
             .shell()
             .monitor_wire()
             .wire_filter(),
@@ -704,6 +706,7 @@ fn wire_constellation_tier5_human_cli_mcp_parity_through_owod() -> TestResult {
     assert_eq!(
         mux.lock()
             .map_err(|_| "mux lock")?
+            .runtime()
             .shell()
             .monitor_wire()
             .wire_filter(),
@@ -726,6 +729,7 @@ fn wire_constellation_tier5_human_cli_mcp_parity_through_owod() -> TestResult {
     assert_eq!(
         mux.lock()
             .map_err(|_| "mux lock")?
+            .runtime()
             .shell()
             .monitor_wire()
             .wire_filter(),
@@ -759,6 +763,7 @@ fn wire_constellation_tier5_human_cli_mcp_parity_through_owod() -> TestResult {
     assert_eq!(
         mux.lock()
             .map_err(|_| "mux lock")?
+            .runtime()
             .shell()
             .monitor_wire()
             .wire_filter(),

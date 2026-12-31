@@ -670,9 +670,12 @@ fn run_option_as_alt_parity_trace(
         .clock_ms(40_000)
         .demo_mode(true)
         .with_runtime_setup(|app| {
-            assert!(!app.left_option_as_alt(), "left_option_as_alt defaults false");
             assert!(
-                !app.right_option_as_alt(),
+                !app.shell().left_option_as_alt(),
+                "left_option_as_alt defaults false"
+            );
+            assert!(
+                !app.shell().right_option_as_alt(),
                 "right_option_as_alt defaults false"
             );
             Ok(())
@@ -702,11 +705,12 @@ fn run_option_as_alt_parity_trace(
     until(|| {
         let cfg = fixture.hub().config_get()?;
         let persisted = cfg["config"][key] == json!(true);
-        let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
+        let guard = fixture.controller().lock().map_err(|_| "Mux lock")?;
+        let shell = guard.runtime().shell();
         let live = if key == "mux.left_option_as_alt" {
-            guard.left_option_as_alt()
+            shell.left_option_as_alt()
         } else {
-            guard.right_option_as_alt()
+            shell.right_option_as_alt()
         };
         Ok(persisted && live)
     })?;
@@ -737,11 +741,12 @@ fn run_option_as_alt_parity_trace(
             .hub()
             .inject_real_config_bounce(key, json!(false), json!(true))?;
         until(|| {
-            let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
+            let guard = fixture.controller().lock().map_err(|_| "Mux lock")?;
+            let shell = guard.runtime().shell();
             let live = if key == "mux.left_option_as_alt" {
-                guard.left_option_as_alt()
+                shell.left_option_as_alt()
             } else {
-                guard.right_option_as_alt()
+                shell.right_option_as_alt()
             };
             Ok(live)
         })?;
@@ -750,13 +755,14 @@ fn run_option_as_alt_parity_trace(
     let cfg = fixture.hub().config_get()?;
     let config_rev = cfg["config_rev"].as_u64().unwrap_or(0);
     let trace = {
-        let guard = fixture.runtime().lock().map_err(|_| "Mux lock")?;
+        let guard = fixture.controller().lock().map_err(|_| "Mux lock")?;
         let status = guard.status();
+        let shell = guard.runtime().shell();
         json!({
             "key": key,
             "persisted": cfg["config"][key],
-            "live_left": guard.left_option_as_alt(),
-            "live_right": guard.right_option_as_alt(),
+            "live_left": shell.left_option_as_alt(),
+            "live_right": shell.right_option_as_alt(),
             "status_left": status["left_option_as_alt"],
             "status_right": status["right_option_as_alt"],
             "config_rev": config_rev,

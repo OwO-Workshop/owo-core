@@ -114,15 +114,16 @@ fn read_screensaver_via_mux_status(fixture: &MuxControlFixture) -> Result<Value>
 
 fn owner_rpc_count(fixture: &MuxControlFixture) -> Result<u64> {
     Ok(fixture
-        .runtime()
+        .controller()
         .lock()
         .map_err(|_| "Mux lock poisoned")?
+        .runtime()
         .screensaver_rpc_count())
 }
 
 fn has_display_awake_quad(fixture: &MuxControlFixture) -> Result<bool> {
-    let mut guard = fixture.runtime().lock().map_err(|_| "Mux lock poisoned")?;
-    let (scene, _) = guard.build_scene(1440, 900, 1.0)?;
+    let mut ctrl = fixture.controller().lock().map_err(|_| "Mux lock poisoned")?;
+    let (scene, _) = ctrl.runtime_mut().build_scene(1440, 900, 1.0)?;
     Ok(scene
         .quads
         .iter()
@@ -257,7 +258,8 @@ fn run_status_trace(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> 
     match entry {
         Entry::Keyboard => {
             invoke_command_palette(&fixture, "screensaver_status")?;
-            let guard = fixture.runtime().lock().map_err(|_| "Mux lock poisoned")?;
+            let ctrl = fixture.controller().lock().map_err(|_| "Mux lock poisoned")?;
+            let guard = ctrl.runtime();
             assert!(
                 guard.shell().settings().is_open,
                 "⌘K screensaver_status must open Settings status view for human feedback"

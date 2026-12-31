@@ -67,7 +67,7 @@ echo '{{"issues":[{{"number":7,"title":"Offline demo","state":"OPEN"}}],"profile
         .use_live_host_probe()
         .initial_cwd(root.to_path_buf())
         .spawn()?;
-    let mux = Arc::clone(fixture.runtime());
+    let mux = Arc::clone(fixture.controller());
 
     let result = (|| -> Result<Value> {
         let mut observer = hub.connect_client()?;
@@ -90,6 +90,7 @@ echo '{{"issues":[{{"number":7,"title":"Offline demo","state":"OPEN"}}],"profile
                 Ok(mux
                     .lock()
                     .map_err(|_| "Mux lock")?
+                    .runtime()
                     .shell()
                     .right_panel()
                     .tickets_empty_reason
@@ -176,8 +177,8 @@ echo '{{"issues":[{{"number":7,"title":"Offline demo","state":"OPEN"}}],"profile
             );
             if ui {
                 until(|| {
-                    let runtime = mux.lock().map_err(|_| "Mux lock")?;
-                    let shell = runtime.shell();
+                    let ctrl = mux.lock().map_err(|_| "Mux lock")?;
+                    let shell = ctrl.runtime().shell();
                     let panel = shell.right_panel();
                     Ok(panel
                         .tickets
@@ -322,13 +323,14 @@ echo '{"issues":[{"number":483,"title":"Open quota parity","state":"OPEN"}],"pro
         .use_live_host_probe()
         .initial_cwd(root.to_path_buf())
         .spawn()?;
-    let mux = Arc::clone(fixture.runtime());
+    let mux = Arc::clone(fixture.controller());
 
     let result = (|| -> Result<Value> {
         until(|| {
             Ok(mux
                 .lock()
                 .map_err(|_| "Mux lock")?
+                .runtime()
                 .shell()
                 .terminal()
                 .is_attached())
@@ -357,7 +359,8 @@ echo '{"issues":[{"number":483,"title":"Open quota parity","state":"OPEN"}],"pro
             assert_eq!(patched["telemetry"]["ctx_pct"], json!(61), "{patched}");
         }
         until(|| {
-            let guard = mux.lock().map_err(|_| "Mux lock")?;
+            let ctrl = mux.lock().map_err(|_| "Mux lock")?;
+            let guard = ctrl.runtime();
             Ok(guard
                 .shell()
                 .session_telemetry("local-1")
@@ -413,15 +416,17 @@ echo '{"issues":[{"number":483,"title":"Open quota parity","state":"OPEN"}],"pro
         let ws = read_ws()?;
         let observed_quota = if ui {
             until(|| {
-                let guard = mux.lock().map_err(|_| "Mux lock")?;
+                let ctrl = mux.lock().map_err(|_| "Mux lock")?;
+                let guard = ctrl.runtime();
                 Ok(guard
                     .shell()
                     .provider_quota("anthropic")
                     .is_some_and(|q| q.five_h_pct == Some(37) && q.seven_d_pct == Some(14))
                     && guard.shell().telemetry().ctx_pct == Some(61))
             })?;
-            let guard = mux.lock().map_err(|_| "Mux lock")?;
-            let mux_quota = guard
+            let ctrl = mux.lock().map_err(|_| "Mux lock")?;
+            let mux_quota = ctrl
+                .runtime()
                 .shell()
                 .provider_quota("anthropic")
                 .ok_or("missing open anthropic quota in Mux")?;
@@ -451,7 +456,8 @@ echo '{"issues":[{"number":483,"title":"Open quota parity","state":"OPEN"}],"pro
 
         let calls = count_lines(&marker)?;
         assert_eq!(calls, if inject_duplicate_leaf { 2 } else { 1 });
-        let guard = mux.lock().map_err(|_| "Mux lock")?;
+        let ctrl = mux.lock().map_err(|_| "Mux lock")?;
+        let guard = ctrl.runtime();
         let explicit = guard
             .shell()
             .session_telemetry("local-1")
@@ -550,13 +556,14 @@ pub(super) fn git_workspace_auto_primes_once_and_wakes_host() -> Result {
         .use_live_host_probe()
         .initial_cwd(repo)
         .spawn()?;
-    let mux = Arc::clone(fixture.runtime());
+    let mux = Arc::clone(fixture.controller());
 
     let result = (|| -> Result {
         // Without pressing ⌘R, entering a git workspace auto-primes once and wakes the host loop.
         until(|| {
-            let guard = mux.lock().map_err(|_| "Mux lock")?;
-            Ok(guard
+            let ctrl = mux.lock().map_err(|_| "Mux lock")?;
+            Ok(ctrl
+                .runtime()
                 .shell()
                 .right_panel()
                 .tickets
@@ -706,11 +713,12 @@ esac
         .use_live_host_probe()
         .initial_cwd(repo_alpha.clone())
         .spawn()?;
-    let mux = Arc::clone(fixture.runtime());
+    let mux = Arc::clone(fixture.controller());
 
     let result = (|| -> Result<Value> {
         until(|| {
-            let guard = mux.lock().map_err(|_| "Mux lock")?;
+            let ctrl = mux.lock().map_err(|_| "Mux lock")?;
+            let guard = ctrl.runtime();
             let rail = guard.shell().left_rail();
             let panel = guard.shell().right_panel();
             let has_osrs = rail.sessions().iter().any(|s| s.id == "osrs:main");
@@ -731,8 +739,8 @@ esac
 
         select_session_control("osrs:main")?;
         let tickets_on_osrs: Vec<String> = {
-            let guard = mux.lock().map_err(|_| "Mux lock")?;
-            let panel = guard.shell().right_panel();
+            let ctrl = mux.lock().map_err(|_| "Mux lock")?;
+            let panel = ctrl.runtime().shell().right_panel();
             assert!(panel.ctx_agent.is_none());
             for t in &panel.tickets {
                 assert!(
@@ -747,8 +755,8 @@ esac
 
         select_session_control("sess-plain")?;
         let (tickets_on_plain, beta_idx) = {
-            let guard = mux.lock().map_err(|_| "Mux lock")?;
-            let panel = guard.shell().right_panel();
+            let ctrl = mux.lock().map_err(|_| "Mux lock")?;
+            let panel = ctrl.runtime().shell().right_panel();
             assert!(panel.ctx_agent.is_none());
             let alpha_sids: Vec<&str> = panel
                 .tickets
@@ -785,6 +793,7 @@ esac
                     Ok(mux
                         .lock()
                         .map_err(|_| "Mux lock")?
+                        .runtime()
                         .shell()
                         .right_panel()
                         .is_ticket_expanded(beta_idx))
@@ -831,6 +840,7 @@ esac
         let beta_session_active = {
             let guard = mux.lock().map_err(|_| "Mux lock")?;
             guard
+                .runtime()
                 .shell()
                 .right_panel()
                 .tickets

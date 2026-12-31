@@ -205,12 +205,13 @@ fn exercise_service_entry(
                 .use_live_host_probe()
                 .initial_cwd(root.to_owned())
                 .spawn()?;
-            let mux = Arc::clone(fixture.runtime());
+            let mux = Arc::clone(fixture.controller());
             let outcome = (|| -> Result<(Value, Option<(Value, Value)>)> {
                 until(|| {
                     Ok(mux
                         .lock()
                         .map_err(|_| "mux lock")?
+                        .runtime()
                         .shell()
                         .live_plugin_slots()
                         .iter()
@@ -509,12 +510,13 @@ pub(super) fn buddy_ask_parity() -> Result {
                 Ok(())
             })
             .spawn()?;
-        let mux = Arc::clone(fixture.runtime());
+        let mux = Arc::clone(fixture.controller());
         let mux_res = (|| -> Result {
             until(|| {
                 Ok(mux
                     .lock()
                     .map_err(|_| "mux lock")?
+                    .runtime()
                     .shell()
                     .live_plugin_slots()
                     .iter()
