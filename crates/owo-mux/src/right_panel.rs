@@ -8,6 +8,8 @@
 //! - **Artifacts tab** with single-row OwO artifacts and clickable inline preview / external open state
 //! - **Contextual Agent** tab-less mode (`Figma 6:587` `RightPanel_ContextAgent (316px)`) for active `SessionKind::Print` sessions
 
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use owo_ctl::{LayoutRect, TccGateBlockReason, TccProtectedFolder};
@@ -15,14 +17,12 @@ use owo_ctl::{LayoutRect, TccGateBlockReason, TccProtectedFolder};
 use crate::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
 use crate::atlas_cache::{BuddyBadge, BuddyCatalog, BuddyPose, BuddyStyle};
 use crate::biome_art;
+use crate::left_rail::SessionStatus;
 use crate::palette::ResolvedTheme;
 use crate::print_view::PrintAmsSlot;
-use crate::px_icon::{
-    push_px_icon, px_icon_rgba, status_pip_sprite_for_presentation, BuddyAccessory, BuddyHat,
-    PxIcon, StatusPipKind,
-};
+use crate::px_icon::{push_px_icon, px_icon_rgba, BuddyAccessory, BuddyHat, PxIcon};
 use crate::render_target::{
-    push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneGlow, SceneQuad,
+    push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneQuad,
     SceneText, TextAlign, Z_MODAL, Z_MODAL_SCRIM, Z_PANEL, PIXEL_SCROLLBAR_WIDTH,
 };
 use crate::text_editor::{text_editor_point_to_visual, TextEditor};
@@ -96,15 +96,82 @@ impl SpeakStatus {
     }
 }
 
+/// Summary of an open session participating in a ticket's repository or workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TicketEntry {
-    pub id: String,
+pub struct TicketSessionRef {
+    /// Stable left-rail session ID routed through `mux.session_select` on activation.
+    pub session_id: String,
+    /// Human-readable session title shown inside the fold-down row.
     pub title: String,
+    /// Compact 3-character uppercase monogram (`SHE`, `CLD`, `AGY`, etc.).
+    pub monogram: String,
+    /// Current session execution status driving the left status pip color.
+    pub status: SessionStatus,
+    /// `true` when this session is currently active in the left rail.
+    pub is_active: bool,
+}
+
+/// Ticket entry projected into the Right Panel Tickets tab and Ticket Detail Modal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TicketEntry {
+    /// Issue number or local ticket identifier (e.g. `"#597"` or `"local-1"`).
+    pub id: String,
+    /// Concise ticket title rendered in the collapsed title-only card and modal header.
+    pub title: String,
+    /// Canonical lowercase ticket status (`"open"`, `"in_progress"`, `"blocked"`, `"closed"`, ...).
     pub status: String,
+    /// Repository slug (`"owner/repo"`) or local workspace directory label.
     pub repo: String,
+    /// Full or preview description shown inside the Ticket Detail Modal.
     pub body: String,
+    /// Optional issue labels rendered as pills inside the Ticket Detail Modal.
     pub labels: Vec<String>,
+    /// Optional external GitHub issue URL for copy/open CTAs inside the modal.
     pub url: Option<String>,
+    /// Participating open sessions in deterministic left-rail order.
+    pub sessions: Vec<TicketSessionRef>,
+    /// Stable cross-repo deduplication and fold-down key (e.g. `"owner/repo#597"` or `"{root}#1"`).
+    pub stable_key: String,
+}
+
+impl TicketEntry {
+    /// Returns [`Self::stable_key`] when populated, or derives a canonical fallback from `(repo, id)`
+    /// using the same normalized `id_slug` (stripped of leading `#`) as cross-session deduplication.
+    #[must_use]
+    pub fn stable_key(&self) -> Cow<'_, str> {
+        if !self.stable_key.is_empty() {
+            return Cow::Borrowed(self.stable_key.as_str());
+        }
+        let repo = self.repo.trim().to_ascii_lowercase();
+        let id_slug = self.id.trim().trim_start_matches('#').to_ascii_lowercase();
+        if repo.is_empty() {
+            Cow::Owned(id_slug)
+        } else {
+            Cow::Owned(format!("{repo}#{id_slug}"))
+        }
+    }
+}
+
+/// One row in the Right Panel Tickets tab virtual list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TicketListRow {
+    /// Title-only ticket card at `ticket_idx`.
+    Ticket {
+        /// Index into [`RightPanelState::tickets`].
+        ticket_idx: usize,
+    },
+    /// One linked session row rendered beneath an expanded ticket card.
+    Session {
+        /// Parent ticket index into [`RightPanelState::tickets`].
+        ticket_idx: usize,
+        /// Child session index into [`TicketEntry::sessions`].
+        session_idx: usize,
+    },
+    /// Muted non-interactive placeholder rendered when an expanded ticket has no linked sessions.
+    EmptySessions {
+        /// Parent ticket index into [`RightPanelState::tickets`].
+        ticket_idx: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,6 +477,14 @@ pub fn format_tickets_updated_label(updated_unix_ms: Option<u64>, now_unix_ms: u
     }
 }
 
+struct TicketCardLayout {
+    lines: Vec<String>,
+    card_h: f64,
+    title_w: f64,
+    show_detail: bool,
+    show_count: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct RightTabScrollLayout {
     content_w: f64,
@@ -445,17 +520,22 @@ pub struct RightPanelState {
     pub speak_meeting_active: bool,
     /// Whether `owo-speak` daemon is currently online (false shows `SPEAK OFFLINE` in live mode).
     pub speak_online: bool,
-    /// Truthful empty-state message shown in Tickets tab when `tickets.is_empty()`.
+    /// Truthful empty-state or stale-cache notice shown in the Tickets tab or footer.
     pub tickets_empty_reason: Option<String>,
-    /// Optional structured TCC pause card rendered in Tickets/Artifacts empty states with inline CTA.
+    /// Active-session structured TCC pause card rendered in Tickets and Artifacts empty states.
     pub tcc_card: Option<RightPanelTccCard>,
-    /// Unix epoch milliseconds when live GitHub tickets were last refreshed (`None` if never polled).
+    /// Sibling-session TCC pause card shown only in the Tickets tab when aggregated tickets are
+    /// empty (never bleeds onto an unrelated session's Artifacts tab).
+    pub tickets_tcc_card: Option<RightPanelTccCard>,
+    /// Unix epoch milliseconds when live tickets were last refreshed (`None` if never polled).
     pub tickets_updated_unix_ms: Option<u64>,
-    /// Active session/workspace label rendered in the Tickets footer in live mode.
+    /// Aggregated workspace/repo scope label rendered in the Tickets footer (`repo` or `N repos`).
     pub active_workspace_label: Option<String>,
     /// Optional deterministic clock override for relative timestamp formatting in headless/tests.
     pub now_unix_ms_override: Option<u64>,
     pub tickets: Vec<TicketEntry>,
+    /// Stable ticket keys whose session fold-down list is currently expanded.
+    pub expanded_tickets: BTreeSet<String>,
     pub dictations: Vec<DictationEntry>,
     pub artifacts: Vec<ArtifactEntry>,
     pub artifact_list_error: Option<String>,
@@ -515,6 +595,7 @@ impl RightPanelState {
             speak_online: true,
             tickets_empty_reason: None,
             tcc_card: None,
+            tickets_tcc_card: None,
             tickets_updated_unix_ms: None,
             active_workspace_label: None,
             now_unix_ms_override: None,
@@ -527,6 +608,8 @@ impl RightPanelState {
                     body: "Verify warm launchd socket-activation handoff via LOCAL_PEERTOKEN on macOS so owod.sock never rejects same-UID peers.".into(),
                     labels: Vec::new(),
                     url: None,
+                    sessions: Vec::new(),
+                    stable_key: "owo-workshop/owo-spec#140".into(),
                 },
                 TicketEntry {
                     id: "#141".into(),
@@ -536,6 +619,8 @@ impl RightPanelState {
                     body: "Adopt OFL-1.1 0xProto across tokens, UI-Kit (<30 KiB), schemas, and propagate to downstream OwO repos.".into(),
                     labels: Vec::new(),
                     url: None,
+                    sessions: Vec::new(),
+                    stable_key: "owo-workshop/owo-spec#141".into(),
                 },
                 TicketEntry {
                     id: "#139".into(),
@@ -545,8 +630,11 @@ impl RightPanelState {
                     body: "Harden owod reactor offload, .app cold-start paths, auto-bootstrap owo-hw-broker, and clean up legacy launchd plists.".into(),
                     labels: Vec::new(),
                     url: None,
+                    sessions: Vec::new(),
+                    stable_key: "owo-workshop/owo-control#139".into(),
                 },
             ],
+            expanded_tickets: BTreeSet::new(),
             dictations: vec![
                 DictationEntry {
                     id: "dict-1".into(),
@@ -633,10 +721,12 @@ impl RightPanelState {
             speak_online: false,
             tickets_empty_reason: Some("No open issues".into()),
             tcc_card: None,
+            tickets_tcc_card: None,
             tickets_updated_unix_ms: None,
             active_workspace_label: None,
             now_unix_ms_override: None,
             tickets: Vec::new(),
+            expanded_tickets: BTreeSet::new(),
             dictations: Vec::new(),
             artifact_list_error: None,
             artifacts: Vec::new(),
@@ -801,8 +891,8 @@ impl RightPanelState {
             return self.scroll_offsets_px[idx];
         }
         let max_scroll = self.max_scroll_px(panel_bounds);
-        self.scroll_offsets_px[idx] =
-            (self.scroll_offsets_px[idx] + delta_px).clamp(0.0, max_scroll);
+        let base = self.scroll_offsets_px[idx].clamp(0.0, max_scroll);
+        self.scroll_offsets_px[idx] = (base + delta_px).clamp(0.0, max_scroll);
         self.scroll_offsets_px[idx]
     }
 
@@ -863,6 +953,86 @@ impl RightPanelState {
         Some((rx, list_top, inner_w, max_y))
     }
 
+    fn ticket_card_title_layout(ticket: &TicketEntry, content_w: f64) -> TicketCardLayout {
+        let show_detail = content_w >= 54.0;
+        let show_count = !ticket.sessions.is_empty() && content_w >= 76.0;
+        let count_w = if show_count {
+            let digits = ticket.sessions.len().checked_ilog10().map_or(1, |d| d + 1);
+            ((digits as f64) * 5.8 + 8.0).clamp(16.0, 32.0)
+        } else {
+            0.0
+        };
+        let detail_reserved = if show_detail { 26.0 } else { 0.0 };
+        let title_w =
+            (content_w - 22.0 - detail_reserved - count_w - 6.0).clamp(16.0, (content_w - 24.0).max(16.0));
+        let max_chars = (title_w / 6.7).floor().max(4.0) as usize;
+        let lines = wrap_text_lines(&ticket.title, max_chars, 2);
+        let card_h = if lines.len() > 1 { 52.0 } else { 36.0 };
+        TicketCardLayout {
+            lines,
+            card_h,
+            title_w,
+            show_detail,
+            show_count,
+        }
+    }
+
+    fn ticket_virtual_rows(&self) -> Vec<TicketListRow> {
+        let mut rows = Vec::with_capacity(self.tickets.len());
+        for (ticket_idx, ticket) in self.tickets.iter().enumerate() {
+            rows.push(TicketListRow::Ticket { ticket_idx });
+            if self.expanded_tickets.contains(ticket.stable_key().as_ref()) {
+                if ticket.sessions.is_empty() {
+                    rows.push(TicketListRow::EmptySessions { ticket_idx });
+                } else {
+                    for session_idx in 0..ticket.sessions.len() {
+                        rows.push(TicketListRow::Session {
+                            ticket_idx,
+                            session_idx,
+                        });
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    fn ticket_row_height_and_gap(
+        &self,
+        rows: &[TicketListRow],
+        row_pos: usize,
+        content_w: f64,
+    ) -> Option<(f64, f64)> {
+        let row = rows.get(row_pos)?;
+        let next_row = rows.get(row_pos + 1);
+        match row {
+            TicketListRow::Ticket { ticket_idx } => {
+                let ticket = self.tickets.get(*ticket_idx)?;
+                let layout = Self::ticket_card_title_layout(ticket, content_w);
+                let gap = match next_row {
+                    Some(
+                        TicketListRow::Session {
+                            ticket_idx: next_t, ..
+                        }
+                        | TicketListRow::EmptySessions { ticket_idx: next_t },
+                    ) if *next_t == *ticket_idx => 3.0,
+                    _ => 6.0,
+                };
+                Some((layout.card_h, gap))
+            }
+            TicketListRow::Session { ticket_idx, .. } => {
+                let gap = match next_row {
+                    Some(TicketListRow::Session {
+                        ticket_idx: next_t, ..
+                    }) if *next_t == *ticket_idx => 3.0,
+                    _ => 6.0,
+                };
+                Some((26.0, gap))
+            }
+            TicketListRow::EmptySessions { .. } => Some((24.0, 6.0)),
+        }
+    }
+
     fn tab_item_height_and_gap(
         &self,
         tab: RightPanelTab,
@@ -870,13 +1040,7 @@ impl RightPanelState {
         content_w: f64,
     ) -> Option<(f64, f64)> {
         match tab {
-            RightPanelTab::Tickets => {
-                let ticket = self.tickets.get(idx)?;
-                let max_chars = ((content_w - 18.0) / 6.7).floor().max(12.0) as usize;
-                let lines = wrap_text_lines(&ticket.title, max_chars, 2);
-                let card_h = 34.0 + (lines.len().max(1) as f64) * 16.0 + 6.0;
-                Some((card_h, 6.0))
-            }
+            RightPanelTab::Tickets => None,
             RightPanelTab::Speak => {
                 let dict = self.dictations.get(idx)?;
                 let max_chars = ((content_w - 18.0) / 6.6).floor().max(12.0) as usize;
@@ -901,7 +1065,20 @@ impl RightPanelState {
 
     fn tab_content_height(&self, tab: RightPanelTab, content_w: f64) -> f64 {
         let count = match tab {
-            RightPanelTab::Tickets => self.tickets.len(),
+            RightPanelTab::Tickets => {
+                let rows = self.ticket_virtual_rows();
+                let mut virtual_y = 0.0;
+                let mut last_bottom = 0.0;
+                for pos in 0..rows.len() {
+                    if let Some((item_h, gap)) =
+                        self.ticket_row_height_and_gap(&rows, pos, content_w)
+                    {
+                        last_bottom = virtual_y + item_h;
+                        virtual_y += item_h + gap;
+                    }
+                }
+                return last_bottom;
+            }
             RightPanelTab::Speak => self.dictations.len(),
             RightPanelTab::Files => self.artifacts.len(),
         };
@@ -922,6 +1099,23 @@ impl RightPanelState {
         target_idx: usize,
         content_w: f64,
     ) -> Option<(f64, f64)> {
+        if tab == RightPanelTab::Tickets {
+            let rows = self.ticket_virtual_rows();
+            let mut virtual_y = 0.0;
+            let mut nav_idx = 0usize;
+            for (pos, row) in rows.iter().enumerate() {
+                let (item_h, gap) = self.ticket_row_height_and_gap(&rows, pos, content_w)?;
+                let is_nav = !matches!(row, TicketListRow::EmptySessions { .. });
+                if is_nav {
+                    if nav_idx == target_idx {
+                        return Some((virtual_y, virtual_y + item_h));
+                    }
+                    nav_idx += 1;
+                }
+                virtual_y += item_h + gap;
+            }
+            return None;
+        }
         let mut virtual_y = 0.0;
         for idx in 0..=target_idx {
             let (item_h, gap) = self.tab_item_height_and_gap(tab, idx, content_w)?;
@@ -1032,11 +1226,205 @@ impl RightPanelState {
         next
     }
 
+    /// Returns `true` when the ticket at `idx` currently has its session fold-down expanded.
+    #[must_use]
+    pub fn is_ticket_expanded(&self, idx: usize) -> bool {
+        self.tickets
+            .get(idx)
+            .is_some_and(|t| self.expanded_tickets.contains(t.stable_key().as_ref()))
+    }
+
+    /// Toggles the session fold-down state for the ticket at `idx`, returning the new expanded state.
+    pub fn toggle_ticket_expanded(&mut self, idx: usize) -> bool {
+        let Some(key) = self
+            .tickets
+            .get(idx)
+            .map(|t| t.stable_key().into_owned())
+        else {
+            return false;
+        };
+        let was_focused_child = matches!(
+            self.focused_ticket_row(),
+            Some(TicketListRow::Session { ticket_idx, .. }) if ticket_idx == idx
+        );
+        let expanded = if self.expanded_tickets.remove(&key) {
+            false
+        } else {
+            self.expanded_tickets.insert(key);
+            true
+        };
+        if !expanded && was_focused_child {
+            self.focused_item_idx = self.ticket_nav_index_for_ticket(idx);
+        }
+        self.clamp_ticket_focus();
+        expanded
+    }
+
+    /// Sets the session fold-down state for the ticket at `idx`, returning `true` if state changed.
+    pub fn set_ticket_expanded(&mut self, idx: usize, expanded: bool) -> bool {
+        let Some(key) = self
+            .tickets
+            .get(idx)
+            .map(|t| t.stable_key().into_owned())
+        else {
+            return false;
+        };
+        let was_focused_child = !expanded
+            && matches!(
+                self.focused_ticket_row(),
+                Some(TicketListRow::Session { ticket_idx, .. }) if ticket_idx == idx
+            );
+        let changed = if expanded {
+            self.expanded_tickets.insert(key)
+        } else {
+            self.expanded_tickets.remove(&key)
+        };
+        if changed {
+            if was_focused_child {
+                self.focused_item_idx = self.ticket_nav_index_for_ticket(idx);
+            }
+            self.clamp_ticket_focus();
+        }
+        changed
+    }
+
+    /// Resolves a navigable Tickets-tab index (`0..active_tab_item_len()`) into its [`TicketListRow`].
+    #[must_use]
+    pub fn ticket_nav_row_at(&self, nav_idx: usize) -> Option<TicketListRow> {
+        let mut cursor = 0usize;
+        for (ticket_idx, ticket) in self.tickets.iter().enumerate() {
+            if cursor == nav_idx {
+                return Some(TicketListRow::Ticket { ticket_idx });
+            }
+            cursor += 1;
+            if self.expanded_tickets.contains(ticket.stable_key().as_ref()) {
+                let child_count = ticket.sessions.len();
+                if nav_idx < cursor + child_count {
+                    return Some(TicketListRow::Session {
+                        ticket_idx,
+                        session_idx: nav_idx - cursor,
+                    });
+                }
+                cursor += child_count;
+            }
+        }
+        None
+    }
+
+    /// Returns the currently keyboard-focused [`TicketListRow`] when on the Tickets tab.
+    #[must_use]
+    pub fn focused_ticket_row(&self) -> Option<TicketListRow> {
+        if self.active_tab != RightPanelTab::Tickets {
+            return None;
+        }
+        self.ticket_nav_row_at(self.focused_item_idx?)
+    }
+
+    /// Returns the navigable Tickets-tab index of the parent card for `ticket_idx`.
+    #[must_use]
+    pub fn ticket_nav_index_for_ticket(&self, target_ticket_idx: usize) -> Option<usize> {
+        if target_ticket_idx >= self.tickets.len() {
+            return None;
+        }
+        let mut cursor = 0usize;
+        for (ticket_idx, ticket) in self.tickets.iter().enumerate() {
+            if ticket_idx == target_ticket_idx {
+                return Some(cursor);
+            }
+            cursor += 1;
+            if self.expanded_tickets.contains(ticket.stable_key().as_ref()) {
+                cursor += ticket.sessions.len();
+            }
+        }
+        None
+    }
+
+    /// Captures the stable identity `(ticket_stable_key, optional_session_id)` of the currently
+    /// keyboard-focused Tickets row so background refreshes can restore focus without drift.
+    #[must_use]
+    pub(crate) fn focused_ticket_identity(&self) -> Option<(String, Option<String>)> {
+        match self.focused_ticket_row()? {
+            TicketListRow::Ticket { ticket_idx } => {
+                let ticket = self.tickets.get(ticket_idx)?;
+                Some((ticket.stable_key().into_owned(), None))
+            }
+            TicketListRow::Session {
+                ticket_idx,
+                session_idx,
+            } => {
+                let ticket = self.tickets.get(ticket_idx)?;
+                let sid = ticket.sessions.get(session_idx)?.session_id.clone();
+                Some((ticket.stable_key().into_owned(), Some(sid)))
+            }
+            TicketListRow::EmptySessions { .. } => None,
+        }
+    }
+
+    /// Restores keyboard focus to a previously captured `(ticket_key, optional_session_id)` after
+    /// ticket list reprojection, falling back to the parent ticket or clamping cleanly.
+    pub(crate) fn restore_focused_ticket_identity(
+        &mut self,
+        prev: Option<(String, Option<String>)>,
+    ) {
+        if self.active_tab != RightPanelTab::Tickets {
+            return;
+        }
+        if let Some((ticket_key, maybe_sid)) = prev {
+            if let Some(ticket_idx) = self
+                .tickets
+                .iter()
+                .position(|t| t.stable_key().as_ref() == ticket_key.as_str())
+            {
+                if let Some(parent_nav) = self.ticket_nav_index_for_ticket(ticket_idx) {
+                    if let Some(sid) = maybe_sid {
+                        if self.expanded_tickets.contains(&ticket_key) {
+                            if let Some(sidx) = self.tickets[ticket_idx]
+                                .sessions
+                                .iter()
+                                .position(|s| s.session_id == sid)
+                            {
+                                self.focused_item_idx = Some(parent_nav + 1 + sidx);
+                                return;
+                            }
+                        }
+                    }
+                    self.focused_item_idx = Some(parent_nav);
+                    return;
+                }
+            }
+        }
+        self.clamp_ticket_focus();
+    }
+
+    pub(crate) fn clamp_ticket_focus(&mut self) {
+        if self.active_tab != RightPanelTab::Tickets {
+            return;
+        }
+        let len = self.active_tab_item_len();
+        if len == 0 {
+            self.focused_item_idx = None;
+        } else if let Some(cur) = self.focused_item_idx {
+            if cur >= len {
+                self.focused_item_idx = Some(len - 1);
+            }
+        }
+    }
+
     /// Returns the number of navigable items in the active tab.
     #[must_use]
     pub fn active_tab_item_len(&self) -> usize {
         match self.active_tab {
-            RightPanelTab::Tickets => self.tickets.len(),
+            RightPanelTab::Tickets => self
+                .tickets
+                .iter()
+                .map(|t| {
+                    1 + if self.expanded_tickets.contains(t.stable_key().as_ref()) {
+                        t.sessions.len()
+                    } else {
+                        0
+                    }
+                })
+                .sum(),
             RightPanelTab::Speak => self.dictations.len(),
             RightPanelTab::Files => self.artifacts.len(),
         }
@@ -1075,26 +1463,10 @@ impl RightPanelState {
         Some(next)
     }
 
-    /// Returns `true` when any visible `in_progress` (warn) ticket pip is blinking.
+    /// Returns `false`: title-only ticket cards do not render blinking status pips.
     #[must_use]
-    pub fn has_blinking_pip(&self) -> bool {
-        self.is_open
-            && self.ctx_agent.is_none()
-            && self.active_tab == RightPanelTab::Tickets
-            && self.tickets.iter().any(|t| {
-                matches!(
-                    t.status.trim().to_ascii_lowercase().as_str(),
-                    "in_progress"
-                        | "in progress"
-                        | "active"
-                        | "thinking"
-                        | "reasoning"
-                        | "planning"
-                        | "blocked"
-                        | "warn"
-                        | "alert"
-                )
-            })
+    pub const fn has_blinking_pip(&self) -> bool {
+        false
     }
 
     pub fn open_ticket(&mut self, idx: usize) {
@@ -1774,12 +2146,13 @@ impl RightPanelState {
     }
 
     /// Renders either a structured 3-part (`What` / `Cause` / `Fix`) TCC pause card with inline
-    /// recovery CTAs (`self.tcc_card.is_some()`) or a wrapped empty/error message card strictly
+    /// recovery CTAs (`tcc_card.is_some()`) or a wrapped empty/error message card strictly
     /// inside `bounds` without horizontal overflow, footer overlap, or short-height panics.
     fn append_empty_or_error_card(
         &self,
         card_prefix: &str,
         fallback_msg: &str,
+        tcc_card: Option<&RightPanelTccCard>,
         bounds: Rect,
         sink: &mut SceneSink<'_>,
     ) {
@@ -1805,7 +2178,7 @@ impl RightPanelState {
         let body_max_chars = (text_w / 6.3).floor().max(12.0) as usize;
         let title_max_chars = (text_w / 6.7).floor().max(12.0) as usize;
 
-        if let Some(ref card) = self.tcc_card {
+        if let Some(card) = tcc_card {
             let label = card.folder.display_name().unwrap_or("Protected folder");
             let is_err = matches!(
                 card.reason,
@@ -2131,6 +2504,7 @@ impl RightPanelState {
             self.append_empty_or_error_card(
                 "right_tickets_empty",
                 msg,
+                self.tcc_card.as_ref().or(self.tickets_tcc_card.as_ref()),
                 Rect::new(rx, list_top, inner_w, (card_max_y - list_top).max(0.0)),
                 sink,
             );
@@ -2141,181 +2515,335 @@ impl RightPanelState {
         let scroll =
             self.compute_tab_scroll_layout(RightPanelTab::Tickets, list_top, inner_w, max_y);
         let content_w = scroll.content_w;
-        let max_chars = ((content_w - 18.0) / 6.7).floor().max(12.0) as usize;
+        let rows = self.ticket_virtual_rows();
         let mut virtual_y = 0.0;
+        let mut nav_idx = 0usize;
 
-        for (idx, ticket) in self.tickets.iter().enumerate() {
-            let lines = wrap_text_lines(&ticket.title, max_chars, 2);
-            let card_h = 34.0 + (lines.len().max(1) as f64) * 16.0 + 6.0;
+        for (pos, row) in rows.iter().enumerate() {
+            let next_row = rows.get(pos + 1);
+            let (row_h, gap, ticket_layout) = match *row {
+                TicketListRow::Ticket { ticket_idx } => {
+                    let Some(ticket) = self.tickets.get(ticket_idx) else {
+                        continue;
+                    };
+                    let layout = Self::ticket_card_title_layout(ticket, content_w);
+                    let gap = match next_row {
+                        Some(
+                            TicketListRow::Session {
+                                ticket_idx: next_t, ..
+                            }
+                            | TicketListRow::EmptySessions { ticket_idx: next_t },
+                        ) if *next_t == ticket_idx => 3.0,
+                        _ => 6.0,
+                    };
+                    (layout.card_h, gap, Some(layout))
+                }
+                TicketListRow::Session { ticket_idx, .. } => {
+                    let gap = match next_row {
+                        Some(TicketListRow::Session {
+                            ticket_idx: next_t, ..
+                        }) if *next_t == ticket_idx => 3.0,
+                        _ => 6.0,
+                    };
+                    (26.0, gap, None)
+                }
+                TicketListRow::EmptySessions { .. } => (24.0, 6.0, None),
+            };
+            let is_nav = !matches!(row, TicketListRow::EmptySessions { .. });
+            let current_nav = nav_idx;
+            if is_nav {
+                nav_idx += 1;
+            }
             let draw_y = scroll.list_top + virtual_y - scroll.effective_scroll;
-            virtual_y += card_h + 6.0;
-            let Some(row_y) =
-                clamped_visible_y(draw_y, card_h, scroll.list_top, scroll.list_bottom)
+            virtual_y += row_h + gap;
+            let Some(row_y) = clamped_visible_y(draw_y, row_h, scroll.list_top, scroll.list_bottom)
             else {
                 continue;
             };
-            let slug = ticket.id.trim_start_matches('#');
-            let rect_id = format!("right_ticket_{slug}");
-            let is_kb = self.focused_item_idx == Some(idx);
-            let is_hov = self.hovered_id.as_deref() == Some(rect_id.as_str());
-            let bg = if is_hov || is_kb {
-                t.panel_2
-            } else {
-                card_bg(theme)
-            };
-            let border = if is_kb || is_hov { t.accent } else { t.border };
 
-            if is_kb {
-                sink.scene.push_quad(
-                    SceneQuad::new(
-                        format!("{rect_id}_kb_glow"),
-                        "glow",
-                        rx - 2.0,
-                        row_y - 2.0,
-                        content_w + 4.0,
-                        card_h + 4.0,
-                        t.glow,
-                    )
-                    .with_z_layer(Z_PANEL),
-                );
-            }
+            match *row {
+                TicketListRow::Ticket { ticket_idx } => {
+                    let (Some(ticket), Some(layout)) = (self.tickets.get(ticket_idx), ticket_layout)
+                    else {
+                        continue;
+                    };
+                    let expanded = self.expanded_tickets.contains(ticket.stable_key().as_ref());
+                    let fold_id = format!("right_ticket_fold_{ticket_idx}");
+                    let detail_id = format!("right_ticket_detail_{ticket_idx}");
+                    let is_kb = self.focused_item_idx == Some(current_nav);
+                    let is_hov = self.hovered_id.as_deref() == Some(fold_id.as_str());
+                    let bg = if is_hov || is_kb {
+                        t.panel_2
+                    } else {
+                        card_bg(theme)
+                    };
+                    let border = if is_kb || is_hov || expanded {
+                        t.accent
+                    } else {
+                        t.border
+                    };
 
-            let card = SceneQuad::new(&rect_id, "panel_item", rx, row_y, content_w, card_h, bg)
-                .with_border(border, 2.0)
-                .with_z_layer(Z_PANEL);
-            sink.hit_rects.push(card.to_layout_rect());
-            sink.scene.push_quad(card);
+                    if is_kb {
+                        sink.scene.push_quad(
+                            SceneQuad::new(
+                                format!("{fold_id}_kb_glow"),
+                                "glow",
+                                rx - 2.0,
+                                row_y - 2.0,
+                                content_w + 4.0,
+                                row_h + 4.0,
+                                t.glow,
+                            )
+                            .with_z_layer(Z_PANEL),
+                        );
+                    }
 
-            // Top row left: 10x10 PxIcon::Ticket + #id
-            push_px_icon_themed(
-                sink.scene,
-                theme.chrome_style,
-                &format!("{rect_id}_icon"),
-                PxIcon::Ticket,
-                Rect::new(rx + 9.0, row_y + 10.0, 10.0, 10.0),
-                Some(t.muted),
-                Z_PANEL,
-            );
-            sink.scene.push_text(SceneText {
-                id: format!("{rect_id}_id"),
-                x: rx + 23.0,
-                y: row_y + 7.0,
-                width: 72.0,
-                height: 16.0,
-                text: ticket.id.clone(),
-                font_size: 10.0,
-                bold: false,
-                color: t.muted,
-                align: TextAlign::Left,
-                z_layer: Z_PANEL,
-            });
+                    let card =
+                        SceneQuad::new(&fold_id, "panel_item", rx, row_y, content_w, row_h, bg)
+                            .with_border(border, 2.0)
+                            .with_z_layer(Z_PANEL);
+                    sink.hit_rects.push(card.to_layout_rect());
+                    sink.scene.push_quad(card);
 
-            // Top row right: raw lowercase status pill + 8x8 biome-native pixel status pip
-            let (raw_status, pip_kind, pip_color) = ticket_status_meta(&ticket.status, theme);
-            let max_pill_w = (content_w - 38.0).max(20.0);
-            let pill_w = (raw_status.len() as f64 * 5.6 + 12.0)
-                .clamp(24.0, 96.0)
-                .min(max_pill_w);
-            let pip_sz = if is_pixel { 9.0 } else { 7.0 };
-            let pip_x = rx + content_w - 9.0 - pip_sz;
-            let pill_x = (pip_x - 6.0 - pill_w).max(rx + 24.0);
-            let pill_id = format!("{rect_id}_status_pill");
-            let pill_txt_id = format!("{rect_id}_status_txt");
-            push_pill_at_z(
-                sink,
-                [pill_id.as_str(), pill_txt_id.as_str()],
-                [pill_x, row_y + 7.0, pill_w, 16.0],
-                raw_status,
-                [t.muted, t.border],
-                Z_PANEL,
-            );
-            let is_blinking_pip = pip_kind == StatusPipKind::Warn;
-            let pip_seed = derive_anim_seed(sink.scene.anim_seed, &format!("ticket_pip_{slug}"));
-            let (blink_on, effective_pip_color) = if is_blinking_pip {
-                let pip_anim = OrganicAnim::new(1_000, 10);
-                let on = pip_anim.step(sink.scene.frame_time_ms, pip_seed, 2, self.reduce_motion)
-                    == 0;
-                let color = if on {
-                    pip_color
-                } else {
-                    ColorRgba::rgba(pip_color.r, pip_color.g, pip_color.b, 76)
-                };
-                (on, color)
-            } else if pip_kind == StatusPipKind::Thinking {
-                let think_anim = OrganicAnim::new(900, 10);
-                let step =
-                    think_anim.step(sink.scene.frame_time_ms, pip_seed, 3, self.reduce_motion);
-                let alpha = match step {
-                    1 => 180,
-                    2 => 120,
-                    _ => 255,
-                };
-                (
-                    true,
-                    ColorRgba::rgba(pip_color.r, pip_color.g, pip_color.b, alpha),
-                )
-            } else {
-                (true, pip_color)
-            };
-            let pip_z = if is_blinking_pip {
-                Z_PANEL + 1
-            } else {
-                Z_PANEL
-            };
-            if is_pixel {
-                let pip_rect = Rect::new(pip_x, row_y + 10.5, pip_sz, pip_sz);
-                if is_blinking_pip && blink_on {
-                    sink.scene.push_glow(SceneGlow::new(
-                        format!("{rect_id}_pip_glow"),
-                        pip_rect.x + pip_rect.width * 0.5,
-                        pip_rect.y + pip_rect.height * 0.5,
-                        8.0,
-                        [
-                            ColorRgba::rgba(pip_color.r, pip_color.g, pip_color.b, 110),
-                            ColorRgba::rgba(pip_color.r, pip_color.g, pip_color.b, 48),
-                            ColorRgba::rgba(pip_color.r, pip_color.g, pip_color.b, 0),
-                        ],
-                        pip_z,
-                    ));
+                    let chev_icon = if expanded {
+                        PxIcon::ChevronDown
+                    } else {
+                        PxIcon::ChevronRight
+                    };
+                    let chev_tint = if expanded || is_kb || is_hov {
+                        t.accent
+                    } else {
+                        t.muted
+                    };
+                    push_px_icon_themed(
+                        sink.scene,
+                        theme.chrome_style,
+                        &format!("{fold_id}_chevron"),
+                        chev_icon,
+                        Rect::new(rx + 8.0, row_y + (row_h - 10.0) * 0.5, 10.0, 10.0),
+                        Some(chev_tint),
+                        Z_PANEL,
+                    );
+
+                    let text_start_y = row_y + 10.0;
+                    for (li, line) in layout.lines.into_iter().enumerate() {
+                        sink.scene.push_text(SceneText {
+                            id: format!("{fold_id}_title_{li}"),
+                            x: rx + 22.0,
+                            y: text_start_y + (li as f64) * 16.0,
+                            width: layout.title_w,
+                            height: 16.0,
+                            text: line,
+                            font_size: 11.0,
+                            bold: true,
+                            color: t.text,
+                            align: TextAlign::Left,
+                            z_layer: Z_PANEL,
+                        });
+                    }
+
+                    if layout.show_detail {
+                        let detail_sz = 20.0;
+                        let detail_x = rx + content_w - detail_sz - 6.0;
+                        let detail_y = row_y + (row_h - detail_sz) * 0.5;
+                        if layout.show_count {
+                            let count_str = ticket.sessions.len().to_string();
+                            let count_w = ((count_str.len() as f64) * 5.8 + 6.0).clamp(14.0, 28.0);
+                            sink.scene.push_text(SceneText {
+                                id: format!("{fold_id}_count"),
+                                x: (detail_x - count_w - 4.0).max(rx + 22.0),
+                                y: row_y + (row_h - 14.0) * 0.5,
+                                width: count_w,
+                                height: 14.0,
+                                text: count_str,
+                                font_size: 9.0,
+                                bold: false,
+                                color: t.muted,
+                                align: TextAlign::Right,
+                                z_layer: Z_PANEL,
+                            });
+                        }
+
+                        let detail_hov = self.hovered_id.as_deref() == Some(detail_id.as_str());
+                        let detail_quad = SceneQuad::new(
+                            &detail_id,
+                            "panel_button",
+                            detail_x,
+                            detail_y,
+                            detail_sz,
+                            detail_sz,
+                            if detail_hov { t.panel_2 } else { pill_bg(theme) },
+                        )
+                        .with_border(if detail_hov { t.accent } else { t.border }, 1.0)
+                        .with_z_layer(Z_PANEL);
+                        sink.hit_rects.push(detail_quad.to_layout_rect());
+                        sink.scene.push_quad(detail_quad);
+                        sink.scene.push_text(SceneText {
+                            id: format!("{detail_id}_glyph"),
+                            x: detail_x,
+                            y: detail_y + 2.0,
+                            width: detail_sz,
+                            height: detail_sz - 4.0,
+                            text: "↗".into(),
+                            font_size: 10.0,
+                            bold: true,
+                            color: if detail_hov { t.accent } else { t.muted },
+                            align: TextAlign::Center,
+                            z_layer: Z_PANEL,
+                        });
+                    }
                 }
-                sink.scene.push_sprite(status_pip_sprite_for_presentation(
-                    &format!("{rect_id}_pip"),
-                    theme.presentation(),
-                    pip_kind,
-                    pip_rect,
-                    effective_pip_color,
-                    pip_z,
-                ));
-            } else {
-                sink.scene.push_quad(
-                    SceneQuad::new(
-                        format!("{rect_id}_pip"),
-                        "decoration",
-                        pip_x,
-                        row_y + 11.5,
-                        pip_sz,
-                        pip_sz,
-                        effective_pip_color,
-                    )
-                    .with_z_layer(pip_z),
-                );
-            }
+                TicketListRow::Session {
+                    ticket_idx,
+                    session_idx,
+                } => {
+                    let Some(sess) = self
+                        .tickets
+                        .get(ticket_idx)
+                        .and_then(|tk| tk.sessions.get(session_idx))
+                    else {
+                        continue;
+                    };
+                    sink.scene.push_quad(
+                        SceneQuad::new(
+                            format!("right_ticket_guide_{ticket_idx}_{session_idx}"),
+                            "decoration",
+                            rx + 5.0,
+                            row_y,
+                            1.0,
+                            row_h,
+                            t.border,
+                        )
+                        .with_z_layer(Z_PANEL),
+                    );
+                    let row_x = rx + 12.0;
+                    let row_w = (content_w - 12.0).max(24.0);
+                    let sess_rect_id =
+                        format!("right_ticket_session_{ticket_idx}_{}", sess.session_id);
+                    let is_kb = self.focused_item_idx == Some(current_nav);
+                    let is_hov = self.hovered_id.as_deref() == Some(sess_rect_id.as_str());
+                    let highlight = sess.is_active || is_kb || is_hov;
+                    let border = if highlight { t.accent } else { t.border };
+                    let bg = if highlight { t.panel_2 } else { card_bg(theme) };
 
-            // Bold title lines
-            for (li, line) in lines.into_iter().enumerate() {
-                sink.scene.push_text(SceneText {
-                    id: format!("{rect_id}_title_{li}"),
-                    x: rx + 9.0,
-                    y: row_y + 28.0 + (li as f64) * 16.0,
-                    width: (content_w - 18.0).max(16.0),
-                    height: 16.0,
-                    text: line,
-                    font_size: 11.0,
-                    bold: true,
-                    color: t.text,
-                    align: TextAlign::Left,
-                    z_layer: Z_PANEL,
-                });
+                    if is_kb {
+                        sink.scene.push_quad(
+                            SceneQuad::new(
+                                format!("right_ticket_session_glow_{ticket_idx}_{session_idx}"),
+                                "glow",
+                                row_x - 2.0,
+                                row_y - 2.0,
+                                row_w + 4.0,
+                                row_h + 4.0,
+                                t.glow,
+                            )
+                            .with_z_layer(Z_PANEL),
+                        );
+                    }
+
+                    let sess_quad = SceneQuad::new(
+                        &sess_rect_id,
+                        "panel_item",
+                        row_x,
+                        row_y,
+                        row_w,
+                        row_h,
+                        bg,
+                    )
+                    .with_border(border, if highlight { 1.5 } else { 1.0 })
+                    .with_z_layer(Z_PANEL);
+                    sink.hit_rects.push(sess_quad.to_layout_rect());
+                    sink.scene.push_quad(sess_quad);
+
+                    let pip_sz = if is_pixel { 8.0 } else { 7.0 };
+                    sink.scene.push_quad(
+                        SceneQuad::new(
+                            format!("right_ticket_session_status_{ticket_idx}_{session_idx}"),
+                            "decoration",
+                            row_x + 8.0,
+                            row_y + (row_h - pip_sz) * 0.5,
+                            pip_sz,
+                            pip_sz,
+                            sess.status.pip_color(theme),
+                        )
+                        .with_z_layer(Z_PANEL),
+                    );
+
+                    let mono_w = 28.0;
+                    let mono_x = (row_x + row_w - mono_w - 6.0).max(row_x + 22.0);
+                    sink.scene.push_text(SceneText {
+                        id: format!("right_ticket_session_mono_{ticket_idx}_{session_idx}"),
+                        x: mono_x,
+                        y: row_y + 5.0,
+                        width: mono_w,
+                        height: 15.0,
+                        text: truncate_single_line(&sess.monogram, 4),
+                        font_size: 9.0,
+                        bold: false,
+                        color: t.muted,
+                        align: TextAlign::Right,
+                        z_layer: Z_PANEL,
+                    });
+
+                    let title_x = row_x + 8.0 + pip_sz + 7.0;
+                    let title_w = (mono_x - title_x - 6.0).max(16.0);
+                    let max_chars = ((title_w / 6.2).floor() as usize).max(4);
+                    sink.scene.push_text(SceneText {
+                        id: format!("right_ticket_session_title_{ticket_idx}_{session_idx}"),
+                        x: title_x,
+                        y: row_y + 5.0,
+                        width: title_w,
+                        height: 15.0,
+                        text: truncate_single_line(&sess.title, max_chars),
+                        font_size: 10.0,
+                        bold: sess.is_active,
+                        color: t.text,
+                        align: TextAlign::Left,
+                        z_layer: Z_PANEL,
+                    });
+                }
+                TicketListRow::EmptySessions { ticket_idx } => {
+                    sink.scene.push_quad(
+                        SceneQuad::new(
+                            format!("right_ticket_guide_{ticket_idx}_empty"),
+                            "decoration",
+                            rx + 5.0,
+                            row_y,
+                            1.0,
+                            row_h,
+                            t.border,
+                        )
+                        .with_z_layer(Z_PANEL),
+                    );
+                    let row_x = rx + 12.0;
+                    let row_w = (content_w - 12.0).max(24.0);
+                    sink.scene.push_quad(
+                        SceneQuad::new(
+                            format!("right_ticket_empty_sessions_{ticket_idx}"),
+                            "decoration",
+                            row_x,
+                            row_y,
+                            row_w,
+                            row_h,
+                            card_bg(theme),
+                        )
+                        .with_border(t.border, 1.0)
+                        .with_z_layer(Z_PANEL),
+                    );
+                    sink.scene.push_text(SceneText {
+                        id: format!("right_ticket_empty_sessions_{ticket_idx}_txt"),
+                        x: row_x + 8.0,
+                        y: row_y + 4.0,
+                        width: (row_w - 16.0).max(16.0),
+                        height: 15.0,
+                        text: "No linked sessions".into(),
+                        font_size: 9.5,
+                        bold: false,
+                        color: t.muted,
+                        align: TextAlign::Left,
+                        z_layer: Z_PANEL,
+                    });
+                }
             }
         }
 
@@ -2775,6 +3303,7 @@ impl RightPanelState {
             self.append_empty_or_error_card(
                 "right_files_empty",
                 msg,
+                self.tcc_card.as_ref(),
                 Rect::new(rx, list_top, inner_w, (max_y - list_top).max(0.0)),
                 sink,
             );
@@ -3564,68 +4093,6 @@ fn push_pill_at_z(
     });
 }
 
-fn ticket_status_meta<'a>(
-    status: &'a str,
-    theme: &ResolvedTheme,
-) -> (&'a str, StatusPipKind, ColorRgba) {
-    let trimmed = status.trim();
-    let norm = trimmed.to_ascii_lowercase();
-    match norm.as_str() {
-        "done" | "closed" => (
-            if trimmed.is_empty() { "done" } else { trimmed },
-            StatusPipKind::Ok,
-            theme.tokens.ok,
-        ),
-        "happy" | "shipped" | "celebrating" => (
-            if trimmed.is_empty() { "happy" } else { trimmed },
-            StatusPipKind::Happy,
-            theme.tokens.accent,
-        ),
-        "thinking" | "reasoning" | "planning" => (
-            if trimmed.is_empty() {
-                "thinking"
-            } else {
-                trimmed
-            },
-            StatusPipKind::Thinking,
-            theme.tokens.accent_2,
-        ),
-        "in_progress" | "in progress" | "active" | "blocked" | "warn" | "alert" => (
-            if trimmed.is_empty() {
-                "in_progress"
-            } else {
-                trimmed
-            },
-            StatusPipKind::Warn,
-            theme.tokens.warn,
-        ),
-        "sleeping" | "snoozing" | "paused" => (
-            if trimmed.is_empty() {
-                "sleeping"
-            } else {
-                trimmed
-            },
-            StatusPipKind::Sleeping,
-            ColorRgba::rgba(
-                theme.tokens.idle.r,
-                theme.tokens.idle.g,
-                theme.tokens.idle.b,
-                158,
-            ),
-        ),
-        "error" | "failed" | "err" => (
-            if trimmed.is_empty() { "error" } else { trimmed },
-            StatusPipKind::Err,
-            theme.tokens.err,
-        ),
-        _ => (
-            if trimmed.is_empty() { "todo" } else { trimmed },
-            StatusPipKind::Idle,
-            theme.tokens.idle,
-        ),
-    }
-}
-
 pub(crate) fn truncate_single_line(text: &str, max_chars: usize) -> String {
     let max_c = max_chars.max(4);
     let count = text.chars().count();
@@ -3862,5 +4329,353 @@ mod tests {
             let _ = panel.max_scroll_px(Rect::new(8.0, 8.0, 316.0, h));
             let _ = panel.ctx_agent_point_to_visual(Rect::new(8.0, 8.0, 316.0, h), (40.0, 40.0));
         }
+    }
+
+    #[test]
+    fn title_only_ticket_card_and_individually_clipped_session_fold_down(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use super::{RightPanelState, RightPanelTab, TicketEntry, TicketListRow, TicketSessionRef};
+        use crate::left_rail::SessionStatus;
+        use crate::render_target::{Rect, RenderScene};
+
+        let reg = PaletteRegistry::new();
+        let theme = reg.resolve("slate-dark");
+        let mut panel = RightPanelState::empty_live();
+        panel.active_tab = RightPanelTab::Tickets;
+        panel.tickets = vec![
+            TicketEntry {
+                id: "#1".into(),
+                title: "Cross-session tickets".into(),
+                status: "in_progress".into(),
+                repo: "OwO-Workshop/alpha".into(),
+                body: "Body alpha".into(),
+                labels: Vec::new(),
+                url: None,
+                sessions: vec![
+                    TicketSessionRef {
+                        session_id: "sess-a1".into(),
+                        title: "alpha-main".into(),
+                        monogram: "CLD".into(),
+                        status: SessionStatus::Running,
+                        is_active: true,
+                    },
+                    TicketSessionRef {
+                        session_id: "sess-a2".into(),
+                        title: "alpha-wt".into(),
+                        monogram: "SHE".into(),
+                        status: SessionStatus::NeedsAttention,
+                        is_active: false,
+                    },
+                ],
+                stable_key: "owo-workshop/alpha#1".into(),
+            },
+            TicketEntry {
+                id: "#1".into(),
+                title: "Second repo ticket with a longer title that wraps onto two lines cleanly".into(),
+                status: "open".into(),
+                repo: "OwO-Workshop/beta".into(),
+                body: "Body beta".into(),
+                labels: Vec::new(),
+                url: None,
+                sessions: Vec::new(),
+                stable_key: "owo-workshop/beta#1".into(),
+            },
+        ];
+
+        assert!(!panel.has_blinking_pip(), "title-only ticket cards must never blink");
+
+        let bounds = Rect::new(10.0, 10.0, 316.0, 600.0);
+        let mut scene = RenderScene::new(
+            340,
+            640,
+            1.0,
+            theme.tokens.bg,
+            theme.skin.clone(),
+            theme.chrome_style,
+        );
+        let mut hits = Vec::new();
+        panel.append_right_panel_scene(
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
+            &theme,
+            &mut scene,
+            &mut hits,
+        );
+
+        let card0 = hits
+            .iter()
+            .find(|h| h.id == "right_ticket_fold_0")
+            .ok_or("fold hit rect for ticket 0")?;
+        let card1 = hits
+            .iter()
+            .find(|h| h.id == "right_ticket_fold_1")
+            .ok_or("fold hit rect for ticket 1")?;
+        assert!((card0.height - 36.0).abs() < 0.01);
+        assert!((card1.height - 52.0).abs() < 0.01);
+        assert!(((card1.y - (card0.y + card0.height)) - 6.0).abs() < 0.01);
+        assert!(hits.iter().any(|h| h.id == "right_ticket_detail_0"));
+        assert!(hits.iter().any(|h| h.id == "right_ticket_detail_1"));
+
+        assert!(!scene.texts.iter().any(|t| t.text == "#1"));
+        assert!(!scene.texts.iter().any(|t| t.text == "in_progress"));
+        assert!(!scene.quads.iter().any(|q| q.id.contains("_pip")));
+        assert!(scene.texts.iter().any(|t| t.text == "Cross-session tickets"));
+        assert!(scene.texts.iter().any(|t| t.text == "2"));
+
+        assert!(panel.toggle_ticket_expanded(0));
+        assert!(panel.is_ticket_expanded(0));
+        assert!(!panel.is_ticket_expanded(1));
+        assert_eq!(panel.active_tab_item_len(), 4);
+        assert_eq!(
+            panel.ticket_nav_row_at(1),
+            Some(TicketListRow::Session {
+                ticket_idx: 0,
+                session_idx: 0,
+            })
+        );
+
+        let mut exp_scene = RenderScene::new(
+            340,
+            640,
+            1.0,
+            theme.tokens.bg,
+            theme.skin.clone(),
+            theme.chrome_style,
+        );
+        let mut exp_hits = Vec::new();
+        panel.append_right_panel_scene(
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
+            &theme,
+            &mut exp_scene,
+            &mut exp_hits,
+        );
+        let sess0 = exp_hits
+            .iter()
+            .find(|h| h.id == "right_ticket_session_0_sess-a1")
+            .ok_or("session row 0 hit rect")?;
+        let sess1 = exp_hits
+            .iter()
+            .find(|h| h.id == "right_ticket_session_0_sess-a2")
+            .ok_or("session row 1 hit rect")?;
+        assert!((sess0.height - 26.0).abs() < 0.01);
+        assert!((sess1.height - 26.0).abs() < 0.01);
+        assert!(((sess1.y - (sess0.y + sess0.height)) - 3.0).abs() < 0.01);
+        assert!(exp_scene.texts.iter().any(|t| t.text == "alpha-main" && t.bold));
+        assert!(exp_scene.texts.iter().any(|t| t.text == "CLD"));
+        assert!(exp_scene.quads.iter().any(|q| q.id == "right_ticket_guide_0_0"));
+        assert!(exp_scene.quads.iter().any(|q| {
+            q.id == "right_ticket_session_0_sess-a1" && q.border_color == Some(theme.tokens.accent)
+        }));
+
+        assert!(panel.toggle_ticket_expanded(1));
+        assert_eq!(panel.active_tab_item_len(), 4);
+        let mut empty_scene = RenderScene::new(
+            340,
+            640,
+            1.0,
+            theme.tokens.bg,
+            theme.skin.clone(),
+            theme.chrome_style,
+        );
+        let mut empty_hits = Vec::new();
+        panel.append_right_panel_scene(
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
+            &theme,
+            &mut empty_scene,
+            &mut empty_hits,
+        );
+        assert!(empty_scene
+            .texts
+            .iter()
+            .any(|t| t.text == "No linked sessions"));
+        assert!(!empty_hits.iter().any(|h| h.id.contains("empty_sessions")));
+
+        let mut big = RightPanelState::empty_live();
+        big.active_tab = RightPanelTab::Tickets;
+        big.tickets = vec![TicketEntry {
+            id: "#99".into(),
+            title: "Many sessions ticket".into(),
+            status: "open".into(),
+            repo: "OwO-Workshop/big".into(),
+            body: String::new(),
+            labels: Vec::new(),
+            url: None,
+            sessions: (0..22)
+                .map(|i| TicketSessionRef {
+                    session_id: format!("s-{i:02}"),
+                    title: format!("worker-{i:02}"),
+                    monogram: "SHE".into(),
+                    status: SessionStatus::Running,
+                    is_active: i == 0,
+                })
+                .collect(),
+            stable_key: "owo-workshop/big#99".into(),
+        }];
+        big.toggle_ticket_expanded(0);
+        let short_bounds = Rect::new(10.0, 10.0, 316.0, 280.0);
+        assert!(big.max_scroll_px(short_bounds) > 300.0);
+        let mut short_scene = RenderScene::new(
+            340,
+            300,
+            1.0,
+            theme.tokens.bg,
+            theme.skin.clone(),
+            theme.chrome_style,
+        );
+        let mut short_hits = Vec::new();
+        big.append_right_panel_scene(
+            short_bounds.x,
+            short_bounds.y,
+            short_bounds.width,
+            short_bounds.height,
+            &theme,
+            &mut short_scene,
+            &mut short_hits,
+        );
+        assert!(short_hits.iter().any(|h| h.id == "right_ticket_fold_0"));
+        assert!(
+            short_hits
+                .iter()
+                .any(|h| h.id == "right_ticket_session_0_s-00"),
+            "first expanded session row must render individually inside short viewport"
+        );
+        assert!(!short_hits
+            .iter()
+            .any(|h| h.id == "right_ticket_session_0_s-21"));
+        big.scroll_by_px(10_000.0, short_bounds);
+        let mut scrolled_hits = Vec::new();
+        big.append_right_panel_scene(
+            short_bounds.x,
+            short_bounds.y,
+            short_bounds.width,
+            short_bounds.height,
+            &theme,
+            &mut RenderScene::new(
+                340,
+                300,
+                1.0,
+                theme.tokens.bg,
+                theme.skin.clone(),
+                theme.chrome_style,
+            ),
+            &mut scrolled_hits,
+        );
+        assert!(
+            scrolled_hits
+                .iter()
+                .any(|h| h.id == "right_ticket_session_0_s-21"),
+            "scrolling short viewport must reveal bottom session row #21"
+        );
+
+        big.toggle_ticket_expanded(0);
+        assert_eq!(big.max_scroll_px(short_bounds), 0.0);
+        assert_eq!(big.scroll_by_px(-20.0, short_bounds), 0.0);
+
+        let mut focus_panel = RightPanelState::empty_live();
+        focus_panel.tickets = vec![
+            TicketEntry {
+                id: "#1".into(),
+                title: "First".into(),
+                sessions: vec![
+                    TicketSessionRef {
+                        session_id: "s1_status".into(),
+                        title: "S1".into(),
+                        monogram: "SHE".into(),
+                        status: SessionStatus::Running,
+                        is_active: true,
+                    },
+                    TicketSessionRef {
+                        session_id: "s2_kb_glow".into(),
+                        title: "S2".into(),
+                        monogram: "CLD".into(),
+                        status: SessionStatus::Idle,
+                        is_active: false,
+                    },
+                ],
+                stable_key: "org/a#1".into(),
+                ..TicketEntry::default()
+            },
+            TicketEntry {
+                id: "#2".into(),
+                title: "Second".into(),
+                stable_key: "org/a#2".into(),
+                ..TicketEntry::default()
+            },
+        ];
+        focus_panel.toggle_ticket_expanded(0);
+        focus_panel.focused_item_idx = Some(2); // child s2_kb_glow of ticket 0
+        assert_eq!(
+            focus_panel.focused_ticket_identity(),
+            Some(("org/a#1".to_owned(), Some("s2_kb_glow".to_owned())))
+        );
+        focus_panel.toggle_ticket_expanded(0);
+        assert_eq!(
+            focus_panel.focused_item_idx,
+            Some(0),
+            "collapsing parent while focused on child must return focus to parent ticket 0"
+        );
+
+        let mut tcc_panel = RightPanelState::empty_live();
+        tcc_panel.tickets_tcc_card = Some(super::RightPanelTccCard {
+            folder: owo_ctl::TccProtectedFolder::Documents,
+            reason: owo_ctl::TccGateBlockReason::DrUnaudited,
+            unstable_bundles: Vec::new(),
+        });
+        tcc_panel.active_tab = RightPanelTab::Tickets;
+        let mut tkt_hits = Vec::new();
+        tcc_panel.append_right_panel_scene(
+            10.0,
+            10.0,
+            316.0,
+            500.0,
+            &theme,
+            &mut RenderScene::new(340, 520, 1.0, theme.tokens.bg, theme.skin.clone(), theme.chrome_style),
+            &mut tkt_hits,
+        );
+        assert!(tkt_hits.iter().any(|h| h.id == "right_tickets_empty_cta"));
+        tcc_panel.active_tab = RightPanelTab::Files;
+        let mut files_hits = Vec::new();
+        tcc_panel.append_right_panel_scene(
+            10.0,
+            10.0,
+            316.0,
+            500.0,
+            &theme,
+            &mut RenderScene::new(340, 520, 1.0, theme.tokens.bg, theme.skin.clone(), theme.chrome_style),
+            &mut files_hits,
+        );
+        assert!(
+            !files_hits.iter().any(|h| h.id.starts_with("right_files_empty_cta")),
+            "sibling tickets_tcc_card must never bleed onto Artifacts tab"
+        );
+
+        let mut narrow_scene = RenderScene::new(
+            100,
+            300,
+            1.0,
+            theme.tokens.bg,
+            theme.skin.clone(),
+            theme.chrome_style,
+        );
+        let mut narrow_hits = Vec::new();
+        focus_panel.append_right_panel_scene(
+            0.0,
+            0.0,
+            60.0,
+            260.0,
+            &theme,
+            &mut narrow_scene,
+            &mut narrow_hits,
+        );
+        assert!(!narrow_hits.iter().any(|h| h.id.starts_with("right_ticket_detail_")));
+        Ok(())
     }
 }

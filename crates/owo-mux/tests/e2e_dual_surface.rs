@@ -1461,6 +1461,7 @@ fn run_tier4_fuzz_sequence(
     let mut expected_tickets: [Vec<String>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut expected_artifacts: [Vec<String>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut docs_latched = false;
+    let mut ws1_eperm = false;
     let mut docs_dr_state = TccDrState::Stable;
     let mut eperm_latch_hits: usize = 0;
     let mut unlock_successes: usize = 0;
@@ -1582,19 +1583,36 @@ fn run_tier4_fuzz_sequence(
                         "step {step_idx}: session switch missing effect (active={actual_sid}, expected={sid})"
                     ));
                 }
-                // Independent zero-bleed check: Right Panel tickets & artifacts MUST match the
-                // active session's expected IDs, never a sibling session's items.
-                let actual_ticket_ids: Vec<String> = rt
+                let expected_ws_tickets: Vec<(String, &'static str, bool)> = std::iter::once(idx)
+                    .chain((0..3).filter(|&s| s != idx))
+                    .flat_map(|s| {
+                        expected_tickets[s]
+                            .iter()
+                            .map(move |id| (id.clone(), session_ids[s], s == idx))
+                    })
+                    .collect();
+                let actual_ws_tickets: Vec<(String, Vec<(&str, bool)>)> = rt
                     .shell()
                     .right_panel()
                     .tickets
                     .iter()
-                    .map(|t| t.id.clone())
+                    .map(|t| {
+                        (
+                            t.id.clone(),
+                            t.sessions
+                                .iter()
+                                .map(|s| (s.session_id.as_str(), s.is_active))
+                                .collect(),
+                        )
+                    })
                     .collect();
-                if actual_ticket_ids != expected_tickets[idx] {
+                let expected_paired: Vec<(String, Vec<(&str, bool)>)> = expected_ws_tickets
+                    .into_iter()
+                    .map(|(id, owner, active)| (id, vec![(owner, active)]))
+                    .collect();
+                if actual_ws_tickets != expected_paired {
                     return Err(format!(
-                        "step {step_idx}: cross-session ticket bleed on {sid}: got {actual_ticket_ids:?}, expected {:?}",
-                        expected_tickets[idx]
+                        "step {step_idx}: cross-session ticket projection/sessions mismatch on {sid}: got {actual_ws_tickets:?}, expected {expected_paired:?}"
                     ));
                 }
                 let actual_art_titles: Vec<String> = rt
@@ -1624,9 +1642,14 @@ fn run_tier4_fuzz_sequence(
                         labels: vec!["fuzz".into()],
                         body: "seeded".into(),
                         url: None,
+                        ..TicketEntry::default()
                     })
                     .collect();
-                expected_tickets[idx] = tickets.iter().map(|t| t.id.clone()).collect();
+                if idx == 1 && ws1_eperm {
+                    expected_tickets[1].clear();
+                } else {
+                    expected_tickets[idx] = tickets.iter().map(|t| t.id.clone()).collect();
+                }
                 rt.apply_live_data_update(LiveDataUpdate::SessionGithubIssues {
                     session_id: sid.to_owned(),
                     cwd: ws_paths[idx].clone(),
@@ -1636,17 +1659,33 @@ fn run_tier4_fuzz_sequence(
                     },
                     updated_unix_ms: clock.now_ms(),
                 });
-                let actual_ids: Vec<String> = rt
+                let expected_ws_tickets: Vec<(String, Vec<(&str, bool)>)> =
+                    std::iter::once(active_slot)
+                        .chain((0..3).filter(|&s| s != active_slot))
+                        .flat_map(|s| {
+                            expected_tickets[s].iter().map(move |id| {
+                                (id.clone(), vec![(session_ids[s], s == active_slot)])
+                            })
+                        })
+                        .collect();
+                let actual_ws_tickets: Vec<(String, Vec<(&str, bool)>)> = rt
                     .shell()
                     .right_panel()
                     .tickets
                     .iter()
-                    .map(|t| t.id.clone())
+                    .map(|t| {
+                        (
+                            t.id.clone(),
+                            t.sessions
+                                .iter()
+                                .map(|s| (s.session_id.as_str(), s.is_active))
+                                .collect(),
+                        )
+                    })
                     .collect();
-                if actual_ids != expected_tickets[active_slot] {
+                if actual_ws_tickets != expected_ws_tickets {
                     return Err(format!(
-                        "step {step_idx}: ticket update bled across sessions (active={active_slot}, got {actual_ids:?}, expected {:?})",
-                        expected_tickets[active_slot]
+                        "step {step_idx}: workspace ticket aggregation/sessions mismatch (active={active_slot}, got {actual_ws_tickets:?}, expected {expected_ws_tickets:?})"
                     ));
                 }
             }
@@ -1710,6 +1749,7 @@ fn run_tier4_fuzz_sequence(
                     // Latch Documents folder via REAL EPERM on canonicalize/read_dir when DR is
                     // Stable and folder permission is granted.
                     probe.set_path_error(&ws_paths[1], Some(io::ErrorKind::PermissionDenied));
+                    ws1_eperm = true;
                     let is_latched = matches!(
                         engine.gate_workspace_path(&ws_paths[1]),
                         owo_ctl::TccGateDecision::Paused {
@@ -1758,6 +1798,7 @@ fn run_tier4_fuzz_sequence(
                     }
                     if unlocked {
                         probe.set_path_error(&ws_paths[1], None);
+                        ws1_eperm = false;
                         docs_latched = false;
                         unlock_successes += 1;
                     } else {

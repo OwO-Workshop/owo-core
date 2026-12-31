@@ -37,6 +37,7 @@ pub(crate) enum PendingMuxReq {
         sid: String,
         cwd: String,
         is_refresh: bool,
+        is_explicit: bool,
     },
     AuthSwitch,
     AuthSwitchConfirm,
@@ -197,6 +198,7 @@ pub(crate) struct ExpiredPendingSweep {
     pub(crate) shm_timeout_err: Option<String>,
     pub(crate) print_shm_timeout: Option<(String, String)>,
     pub(crate) preset_sync: Option<bool>,
+    pub(crate) workspace_timeouts: Vec<(String, bool)>,
     pub(crate) timeout_count: u64,
     pub(crate) timed_out_kinds: Vec<&'static str>,
 }
@@ -219,6 +221,7 @@ pub(crate) fn sweep_expired_pending_reqs(
     let mut shm_timeout_err = None;
     let mut print_shm_timeout = None;
     let mut expired_preset_sync = None;
+    let mut workspace_timeouts = Vec::new();
     let mut timeout_count = 0_u64;
     let mut timed_out_kinds = Vec::new();
     for id in expired_ids {
@@ -255,7 +258,12 @@ pub(crate) fn sweep_expired_pending_reqs(
                 ));
             }
             PendingMuxReq::ServiceHealth => flags.health_pending = false,
-            PendingMuxReq::Workspace { .. } => flags.workspace_pending = false,
+            PendingMuxReq::Workspace {
+                cwd, is_refresh, ..
+            } => {
+                flags.workspace_pending = false;
+                workspace_timeouts.push((cwd, is_refresh));
+            }
             PendingMuxReq::ArtifactList { .. } => {
                 flags.artifact_list_pending = false;
                 flags.artifact_list_retry_after = Some(now_ms.saturating_add(2_000));
@@ -355,6 +363,7 @@ pub(crate) fn sweep_expired_pending_reqs(
         shm_timeout_err,
         print_shm_timeout,
         preset_sync: expired_preset_sync,
+        workspace_timeouts,
         timeout_count,
         timed_out_kinds,
     }
@@ -1886,6 +1895,7 @@ mod tests {
                     sid: "s1".into(),
                     cwd: "/tmp/ws".into(),
                     is_refresh: false,
+                    is_explicit: false,
                 },
                 stale,
             ),
@@ -1996,6 +2006,7 @@ mod tests {
         );
         assert!(!flags.health_pending);
         assert!(!flags.workspace_pending);
+        assert_eq!(sweep.workspace_timeouts, vec![("/tmp/ws".to_owned(), false)]);
         assert!(!flags.artifact_list_pending);
         assert_eq!(flags.artifact_list_retry_after, Some(now + 2_000));
         assert!(!flags.in_flight_set_cwds.contains_key("s1"));

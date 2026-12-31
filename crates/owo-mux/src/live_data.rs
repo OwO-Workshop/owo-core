@@ -684,6 +684,34 @@ pub(crate) fn sample_volumes_with_probe<P: HostProbePort + ?Sized>(
     })
 }
 
+const MAX_PARSED_GH_ISSUES: usize = 100;
+
+fn is_valid_github_slug_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Validates and normalizes a GitHub `"owner/repo"` slug (stripping optional `.git`).
+#[must_use]
+pub(crate) fn validate_github_repo_slug(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('/');
+    let mut parts = trimmed.split('/');
+    let owner = parts.next()?;
+    let raw_repo = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let repo = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
+    if !is_valid_github_slug_segment(owner) || !is_valid_github_slug_segment(repo) {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
 /// Parses `gh issue list --json number,title,state,labels,body,url` JSON into [`TicketEntry`]s.
 pub(crate) fn parse_gh_issues_json(
     raw_json: &str,
@@ -694,8 +722,8 @@ pub(crate) fn parse_gh_issues_json(
     let items = parsed
         .as_array()
         .ok_or_else(|| "expected JSON array from gh issue list".to_owned())?;
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
+    let mut out = Vec::with_capacity(items.len().min(MAX_PARSED_GH_ISSUES));
+    for item in items.iter().take(MAX_PARSED_GH_ISSUES) {
         let Some(obj) = item.as_object() else {
             continue;
         };
@@ -724,7 +752,10 @@ pub(crate) fn parse_gh_issues_json(
             .get("url")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| {
+                (s.starts_with("https://") || s.starts_with("http://"))
+                    && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+            })
             .map(ToOwned::to_owned);
         let labels: Vec<String> = obj
             .get("labels")
@@ -758,8 +789,14 @@ pub(crate) fn parse_gh_issues_json(
                 obj.get("repo")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
+                    .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                    .and_then(|s| {
+                        if s.contains('/') {
+                            validate_github_repo_slug(s)
+                        } else {
+                            Some(s.to_owned())
+                        }
+                    })
             })
             .or_else(|| fallback_repo.map(ToOwned::to_owned))
             .unwrap_or_default();
@@ -778,18 +815,25 @@ pub(crate) fn parse_gh_issues_json(
             body,
             labels,
             url,
+            ..TicketEntry::default()
         });
     }
     Ok(out)
 }
 
-fn extract_repo_from_github_url(url: &str) -> Option<String> {
-    let rest = url
+pub(crate) fn extract_repo_from_github_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let rest = trimmed
         .strip_prefix("https://github.com/")
-        .or_else(|| url.strip_prefix("http://github.com/"))?;
-    let mut parts = rest.split('/');
-    let owner = parts.next().filter(|s| !s.is_empty())?;
-    let repo = parts.next().filter(|s| !s.is_empty())?;
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))?;
+    let path_only = rest.split(['?', '#']).next()?;
+    let mut parts = path_only.split('/');
+    let owner = parts.next()?;
+    let raw_repo = parts.next()?;
+    let repo = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
+    if !is_valid_github_slug_segment(owner) || !is_valid_github_slug_segment(repo) {
+        return None;
+    }
     Some(format!("{owner}/{repo}"))
 }
 
@@ -803,14 +847,8 @@ pub(crate) fn parse_github_remote_url(raw_url: &str) -> Option<String> {
         .or_else(|| trimmed.strip_prefix("ssh://git@github.com/"))
         .or_else(|| trimmed.strip_prefix("https://github.com/"))
         .or_else(|| trimmed.strip_prefix("http://github.com/"))?;
-    let stripped = rest.strip_suffix(".git").unwrap_or(rest).trim_end_matches('/');
-    let mut parts = stripped.split('/');
-    let owner = parts.next().filter(|s| !s.is_empty() && !s.contains(char::is_whitespace))?;
-    let repo = parts.next().filter(|s| !s.is_empty() && !s.contains(char::is_whitespace))?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(format!("{owner}/{repo}"))
+    let path_only = rest.split(['?', '#']).next()?;
+    validate_github_repo_slug(path_only)
 }
 
 fn observe_mux_io_err_with_symlink<P: HostProbePort + ?Sized>(
@@ -1060,6 +1098,7 @@ pub(crate) fn parse_issue_tracker_markdown(content: &str, repo_label: &str) -> V
                 body: "Local ticket from issue-tracker.md".to_owned(),
                 labels,
                 url: None,
+                ..TicketEntry::default()
             });
             continue;
         }
@@ -1102,6 +1141,7 @@ pub(crate) fn parse_issue_tracker_markdown(content: &str, repo_label: &str) -> V
                 body: "Local ticket from issue-tracker.md".to_owned(),
                 labels: Vec::new(),
                 url: None,
+                ..TicketEntry::default()
             });
         }
     }
@@ -1175,6 +1215,7 @@ fn parse_local_ticket_file<P: HostProbePort + ?Sized>(
         },
         labels,
         url: None,
+        ..TicketEntry::default()
     })
 }
 
@@ -3620,6 +3661,8 @@ pub type SystemMetricsSnapshot = (
 pub struct LivePollInputs<'a> {
     pub session_targets: &'a [SessionPollTarget],
     pub active_workspace: Option<(&'a str, &'a Path)>,
+    /// Unique canonical workspace roots across open sessions polled in offline mode (`#684`).
+    pub ticket_workspaces: &'a [PathBuf],
     pub artifacts_dir: &'a str,
     pub auth_owner_online: bool,
     pub ptyd_owner_online: bool,
@@ -3640,6 +3683,8 @@ pub struct LivePollSchedule {
     last_artifacts_key: Option<(String, PathBuf, String)>,
     last_tickets_ms: Option<u64>,
     last_tickets_key: Option<(String, PathBuf)>,
+    last_tickets_ms_by_root: HashMap<PathBuf, u64>,
+    last_paused_by_root: HashMap<PathBuf, (TccProtectedFolder, TccGateBlockReason)>,
     last_paused_key: Option<(String, PathBuf, TccProtectedFolder, TccGateBlockReason)>,
     metrics_interval_ms: u64,
     poll_workspace: bool,
@@ -3659,6 +3704,8 @@ impl LivePollSchedule {
             last_artifacts_key: None,
             last_tickets_ms: None,
             last_tickets_key: None,
+            last_tickets_ms_by_root: HashMap::new(),
+            last_paused_by_root: HashMap::new(),
             last_paused_key: None,
             metrics_interval_ms,
             poll_workspace,
@@ -3763,6 +3810,42 @@ impl LivePollSchedule {
 
     pub(crate) fn record_tickets_completed_ms(&mut self, done_ms: u64) {
         self.last_tickets_ms = Some(done_ms);
+    }
+
+    pub(crate) fn record_root_tickets_completed_ms(&mut self, root: &Path, done_ms: u64) {
+        if let Some(entry) = self.last_tickets_ms_by_root.get_mut(root) {
+            *entry = done_ms;
+        }
+        if self
+            .last_tickets_key
+            .as_ref()
+            .is_some_and(|(_, p)| p.as_path() == root)
+        {
+            self.last_tickets_ms = Some(done_ms);
+        }
+    }
+
+    fn emit_root_paused_dedup(
+        &mut self,
+        root: &Path,
+        active_ws: Option<(&str, &Path)>,
+        folder: TccProtectedFolder,
+        reason: TccGateBlockReason,
+    ) -> Option<LiveDataUpdate> {
+        let key = (folder, reason);
+        if self.last_paused_by_root.get(root) == Some(&key) {
+            return None;
+        }
+        self.last_paused_by_root.insert(root.to_path_buf(), key);
+        let sid = active_ws
+            .filter(|(_, p)| *p == root)
+            .map_or_else(String::new, |(s, _)| s.to_owned());
+        Some(LiveDataUpdate::TccScopePaused {
+            session_id: sid,
+            cwd: root.to_path_buf(),
+            folder,
+            reason,
+        })
     }
 
     /// Polls workspace artifacts when due at `now_ms` (gated by `tcc_gate` and `ptyd_owner_online`).
@@ -3880,6 +3963,96 @@ impl LivePollSchedule {
         }
     }
 
+    /// Polls all due TCC-allowed roots in [`LivePollInputs::ticket_workspaces`] when offline,
+    /// falling back to [`Self::tick_workspace_tickets`] when `ticket_workspaces` is empty.
+    pub fn tick_workspace_tickets_all<P: HostProbePort + ?Sized>(
+        &mut self,
+        probe: &P,
+        now_ms: u64,
+        force_refresh: bool,
+        inputs: &LivePollInputs<'_>,
+        tcc_gate: &mut TccScopeGate,
+    ) -> Vec<LiveDataUpdate> {
+        if !self.poll_workspace || inputs.auth_owner_online {
+            return Vec::new();
+        }
+        if inputs.ticket_workspaces.is_empty() {
+            self.last_tickets_ms_by_root.clear();
+            self.last_paused_by_root.clear();
+            return self
+                .tick_workspace_tickets(probe, now_ms, force_refresh, inputs, tcc_gate)
+                .into_iter()
+                .collect();
+        }
+        let capped = &inputs.ticket_workspaces
+            [..inputs
+                .ticket_workspaces
+                .len()
+                .min(crate::workspace_data_engine::MAX_TICKET_ROOTS)];
+        self.last_tickets_ms_by_root
+            .retain(|r, _| capped.contains(r));
+        self.last_paused_by_root.retain(|r, _| capped.contains(r));
+        let interval_ms = u64::try_from(GITHUB_ISSUES_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+        let active_ws = inputs.active_workspace;
+        let mut updates = Vec::new();
+        for root in capped {
+            if is_placeholder_cwd(root) || crate::session_ledger::is_workspace_uri(root) {
+                continue;
+            }
+            if let TccGateDecision::Paused { folder, reason } = tcc_gate.gate_path(root) {
+                if let Some(upd) = self.emit_root_paused_dedup(root, active_ws, folder, reason) {
+                    updates.push(upd);
+                }
+                continue;
+            }
+            let due = force_refresh
+                || self
+                    .last_tickets_ms_by_root
+                    .get(root)
+                    .is_none_or(|t| now_ms.saturating_sub(*t) >= interval_ms);
+            if !due {
+                continue;
+            }
+            match fetch_workspace_tickets_with_probe(probe, root, Some(tcc_gate)) {
+                Ok(refresh) => {
+                    tcc_gate.observe_success(root);
+                    self.last_paused_by_root.remove(root);
+                    self.last_tickets_ms_by_root.insert(root.clone(), now_ms);
+                    let updated_unix_ms = probe.unix_now_ms();
+                    if let Some((active_sid, active_cwd)) = active_ws {
+                        if active_cwd == root.as_path() {
+                            self.last_paused_key = None;
+                            self.last_tickets_key = Some((active_sid.to_owned(), root.clone()));
+                            self.last_tickets_ms = Some(now_ms);
+                            updates.push(LiveDataUpdate::SessionGithubIssues {
+                                session_id: active_sid.to_owned(),
+                                cwd: root.clone(),
+                                refresh,
+                                updated_unix_ms,
+                            });
+                            continue;
+                        }
+                    }
+                    updates.push(LiveDataUpdate::GithubIssues {
+                        cwd: root.clone(),
+                        refresh,
+                        updated_unix_ms,
+                    });
+                }
+                Err((folder, reason)) => {
+                    if reason == TccGateBlockReason::EpermLatched {
+                        tcc_gate.latch_eperm(folder);
+                    }
+                    if let Some(upd) = self.emit_root_paused_dedup(root, active_ws, folder, reason)
+                    {
+                        updates.push(upd);
+                    }
+                }
+            }
+        }
+        updates
+    }
+
     /// Runs one deterministic synchronous scheduling tick at `now_ms`, returning all emitted updates.
     pub fn tick<P: HostProbePort + ?Sized>(
         &mut self,
@@ -3904,12 +4077,14 @@ impl LivePollSchedule {
         if let Some(upd) = art {
             updates.push(upd);
         }
-        if !art_paused {
-            if let Some(tkt) =
-                self.tick_workspace_tickets(probe, now_ms, force_refresh, inputs, tcc_gate)
-            {
-                updates.push(tkt);
-            }
+        if !inputs.ticket_workspaces.is_empty() || !art_paused {
+            updates.extend(self.tick_workspace_tickets_all(
+                probe,
+                now_ms,
+                force_refresh,
+                inputs,
+                tcc_gate,
+            ));
         }
         updates
     }
@@ -3919,6 +4094,7 @@ struct PollerSignal {
     shutdown: bool,
     paused: bool,
     refresh_gen: u64,
+    wake_gen: u64,
 }
 
 pub type LiveWakeCallback = Arc<dyn Fn() + Send + Sync>;
@@ -3926,6 +4102,7 @@ pub type LiveWakeCallback = Arc<dyn Fn() + Send + Sync>;
 struct PollerSharedState {
     session_targets: Mutex<Vec<SessionPollTarget>>,
     active_workspace: Mutex<Option<(String, PathBuf)>>,
+    ticket_workspaces: Mutex<Vec<PathBuf>>,
     artifacts_dir: Mutex<String>,
     tcc_gate: Mutex<TccScopeGate>,
     single_owner_online: Mutex<(bool, bool)>,
@@ -3943,6 +4120,7 @@ pub(crate) struct LivePollerInit {
     pub paused: bool,
     pub single_owner_online: (bool, bool),
     pub active_workspace: Option<(String, PathBuf)>,
+    pub ticket_workspaces: Vec<PathBuf>,
     pub artifacts_dir: String,
     pub session_targets: Vec<SessionPollTarget>,
     pub wake_callback: Option<LiveWakeCallback>,
@@ -3961,6 +4139,7 @@ impl PollerSharedState {
         Self {
             session_targets: Mutex::new(init.session_targets),
             active_workspace: Mutex::new(init.active_workspace),
+            ticket_workspaces: Mutex::new(init.ticket_workspaces),
             artifacts_dir: Mutex::new(artifacts_dir),
             tcc_gate: Mutex::new(init.tcc_gate),
             single_owner_online: Mutex::new(init.single_owner_online),
@@ -3970,6 +4149,7 @@ impl PollerSharedState {
                     shutdown: false,
                     paused: init.paused,
                     refresh_gen: 0,
+                    wake_gen: 0,
                 }),
                 Condvar::new(),
             ),
@@ -4026,6 +4206,7 @@ impl LiveDataPoller {
                 paused: false,
                 single_owner_online: (false, false),
                 active_workspace: None,
+                ticket_workspaces: Vec::new(),
                 artifacts_dir: DEFAULT_ARTIFACTS_DIR.to_owned(),
                 session_targets: Vec::new(),
                 wake_callback: None,
@@ -4120,10 +4301,28 @@ impl LiveDataPoller {
     }
 
     /// Clears the poller's active workspace (e.g. when switching to an `ExternalApp` without a
-    /// repo) so background scans do not overwrite `EXTERNAL_APP_NO_REPO_TICKETS_MSG`.
+    /// repo) while preserving multi-root [`Self::set_ticket_workspaces`] polling.
     pub fn clear_active_workspace(&self) {
         if let Ok(mut guard) = self.shared.active_workspace.lock() {
             *guard = None;
+        }
+    }
+
+    /// Updates the unique canonical workspace roots polled for cross-session offline tickets.
+    pub fn set_ticket_workspaces(&self, workspaces: Vec<PathBuf>) {
+        if let Ok(mut guard) = self.shared.ticket_workspaces.lock() {
+            if *guard != workspaces {
+                let has_new_root = workspaces.iter().any(|w| !guard.contains(w));
+                *guard = workspaces;
+                drop(guard);
+                if has_new_root {
+                    let (lock, cvar) = &self.shared.signal;
+                    if let Ok(mut sig) = lock.lock() {
+                        sig.wake_gen = sig.wake_gen.wrapping_add(1);
+                        cvar.notify_all();
+                    }
+                }
+            }
         }
     }
 
@@ -4222,13 +4421,17 @@ fn fail_closed_lock_gate() -> TccScopeGate {
 fn sync_tcc_outcome_back(
     shared_gate: &Mutex<TccScopeGate>,
     cwd: &Path,
-    update: &Option<LiveDataUpdate>,
+    update: Option<&LiveDataUpdate>,
 ) {
     let Ok(mut gate) = shared_gate.lock() else {
         return;
     };
     match update {
-        Some(LiveDataUpdate::SessionArtifacts { .. } | LiveDataUpdate::SessionGithubIssues { .. }) => {
+        Some(
+            LiveDataUpdate::SessionArtifacts { .. }
+            | LiveDataUpdate::SessionGithubIssues { .. }
+            | LiveDataUpdate::GithubIssues { .. },
+        ) => {
             gate.observe_success(cwd);
         }
         Some(LiveDataUpdate::TccScopePaused {
@@ -4252,7 +4455,7 @@ fn run_live_data_loop(
     let mut seen_refresh_gen: u64 = 0;
 
     loop {
-        let (shutdown, current_refresh_gen) = {
+        let (shutdown, current_refresh_gen, seen_wake_gen) = {
             let (lock, cvar) = &shared.signal;
             let Ok(mut guard) = lock.lock() else {
                 break;
@@ -4263,7 +4466,7 @@ fn run_live_data_loop(
                     Err(_) => return,
                 };
             }
-            (guard.shutdown, guard.refresh_gen)
+            (guard.shutdown, guard.refresh_gen, guard.wake_gen)
         };
         if shutdown {
             break;
@@ -4302,8 +4505,19 @@ fn run_live_data_loop(
         }
 
         if schedule.poll_workspace {
-            let ws_snap = shared.active_workspace.lock().ok().and_then(|g| g.clone());
-            if let Some((session_id, cwd)) = ws_snap.filter(|(_, p)| !is_placeholder_cwd(p)) {
+            let ws_snap = shared
+                .active_workspace
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .filter(|(_, p)| !is_placeholder_cwd(p));
+            let ticket_roots = shared
+                .ticket_workspaces
+                .lock()
+                .ok()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if ws_snap.is_some() || !ticket_roots.is_empty() {
                 let (auth_owner_online, ptyd_owner_online) = shared
                     .single_owner_online
                     .lock()
@@ -4316,35 +4530,41 @@ fn run_live_data_loop(
                     .ok()
                     .map(|g| g.clone())
                     .unwrap_or_else(|| DEFAULT_ARTIFACTS_DIR.to_owned());
-
+                let active_ref = ws_snap
+                    .as_ref()
+                    .map(|(sid, p)| (sid.as_str(), p.as_path()));
                 let poll_inputs = LivePollInputs {
                     session_targets: &[],
-                    active_workspace: Some((&session_id, &cwd)),
+                    active_workspace: active_ref,
+                    ticket_workspaces: &ticket_roots,
                     artifacts_dir: &art_dir,
                     auth_owner_online,
                     ptyd_owner_online,
                 };
 
-                // Never hold `shared.tcc_gate.lock()` across filesystem scans or CLI subprocesses.
-                let mut local_gate = shared
-                    .tcc_gate
-                    .lock()
-                    .map_or_else(|_| fail_closed_lock_gate(), |g| g.clone());
-                let art_upd = schedule.tick_workspace_artifacts(
-                    &probe,
-                    clock.now_ms(),
-                    force_refresh,
-                    &poll_inputs,
-                    &mut local_gate,
-                );
-                if matches!(art_upd, Some(LiveDataUpdate::SessionArtifacts { .. })) {
-                    schedule.record_artifacts_completed_ms(clock.now_ms());
-                }
-                let art_paused = matches!(art_upd, Some(LiveDataUpdate::TccScopePaused { .. }));
-                sync_tcc_outcome_back(&shared.tcc_gate, &cwd, &art_upd);
-                if let Some(upd) = art_upd {
-                    if tx.send(upd).is_err() {
-                        break;
+                let mut art_paused = false;
+                if let Some((_, ref cwd)) = ws_snap {
+                    // Never hold `shared.tcc_gate.lock()` across filesystem scans or CLI subprocesses.
+                    let mut local_gate = shared
+                        .tcc_gate
+                        .lock()
+                        .map_or_else(|_| fail_closed_lock_gate(), |g| g.clone());
+                    let art_upd = schedule.tick_workspace_artifacts(
+                        &probe,
+                        clock.now_ms(),
+                        force_refresh,
+                        &poll_inputs,
+                        &mut local_gate,
+                    );
+                    if matches!(art_upd, Some(LiveDataUpdate::SessionArtifacts { .. })) {
+                        schedule.record_artifacts_completed_ms(clock.now_ms());
+                    }
+                    art_paused = matches!(art_upd, Some(LiveDataUpdate::TccScopePaused { .. }));
+                    sync_tcc_outcome_back(&shared.tcc_gate, cwd, art_upd.as_ref());
+                    if let Some(upd) = art_upd {
+                        if tx.send(upd).is_err() {
+                            break;
+                        }
                     }
                 }
 
@@ -4352,25 +4572,37 @@ fn run_live_data_loop(
                     break;
                 }
 
-                if !art_paused {
+                if !ticket_roots.is_empty() || (!art_paused && ws_snap.is_some()) {
                     let mut ticket_gate = shared
                         .tcc_gate
                         .lock()
                         .map_or_else(|_| fail_closed_lock_gate(), |g| g.clone());
-                    let tkt_upd = schedule.tick_workspace_tickets(
+                    let tkt_updates = schedule.tick_workspace_tickets_all(
                         &probe,
                         clock.now_ms(),
                         force_refresh,
                         &poll_inputs,
                         &mut ticket_gate,
                     );
-                    if matches!(tkt_upd, Some(LiveDataUpdate::SessionGithubIssues { .. })) {
-                        schedule.record_tickets_completed_ms(clock.now_ms());
-                    }
-                    sync_tcc_outcome_back(&shared.tcc_gate, &cwd, &tkt_upd);
-                    if let Some(upd) = tkt_upd {
+                    let completed_ms = clock.now_ms();
+                    for upd in tkt_updates {
+                        match &upd {
+                            LiveDataUpdate::SessionGithubIssues { cwd, .. } => {
+                                schedule.record_tickets_completed_ms(completed_ms);
+                                schedule.record_root_tickets_completed_ms(cwd, completed_ms);
+                                sync_tcc_outcome_back(&shared.tcc_gate, cwd, Some(&upd));
+                            }
+                            LiveDataUpdate::GithubIssues { cwd, .. } => {
+                                schedule.record_root_tickets_completed_ms(cwd, completed_ms);
+                                sync_tcc_outcome_back(&shared.tcc_gate, cwd, Some(&upd));
+                            }
+                            LiveDataUpdate::TccScopePaused { cwd, .. } => {
+                                sync_tcc_outcome_back(&shared.tcc_gate, cwd, Some(&upd));
+                            }
+                            _ => {}
+                        }
                         if tx.send(upd).is_err() {
-                            break;
+                            return;
                         }
                     }
                 }
@@ -4384,7 +4616,10 @@ fn run_live_data_loop(
         let (lock, cvar) = &shared.signal;
         if let Ok(guard) = lock.lock() {
             let _ = cvar.wait_timeout_while(guard, POLLER_SLEEP_SLICE, |s| {
-                !s.shutdown && !s.paused && s.refresh_gen == seen_refresh_gen
+                !s.shutdown
+                    && !s.paused
+                    && s.refresh_gen == seen_refresh_gen
+                    && s.wake_gen == seen_wake_gen
             });
         }
     }
@@ -5180,6 +5415,7 @@ mod daemon_health_tests {
             let inputs = LivePollInputs {
                 session_targets: &[],
                 active_workspace: Some(("s1", docs_repo.as_path())),
+                ticket_workspaces: &[],
                 artifacts_dir: DEFAULT_ARTIFACTS_DIR,
                 auth_owner_online: auth_on,
                 ptyd_owner_online: ptyd_on,
@@ -6417,6 +6653,7 @@ mod daemon_health_tests {
         let inputs = LivePollInputs {
             session_targets: &[],
             active_workspace: Some(("local-1", link_ws.as_path())),
+            ticket_workspaces: &[],
             artifacts_dir: DEFAULT_ARTIFACTS_DIR,
             auth_owner_online: false,
             ptyd_owner_online: false,
@@ -6519,6 +6756,152 @@ mod daemon_health_tests {
             LiveDataUpdate::SessionAgentTelemetry { session_id, ctx_pct: Some(_), .. } if session_id == "pty-shell-2"
         )));
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn offline_multi_root_schedule_polls_allowed_roots_without_blocking_on_tcc_paused_root(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let probe = FakeHostProbe::new();
+        let fake_home = PathBuf::from("/sim/home");
+        let docs_repo = fake_home.join("Documents/locked-repo");
+        let work_a = PathBuf::from("/sim/work/repo-a");
+        let work_b = PathBuf::from("/sim/work/repo-b");
+
+        probe.set_env("HOME", &fake_home);
+        probe.set_unix_now_ms(1_750_000_000_000);
+        probe.add_file(
+            docs_repo.join("docs/agents/issue-tracker.md"),
+            "- [ ] #900 Locked\n",
+            1_700_000_000,
+        );
+        probe.add_file(
+            work_a.join("docs/agents/issue-tracker.md"),
+            "- [ ] #101 Work A\n",
+            1_700_000_000,
+        );
+        probe.add_file(
+            work_b.join("docs/agents/issue-tracker.md"),
+            "- [ ] #202 Work B\n",
+            1_700_000_000,
+        );
+
+        let mut gate = TccScopeGate::with_home(Some(fake_home));
+        let mut schedule = LivePollSchedule::new(SYSTEM_METRICS_INTERVAL, true);
+        let roots = vec![docs_repo.clone(), work_a.clone(), work_b.clone()];
+        let inputs = LivePollInputs {
+            session_targets: &[],
+            active_workspace: Some(("s-docs", docs_repo.as_path())),
+            ticket_workspaces: &roots,
+            artifacts_dir: DEFAULT_ARTIFACTS_DIR,
+            auth_owner_online: false,
+            ptyd_owner_online: false,
+        };
+
+        let updates = schedule.tick(&probe, 10_000, false, &inputs, &mut gate);
+        assert!(
+            updates.iter().any(|u| matches!(
+                u,
+                LiveDataUpdate::TccScopePaused { cwd, folder: TccProtectedFolder::Documents, .. }
+                    if cwd == &docs_repo
+            )),
+            "paused Documents root must still report TccScopePaused"
+        );
+        assert!(
+            updates.iter().any(|u| matches!(
+                u,
+                LiveDataUpdate::GithubIssues { cwd, refresh, .. }
+                    if cwd == &work_a && refresh.tickets.len() == 1 && refresh.tickets[0].id == "#101"
+            )),
+            "allowed work_a root must poll even when active Documents root is TCC-paused"
+        );
+        assert!(
+            updates.iter().any(|u| matches!(
+                u,
+                LiveDataUpdate::GithubIssues { cwd, refresh, .. }
+                    if cwd == &work_b && refresh.tickets.len() == 1 && refresh.tickets[0].id == "#202"
+            )),
+            "allowed work_b root must poll even when active Documents root is TCC-paused"
+        );
+        assert_eq!(
+            probe.path_probe_count(&docs_repo),
+            0,
+            "TCC-paused Documents root must execute zero FS probes"
+        );
+
+        let shrunk = vec![work_a.clone()];
+        let shrunk_inputs = LivePollInputs {
+            session_targets: &[],
+            active_workspace: Some(("s-a", work_a.as_path())),
+            ticket_workspaces: &shrunk,
+            artifacts_dir: DEFAULT_ARTIFACTS_DIR,
+            auth_owner_online: false,
+            ptyd_owner_online: false,
+        };
+        let _ = schedule.tick(&probe, 11_000, false, &shrunk_inputs, &mut gate);
+        assert!(!schedule.last_tickets_ms_by_root.contains_key(&work_b));
+        assert!(!schedule.last_paused_by_root.contains_key(&docs_repo));
+        Ok(())
+    }
+
+    #[test]
+    fn github_slug_validator_and_gh_issue_json_bounds_reject_malformed_inputs(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            validate_github_repo_slug("OwO-Workshop/owo-core.git").as_deref(),
+            Some("OwO-Workshop/owo-core")
+        );
+        for bad in [
+            "",
+            "single",
+            "a/b/c",
+            "../evil",
+            "owner/..",
+            "./repo",
+            "owner/repo?x=1",
+            "owner/repo#frag",
+            "owner/repo\u{202e}txt",
+            "owner/repo with space",
+        ] {
+            assert_eq!(
+                validate_github_repo_slug(bad),
+                None,
+                "must reject malformed slug: {bad:?}"
+            );
+        }
+        assert_eq!(
+            extract_repo_from_github_url("https://github.com/OwO-Workshop/owo-core.git?tab=1#top")
+                .as_deref(),
+            Some("OwO-Workshop/owo-core")
+        );
+        assert_eq!(
+            extract_repo_from_github_url("https://github.com/../evil/issues/1"),
+            None
+        );
+
+        let mut items = Vec::new();
+        for i in 1..=125 {
+            items.push(serde_json::json!({
+                "number": i,
+                "title": format!("Issue {i}"),
+                "state": "OPEN",
+                "url": if i == 1 {
+                    "javascript:alert(1)"
+                } else if i == 2 {
+                    "https://github.com/OwO-Workshop/owo-core/issues/2\nEvil"
+                } else {
+                    "https://github.com/OwO-Workshop/owo-core/issues/3"
+                }
+            }));
+        }
+        let parsed = parse_gh_issues_json(&serde_json::Value::Array(items).to_string(), None)?;
+        assert_eq!(parsed.len(), MAX_PARSED_GH_ISSUES);
+        assert_eq!(parsed[0].url, None, "javascript: URL must be stripped");
+        assert_eq!(parsed[1].url, None, "URL with control char must be stripped");
+        assert_eq!(
+            parsed[2].url.as_deref(),
+            Some("https://github.com/OwO-Workshop/owo-core/issues/3")
+        );
         Ok(())
     }
 }

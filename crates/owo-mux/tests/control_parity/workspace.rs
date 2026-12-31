@@ -582,3 +582,331 @@ pub(super) fn git_workspace_auto_primes_once_and_wakes_host() -> Result {
     shutdown_res?;
     result
 }
+
+fn exercise_cross_session_tickets_fold_down(
+    root: &Path,
+    entry: Entry,
+    inject_duplicate_leaf: bool,
+) -> Result<Value> {
+    use owo_cli::rpc_client::default_hello_params;
+    use owo_ctl::{CtlClient, PeerRole};
+    use std::os::unix::net::UnixStream;
+
+    let repo_alpha = root.join("repo-alpha");
+    let repo_beta = root.join("repo-beta");
+    let plain_dir = root.join("plain-scratch");
+    fs::create_dir_all(repo_alpha.join(".git"))?;
+    fs::create_dir_all(repo_beta.join(".git"))?;
+    fs::create_dir_all(&plain_dir)?;
+
+    let hub = IsolatedHub::start_in_dir(root)?;
+    let socket = hub.socket().to_path_buf();
+
+    let (store, _) = AuthStore::open(&root.join("auth.db"))?;
+    let mut owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+    owner.set_startup_perm_audit(false);
+    let helper = root.join("probe-multi");
+    let marker = root.join("multi-calls");
+    fs::write(
+        &helper,
+        format!(
+            r#"#!/bin/sh
+set -eu
+test "$1" = --workspace
+BASE=$(basename "$PWD")
+echo "$BASE" >> '{}'
+case "$BASE" in
+  repo-alpha)
+    echo '{{"issues":[{{"number":101,"title":"Alpha feature","state":"OPEN","repo":"OwO-Workshop/repo-alpha"}}],"profiles":[],"quota":null}}'
+    ;;
+  repo-beta)
+    echo '{{"issues":[{{"number":202,"title":"Beta feature","state":"OPEN","repo":"OwO-Workshop/repo-beta"}}],"profiles":[],"quota":null}}'
+    ;;
+  *)
+    echo '{{"issues":[],"profiles":[],"quota":null}}'
+    ;;
+esac
+"#,
+            marker.display()
+        ),
+    )?;
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
+    owner.set_workspace_helper(helper, Duration::from_millis(1400));
+
+    let ptyd_dir = root.join("ptyd");
+    fs::create_dir(&ptyd_dir)?;
+    let mut ptyd = PtydDaemon::start(
+        socket.clone(),
+        PtydService::open(PtydConfig::in_dir(&ptyd_dir))?,
+    )?;
+    until(|| Ok(ptyd.is_connected()))?;
+
+    let mut observer = hub.connect_client()?;
+    for (sid, title, cwd) in [
+        ("sess-alpha", "Alpha", &repo_alpha),
+        ("sess-beta", "Beta", &repo_beta),
+        ("sess-plain", "Scratch", &plain_dir),
+    ] {
+        observer.dispatch_dynamic(
+            "ptyd",
+            "session_create",
+            serde_json::from_value(json!({
+                "title": title,
+                "session_id": sid,
+                "program": "/bin/cat",
+                "cwd": cwd
+            }))?,
+            None,
+        )?;
+    }
+
+    let mut osrs_hello = default_hello_params();
+    osrs_hello.role = PeerRole::Product;
+    osrs_hello.client.service_id = Some("osrs".into());
+    osrs_hello.client.instance_id = format!("osrs-684-{}", std::process::id());
+    let mut osrs_client = CtlClient::<UnixStream>::connect(&socket, LIMIT)?;
+    osrs_client.handshake(&osrs_hello)?;
+    osrs_client.call(
+        "service.register",
+        serde_json::from_value(json!({
+            "service_id": "osrs",
+            "version": "2.0.0",
+            "pid": std::process::id(),
+            "capabilities": ["state", "commands"],
+            "abilities": {"commands": []}
+        }))?,
+    )?;
+    osrs_client.call(
+        "state.publish",
+        serde_json::from_value(json!({
+            "service_id": "osrs",
+            "key": "osrs.session",
+            "payload": {
+                "session_id": "osrs:main",
+                "service_id": "osrs",
+                "title": "Old School RuneScape",
+                "running": true,
+                "state": "running",
+                "world": 330,
+                "pid": 4242,
+                "docked": true
+            }
+        }))?,
+    )?;
+
+    let mut daemon = AuthDaemon::connect(&socket, LIMIT, owner)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let auth = {
+        let signal = stop.clone();
+        thread::spawn(move || daemon.run_until(&signal))
+    };
+
+    let fixture = MuxControlFixture::builder(format!("wp-684-{entry:?}"))
+        .attach_to_hub(&hub)
+        .use_live_host_probe()
+        .initial_cwd(repo_alpha.clone())
+        .spawn()?;
+    let mux = Arc::clone(fixture.runtime());
+
+    let result = (|| -> Result<Value> {
+        until(|| {
+            let guard = mux.lock().map_err(|_| "Mux lock")?;
+            let rail = guard.shell().left_rail();
+            let panel = guard.shell().right_panel();
+            let has_osrs = rail.sessions().iter().any(|s| s.id == "osrs:main");
+            let has_alpha = panel.tickets.iter().any(|t| t.title == "Alpha feature");
+            let has_beta = panel.tickets.iter().any(|t| t.title == "Beta feature");
+            Ok(has_osrs && has_alpha && has_beta)
+        })?;
+
+        let mut select_session_control = |sid: &str| -> Result {
+            let _ = observer.dispatch_dynamic(
+                "mux",
+                "session_select",
+                serde_json::from_value(json!({"session_id": sid}))?,
+                None,
+            )?;
+            until(|| Ok(fixture.status()?["active_session_id"] == sid))
+        };
+
+        select_session_control("osrs:main")?;
+        let tickets_on_osrs: Vec<String> = {
+            let guard = mux.lock().map_err(|_| "Mux lock")?;
+            let panel = guard.shell().right_panel();
+            assert!(panel.ctx_agent.is_none());
+            for t in &panel.tickets {
+                assert!(
+                    t.sessions.iter().all(|s| s.session_id != "osrs:main" && !s.is_active),
+                    "ExternalApp must never be linked into ticket sessions: {:?}",
+                    t.sessions
+                );
+            }
+            panel.tickets.iter().map(|t| t.title.clone()).collect()
+        };
+        assert_eq!(tickets_on_osrs, vec!["Alpha feature", "Beta feature"]);
+
+        select_session_control("sess-plain")?;
+        let (tickets_on_plain, beta_idx) = {
+            let guard = mux.lock().map_err(|_| "Mux lock")?;
+            let panel = guard.shell().right_panel();
+            assert!(panel.ctx_agent.is_none());
+            let alpha_sids: Vec<&str> = panel
+                .tickets
+                .iter()
+                .find(|t| t.title == "Alpha feature")
+                .map(|t| t.sessions.iter().map(|s| s.session_id.as_str()).collect())
+                .unwrap_or_default();
+            let beta_sids: Vec<&str> = panel
+                .tickets
+                .iter()
+                .find(|t| t.title == "Beta feature")
+                .map(|t| t.sessions.iter().map(|s| s.session_id.as_str()).collect())
+                .unwrap_or_default();
+            assert_eq!(alpha_sids, vec!["sess-alpha"]);
+            assert_eq!(beta_sids, vec!["sess-beta"]);
+            let titles: Vec<String> = panel.tickets.iter().map(|t| t.title.clone()).collect();
+            let idx = panel
+                .tickets
+                .iter()
+                .position(|t| t.title == "Beta feature")
+                .ok_or("missing Beta feature ticket")?;
+            (titles, idx)
+        };
+        assert_eq!(tickets_on_plain, vec!["Alpha feature", "Beta feature"]);
+
+        let rev_before = fixture.status()?["selection_revision"]
+            .as_u64()
+            .ok_or("missing selection_revision")?;
+
+        match entry {
+            Entry::Simulator => {
+                fixture.click_target(&format!("right_ticket_fold_{beta_idx}"))?;
+                until(|| {
+                    Ok(mux
+                        .lock()
+                        .map_err(|_| "Mux lock")?
+                        .shell()
+                        .right_panel()
+                        .is_ticket_expanded(beta_idx))
+                })?;
+                fixture.click_target(&format!("right_ticket_session_{beta_idx}_sess-beta"))?;
+            }
+            _ => {
+                let reply = invoke_frontend(
+                    entry,
+                    &socket,
+                    "mux",
+                    "session_select",
+                    json!({"session_id": "sess-beta"}),
+                )?
+                .ok_or("missing mux.session_select reply")?;
+                assert_eq!(reply["active_session_id"], "sess-beta", "{reply}");
+            }
+        }
+        until(|| Ok(fixture.status()?["active_session_id"] == "sess-beta"))?;
+
+        if inject_duplicate_leaf {
+            let _ = invoke_frontend(
+                Entry::Cli,
+                &socket,
+                "mux",
+                "session_select",
+                json!({"session_id": "sess-alpha"}),
+            )?;
+            until(|| Ok(fixture.status()?["active_session_id"] == "sess-alpha"))?;
+            let _ = invoke_frontend(
+                Entry::Cli,
+                &socket,
+                "mux",
+                "session_select",
+                json!({"session_id": "sess-beta"}),
+            )?;
+            until(|| Ok(fixture.status()?["active_session_id"] == "sess-beta"))?;
+        }
+
+        let status_after = fixture.status()?;
+        let rev_after = status_after["selection_revision"]
+            .as_u64()
+            .ok_or("missing post selection_revision")?;
+        let beta_session_active = {
+            let guard = mux.lock().map_err(|_| "Mux lock")?;
+            guard
+                .shell()
+                .right_panel()
+                .tickets
+                .iter()
+                .find(|t| t.title == "Beta feature")
+                .is_some_and(|t| {
+                    t.sessions
+                        .iter()
+                        .any(|s| s.session_id == "sess-beta" && s.is_active)
+                })
+        };
+        assert!(beta_session_active);
+        let calls = count_lines(&marker)?;
+        assert_eq!(calls, 2, "only the 2 git repos should auto-prime once each");
+        Ok(json!({
+            "tickets_on_osrs": tickets_on_osrs,
+            "tickets_on_plain": tickets_on_plain,
+            "active_session_id": status_after["active_session_id"],
+            "last_selection_action": status_after["last_selection_action"],
+            "selection_delta": rev_after.saturating_sub(rev_before),
+            "beta_session_active": beta_session_active,
+            "helper_calls": calls,
+        }))
+    })();
+
+    let shutdown_res = fixture.shutdown();
+    drop(osrs_client);
+    stop.store(true, Ordering::SeqCst);
+    let auth_res = auth.join().map_err(|_| "daemon panic");
+    ptyd.stop();
+    let trace = result?;
+    shutdown_res?;
+    auth_res??;
+    Ok(trace)
+}
+
+pub(super) fn cross_session_tickets_fold_down_and_session_select_parity() -> Result {
+    let mut traces = Vec::new();
+    for (entry, label) in [
+        (Entry::Simulator, "Mux"),
+        (Entry::Cli, "CLI"),
+        (Entry::Mcp, "MCP"),
+    ] {
+        let root = FixtureTempDir::new(&format!("wp-684-{label}"))?;
+        let trace = exercise_cross_session_tickets_fold_down(root.path(), entry, false)?;
+        println!(
+            "{}",
+            json!({"action":"mux.session_select#684-ticket-fold-down","entry":label,"trace":trace})
+        );
+        traces.push(trace);
+    }
+    assert_parity_traces_match(&traces, "mux.session_select#684-ticket-fold-down")?;
+
+    let fault_root = FixtureTempDir::new("wp-684-fault")?;
+    let fault = exercise_cross_session_tickets_fold_down(fault_root.path(), Entry::Mcp, true)?;
+    assert_real_fault_rejected(
+        &traces[0],
+        &fault,
+        &[
+            "tickets_on_osrs",
+            "tickets_on_plain",
+            "active_session_id",
+            "last_selection_action",
+            "beta_session_active",
+            "helper_calls",
+        ],
+        "mux.session_select#684-ticket-fold-down",
+    )?;
+    println!(
+        "{}",
+        json!({
+            "action": "mux.session_select",
+            "case": "cross-session multi-repo tickets across ExternalApp/non-git PTY, fold-down session selection parity across Mux, CLI and MCP",
+            "duplicate_control": "detected",
+            "status": "verified"
+        })
+    );
+    Ok(())
+}

@@ -400,6 +400,7 @@ fn ticket_modal_wraps_more_than_5_lines_exposes_copy_url_and_queues_clipboard() 
         body: long_body.into(),
         labels: vec!["phase:3".into()],
         url: Some(issue_url.into()),
+        ..TicketEntry::default()
     }];
     shell.right_panel_mut().tickets_updated_unix_ms = Some(1_000_000);
     shell.right_panel_mut().now_unix_ms_override = Some(1_012_000);
@@ -518,6 +519,7 @@ fn right_panel_tickets_tab_shows_live_updated_timestamp_footer_and_fallback() ->
                 body: "Body".into(),
                 labels: Vec::new(),
                 url: None,
+                ..TicketEntry::default()
             }],
             empty_message: String::new(),
         },
