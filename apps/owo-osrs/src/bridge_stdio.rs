@@ -7,16 +7,20 @@
 
 use std::future::Future;
 use std::path::Path;
+use std::time::Duration;
 
+use owo_ctl::MAX_FRAME_BYTES;
 use owo_ctl::peer::{PeerAuthPolicy, VerifiedPeer};
+use owo_ctl::tokio_host::{
+    AsyncFrameReader, connect_verified_async, default_peer_auth_policy_async,
+    reverify_post_hello_peer_async, write_raw_frame_async,
+};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-use crate::ctl_transport::{
-    RawFrameReader, connect_verified_async, default_peer_auth_policy_async,
-    reverify_post_hello_peer_async, write_raw_frame,
-};
 use crate::error::DaemonError;
+
+const BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Hook invoked once before forwarding the first server reply frame (the `hello` response)
 /// from `owod` to `stdout`, enabling fail-closed cold-`launchd` peer re-verification and
@@ -61,21 +65,21 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     V: PostHelloVerifier<S>,
 {
-    let mut stdin_reader = RawFrameReader::new();
-    let mut sock_reader = RawFrameReader::new();
+    let mut stdin_reader = AsyncFrameReader::new();
+    let mut sock_reader = AsyncFrameReader::new();
     let mut reverified_post_hello = false;
 
     loop {
         tokio::select! {
             biased;
-            in_res = stdin_reader.next_frame(&mut stdin) => {
+            in_res = stdin_reader.next_raw_payload(&mut stdin) => {
                 let Some(payload) = in_res? else {
                     let _ = sock.shutdown().await;
                     return Ok(());
                 };
-                write_raw_frame(&mut sock, &payload).await?;
+                write_raw_frame_async(&mut sock, &payload, MAX_FRAME_BYTES).await?;
             }
-            sock_res = sock_reader.next_frame(&mut sock) => {
+            sock_res = sock_reader.next_raw_payload(&mut sock) => {
                 let Some(payload) = sock_res? else {
                     let _ = stdout.flush().await;
                     return Ok(());
@@ -85,7 +89,7 @@ where
                     verifier.verify_post_hello(&sock).await?;
                     reverified_post_hello = true;
                 }
-                write_raw_frame(&mut stdout, &payload).await?;
+                write_raw_frame_async(&mut stdout, &payload, MAX_FRAME_BYTES).await?;
             }
         }
     }
@@ -133,7 +137,7 @@ pub async fn run_bridge_stdio_with_policy(
     policy: PeerAuthPolicy,
 ) -> Result<(), DaemonError> {
     owo_ctl::transport::validate_socket_path(socket_path)?;
-    let (sock, peer) = connect_verified_async(socket_path, &policy).await?;
+    let (sock, peer) = connect_verified_async(socket_path, BRIDGE_CONNECT_TIMEOUT, &policy).await?;
     relay_stdio_streams(
         tokio::io::stdin(),
         tokio::io::stdout(),
@@ -146,7 +150,7 @@ pub async fn run_bridge_stdio_with_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ctl_transport::{MAX_JSON_DEPTH, RawFrameReader, write_raw_frame};
+    use owo_ctl::MAX_JSON_DEPTH;
     use owo_ctl::error::CtlError;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
@@ -174,22 +178,22 @@ mod tests {
 
         // Bridge -> owod
         let req_bytes = br#"{"type":"req","id":1,"method":"hello","params":{}}"#;
-        write_raw_frame(&mut fake_stdin_tx, req_bytes).await?;
+        write_raw_frame_async(&mut fake_stdin_tx, req_bytes, MAX_FRAME_BYTES).await?;
 
-        let mut server_reader = RawFrameReader::new();
+        let mut server_reader = AsyncFrameReader::new();
         let received = server_reader
-            .next_frame(&mut sock_server)
+            .next_raw_payload(&mut sock_server)
             .await?
             .ok_or("expected frame on server socket")?;
         assert_eq!(received, req_bytes);
 
         // owod -> Bridge
         let resp_bytes = br#"{"type":"res","id":1,"ok":true,"result":{"protocol":"owo-ctl"}}"#;
-        write_raw_frame(&mut sock_server, resp_bytes).await?;
+        write_raw_frame_async(&mut sock_server, resp_bytes, MAX_FRAME_BYTES).await?;
 
-        let mut stdout_reader = RawFrameReader::new();
+        let mut stdout_reader = AsyncFrameReader::new();
         let echoed = stdout_reader
-            .next_frame(&mut fake_stdout_rx)
+            .next_raw_payload(&mut fake_stdout_rx)
             .await?
             .ok_or("expected frame on stdout")?;
         assert_eq!(echoed, resp_bytes);
@@ -219,18 +223,18 @@ mod tests {
 
         // Bridge sends hello request to owod.
         let req_bytes = br#"{"type":"req","id":1,"method":"hello","params":{}}"#;
-        write_raw_frame(&mut fake_stdin_tx, req_bytes).await?;
+        write_raw_frame_async(&mut fake_stdin_tx, req_bytes, MAX_FRAME_BYTES).await?;
 
-        let mut server_reader = RawFrameReader::new();
+        let mut server_reader = AsyncFrameReader::new();
         let received = server_reader
-            .next_frame(&mut sock_server)
+            .next_raw_payload(&mut sock_server)
             .await?
             .ok_or("expected hello frame on mock server")?;
         assert_eq!(received, req_bytes);
 
         // Mock server sends hello reply; post-hello hook fails closed with PeerAuth.
         let resp_bytes = br#"{"type":"res","id":1,"ok":true,"result":{"protocol":"owo-ctl"}}"#;
-        write_raw_frame(&mut sock_server, resp_bytes).await?;
+        write_raw_frame_async(&mut sock_server, resp_bytes, MAX_FRAME_BYTES).await?;
 
         let err = relay.await?;
         assert!(

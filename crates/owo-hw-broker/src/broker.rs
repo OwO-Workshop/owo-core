@@ -6,7 +6,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,16 +14,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
-    drain_stream_fd, drain_wake_fd, generate_idempotency_key, recv_stream_fd, write_frame,
-    AbilityManifest, BackoffConfig, CaptureRequest, CaptureResult, ClientIdentity, Clock,
-    CommandSpec, CtlError, DaemonHost, DrawCmd, Envelope, ErrorCode, EventEmitParams, EventReactor,
+    generate_idempotency_key, recv_stream_fd, resolve_stream_fd_kind, write_frame, AbilityManifest,
+    BackoffConfig, CaptureRequest, CaptureResult, ClientIdentity, Clock, CommandSpec, CtlError,
+    DaemonHost, DaemonSessionState, DaemonStepError, DrawCmd, Envelope, ErrorCode, EventEmitParams,
     EventSpec, FdPollerWaker, HelloParams, HostEvent, HostStep, InjectBatchParams, InjectEvent,
-    PeerAuthPolicy, PeerRole, PendingStreamOpen, PollEvent, ProductDaemonRunner, RegisterParams,
-    RiskTier, RunnerExit, ServiceCallParams, SessionExit, StatePublishParams, StepAction,
-    StreamCloseParams, StreamFdKind, StreamOpenNotify, StreamOpenParams, StreamOpenResult,
-    StreamTransport, SummaryState, SurfaceSpec, SyncCursor, SyncStep, UptimeClock,
-    FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, METHOD_STREAM_CLOSE,
-    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    PeerAuthPolicy, PeerRole, PendingStreamOpen, ProductDaemonRunner, ReactorFd, ReactorOptions,
+    ReactorStep, RegisterParams, RiskTier, RunnerExit, ServiceCallParams, SessionExit,
+    StatePublishParams, StepAction, StreamCloseParams, StreamFdKind, StreamOpenNotify,
+    StreamOpenParams, StreamOpenResult, StreamTransport, SummaryState, SurfaceSpec, SyncCursor,
+    SyncStep, UptimeClock, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
+    METHOD_STREAM_CLOSE, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_STR,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -1080,7 +1081,7 @@ impl HwBroker {
             || self.permission_watch.is_none()
     }
 
-    /// Returns the underlying `EVFILT_PROC` `kqueue` fd for outer [`EventReactor`] registration.
+    /// Returns the underlying `EVFILT_PROC` `kqueue` fd for outer [`owo_ctl::EventReactor`] registration.
     #[must_use]
     pub fn proc_watcher_kq_fd(&self) -> Option<RawFd> {
         self.leases.proc_watcher_kq_fd()
@@ -1104,7 +1105,7 @@ impl HwBroker {
         Arc::clone(&self.session_wakeups)
     }
 
-    /// Computes the exact next timer deadline for [`EventReactor::wait`], returning `None`
+    /// Computes the exact next timer deadline for [`owo_ctl::EventReactor::wait`], returning `None`
     /// (indefinite `kqueue` wait, **0 timer wakeups**) whenever the broker is completely idle.
     #[must_use]
     pub fn next_wake_timeout(&self) -> Option<Duration> {
@@ -2040,7 +2041,6 @@ pub fn run_owod_service_loop_with_wake(
     shutdown: &AtomicBool,
     wake_fd: Option<RawFd>,
 ) -> Result<(), HwError> {
-    let fatal_error: std::cell::RefCell<Option<HwError>> = std::cell::RefCell::new(None);
     let mut last_logged_err: Option<String> = None;
     let mut runner = ProductDaemonRunner::new_uptime(
         BackoffConfig::default(),
@@ -2048,64 +2048,46 @@ pub fn run_owod_service_loop_with_wake(
     )
     .with_socket_path(socket_path);
 
-    let cursor_slot = std::cell::RefCell::new(SyncCursor::new());
-    let idempotency_slot = std::cell::RefCell::new(owo_ctl::IdempotencyTable::default());
-    let exit = runner.run(
+    let mut ctx = ();
+    let exit = runner.run_stateful(
         shutdown,
-        || {
-            let idem = std::mem::take(&mut *idempotency_slot.borrow_mut());
-            match connect_hw_session(socket_path, &broker, cursor_slot.borrow().clone(), idem) {
-                Ok(session) => {
-                    last_logged_err = None;
-                    Ok(Some(session))
-                }
-                Err(boxed) => {
-                    let (err, idem_back) = *boxed;
-                    *idempotency_slot.borrow_mut() = idem_back;
-                    match err {
-                        HwError::Ctl(err) => {
-                            let msg = err.to_string();
-                            if last_logged_err.as_deref() != Some(msg.as_str()) {
-                                eprintln!(
-                                    "owo-hw-broker: hub connect/register failed (will retry): {msg}"
-                                );
-                                last_logged_err = Some(msg);
-                            }
-                            Err(err)
-                        }
-                        err => {
-                            *fatal_error.borrow_mut() = Some(err);
-                            Ok(None)
-                        }
-                    }
-                }
+        &mut ctx,
+        |(), session_state| match connect_hw_session(socket_path, &broker, session_state) {
+            Ok(session) => {
+                last_logged_err = None;
+                Ok(session)
             }
+            Err(HwError::Ctl(CtlError::LockPoisoned)) => {
+                Err(DaemonStepError::Fatal(HwError::Ctl(CtlError::LockPoisoned)))
+            }
+            Err(HwError::Ctl(err)) => {
+                let msg = err.to_string();
+                if last_logged_err.as_deref() != Some(msg.as_str()) {
+                    eprintln!("owo-hw-broker: hub connect/register failed: {msg}");
+                    last_logged_err = Some(msg);
+                }
+                Err(DaemonStepError::Ctl(err))
+            }
+            Err(err) => Err(DaemonStepError::Fatal(err)),
         },
-        |maybe_session| {
-            let Some((mut host, mut published_state)) = maybe_session else {
-                return SessionExit::Shutdown;
-            };
-            let outcome =
-                match serve_hw_session(&mut host, &mut published_state, &broker, shutdown, wake_fd)
-                {
-                    Ok(session_exit) => session_exit,
-                    Err(HwError::Ctl(err)) if err.is_peer_closed() => SessionExit::Disconnected,
-                    Err(HwError::Ctl(err)) => SessionExit::Error(err),
-                    Err(err) => {
-                        *fatal_error.borrow_mut() = Some(err);
-                        SessionExit::Shutdown
+        |(), session_state, (host, mut published_state)| {
+            host.run_and_save_state(session_state, |host| {
+                if let Some(exit) = host.take_pending_exit() {
+                    return Ok(exit);
+                }
+                match serve_hw_session(host, &mut published_state, &broker, shutdown, wake_fd) {
+                    Ok(session_exit) => Ok(session_exit),
+                    Err(HwError::Ctl(CtlError::LockPoisoned)) => {
+                        Err(DaemonStepError::Fatal(HwError::Ctl(CtlError::LockPoisoned)))
                     }
-                };
-            let (cursor, idem) = host.into_cursor_and_idempotency();
-            *cursor_slot.borrow_mut() = cursor;
-            *idempotency_slot.borrow_mut() = idem;
-            outcome
+                    Err(HwError::Ctl(err)) if err.is_peer_closed() => Ok(SessionExit::Disconnected),
+                    Err(HwError::Ctl(err)) => Err(DaemonStepError::Ctl(err)),
+                    Err(err) => Err(DaemonStepError::Fatal(err)),
+                }
+            })
         },
-    );
+    )?;
 
-    if let Some(err) = fatal_error.into_inner() {
-        return Err(err);
-    }
     if exit == RunnerExit::SecurityHalted {
         return Err(HwError::Ctl(CtlError::PeerAuth(
             runner.last_error().map_or_else(
@@ -2125,17 +2107,16 @@ struct PublishedHwState {
     pending_perm_report: Option<(u64, &'static str)>,
     perm_report_hold: Option<&'static str>,
     auth_online: bool,
-    next_perm_report_id: u64,
 }
 
 impl PublishedHwState {
-    fn publish_if_changed<W: io::Write>(
+    fn publish_if_changed(
         &mut self,
-        stream: &mut W,
+        host: &mut DaemonHost<std::os::unix::net::UnixStream>,
         display: &DisplayActiveState,
         permissions: &PermissionsState,
-        max_frame_bytes: usize,
     ) -> Result<(), HwError> {
+        let max_frame_bytes = host.max_frame_bytes();
         if !self
             .display_active
             .as_ref()
@@ -2147,7 +2128,7 @@ impl PublishedHwState {
                 SummaryState::Idle
             };
             publish_state_notify(
-                stream,
+                host.stream_mut(),
                 STATE_KEY_DISPLAY_ACTIVE,
                 summary,
                 display,
@@ -2166,7 +2147,7 @@ impl PublishedHwState {
                 SummaryState::Idle
             };
             publish_state_notify(
-                stream,
+                host.stream_mut(),
                 STATE_KEY_PERMISSIONS,
                 summary,
                 permissions,
@@ -2174,15 +2155,14 @@ impl PublishedHwState {
             )?;
             self.permissions = Some(permissions.clone());
         }
-        self.report_input_monitoring_if_changed(stream, permissions, max_frame_bytes)?;
+        self.report_input_monitoring_if_changed(host, permissions)?;
         Ok(())
     }
 
-    fn report_input_monitoring_if_changed<W: io::Write>(
+    fn report_input_monitoring_if_changed(
         &mut self,
-        stream: &mut W,
+        host: &mut DaemonHost<std::os::unix::net::UnixStream>,
         permissions: &PermissionsState,
-        max_frame_bytes: usize,
     ) -> Result<(), HwError> {
         if !self.auth_online {
             return Ok(());
@@ -2207,11 +2187,6 @@ impl PublishedHwState {
         if self.perm_report_hold == Some(status) {
             return Ok(());
         }
-        if self.next_perm_report_id == 0 {
-            self.next_perm_report_id = 101;
-        }
-        let req_id = self.next_perm_report_id;
-        self.next_perm_report_id = self.next_perm_report_id.saturating_add(2);
         let arguments = owo_ctl::tcc_gate::permissions::auth_perm_report_args(
             "dev.owo.hw-broker",
             "input_monitoring",
@@ -2231,12 +2206,7 @@ impl PublishedHwState {
             target_host: None,
             approval_token: None,
         };
-        let env = Envelope::Req {
-            id: req_id,
-            method: "service.call".to_owned(),
-            params: to_json_map(&call)?,
-        };
-        write_frame(stream, &env, max_frame_bytes)?;
+        let req_id = host.send_request("service.call", to_json_map(&call)?)?;
         self.pending_perm_report = Some((req_id, status));
         Ok(())
     }
@@ -2263,43 +2233,29 @@ impl PublishedHwState {
     }
 }
 
-fn discover_auth_online(host: &mut DaemonHost<std::os::unix::net::UnixStream>) -> bool {
-    let Ok(resp) = host.call("service.discover", Map::new()) else {
-        return false;
+fn discover_auth_online(
+    host: &mut DaemonHost<std::os::unix::net::UnixStream>,
+) -> Result<bool, HwError> {
+    let resp = match host.call("service.discover", Map::new()) {
+        Ok(resp) => resp,
+        Err(err) if owo_ctl::is_security_error(&err) => return Err(HwError::Ctl(err)),
+        Err(_) => return Ok(false),
     };
-    resp.get("products")
+    Ok(resp
+        .get("products")
         .and_then(Value::as_array)
         .is_some_and(|products| {
             products.iter().any(|product| {
                 product.get("service_id").and_then(Value::as_str) == Some("auth")
                     && product.get("online").and_then(Value::as_bool) == Some(true)
             })
-        })
+        }))
 }
-
-type HwSessionConnectResult = Result<
-    (DaemonHost<std::os::unix::net::UnixStream>, PublishedHwState),
-    Box<(HwError, owo_ctl::IdempotencyTable)>,
->;
 
 fn connect_hw_session(
     socket_path: &Path,
     broker: &Arc<Mutex<HwBroker>>,
-    cursor: SyncCursor,
-    idempotency: owo_ctl::IdempotencyTable,
-) -> HwSessionConnectResult {
-    let mut idem_opt = Some(idempotency);
-    match connect_hw_session_inner(socket_path, broker, cursor, &mut idem_opt) {
-        Ok(pair) => Ok(pair),
-        Err(err) => Err(Box::new((err, idem_opt.unwrap_or_default()))),
-    }
-}
-
-fn connect_hw_session_inner(
-    socket_path: &Path,
-    broker: &Arc<Mutex<HwBroker>>,
-    cursor: SyncCursor,
-    idem_opt: &mut Option<owo_ctl::IdempotencyTable>,
+    session_state: &mut DaemonSessionState,
 ) -> Result<(DaemonHost<std::os::unix::net::UnixStream>, PublishedHwState), HwError> {
     let pid = std::process::id().max(1);
     let hello = HelloParams::product(
@@ -2322,79 +2278,108 @@ fn connect_hw_session_inner(
         abilities: build_ability_manifest(),
         extra: Map::new(),
     };
-    let mut host = DaemonHost::connect(
+    DaemonHost::connect_and_init_with_state(
         socket_path,
         Duration::from_secs(5),
         &PeerAuthPolicy::default(),
         &hello,
-        cursor,
-    )?;
-    if let Some(idem) = idem_opt.take() {
-        host = host.with_idempotency(idem);
-    }
-    let mut applied_config_rev = host.hello().snapshot.config_rev;
-    if let Ok(sub_out) = host.subscribe_events_with_cursor(vec!["config.changed".to_owned()]) {
-        if sub_out.resync_required {
-            if let Ok(snap) = host.resync_state_and_config(&[]) {
-                if let Some(rev) = snap.config_rev {
-                    applied_config_rev = applied_config_rev.max(rev);
+        session_state,
+        |host| -> Result<PublishedHwState, HwError> {
+            host.set_drain_unexpected_stream_fds(false);
+            let mut applied_config_rev = host.hello().snapshot.config_rev;
+            match host.subscribe_events_with_cursor(vec!["config.changed".to_owned()]) {
+                Ok(sub_out) => {
+                    if sub_out.resync_required {
+                        match host.resync_state_and_config(&[]) {
+                            Ok(snap) => {
+                                if let Some(rev) = snap.config_rev {
+                                    applied_config_rev = applied_config_rev.max(rev);
+                                }
+                            }
+                            Err(_) if host.has_pending_exit() => {
+                                return Ok(PublishedHwState::default());
+                            }
+                            Err(err) if owo_ctl::is_security_error(&err) => {
+                                return Err(HwError::Ctl(err));
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                Err(_) if host.has_pending_exit() => {
+                    return Ok(PublishedHwState::default());
+                }
+                Err(err) if owo_ctl::is_security_error(&err) => {
+                    return Err(HwError::Ctl(err));
+                }
+                Err(_) => {}
+            }
+            if let Err(err) = host.register(&reg).map(|_| ()) {
+                if host.has_pending_exit() {
+                    return Ok(PublishedHwState::default());
+                }
+                return Err(HwError::Ctl(err));
+            }
+
+            let mut published = PublishedHwState::default();
+            // Publish initial `hw.display_active`, `hw:permissions`, and `hw.applied_config` immediately
+            // after register so clients that observe `hw` online can read StateTable without racing
+            // later auth discovery RPCs.
+            {
+                let (initial_display, initial_perms) = {
+                    let guard = broker
+                        .lock()
+                        .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
+                    (guard.display_active_state(), guard.permissions_state())
+                };
+                published.publish_if_changed(host, &initial_display, &initial_perms)?;
+                let _ = host.publish_config_applied(HW_SERVICE_ID, applied_config_rev);
+            }
+
+            published.auth_online = discover_auth_online(host)?;
+            if host.has_pending_exit() {
+                return Ok(published);
+            }
+            if published.auth_online {
+                let permissions = {
+                    let guard = broker
+                        .lock()
+                        .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
+                    guard.permissions_state()
+                };
+                if let Some(item) = permissions.items.first() {
+                    let status = match item.status {
+                        PermissionStatus::Granted => "granted",
+                        PermissionStatus::Denied => "denied",
+                        PermissionStatus::NotDetermined => "not_determined",
+                    };
+                    let arguments = owo_ctl::tcc_gate::permissions::auth_perm_report_args(
+                        "dev.owo.hw-broker",
+                        "input_monitoring",
+                        status,
+                    );
+                    let mut call = Map::new();
+                    call.insert("service_id".into(), Value::String("auth".into()));
+                    call.insert("action".into(), Value::String("perm_report".into()));
+                    call.insert("arguments".into(), arguments);
+                    call.insert("timeout_ms".into(), Value::from(2_000u64));
+                    call.insert(
+                        "idempotency_key".into(),
+                        Value::String(generate_idempotency_key("hw-perm")),
+                    );
+                    match host.call("service.call", call) {
+                        Ok(_) => published.reported_input_monitoring = Some(status),
+                        Err(err) if owo_ctl::is_security_error(&err) => {
+                            return Err(HwError::Ctl(err));
+                        }
+                        Err(_) => {}
+                    }
                 }
             }
-        }
-    }
-    let _ = host.register(&reg)?;
 
-    let mut published = PublishedHwState::default();
-    // Publish initial `hw.display_active`, `hw:permissions`, and `hw.applied_config` immediately
-    // after register so clients that observe `hw` online can read StateTable without racing
-    // later auth discovery RPCs.
-    {
-        let (initial_display, initial_perms) = {
-            let guard = broker
-                .lock()
-                .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
-            (guard.display_active_state(), guard.permissions_state())
-        };
-        let cap = host.max_frame_bytes();
-        published.publish_if_changed(host.stream_mut(), &initial_display, &initial_perms, cap)?;
-        let _ = host.publish_config_applied(HW_SERVICE_ID, applied_config_rev);
-    }
-
-    published.auth_online = discover_auth_online(&mut host);
-    if published.auth_online {
-        let permissions = {
-            let guard = broker
-                .lock()
-                .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
-            guard.permissions_state()
-        };
-        if let Some(item) = permissions.items.first() {
-            let status = match item.status {
-                PermissionStatus::Granted => "granted",
-                PermissionStatus::Denied => "denied",
-                PermissionStatus::NotDetermined => "not_determined",
-            };
-            let arguments = owo_ctl::tcc_gate::permissions::auth_perm_report_args(
-                "dev.owo.hw-broker",
-                "input_monitoring",
-                status,
-            );
-            let mut call = Map::new();
-            call.insert("service_id".into(), Value::String("auth".into()));
-            call.insert("action".into(), Value::String("perm_report".into()));
-            call.insert("arguments".into(), arguments);
-            call.insert("timeout_ms".into(), Value::from(2_000u64));
-            call.insert(
-                "idempotency_key".into(),
-                Value::String(generate_idempotency_key("hw-perm")),
-            );
-            if host.call("service.call", call).is_ok() {
-                published.reported_input_monitoring = Some(status);
-            }
-        }
-    }
-
-    Ok((host, published))
+            Ok(published)
+        },
+    )
 }
 
 fn serve_hw_session(
@@ -2404,285 +2389,258 @@ fn serve_hw_session(
     shutdown: &AtomicBool,
     wake_fd: Option<RawFd>,
 ) -> Result<SessionExit, HwError> {
-    const TOK_STREAM: usize = 1;
-    const TOK_WAKE: usize = 2;
-    const TOK_PROC_KQ: usize = 3;
-
-    let stream_fd = host
-        .raw_fd()
-        .ok_or_else(|| HwError::Ctl(CtlError::InvalidFrame("missing hw socket fd".into())))?;
-    let mut reactor = EventReactor::new()?;
-    reactor.register_read(stream_fd, TOK_STREAM)?;
-    if let Some(wfd) = wake_fd {
-        reactor.register_read(wfd, TOK_WAKE)?;
-    }
+    const TOK_PROC_KQ: usize = 1;
 
     let (proc_kq_fd, session_wakeups) = {
-        let mut guard = broker
+        let guard = broker
             .lock()
             .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
-        guard.set_hotplug_waker(Some(reactor.waker()));
         let wakeups = guard.session_wakeups_handle();
         wakeups.store(0, Ordering::Release);
         (guard.proc_watcher_kq_fd(), wakeups)
     };
-    if let Some(kq_fd) = proc_kq_fd {
-        reactor.register_read(kq_fd, TOK_PROC_KQ)?;
-    }
 
-    struct SessionReactorGuard<'a> {
-        reactor: EventReactor,
-        stream_fd: RawFd,
-        active_wake_fd: Option<RawFd>,
-        proc_kq_fd: Option<RawFd>,
-        broker: &'a Arc<Mutex<HwBroker>>,
-        session_wakeups: Arc<AtomicU64>,
-    }
-    impl Drop for SessionReactorGuard<'_> {
+    struct HwSessionCleanup<'a>(&'a Arc<Mutex<HwBroker>>);
+    impl Drop for HwSessionCleanup<'_> {
         fn drop(&mut self) {
-            self.session_wakeups
-                .store(self.reactor.wakeups(), Ordering::Release);
-            if let Ok(mut guard) = self.broker.lock() {
+            if let Ok(mut guard) = self.0.lock() {
                 guard.set_hotplug_waker(None);
                 guard.clear_display_streams();
             }
-            let _ = self.reactor.deregister(self.stream_fd);
-            if let Some(wfd) = self.active_wake_fd {
-                let _ = self.reactor.deregister(wfd);
-            }
-            if let Some(kq_fd) = self.proc_kq_fd {
-                let _ = self.reactor.deregister(kq_fd);
-            }
         }
     }
-    let mut reactor_guard = SessionReactorGuard {
-        reactor,
-        stream_fd,
-        active_wake_fd: wake_fd,
-        proc_kq_fd,
-        broker,
-        session_wakeups,
-    };
+    let _cleanup = HwSessionCleanup(broker);
 
-    let mut events: Vec<PollEvent> = Vec::with_capacity(8);
-    loop {
-        if shutdown.load(Ordering::Acquire) {
-            return Ok(SessionExit::Shutdown);
-        }
-        let (pad_events, frame_doorbell, current_display, current_perms, wake_timeout) = {
-            let mut guard = broker
-                .lock()
-                .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
-            let (_, evs) = guard.tick(Duration::ZERO)?;
-            (
-                evs,
-                guard.take_frame_doorbell(),
-                guard.display_active_state(),
-                guard.permissions_state(),
-                guard.next_wake_timeout(),
-            )
-        };
+    let extra_fds: Vec<ReactorFd> = proc_kq_fd
+        .into_iter()
+        .map(|fd| ReactorFd {
+            fd,
+            token: TOK_PROC_KQ,
+            drain_wake: false,
+        })
+        .collect();
 
-        let max_frame_bytes = host.max_frame_bytes();
-        flush_hw_state_and_doorbell(
-            host,
-            published,
-            &current_display,
-            &current_perms,
-            frame_doorbell,
-        )?;
-        for ev in pad_events {
-            emit_pad_key_notify(host.stream_mut(), &ev, max_frame_bytes)?;
-        }
-
-        if !host.has_pending() {
-            // Indefinite wait when a live wake FD is wired and no timer is active (`0 Hz` idle);
-            // bounded fallback only for legacy `&AtomicBool`-only test harnesses (or closed wake pipe).
-            let effective_timeout = if reactor_guard.active_wake_fd.is_some() {
-                wake_timeout
-            } else {
-                let cap = Duration::from_millis(50);
-                Some(wake_timeout.map_or(cap, |t| t.min(cap)))
-            };
-
-            reactor_guard
-                .reactor
-                .wait(&mut events, effective_timeout)
-                .map_err(HwError::Ctl)?;
-            reactor_guard
-                .session_wakeups
-                .store(reactor_guard.reactor.wakeups(), Ordering::Release);
-
-            let mut stream_readable = false;
-            let mut stream_hangup = false;
-            for ev in &events {
-                if ev.token == TOK_WAKE {
-                    if let Some(wfd) = reactor_guard.active_wake_fd {
-                        let _ = drain_wake_fd(wfd);
-                        if ev.hangup {
-                            let _ = reactor_guard.reactor.deregister(wfd);
-                            reactor_guard.active_wake_fd = None;
-                        }
-                    }
-                } else if ev.token == TOK_STREAM {
-                    if ev.readable {
-                        stream_readable = true;
-                    }
-                    if ev.hangup {
-                        stream_hangup = true;
-                    }
+    let outcome = host.run_reactor_with_options::<HwError, _, _>(
+        shutdown,
+        ReactorOptions {
+            wake_fd,
+            extra_fds: &extra_fds,
+            wakeups_counter: Some(&session_wakeups),
+        },
+        |waker| {
+            if let Ok(mut guard) = broker.lock() {
+                guard.set_hotplug_waker(Some(waker));
+            }
+        },
+        |host, step| match step {
+            ReactorStep::Tick => {
+                let (pad_events, frame_doorbell, current_display, current_perms, wake_timeout) = {
+                    let mut guard = broker
+                        .lock()
+                        .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
+                    let (_, evs) = guard.tick(Duration::ZERO)?;
+                    (
+                        evs,
+                        guard.take_frame_doorbell(),
+                        guard.display_active_state(),
+                        guard.permissions_state(),
+                        guard.next_wake_timeout(),
+                    )
+                };
+                let max_frame_bytes = host.max_frame_bytes();
+                flush_hw_state_and_doorbell(
+                    host,
+                    published,
+                    &current_display,
+                    &current_perms,
+                    frame_doorbell,
+                )?;
+                for ev in pad_events {
+                    emit_pad_key_notify(host.stream_mut(), &ev, max_frame_bytes)?;
                 }
-            }
-            if shutdown.load(Ordering::Acquire) {
-                return Ok(SessionExit::Shutdown);
-            }
-            if !stream_readable {
-                if stream_hangup {
-                    return Ok(SessionExit::Disconnected);
-                }
-                continue;
-            }
-        }
-
-        let host_ev = match host.next_event() {
-            Ok(ev) => ev,
-            Err(err) if err.is_peer_closed() => return Ok(SessionExit::Disconnected),
-            Err(err) => return Err(HwError::Ctl(err)),
-        };
-
-        match host_ev {
-            HostEvent::Exit(exit) => return Ok(exit),
-            HostEvent::StreamOpen(PendingStreamOpen { notify, fd, .. }) => {
-                attach_received_display_stream(host, published, broker, &notify, fd)?;
-            }
-            HostEvent::Notify {
-                method,
-                params,
-                sync,
-                ..
-            } => {
-                if method == "stream.open" {
-                    handle_incoming_stream_open(host, published, &params, broker)?;
-                } else if matches!(sync, SyncStep::ResyncRequired) {
-                    if let Ok(snap) = host.resync_state_and_config(&[]) {
-                        if let Some(rev) = snap.config_rev {
-                            let _ = host.publish_config_applied(HW_SERVICE_ID, rev);
-                        }
-                    }
-                } else if let Some(payload) =
-                    owo_ctl::extract_config_changed_payload(&method, &params)
-                {
-                    if let Some(rev) = payload.get("config_rev").and_then(Value::as_u64) {
-                        let _ = host.publish_unrelated_config_rev_if_clean(HW_SERVICE_ID, rev);
-                    }
-                } else if method == METHOD_STREAM_CLOSE {
-                    if let Some(stream_id) = params
-                        .get("stream_id")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| u32::try_from(v).ok())
-                    {
-                        let (post_display, post_perms) = {
-                            let mut guard = broker
-                                .lock()
-                                .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
-                            let _ = guard.detach_display_stream(stream_id);
-                            (guard.display_active_state(), guard.permissions_state())
-                        };
-                        published.publish_if_changed(
-                            host.stream_mut(),
-                            &post_display,
-                            &post_perms,
-                            max_frame_bytes,
-                        )?;
-                    }
-                }
-            }
-            HostEvent::Response(Envelope::ResOk { id, .. }) => {
-                published.note_perm_report_reply(id, true);
-            }
-            HostEvent::Response(Envelope::ResErr { id, .. }) => {
-                published.note_perm_report_reply(id, false);
-            }
-            HostEvent::Response(_) => {}
-            HostEvent::Request { id, method, params } => {
-                if published.reported_input_monitoring.is_none()
-                    && published.pending_perm_report.is_none()
-                {
-                    // Auth may have come online after hw registered; retry on the next inbound RPC.
-                    published.auth_online = true;
-                }
-                published.clear_perm_report_hold();
-                if method == "service.call" {
-                    type ExecutedSideEffects = (
-                        Vec<PadKeyEvent>,
-                        Option<(u64, bool)>,
-                        DisplayActiveState,
-                        PermissionsState,
-                    );
-                    let mut executed_side_effects: Option<ExecutedSideEffects> = None;
-                    let mut lock_err = false;
-                    let dispatch_outcome = host.dispatch_service_call(params, |call| {
-                        let mut guard = match broker.lock() {
-                            Ok(g) => g,
-                            Err(_) => {
-                                lock_err = true;
-                                return Err(HwError::Ctl(CtlError::LockPoisoned).to_error_object());
-                            }
-                        };
-                        let res = guard.dispatch_action(&call.action, &call.arguments);
-                        let doorbell = guard.take_frame_doorbell();
-                        let display = guard.display_active_state();
-                        let perms = guard.permissions_state();
-                        match res {
-                            Ok(outcome) => {
-                                executed_side_effects =
-                                    Some((outcome.emitted_input_events, doorbell, display, perms));
-                                Ok(outcome.result)
-                            }
-                            Err(err) => {
-                                executed_side_effects =
-                                    Some((Vec::new(), doorbell, display, perms));
-                                Err(err.to_error_object())
-                            }
-                        }
-                    });
-                    if lock_err {
-                        return Err(HwError::Ctl(CtlError::LockPoisoned));
-                    }
-
-                    // Always publish state deltas when the handler executed (even on error after
-                    // sweeping an expired lease), while skipping duplicate publishes on idempotent replay.
-                    if let Some((emitted_events, frame_doorbell, post_display, post_perms)) =
-                        executed_side_effects
-                    {
-                        flush_hw_state_and_doorbell(
-                            host,
-                            published,
-                            &post_display,
-                            &post_perms,
-                            frame_doorbell,
-                        )?;
-                        for ev in &emitted_events {
-                            emit_pad_key_notify(host.stream_mut(), ev, max_frame_bytes)?;
-                        }
-                    }
-
-                    match dispatch_outcome {
-                        Ok(result) => host.reply_ok(id, result)?,
-                        Err(error) => host.reply_err(id, error)?,
-                    }
+                let effective_timeout = if wake_fd.is_some() {
+                    wake_timeout
                 } else {
-                    host.reply_err(
-                        id,
-                        owo_ctl::ErrorObject::new(
-                            ErrorCode::MethodNotFound,
-                            format!("owo-hw-broker does not handle direct method '{method}'"),
-                        ),
-                    )?;
-                }
+                    let cap = Duration::from_millis(50);
+                    Some(wake_timeout.map_or(cap, |t| t.min(cap)))
+                };
+                Ok(StepAction::Wait(effective_timeout))
             }
-        }
-    }
+            ReactorStep::ExtraFd { .. } => Ok(StepAction::Continue),
+            ReactorStep::Event(host_ev) => {
+                let max_frame_bytes = host.max_frame_bytes();
+                match host_ev {
+                    HostEvent::Exit(exit) => return Ok(StepAction::Exit(exit)),
+                    HostEvent::StreamOpen(PendingStreamOpen { notify, fd, .. }) => {
+                        attach_received_display_stream(host, published, broker, &notify, fd)?;
+                    }
+                    HostEvent::Notify {
+                        method,
+                        params,
+                        sync,
+                        ..
+                    } => {
+                        if method == "stream.open" {
+                            if let Some(stream_id) = params
+                                .get("stream_id")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok())
+                                .filter(|&id| id >= 1)
+                            {
+                                send_stream_close(
+                                    host,
+                                    stream_id,
+                                    "inband display stream not supported",
+                                )?;
+                            }
+                        } else if matches!(sync, SyncStep::ResyncRequired) {
+                            match host.resync_state_and_config(&[]) {
+                                Ok(snap) => {
+                                    if let Some(rev) = snap.config_rev {
+                                        let _ = host.publish_config_applied(HW_SERVICE_ID, rev);
+                                    }
+                                }
+                                Err(err) if owo_ctl::is_security_error(&err) => {
+                                    return Err(HwError::Ctl(err));
+                                }
+                                Err(_) => {
+                                    if let Some(exit) = host.take_pending_exit() {
+                                        return Ok(StepAction::Exit(exit));
+                                    }
+                                }
+                            }
+                        } else if let Some(payload) =
+                            owo_ctl::extract_config_changed_payload(&method, &params)
+                        {
+                            if let Some(rev) = payload.get("config_rev").and_then(Value::as_u64) {
+                                let _ =
+                                    host.publish_unrelated_config_rev_if_clean(HW_SERVICE_ID, rev);
+                            }
+                        } else if method == METHOD_STREAM_CLOSE {
+                            if let Some(stream_id) = params
+                                .get("stream_id")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok())
+                            {
+                                let (post_display, post_perms) = {
+                                    let mut guard = broker
+                                        .lock()
+                                        .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
+                                    let _ = guard.detach_display_stream(stream_id);
+                                    (guard.display_active_state(), guard.permissions_state())
+                                };
+                                published.publish_if_changed(host, &post_display, &post_perms)?;
+                            }
+                        }
+                    }
+                    HostEvent::Response(Envelope::ResOk { id, .. }) => {
+                        published.note_perm_report_reply(id, true);
+                    }
+                    HostEvent::Response(Envelope::ResErr { id, error }) => {
+                        let ctl = CtlError::Remote(error);
+                        if owo_ctl::is_security_error(&ctl) {
+                            return Err(HwError::Ctl(ctl));
+                        }
+                        published.note_perm_report_reply(id, false);
+                    }
+                    HostEvent::Response(_) => {}
+                    HostEvent::Request { id, method, params } => {
+                        if published.reported_input_monitoring.is_none()
+                            && published.pending_perm_report.is_none()
+                        {
+                            // Auth may have come online after hw registered; retry on the next inbound RPC.
+                            published.auth_online = true;
+                        }
+                        published.clear_perm_report_hold();
+                        if method == "service.call" {
+                            type ExecutedSideEffects = (
+                                Vec<PadKeyEvent>,
+                                Option<(u64, bool)>,
+                                DisplayActiveState,
+                                PermissionsState,
+                            );
+                            let mut executed_side_effects: Option<ExecutedSideEffects> = None;
+                            let mut lock_err = false;
+                            let dispatch_outcome = host.dispatch_service_call(params, |call| {
+                                let mut guard = match broker.lock() {
+                                    Ok(g) => g,
+                                    Err(_) => {
+                                        lock_err = true;
+                                        return Err(
+                                            HwError::Ctl(CtlError::LockPoisoned).to_error_object()
+                                        );
+                                    }
+                                };
+                                let res = guard.dispatch_action(&call.action, &call.arguments);
+                                let doorbell = guard.take_frame_doorbell();
+                                let display = guard.display_active_state();
+                                let perms = guard.permissions_state();
+                                match res {
+                                    Ok(outcome) => {
+                                        executed_side_effects = Some((
+                                            outcome.emitted_input_events,
+                                            doorbell,
+                                            display,
+                                            perms,
+                                        ));
+                                        Ok(outcome.result)
+                                    }
+                                    Err(err) => {
+                                        executed_side_effects =
+                                            Some((Vec::new(), doorbell, display, perms));
+                                        Err(err.to_error_object())
+                                    }
+                                }
+                            });
+                            if lock_err {
+                                return Err(HwError::Ctl(CtlError::LockPoisoned));
+                            }
+
+                            // Always publish state deltas when the handler executed (even on error after
+                            // sweeping an expired lease), while skipping duplicate publishes on idempotent replay.
+                            if let Some((
+                                emitted_events,
+                                frame_doorbell,
+                                post_display,
+                                post_perms,
+                            )) = executed_side_effects
+                            {
+                                flush_hw_state_and_doorbell(
+                                    host,
+                                    published,
+                                    &post_display,
+                                    &post_perms,
+                                    frame_doorbell,
+                                )?;
+                                for ev in &emitted_events {
+                                    emit_pad_key_notify(host.stream_mut(), ev, max_frame_bytes)?;
+                                }
+                            }
+
+                            match dispatch_outcome {
+                                Ok(result) => host.reply_ok(id, result)?,
+                                Err(error) => host.reply_err(id, error)?,
+                            }
+                        } else {
+                            host.reply_err(
+                                id,
+                                owo_ctl::ErrorObject::new(
+                                    ErrorCode::MethodNotFound,
+                                    format!(
+                                        "owo-hw-broker does not handle direct method '{method}'"
+                                    ),
+                                ),
+                            )?;
+                        }
+                    }
+                }
+                Ok(StepAction::Continue)
+            }
+        },
+    )?;
+
+    session_wakeups.store(outcome.wakeups, Ordering::Release);
+    Ok(outcome.exit)
 }
 
 fn flush_hw_state_and_doorbell(
@@ -2692,8 +2650,7 @@ fn flush_hw_state_and_doorbell(
     permissions: &PermissionsState,
     frame_doorbell: Option<(u64, bool)>,
 ) -> Result<(), HwError> {
-    let max_frame_bytes = host.max_frame_bytes();
-    published.publish_if_changed(host.stream_mut(), display, permissions, max_frame_bytes)?;
+    published.publish_if_changed(host, display, permissions)?;
     if let Some((frame_seq, standby_hud)) = frame_doorbell {
         emit_display_frame_notify(host, frame_seq, standby_hud)?;
     }
@@ -2707,8 +2664,7 @@ fn attach_received_display_stream(
     notify: &StreamOpenNotify,
     fd: OwnedFd,
 ) -> Result<(), HwError> {
-    let is_shm_kind = notify.fd_kind == Some(StreamFdKind::Shm)
-        || (notify.fd_kind.is_none() && notify.transport == Some(StreamTransport::Shm));
+    let is_shm_kind = resolve_stream_fd_kind(notify) == Some(StreamFdKind::Shm);
     let transport_ok = notify
         .transport
         .as_ref()
@@ -2758,108 +2714,6 @@ fn attach_received_display_stream(
         return Ok(());
     }
     flush_hw_state_and_doorbell(host, published, &post_display, &post_perms, frame_doorbell)
-}
-
-fn handle_incoming_stream_open(
-    host: &mut DaemonHost<std::os::unix::net::UnixStream>,
-    published: &mut PublishedHwState,
-    params: &Map<String, Value>,
-    broker: &Arc<Mutex<HwBroker>>,
-) -> Result<(), HwError> {
-    let raw_stream_id = params
-        .get("stream_id")
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(0);
-    let transport_str = params.get("transport").and_then(Value::as_str);
-    let fd_kind_str = params.get("fd_kind").and_then(Value::as_str);
-
-    if transport_str == Some("inband") && fd_kind_str.is_none() {
-        if raw_stream_id >= 1 {
-            send_stream_close(host, raw_stream_id, "inband display stream not supported")?;
-        }
-        return Ok(());
-    }
-
-    let expected_kind = match fd_kind_str {
-        Some("shm") => StreamFdKind::Shm,
-        Some("socket") => StreamFdKind::Socket,
-        Some("blob") => StreamFdKind::Blob,
-        None if transport_str == Some("shm") => StreamFdKind::Shm,
-        None if transport_str == Some("fd") => StreamFdKind::Socket,
-        _ => {
-            if raw_stream_id >= 1 {
-                send_stream_close(host, raw_stream_id, "malformed stream.open notify")?;
-            }
-            return Ok(());
-        }
-    };
-
-    let stream_fd = host.stream().as_raw_fd();
-    // Non-SHM handoffs (`socket` / `blob`): drain via `owo_ctl::drain_stream_fd` so any framing
-    // desync (`InvalidFrame` / short tag / bad FD kind) fails closed and triggers reconnect.
-    if expected_kind != StreamFdKind::Shm {
-        let drained_sid = drain_stream_fd(stream_fd, expected_kind)?;
-        if raw_stream_id >= 1 && drained_sid != raw_stream_id {
-            let _ = send_stream_close(host, raw_stream_id, "stream.open tag mismatch");
-            return Err(HwError::Ctl(CtlError::InvalidFrame(format!(
-                "non-shm stream.open tag {drained_sid} does not match stream_id {raw_stream_id}"
-            ))));
-        }
-        if drained_sid >= 1 {
-            send_stream_close(host, drained_sid, "unsupported display stream kind")?;
-        }
-        return Ok(());
-    }
-
-    // Drain the 4-byte stream_id tag + 1 SCM_RIGHTS FD fail-closed before inspecting params.
-    let mut tag = [0u8; 4];
-    let (n, fd) = match recv_stream_fd(stream_fd, &mut tag, StreamFdKind::Shm) {
-        Ok(pair) => pair,
-        Err(err) => {
-            if !err.is_peer_closed() && raw_stream_id >= 1 {
-                let _ = send_stream_close(host, raw_stream_id, "invalid scm_rights handoff");
-            }
-            return Err(HwError::Ctl(err));
-        }
-    };
-    if n != 4 {
-        drop(fd);
-        if raw_stream_id >= 1 {
-            let _ = send_stream_close(host, raw_stream_id, "truncated stream.open tag");
-        }
-        return Err(HwError::Ctl(CtlError::InvalidFrame(format!(
-            "truncated stream.open SCM_RIGHTS tag ({n} B; expected 4 B)"
-        ))));
-    }
-    let received_tag = u32::from_be_bytes(tag);
-
-    let notify: StreamOpenNotify =
-        match serde_json::from_value::<StreamOpenNotify>(Value::Object(params.clone())) {
-            Ok(parsed) if parsed.validate().is_ok() => parsed,
-            _ => {
-                drop(fd);
-                let close_id = if raw_stream_id >= 1 {
-                    raw_stream_id
-                } else {
-                    received_tag
-                };
-                if close_id >= 1 {
-                    send_stream_close(host, close_id, "invalid stream.open params")?;
-                }
-                return Ok(());
-            }
-        };
-    if received_tag != notify.stream_id {
-        drop(fd);
-        let _ = send_stream_close(host, notify.stream_id, "stream.open tag mismatch");
-        return Err(HwError::Ctl(CtlError::InvalidFrame(format!(
-            "stream.open SCM_RIGHTS tag {received_tag} does not match stream_id {}",
-            notify.stream_id
-        ))));
-    }
-
-    attach_received_display_stream(host, published, broker, &notify, fd)
 }
 
 /// Runs a client-attached simulator worker (`--sim-attach`) against an already-running `hw`
@@ -2927,7 +2781,7 @@ pub fn run_sim_attach_client_loop_with_wake(
     if let Err(err) =
         host.subscribe_events_with_cursor(vec![EVENT_TOPIC_DISPLAY_FRAME.to_owned()])
     {
-        if let Some(exit) = session_exit_from_ctl_err(&err, &bridge) {
+        if let Some(exit) = session_exit_from_host_err(&mut host, &err, &bridge) {
             return Ok(exit);
         }
         return Err(HwError::Ctl(err));
@@ -2938,7 +2792,7 @@ pub fn run_sim_attach_client_loop_with_wake(
         Some(STATE_KEY_DISPLAY_ACTIVE.to_owned()),
         None,
     ) {
-        if let Some(exit) = session_exit_from_ctl_err(&err, &bridge) {
+        if let Some(exit) = session_exit_from_host_err(&mut host, &err, &bridge) {
             return Ok(exit);
         }
         return Err(HwError::Ctl(err));
@@ -3198,24 +3052,19 @@ enum StreamAttachOutcome {
     Exit(SessionExit),
 }
 
-fn session_exit_from_ctl_err(err: &CtlError, bridge: &SimWindowBridge) -> Option<SessionExit> {
+fn session_exit_from_host_err(
+    host: &mut DaemonHost<std::os::unix::net::UnixStream>,
+    err: &CtlError,
+    bridge: &SimWindowBridge,
+) -> Option<SessionExit> {
+    if let Some(exit) = host.take_pending_exit() {
+        if matches!(exit, SessionExit::Shutdown) {
+            bridge.request_shutdown();
+        }
+        return Some(exit);
+    }
     if err.is_peer_closed() {
         return Some(SessionExit::Disconnected);
-    }
-    if let CtlError::Stream {
-        code: ErrorCode::Unavailable,
-        message,
-    } = err
-    {
-        if message.contains("lifecycle.quit") {
-            bridge.request_shutdown();
-            return Some(SessionExit::Shutdown);
-        }
-        if message.contains("draining") {
-            return Some(SessionExit::Draining {
-                reconnect_after_ms: 250,
-            });
-        }
     }
     None
 }
@@ -3244,7 +3093,7 @@ fn try_open_display_stream(
             return Ok(StreamAttachOutcome::Offline);
         }
         Err(err) => {
-            if let Some(exit) = session_exit_from_ctl_err(&err, bridge) {
+            if let Some(exit) = session_exit_from_host_err(host, &err, bridge) {
                 return Ok(StreamAttachOutcome::Exit(exit));
             }
             return Err(HwError::Ctl(err));

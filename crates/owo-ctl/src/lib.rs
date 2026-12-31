@@ -132,8 +132,9 @@ pub use hash::{
     sha256_hex,
 };
 pub use host::{
-    DaemonHost, EventSubscribeSyncOutcome, HostEvent, HostRpcSlot, HostStep, PendingStreamOpen,
-    ReactorOutcome, ResyncSnapshot, StateWatchSyncOutcome, StepAction,
+    DaemonHost, DaemonSessionState, EventSubscribeSyncOutcome, HostEvent, HostRpcSlot, HostStep,
+    PendingStreamOpen, ReactorFd, ReactorOptions, ReactorOutcome, ReactorStep, ResyncSnapshot,
+    StateWatchSyncOutcome, StepAction, resolve_stream_fd_kind,
 };
 pub use hw_display::{
     AssetUploadParams, AudioPolicy, DEFAULT_HW_LEASE_TTL_MS, DisplayClientGate, DisplayGateState,
@@ -221,9 +222,9 @@ pub use peer::{
 };
 pub use qos::{ThreadQos, set_current_thread_qos};
 pub use reconnect::{
-    BackoffConfig, DEFAULT_DRAIN_RECONNECT_MS, ProductDaemonRunner, ReconnectMachine,
-    ReconnectState, RunnerExit, SessionExit, WAKE_JITTER_MAX_MS, WAKE_JITTER_MIN_MS,
-    is_conflict_error, is_security_error, parse_hub_draining_reconnect_ms,
+    BackoffConfig, DEFAULT_DRAIN_RECONNECT_MS, DaemonStepError, ProductDaemonRunner,
+    ReconnectMachine, ReconnectState, RunnerExit, SessionExit, WAKE_JITTER_MAX_MS,
+    WAKE_JITTER_MIN_MS, is_conflict_error, is_security_error, parse_hub_draining_reconnect_ms,
 };
 pub use server::{
     CtlServerSession, HelloHandshakeAccepted, HelloHandshakeOutcome, HelloHandshakeRejected,

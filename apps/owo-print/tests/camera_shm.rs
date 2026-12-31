@@ -478,6 +478,34 @@ async fn owod_stream_open_handles_mismatched_tag_non_shm_fd_and_fails_closed_on_
     let provider = Arc::new(SyntheticRgbaCameraBackend::new(16, 16));
     register_camera_printer(&mut svc, "h2c-lab", Arc::clone(&provider));
     let svc = Arc::new(svc);
+    // 1. Mismatched 4-byte BE stream_id tag: fails closed (matching sync/Tokio owo-ctl contract),
+    //    FD dropped cleanly, pump NOT started.
+    {
+        let (mut bad_hub, bad_daemon_sock) = UnixStream::pair()?;
+        let bad_task = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move { run_daemon_session(bad_daemon_sock, svc).await }
+        });
+        perform_mock_owod_handshake(&mut bad_hub, 1).await?;
+        let hub_shm = ShmCameraWriter::create_in(&dir.join("shm"), 4096)?;
+        write_json_frame(
+            &mut bad_hub,
+            &json!({
+                "type": "notify",
+                "method": "stream.open",
+                "params": { "stream_id": 11, "purpose": "print_camera", "fd_kind": "shm" }
+            }),
+        )
+        .await?;
+        send_stream_fd(bad_hub.as_raw_fd(), &99u32.to_be_bytes(), hub_shm.fd())?;
+        let mismatch_res = timeout(Duration::from_secs(2), bad_task).await??;
+        assert!(
+            mismatch_res.is_err(),
+            "expected fail-closed DaemonError on mismatched stream_id tag, got {mismatch_res:?}"
+        );
+        assert_eq!(provider.starts.load(Ordering::SeqCst), 0);
+    }
+
     let (mut hub, daemon_sock) = UnixStream::pair()?;
 
     let daemon_task = tokio::spawn({
@@ -486,21 +514,6 @@ async fn owod_stream_open_handles_mismatched_tag_non_shm_fd_and_fails_closed_on_
     });
 
     perform_mock_owod_handshake(&mut hub, 1).await?;
-
-    // 1. Mismatched 4-byte BE stream_id tag: FD drained cleanly, pump NOT started, framing intact.
-    let hub_shm = ShmCameraWriter::create_in(&dir.join("shm"), 4096)?;
-    write_json_frame(
-        &mut hub,
-        &json!({
-            "type": "notify",
-            "method": "stream.open",
-            "params": { "stream_id": 11, "purpose": "print_camera", "fd_kind": "shm" }
-        }),
-    )
-    .await?;
-    send_stream_fd(hub.as_raw_fd(), &99u32.to_be_bytes(), hub_shm.fd())?;
-    assert_ping_pong(&mut hub, 1001).await?;
-    assert_eq!(provider.starts.load(Ordering::SeqCst), 0);
 
     // 2. Non-SHM fd_kind ("socket"): FD drained cleanly, pump NOT started, framing intact.
     let (s_a, _s_b) = std::os::unix::net::UnixStream::pair()?;

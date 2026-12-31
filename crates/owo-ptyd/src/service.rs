@@ -23,16 +23,16 @@ use owo_ctl::helper::{
 use owo_ctl::keychain::{KeychainBackend, MacOsKeychainBackend};
 use owo_ctl::session_presets::validate_agent_kind;
 use owo_ctl::{
-    aggregate_scope_permission, drain_stream_fd, generate_idempotency_key, is_valid_host_id,
-    recv_stream_fd, set_fd_cloexec, wait_ready, AbilityManifest, ArtifactRef, BackoffConfig, Clock,
-    CommandSpec, CtlError, DaemonHost, Envelope, ErrorCode, ErrorObject, EventReactor, EventSpec,
-    FdPollerWaker, ForwardedServiceCall, HelloParams, HostEvent, HostRpcSlot, IdempotencyTable,
-    PeerAuthPolicy, PendingStreamOpen, PollEvent, PollInterest, ProductDaemonRunner,
-    RegisterParams, Reversibility, RiskTier, RunnerExit, SessionExit, StreamFdKind,
-    StreamOpenNotify, StreamTransport, SummaryState, SyncCursor, SyncStep, TccDrState,
-    TccProtectedFolder, TccScopeGate, TccScopePermission, UptimeClock, WakePipeWaker,
-    FEATURE_SCM_RIGHTS,
-    MAX_STATE_PAYLOAD_BYTES, METHOD_STREAM_CLOSE, RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
+    aggregate_scope_permission, generate_idempotency_key, is_valid_host_id,
+    resolve_stream_fd_kind, set_fd_cloexec, wait_ready, AbilityManifest, ArtifactRef,
+    BackoffConfig, Clock, CommandSpec, CtlError, DaemonHost, DaemonSessionState, DaemonStepError,
+    Envelope, ErrorCode, ErrorObject, EventSpec, FdPollerWaker, ForwardedServiceCall, HelloParams,
+    HostEvent, HostRpcSlot, IdempotencyTable, PeerAuthPolicy, PendingStreamOpen, PollInterest,
+    ProductDaemonRunner, ReactorOptions, ReactorStep, RegisterParams, Reversibility, RiskTier,
+    RunnerExit, SessionExit, StepAction, StreamFdKind, StreamOpenNotify, SummaryState, SyncStep,
+    TccDrState, TccProtectedFolder, TccScopeGate, TccScopePermission, UptimeClock, WakePipeWaker,
+    FEATURE_SCM_RIGHTS, MAX_STATE_PAYLOAD_BYTES, METHOD_STREAM_CLOSE, RESERVED_HOST_ALL,
+    RESERVED_HOST_LOCAL,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -5186,11 +5186,9 @@ struct ControlLoopState {
     shutdown: Arc<AtomicBool>,
     reactor_wakeups: Arc<AtomicU64>,
     // Persisted across hub reconnects so an in-flight helper turn continues publishing approval
-    // updates after `owod` restarts, and retried `idempotency_key`s dedupe across reconnects.
+    // updates after `owod` restarts.
     active_helper_deadlines: HashMap<u64, Instant>,
-    idempotency: IdempotencyTable,
     clock: UptimeClock,
-    cursor: SyncCursor,
 }
 
 struct DaemonLoopCtx {
@@ -5305,9 +5303,7 @@ impl PtydDaemon {
                     shutdown: Arc::clone(&shutdown),
                     reactor_wakeups: Arc::clone(&reactor_wakeups),
                     active_helper_deadlines: HashMap::new(),
-                    idempotency: IdempotencyTable::default(),
                     clock: UptimeClock::new(),
-                    cursor: SyncCursor::new(),
                 },
                 exited: Arc::clone(&exited),
                 exit_waker,
@@ -5399,7 +5395,7 @@ impl PtydDaemon {
         self.registrations.load(Ordering::Acquire)
     }
 
-    /// Total number of [`EventReactor::wait`] returns observed by the control loop across
+    /// Total number of [`owo_ctl::EventReactor::wait`] returns observed by the control loop across
     /// connected hub sessions (used to verify `0 Hz` idle wakeups).
     #[must_use]
     pub fn reactor_wakeups(&self) -> u64 {
@@ -5462,15 +5458,22 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
     let shutdown = Arc::clone(&control.shutdown);
     let service = Arc::clone(&control.service);
 
-    let cursor_slot = std::cell::RefCell::new(control.cursor.clone());
-    let exit = runner.run(
+    let exit = match runner.run_stateful::<_, _, CtlError, _, _>(
         &shutdown,
-        || match connect_and_register(&socket_path, &service, cursor_slot.borrow().clone()) {
+        &mut control,
+        |_, session_state| match connect_and_register(&socket_path, &service, session_state) {
             Ok(session) => {
                 last_logged_err = None;
                 connected.store(true, Ordering::Release);
                 registrations.fetch_add(1, Ordering::AcqRel);
                 Ok(session)
+            }
+            Err(CtlError::LockPoisoned) => {
+                connected.store(false, Ordering::Release);
+                if let Ok(mut slot) = last_error.lock() {
+                    *slot = Some(CtlError::LockPoisoned.to_string());
+                }
+                Err(DaemonStepError::Fatal(CtlError::LockPoisoned))
             }
             Err(err) => {
                 connected.store(false, Ordering::Release);
@@ -5479,15 +5482,14 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
                     *slot = Some(msg.clone());
                 }
                 if last_logged_err.as_deref() != Some(msg.as_str()) {
-                    eprintln!("owo-ptyd: hub connect/register failed (will retry): {msg}");
+                    eprintln!("owo-ptyd: hub connect/register failed: {msg}");
                     last_logged_err = Some(msg);
                 }
-                Err(err)
+                Err(DaemonStepError::Ctl(err))
             }
         },
-        |host| {
-            let outcome = serve_control_loop(host, &mut control);
-            *cursor_slot.borrow_mut() = control.cursor.clone();
+        |control, session_state, host| {
+            let outcome = serve_control_loop(host, control, session_state);
             connected.store(false, Ordering::Release);
             if let Ok(mut guard) = service.lock() {
                 if let Err(err) = guard.flush_dirty_sizes() {
@@ -5496,9 +5498,15 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
                     );
                 }
             }
-            outcome
+            if matches!(outcome, SessionExit::Error(CtlError::LockPoisoned)) {
+                return Err(DaemonStepError::Fatal(CtlError::LockPoisoned));
+            }
+            Ok(outcome)
         },
-    );
+    ) {
+        Ok(exit) => exit,
+        Err(_) => RunnerExit::Shutdown,
+    };
 
     if exit == RunnerExit::SecurityHalted {
         if let Some(err) = runner.last_error() {
@@ -5514,7 +5522,7 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
 fn connect_and_register(
     socket_path: &Path,
     service: &Arc<Mutex<PtydService>>,
-    cursor: SyncCursor,
+    session_state: &mut DaemonSessionState,
 ) -> Result<DaemonHost<UnixStream>, CtlError> {
     let hello = HelloParams::product(
         SERVICE_ID,
@@ -5532,85 +5540,113 @@ fn connect_and_register(
         extra: Map::new(),
     };
 
-    let mut host = DaemonHost::connect(
+    let (host, ()) = DaemonHost::connect_and_init_with_state(
         socket_path,
         Duration::from_secs(2),
         &PeerAuthPolicy::default(),
         &hello,
-        cursor,
-    )?;
-
-    let mut applied_config_rev = host.hello().snapshot.config_rev;
-    // Import the old config before exposing the owner. An empty catalog records
-    // intentional deletion, so a restart can never resurrect removed entries.
-    let catalog = service
-        .lock()
-        .map(|guard| Catalog::beside(&guard.config.db_path))
-        .map_err(|_| CtlError::InvalidFrame("ptyd service lock poisoned".into()))?;
-    if catalog
-        .missing()
-        .map_err(|e| CtlError::InvalidFrame(e.to_string()))?
-    {
-        let mut params = Map::new();
-        params.insert("key".into(), json!("mux.session_presets"));
-        let config = host.call("config.get", params)?;
-        if let Some(rev) = config.get("config_rev").and_then(Value::as_u64) {
-            applied_config_rev = applied_config_rev.max(rev);
-        }
-        if let Some(entries) = config.get("value").filter(|v| !v.is_null()) {
-            catalog
-                .import_legacy(entries)
-                .map_err(|e| CtlError::InvalidFrame(e.to_string()))?;
-        }
-    }
-    // Subscribe to `auth:permissions.local` and `config.changed` BEFORE `service.register` so no
-    // inbound `service.call` or `stream.open` can race with the watch round-trip; `DaemonHost`
-    // buffers interleaved frames and auto-resyncs on transition gaps.
-    if let Ok(watch_out) = host.watch_state_with_cursor(
-        Some("auth".to_owned()),
-        Some("permissions.local".to_owned()),
-        None,
-    ) {
-        apply_ptyd_permissions_snapshot(service, &watch_out.result.snapshot);
-    }
-    if let Ok(sub_out) = host.subscribe_events_with_cursor(vec!["config.changed".to_owned()]) {
-        if sub_out.resync_required {
-            if let Ok(snap) = host.resync_state_and_config(&[(
-                Some("auth".to_owned()),
-                Some("permissions.local".to_owned()),
-            )]) {
-                apply_ptyd_permissions_snapshot(service, &snap.state_entries);
-                if let Some(rev) = snap.config_rev {
-                    applied_config_rev = applied_config_rev.max(rev);
+        session_state,
+        |host| -> Result<(), CtlError> {
+            host.set_drain_unexpected_stream_fds(false);
+            let mut applied_config_rev = host.hello().snapshot.config_rev;
+            // Import the old config before exposing the owner. An empty catalog records
+            // intentional deletion, so a restart can never resurrect removed entries.
+            let catalog = service
+                .lock()
+                .map(|guard| Catalog::beside(&guard.config.db_path))
+                .map_err(|_| CtlError::LockPoisoned)?;
+            if catalog
+                .missing()
+                .map_err(|e| CtlError::InvalidFrame(e.to_string()))?
+            {
+                let mut params = Map::new();
+                params.insert("key".into(), json!("mux.session_presets"));
+                match host.call("config.get", params) {
+                    Ok(config) => {
+                        if let Some(rev) = config.get("config_rev").and_then(Value::as_u64) {
+                            applied_config_rev = applied_config_rev.max(rev);
+                        }
+                        if let Some(entries) = config.get("value").filter(|v| !v.is_null()) {
+                            catalog
+                                .import_legacy(entries)
+                                .map_err(|e| CtlError::InvalidFrame(e.to_string()))?;
+                        }
+                    }
+                    Err(_) if host.has_pending_exit() => return Ok(()),
+                    Err(err) => return Err(err),
                 }
             }
-        }
-    }
-
-    let _ = host.register(&reg)?;
-
-    // Publish initial immutable `StateTable` projections via one-way `Notify` frames.
-    if let Ok(mut guard) = service.lock() {
-        if let Ok((summary_state, payload)) = guard.build_state_projection() {
-            write_state_publish_notify(&mut host, STATE_KEY_OVERVIEW, summary_state, payload);
-        }
-        if let Ok((summary_state, payload)) = guard.build_telemetry_projection() {
-            write_state_publish_notify(&mut host, STATE_KEY_TELEMETRY, summary_state, payload);
-        }
-        if guard.should_publish_usage() {
-            if let Ok((summary_state, payload)) = guard.build_usage_projection() {
-                write_state_publish_notify(&mut host, STATE_KEY_USAGE, summary_state, payload);
+            // Subscribe to `auth:permissions.local` and `config.changed` BEFORE `service.register` so no
+            // inbound `service.call` or `stream.open` can race with the watch round-trip; `DaemonHost`
+            // buffers interleaved frames and auto-resyncs on transition gaps.
+            match host.watch_state_with_cursor(
+                Some("auth".to_owned()),
+                Some("permissions.local".to_owned()),
+                None,
+            ) {
+                Ok(watch_out) => {
+                    apply_ptyd_permissions_snapshot(service, &watch_out.result.snapshot);
+                }
+                Err(_) if host.has_pending_exit() => return Ok(()),
+                Err(err) if owo_ctl::is_security_error(&err) => return Err(err),
+                Err(_) => {}
             }
-        }
-        let (approval_summary, approval_payload) = guard.helpers.build_approvals_projection();
-        write_state_publish_notify(
-            &mut host,
-            STATE_KEY_HELPER_APPROVALS,
-            approval_summary,
-            approval_payload,
-        );
-    }
-    let _ = host.publish_config_applied(SERVICE_ID, applied_config_rev);
+            match host.subscribe_events_with_cursor(vec!["config.changed".to_owned()]) {
+                Ok(sub_out) => {
+                    if sub_out.resync_required {
+                        match host.resync_state_and_config(&[(
+                            Some("auth".to_owned()),
+                            Some("permissions.local".to_owned()),
+                        )]) {
+                            Ok(snap) => {
+                                apply_ptyd_permissions_snapshot(service, &snap.state_entries);
+                                if let Some(rev) = snap.config_rev {
+                                    applied_config_rev = applied_config_rev.max(rev);
+                                }
+                            }
+                            Err(_) if host.has_pending_exit() => return Ok(()),
+                            Err(err) if owo_ctl::is_security_error(&err) => return Err(err),
+                            Err(_) => {}
+                        }
+                    }
+                }
+                Err(_) if host.has_pending_exit() => return Ok(()),
+                Err(err) if owo_ctl::is_security_error(&err) => return Err(err),
+                Err(_) => {}
+            }
+
+            if let Err(err) = host.register(&reg).map(|_| ()) {
+                if host.has_pending_exit() {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+
+            if let Ok(mut guard) = service.lock() {
+                if let Ok((summary_state, payload)) = guard.build_state_projection() {
+                    write_state_publish_notify(host, STATE_KEY_OVERVIEW, summary_state, payload);
+                }
+                if let Ok((summary_state, payload)) = guard.build_telemetry_projection() {
+                    write_state_publish_notify(host, STATE_KEY_TELEMETRY, summary_state, payload);
+                }
+                if guard.should_publish_usage() {
+                    if let Ok((summary_state, payload)) = guard.build_usage_projection() {
+                        write_state_publish_notify(host, STATE_KEY_USAGE, summary_state, payload);
+                    }
+                }
+                let (approval_summary, approval_payload) =
+                    guard.helpers.build_approvals_projection();
+                write_state_publish_notify(
+                    host,
+                    STATE_KEY_HELPER_APPROVALS,
+                    approval_summary,
+                    approval_payload,
+                );
+            }
+            let _ = host.publish_config_applied(SERVICE_ID, applied_config_rev);
+            Ok(())
+        },
+    )?;
 
     Ok(host)
 }
@@ -5630,13 +5666,15 @@ fn apply_ptyd_permissions_snapshot(
 
 struct RpcSlotGuard<'a> {
     slot: &'a HostRpcSlot<UnixStream>,
-    cursor: &'a mut SyncCursor,
+    session_state: &'a mut DaemonSessionState,
 }
 
 impl Drop for RpcSlotGuard<'_> {
     fn drop(&mut self) {
-        if let Some(host) = self.slot.take() {
-            *self.cursor = host.cursor().clone();
+        if let Some(mut host) = self.slot.take() {
+            let preserved_idem = std::mem::take(&mut self.session_state.idempotency);
+            host.set_idempotency(preserved_idem);
+            host.save_session_state(self.session_state);
         }
     }
 }
@@ -5644,30 +5682,29 @@ impl Drop for RpcSlotGuard<'_> {
 /// Processes incoming `service.call`, `stream.open` (+ `SCM_RIGHTS` FD), `ping`,
 /// `lifecycle.quit`, and `hub.draining` frames from `owod` over [`DaemonHost`] + [`HostRpcSlot`]
 /// so outbound workspace/auth lookups multiplex on the persistent session (zero ephemeral client
-/// sockets) while keeping `0 Hz` idle wakeups on [`EventReactor`].
-fn serve_control_loop(host: DaemonHost<UnixStream>, state: &mut ControlLoopState) -> SessionExit {
-    const TOK_STREAM: usize = 1;
+/// sockets) while keeping `0 Hz` idle wakeups on [`owo_ctl::EventReactor`].
+fn serve_control_loop(
+    mut host: DaemonHost<UnixStream>,
+    state: &mut ControlLoopState,
+    session_state: &mut DaemonSessionState,
+) -> SessionExit {
     const HELPER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-    let Some(raw_fd) = host.raw_fd() else {
-        return SessionExit::Error(CtlError::InvalidFrame("missing ptyd control fd".into()));
-    };
+    if let Some(exit) = host.take_pending_exit() {
+        host.save_session_state(session_state);
+        return exit;
+    }
+
+    // Keep `idempotency` outside `rpc_slot` while serving so `handle_service_call` can execute
+    // re-entrant `rpc_slot.call(...)` workspace/auth lookups without holding the slot mutex.
+    session_state.idempotency = host.take_idempotency();
     if let Err(err) = state.rpc_slot.install(host) {
         return SessionExit::Error(err);
     }
-    let _slot_guard = RpcSlotGuard {
+    let slot_guard = RpcSlotGuard {
         slot: &state.rpc_slot,
-        cursor: &mut state.cursor,
+        session_state,
     };
-
-    let mut reactor = match EventReactor::new() {
-        Ok(r) => r,
-        Err(err) => return SessionExit::Error(err),
-    };
-    if let Err(err) = reactor.register_read(raw_fd, TOK_STREAM) {
-        return SessionExit::Error(err);
-    }
-    state.control_waker.set(Some(reactor.waker()));
     let _waker_guard = ControlWakerGuard(&state.control_waker);
 
     if let Ok(mut queue) = state.close_queue.lock() {
@@ -5675,414 +5712,367 @@ fn serve_control_loop(host: DaemonHost<UnixStream>, state: &mut ControlLoopState
     }
 
     let mut active_streams: HashMap<u32, u32> = HashMap::new();
-    let mut events: Vec<PollEvent> = Vec::with_capacity(8);
-
-    let outcome = loop {
-        if state.shutdown.load(Ordering::Acquire) {
-            break SessionExit::Shutdown;
-        }
-        let Ok((close_ok, has_more_closes, logs_ok, has_more_logs)) =
-            state.rpc_slot.with_host(|h| {
-                let (c_ok, more_c) =
-                    drain_and_emit_stream_closes(h, &state.close_queue, &mut active_streams);
-                let (l_ok, more_l) = if c_ok {
-                    drain_and_emit_pty_logs(h, &state.log_queue)
-                } else {
-                    (false, false)
-                };
-                (c_ok, more_c, l_ok, more_l)
-            })
-        else {
-            break SessionExit::Disconnected;
-        };
-        if !close_ok || !logs_ok {
-            break SessionExit::Disconnected;
-        }
-        let mut maintenance_wait = None;
-        if let Ok(mut guard) = state.service.lock() {
-            let now = Instant::now();
-            if let Err(err) = guard.flush_dirty_sizes_if_due(now) {
-                eprintln!("owo-ptyd: failed to flush dirty session sizes: {err}");
-            }
-            guard.drain_pty_telemetry_at(now);
-            let publish_due = guard.take_due_telemetry_publish(now);
-            let approval_updates = guard.helpers.take_approval_updates();
-            maintenance_wait = guard.next_maintenance_deadline(now);
-            drop(guard);
-            if publish_due || approval_updates.is_some() {
-                let _ = state.rpc_slot.with_host(|h| {
-                    if publish_due {
-                        publish_telemetry_bundle_notify(h, &state.service);
-                    }
-                    if let Some(updates) = approval_updates {
-                        publish_helper_approval_updates_notify(h, updates);
-                    }
-                });
-            }
-        }
-
-        let has_pending = state
-            .rpc_slot
-            .with_host(|h| h.has_pending())
-            .unwrap_or(false);
-        if !has_pending {
-            if state.shutdown.load(Ordering::Acquire) {
-                break SessionExit::Shutdown;
-            }
-            let now = Instant::now();
-            state
-                .active_helper_deadlines
-                .retain(|_, deadline| *deadline > now);
-            let mut wait_timeout = maintenance_wait;
-            if !state.active_helper_deadlines.is_empty() {
-                wait_timeout = Some(match wait_timeout {
-                    Some(d) => d.min(HELPER_POLL_INTERVAL),
-                    None => HELPER_POLL_INTERVAL,
-                });
-            }
-            if has_more_logs || has_more_closes {
-                wait_timeout = Some(Duration::ZERO);
-            }
-
-            if let Err(err) = reactor.wait(&mut events, wait_timeout) {
-                break if err.is_peer_closed() {
-                    SessionExit::Disconnected
-                } else {
-                    SessionExit::Error(err)
-                };
-            }
-            state.reactor_wakeups.fetch_add(1, Ordering::Release);
-
-            if state.shutdown.load(Ordering::Acquire) {
-                break SessionExit::Shutdown;
-            }
-            let stream_ready = events
-                .iter()
-                .any(|ev| ev.token == TOK_STREAM && (ev.readable || ev.hangup));
-            if !stream_ready {
-                continue;
-            }
-        }
-
-        let host_ev = match state.rpc_slot.with_host(DaemonHost::next_event) {
-            Ok(Ok(ev)) => ev,
-            Ok(Err(err)) if err.is_peer_closed() => break SessionExit::Disconnected,
-            Ok(Err(err)) => break SessionExit::Error(err),
-            Err(_) => break SessionExit::Disconnected,
-        };
-
-        match host_ev {
-            HostEvent::Exit(exit) => {
-                if matches!(exit, SessionExit::Shutdown) {
-                    state.shutdown.store(true, Ordering::Release);
-                }
-                break exit;
-            }
-            HostEvent::StreamOpen(PendingStreamOpen { notify, fd, .. }) => {
-                let expected_stream_id = notify.stream_id;
-                let purpose = notify.purpose;
-                let fd_kind = notify.fd_kind.unwrap_or(StreamFdKind::Socket);
-                if fd_kind == StreamFdKind::Socket {
-                    let mut close_token = state.next_close_token.fetch_add(1, Ordering::Relaxed);
-                    while active_streams.contains_key(&close_token) {
-                        close_token = state.next_close_token.fetch_add(1, Ordering::Relaxed);
-                    }
-                    active_streams.insert(close_token, expected_stream_id);
-                    let attached = state.service.lock().ok().is_some_and(|guard| {
-                        guard
-                            .attach_stream_fd_with_close(
-                                &purpose,
-                                fd,
-                                true,
-                                Some((close_token, state.close_tx.clone())),
-                            )
-                            .is_ok()
-                    });
-                    if !attached {
-                        active_streams.remove(&close_token);
-                        if !state
-                            .rpc_slot
-                            .with_host(|h| {
-                                emit_stream_close_notify(h, expected_stream_id, "attach_failed")
-                            })
-                            .unwrap_or(false)
-                        {
-                            break SessionExit::Disconnected;
-                        }
-                    }
-                } else {
-                    drop(fd);
-                    if !state
-                        .rpc_slot
-                        .with_host(|h| {
-                            emit_stream_close_notify(h, expected_stream_id, "unsupported_fd_kind")
-                        })
-                        .unwrap_or(false)
-                    {
-                        break SessionExit::Disconnected;
-                    }
-                }
-            }
-            HostEvent::Notify {
-                method,
-                params: _,
-                sync,
-                ..
-            } if matches!(sync, SyncStep::ResyncRequired) && method != "stream.open" => {
-                let resync = state.rpc_slot.with_host(|h| {
-                    h.resync_state_and_config(&[(
-                        Some("auth".to_owned()),
-                        Some("permissions.local".to_owned()),
-                    )])
-                });
-                if let Ok(Ok(snap)) = resync {
-                    apply_ptyd_permissions_snapshot(&state.service, &snap.state_entries);
-                    if let Some(rev) = snap.config_rev {
-                        let _ = state
-                            .rpc_slot
-                            .with_host(|h| h.publish_config_applied(SERVICE_ID, rev));
-                    }
-                }
-            }
-            HostEvent::Notify { method, params, .. }
-                if owo_ctl::extract_config_changed_payload(&method, &params).is_some() =>
-            {
-                if let Some(rev) = owo_ctl::extract_config_changed_payload(&method, &params)
-                    .and_then(|p| p.get("config_rev"))
-                    .and_then(Value::as_u64)
-                {
-                    let _ = state
-                        .rpc_slot
-                        .with_host(|h| h.publish_unrelated_config_rev_if_clean(SERVICE_ID, rev));
-                }
-            }
-            HostEvent::Notify { method, params, .. } if method == "state.delta" => {
-                if params.get("service_id").and_then(Value::as_str) == Some("auth")
-                    && params.get("key").and_then(Value::as_str) == Some("permissions.local")
-                {
-                    if let Ok(mut guard) = state.service.lock() {
-                        if params.get("removed") == Some(&Value::Bool(true)) {
-                            guard.tcc_gate_mut().set_dr_state(TccDrState::Unaudited);
-                        } else if let Some(payload) =
-                            params.get("payload").and_then(Value::as_object)
-                        {
-                            guard.sync_tcc_from_permissions_payload(payload);
-                        }
-                    }
-                }
-            }
-            HostEvent::Notify { method, params, .. } if method == "stream.open" => {
-                let Ok(notify) = serde_json::from_value::<StreamOpenNotify>(Value::Object(params))
+    let outcome = match state.rpc_slot.run_reactor_with_options::<CtlError, _, _>(
+        &state.shutdown,
+        ReactorOptions {
+            wake_fd: None,
+            extra_fds: &[],
+            wakeups_counter: Some(&state.reactor_wakeups),
+        },
+        |waker| state.control_waker.set(Some(waker)),
+        |rpc_slot, step| match step {
+            ReactorStep::Tick => {
+                let Ok((close_ok, has_more_closes, logs_ok, has_more_logs)) =
+                    rpc_slot.with_host(|h| {
+                        let (c_ok, more_c) =
+                            drain_and_emit_stream_closes(h, &state.close_queue, &mut active_streams);
+                        let (l_ok, more_l) = if c_ok {
+                            drain_and_emit_pty_logs(h, &state.log_queue)
+                        } else {
+                            (false, false)
+                        };
+                        (c_ok, more_c, l_ok, more_l)
+                    })
                 else {
-                    break SessionExit::Disconnected;
+                    return Ok(StepAction::Exit(SessionExit::Disconnected));
                 };
-                if notify.validate().is_err() {
-                    break SessionExit::Disconnected;
+                if !close_ok || !logs_ok {
+                    return Ok(StepAction::Exit(SessionExit::Disconnected));
                 }
-                let expected_stream_id = notify.stream_id;
-                let purpose = notify.purpose;
-                let fd_kind = match notify.fd_kind {
-                    Some(kind) => kind,
-                    None if notify.transport == Some(StreamTransport::Inband) => {
-                        if !state
-                            .rpc_slot
+
+                let mut maintenance_wait = None;
+                if let Ok(mut guard) = state.service.lock() {
+                    let now = Instant::now();
+                    if let Err(err) = guard.flush_dirty_sizes_if_due(now) {
+                        eprintln!("owo-ptyd: failed to flush dirty session sizes: {err}");
+                    }
+                    guard.drain_pty_telemetry_at(now);
+                    let publish_due = guard.take_due_telemetry_publish(now);
+                    let approval_updates = guard.helpers.take_approval_updates();
+                    maintenance_wait = guard.next_maintenance_deadline(now);
+                    drop(guard);
+                    if publish_due || approval_updates.is_some() {
+                        // Build projections before acquiring `rpc_slot` to preserve strict `service -> rpc_slot` lock ordering.
+                        let bundle = publish_due
+                            .then(|| build_telemetry_bundle_projections(&state.service));
+                        let _ = rpc_slot.with_host(|h| {
+                            if let Some(bundle) = bundle {
+                                write_telemetry_bundle_notify(h, bundle);
+                            }
+                            if let Some(updates) = approval_updates {
+                                publish_helper_approval_updates_notify(h, updates);
+                            }
+                        });
+                    }
+                }
+
+                let now = Instant::now();
+                state
+                    .active_helper_deadlines
+                    .retain(|_, deadline| *deadline > now);
+                let mut wait_timeout = maintenance_wait;
+                if !state.active_helper_deadlines.is_empty() {
+                    wait_timeout = Some(match wait_timeout {
+                        Some(d) => d.min(HELPER_POLL_INTERVAL),
+                        None => HELPER_POLL_INTERVAL,
+                    });
+                }
+                if has_more_logs || has_more_closes {
+                    wait_timeout = Some(Duration::ZERO);
+                }
+                Ok(StepAction::Wait(wait_timeout))
+            }
+            ReactorStep::ExtraFd { .. } => Ok(StepAction::Continue),
+            ReactorStep::Event(host_ev) => {
+                match host_ev {
+                    HostEvent::Exit(exit) => return Ok(StepAction::Exit(exit)),
+                    HostEvent::StreamOpen(PendingStreamOpen { notify, fd, .. }) => {
+                        let expected_stream_id = notify.stream_id;
+                        let fd_kind = resolve_stream_fd_kind(&notify).unwrap_or(StreamFdKind::Socket);
+                        let purpose = notify.purpose;
+                        if fd_kind == StreamFdKind::Socket {
+                            let mut close_token =
+                                state.next_close_token.fetch_add(1, Ordering::Relaxed);
+                            while active_streams.contains_key(&close_token) {
+                                close_token =
+                                    state.next_close_token.fetch_add(1, Ordering::Relaxed);
+                            }
+                            active_streams.insert(close_token, expected_stream_id);
+                            let attached = state.service.lock().ok().is_some_and(|guard| {
+                                guard
+                                    .attach_stream_fd_with_close(
+                                        &purpose,
+                                        fd,
+                                        true,
+                                        Some((close_token, state.close_tx.clone())),
+                                    )
+                                    .is_ok()
+                            });
+                            if !attached {
+                                active_streams.remove(&close_token);
+                                if !rpc_slot
+                                    .with_host(|h| {
+                                        emit_stream_close_notify(
+                                            h,
+                                            expected_stream_id,
+                                            "attach_failed",
+                                        )
+                                    })
+                                    .unwrap_or(false)
+                                {
+                                    return Ok(StepAction::Exit(SessionExit::Disconnected));
+                                }
+                            }
+                        } else {
+                            drop(fd);
+                            if !rpc_slot
+                                .with_host(|h| {
+                                    emit_stream_close_notify(
+                                        h,
+                                        expected_stream_id,
+                                        "unsupported_fd_kind",
+                                    )
+                                })
+                                .unwrap_or(false)
+                            {
+                                return Ok(StepAction::Exit(SessionExit::Disconnected));
+                            }
+                        }
+                    }
+                    HostEvent::Notify {
+                        method,
+                        params: _,
+                        sync,
+                        ..
+                    } if matches!(sync, SyncStep::ResyncRequired) && method != "stream.open" => {
+                        let resync = rpc_slot.with_host(|h| {
+                            h.resync_state_and_config(&[(
+                                Some("auth".to_owned()),
+                                Some("permissions.local".to_owned()),
+                            )])
+                        });
+                        match resync {
+                            Ok(Ok(snap)) => {
+                                apply_ptyd_permissions_snapshot(&state.service, &snap.state_entries);
+                                if let Some(rev) = snap.config_rev {
+                                    let _ = rpc_slot
+                                        .with_host(|h| h.publish_config_applied(SERVICE_ID, rev));
+                                }
+                            }
+                            Ok(Err(err)) if owo_ctl::is_security_error(&err) => {
+                                return Err(err);
+                            }
+                            Ok(Err(_)) => {
+                                if let Ok(Some(exit)) =
+                                    rpc_slot.with_host(DaemonHost::take_pending_exit)
+                                {
+                                    return Ok(StepAction::Exit(exit));
+                                }
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    HostEvent::Notify { method, params, .. } if method == "state.delta" => {
+                        if params.get("service_id").and_then(Value::as_str) == Some("auth")
+                            && params.get("key").and_then(Value::as_str)
+                                == Some("permissions.local")
+                        {
+                            if let Ok(mut guard) = state.service.lock() {
+                                if params.get("removed") == Some(&Value::Bool(true)) {
+                                    guard.tcc_gate_mut().set_dr_state(TccDrState::Unaudited);
+                                } else if let Some(payload) =
+                                    params.get("payload").and_then(Value::as_object)
+                                {
+                                    guard.sync_tcc_from_permissions_payload(payload);
+                                }
+                            }
+                        }
+                    }
+                    HostEvent::Notify { method, params, .. }
+                        if method == "event.emit"
+                            || method == "events.emit"
+                            || method == "config.changed" =>
+                    {
+                        if let Some(rev) = owo_ctl::extract_config_changed_payload(&method, &params)
+                            .and_then(|p| p.get("config_rev"))
+                            .and_then(Value::as_u64)
+                        {
+                            let _ = rpc_slot.with_host(|h| {
+                                h.publish_unrelated_config_rev_if_clean(SERVICE_ID, rev)
+                            });
+                        }
+                    }
+                    HostEvent::Notify { method, params, .. } if method == "stream.open" => {
+                        let Ok(notify) =
+                            serde_json::from_value::<StreamOpenNotify>(Value::Object(params))
+                        else {
+                            return Ok(StepAction::Exit(SessionExit::Disconnected));
+                        };
+                        if notify.validate().is_err() {
+                            return Ok(StepAction::Exit(SessionExit::Disconnected));
+                        }
+                        if !rpc_slot
                             .with_host(|h| {
                                 emit_stream_close_notify(
                                     h,
-                                    expected_stream_id,
+                                    notify.stream_id,
                                     "unsupported_transport",
                                 )
                             })
                             .unwrap_or(false)
                         {
-                            break SessionExit::Disconnected;
+                            return Ok(StepAction::Exit(SessionExit::Disconnected));
                         }
-                        continue;
                     }
-                    None if notify.transport == Some(StreamTransport::Shm) => StreamFdKind::Shm,
-                    None => StreamFdKind::Socket,
-                };
-
-                match fd_kind {
-                    StreamFdKind::Socket => {
-                        let mut tag = [0u8; 4];
-                        let Ok((n, fd)) = recv_stream_fd(raw_fd, &mut tag, StreamFdKind::Socket)
-                        else {
-                            break SessionExit::Disconnected;
+                    HostEvent::Request { id, method, params } if method == "service.call" => {
+                        let helper_op = if params.get("action").and_then(Value::as_str)
+                            == Some("helper")
+                        {
+                            let args = params.get("arguments");
+                            let op = args
+                                .and_then(|a| a.get("op"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            let start_timeout_ms = if op.as_deref() == Some("start") {
+                                Some(
+                                    args.and_then(|a| a.get("turn"))
+                                        .and_then(|t| t.get("timeout_ms"))
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(90_000),
+                                )
+                            } else {
+                                None
+                            };
+                            Some((op, start_timeout_ms))
+                        } else {
+                            None
                         };
-                        if n != 4 || u32::from_be_bytes(tag) != expected_stream_id {
-                            break SessionExit::Disconnected;
+                        // `rpc_slot` is unlocked here so workspace/auth resolvers inside `handle_service_call`
+                        // can execute full-duplex outbound RPCs directly over the persistent `DaemonHost`.
+                        let now_ms = state.clock.now_ms();
+                        let (reply, mutated_topic) = handle_service_call(
+                            id,
+                            params,
+                            &state.service,
+                            &mut slot_guard.session_state.idempotency,
+                            now_ms,
+                        );
+                        if let (Some((op, start_timeout_ms)), Envelope::ResOk { result, .. }) =
+                            (helper_op, &reply)
+                        {
+                            if let Some(job_id) = result.get("id").and_then(Value::as_u64) {
+                                let done = result.get("done").and_then(Value::as_bool);
+                                if done == Some(true) {
+                                    state.active_helper_deadlines.remove(&job_id);
+                                } else if done == Some(false) {
+                                    if let Some(timeout_ms) = start_timeout_ms {
+                                        state.active_helper_deadlines.insert(
+                                            job_id,
+                                            Instant::now()
+                                                + Duration::from_millis(
+                                                    timeout_ms.saturating_add(5_000),
+                                                ),
+                                        );
+                                    } else if op.as_deref() == Some("cancel") {
+                                        let cancel_cap = Instant::now() + Duration::from_secs(2);
+                                        state
+                                            .active_helper_deadlines
+                                            .entry(job_id)
+                                            .and_modify(|dl| *dl = (*dl).min(cancel_cap));
+                                    }
+                                }
+                            }
                         }
-                        let mut close_token =
-                            state.next_close_token.fetch_add(1, Ordering::Relaxed);
-                        while active_streams.contains_key(&close_token) {
-                            close_token = state.next_close_token.fetch_add(1, Ordering::Relaxed);
+                        let sent_ok = rpc_slot
+                            .with_host(|h| match h.send_envelope(&reply) {
+                                Ok(()) => true,
+                                Err(CtlError::FrameTooLarge { len, max }) => h
+                                    .reply_err(
+                                        id,
+                                        ErrorObject::new(
+                                            ErrorCode::FrameTooLarge,
+                                            format!(
+                                                "ptyd response ({len} B) exceeded max frame {max} B"
+                                            ),
+                                        ),
+                                    )
+                                    .is_ok(),
+                                Err(_) => false,
+                            })
+                            .unwrap_or(false);
+                        if !sent_ok {
+                            return Ok(StepAction::Exit(SessionExit::Disconnected));
                         }
-                        active_streams.insert(close_token, expected_stream_id);
-                        let attached = state.service.lock().ok().is_some_and(|guard| {
-                            guard
-                                .attach_stream_fd_with_close(
-                                    &purpose,
-                                    fd,
-                                    true,
-                                    Some((close_token, state.close_tx.clone())),
+                        let (telemetry_due, approval_updates) =
+                            state.service.lock().ok().map_or((false, None), |mut g| {
+                                (
+                                    g.take_due_telemetry_publish(Instant::now()),
+                                    g.helpers.take_approval_updates(),
+                                )
+                            });
+                        // Build projections before acquiring `rpc_slot` to preserve strict `service -> rpc_slot` lock ordering.
+                        let bundle = telemetry_due
+                            .then(|| build_telemetry_bundle_projections(&state.service));
+                        let state_proj = (mutated_topic.is_some() && !telemetry_due)
+                            .then(|| build_state_projection_pair(&state.service))
+                            .flatten();
+                        let _ = rpc_slot.with_host(|h| {
+                            if let Some((topic, action_name)) = mutated_topic {
+                                emit_domain_event_notify(h, topic, &action_name);
+                                if let Some(bundle) = bundle {
+                                    write_telemetry_bundle_notify(h, bundle);
+                                } else if let Some((summary, payload)) = state_proj {
+                                    write_state_publish_notify(
+                                        h,
+                                        STATE_KEY_OVERVIEW,
+                                        summary,
+                                        payload,
+                                    );
+                                }
+                            } else if let Some(bundle) = bundle {
+                                write_telemetry_bundle_notify(h, bundle);
+                            }
+                            if let Some(updates) = approval_updates {
+                                publish_helper_approval_updates_notify(h, updates);
+                            }
+                        });
+                    }
+                    HostEvent::Request { id, method, .. } => {
+                        let sent_ok = rpc_slot
+                            .with_host(|h| {
+                                h.reply_err(
+                                    id,
+                                    ErrorObject::new(
+                                        ErrorCode::MethodNotFound,
+                                        format!(
+                                            "owo-ptyd does not handle control method '{method}'"
+                                        ),
+                                    ),
                                 )
                                 .is_ok()
-                        });
-                        if !attached {
-                            active_streams.remove(&close_token);
-                            if !state
-                                .rpc_slot
-                                .with_host(|h| {
-                                    emit_stream_close_notify(h, expected_stream_id, "attach_failed")
-                                })
-                                .unwrap_or(false)
-                            {
-                                break SessionExit::Disconnected;
-                            }
-                        }
-                    }
-                    kind @ (StreamFdKind::Shm | StreamFdKind::Blob) => {
-                        match drain_stream_fd(raw_fd, kind) {
-                            Ok(tag_id) if tag_id == expected_stream_id => {}
-                            _ => break SessionExit::Disconnected,
-                        }
-                        if !state
-                            .rpc_slot
-                            .with_host(|h| {
-                                emit_stream_close_notify(
-                                    h,
-                                    expected_stream_id,
-                                    "unsupported_fd_kind",
-                                )
                             })
-                            .unwrap_or(false)
-                        {
-                            break SessionExit::Disconnected;
+                            .unwrap_or(false);
+                        if !sent_ok {
+                            return Ok(StepAction::Exit(SessionExit::Disconnected));
                         }
                     }
+                    HostEvent::Notify { .. } | HostEvent::Response(_) => {}
                 }
+                Ok(StepAction::Continue)
             }
-            HostEvent::Request { id, method, params } if method == "service.call" => {
-                let helper_op = if params.get("action").and_then(Value::as_str) == Some("helper") {
-                    let args = params.get("arguments");
-                    let op = args
-                        .and_then(|a| a.get("op"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    let start_timeout_ms = if op.as_deref() == Some("start") {
-                        Some(
-                            args.and_then(|a| a.get("turn"))
-                                .and_then(|t| t.get("timeout_ms"))
-                                .and_then(Value::as_u64)
-                                .unwrap_or(90_000),
-                        )
-                    } else {
-                        None
-                    };
-                    Some((op, start_timeout_ms))
-                } else {
-                    None
-                };
-                // `rpc_slot` is unlocked here so workspace/auth resolvers inside `handle_service_call`
-                // can execute full-duplex outbound RPCs directly over the persistent `DaemonHost`.
-                let now_ms = state.clock.now_ms();
-                let (reply, mutated_topic) = handle_service_call(
-                    id,
-                    params,
-                    &state.service,
-                    &mut state.idempotency,
-                    now_ms,
-                );
-                if let (Some((op, start_timeout_ms)), Envelope::ResOk { result, .. }) =
-                    (helper_op, &reply)
-                {
-                    if let Some(job_id) = result.get("id").and_then(Value::as_u64) {
-                        let done = result.get("done").and_then(Value::as_bool);
-                        if done == Some(true) {
-                            state.active_helper_deadlines.remove(&job_id);
-                        } else if done == Some(false) {
-                            if let Some(timeout_ms) = start_timeout_ms {
-                                state.active_helper_deadlines.insert(
-                                    job_id,
-                                    Instant::now()
-                                        + Duration::from_millis(timeout_ms.saturating_add(5_000)),
-                                );
-                            } else if op.as_deref() == Some("cancel") {
-                                let cancel_cap = Instant::now() + Duration::from_secs(2);
-                                state
-                                    .active_helper_deadlines
-                                    .entry(job_id)
-                                    .and_modify(|dl| *dl = (*dl).min(cancel_cap));
-                            }
-                        }
-                    }
-                }
-                let sent_ok = state
-                    .rpc_slot
-                    .with_host(|h| match h.send_envelope(&reply) {
-                        Ok(()) => true,
-                        Err(CtlError::FrameTooLarge { len, max }) => h
-                            .reply_err(
-                                id,
-                                ErrorObject::new(
-                                    ErrorCode::FrameTooLarge,
-                                    format!("ptyd response ({len} B) exceeded max frame {max} B"),
-                                ),
-                            )
-                            .is_ok(),
-                        Err(_) => false,
-                    })
-                    .unwrap_or(false);
-                if !sent_ok {
-                    break SessionExit::Disconnected;
-                }
-                let (telemetry_due, approval_updates) =
-                    state.service.lock().ok().map_or((false, None), |mut g| {
-                        (
-                            g.take_due_telemetry_publish(Instant::now()),
-                            g.helpers.take_approval_updates(),
-                        )
-                    });
-                let _ = state.rpc_slot.with_host(|h| {
-                    if let Some((topic, action_name)) = mutated_topic {
-                        emit_domain_event_notify(h, topic, &action_name);
-                        if telemetry_due {
-                            publish_telemetry_bundle_notify(h, &state.service);
-                        } else {
-                            publish_state_notify(h, &state.service);
-                        }
-                    } else if telemetry_due {
-                        publish_telemetry_bundle_notify(h, &state.service);
-                    }
-                    if let Some(updates) = approval_updates {
-                        publish_helper_approval_updates_notify(h, updates);
-                    }
-                });
+        },
+    ) {
+        Ok(reactor_out) => {
+            if matches!(reactor_out.exit, SessionExit::Shutdown) {
+                state.shutdown.store(true, Ordering::Release);
             }
-            HostEvent::Request { id, method, .. } => {
-                let sent_ok = state
-                    .rpc_slot
-                    .with_host(|h| {
-                        h.reply_err(
-                            id,
-                            ErrorObject::new(
-                                ErrorCode::MethodNotFound,
-                                format!("owo-ptyd does not handle control method '{method}'"),
-                            ),
-                        )
-                        .is_ok()
-                    })
-                    .unwrap_or(false);
-                if !sent_ok {
-                    break SessionExit::Disconnected;
-                }
-            }
-            HostEvent::Notify { .. } | HostEvent::Response(_) => {}
+            reactor_out.exit
         }
+        Err(err) if err.is_peer_closed() => SessionExit::Disconnected,
+        Err(err) => SessionExit::Error(err),
     };
 
-    let _ = reactor.deregister(raw_fd);
+    drop(slot_guard);
     outcome
 }
 
@@ -6294,25 +6284,29 @@ fn write_state_publish_notify(
     );
 }
 
-fn publish_state_notify(host: &mut DaemonHost<UnixStream>, service: &Arc<Mutex<PtydService>>) {
-    let (summary_state, payload) = match service.lock() {
+type ProjectionPair = (SummaryState, Map<String, Value>);
+
+fn build_state_projection_pair(service: &Arc<Mutex<PtydService>>) -> Option<ProjectionPair> {
+    match service.lock() {
         Ok(mut guard) => match guard.build_state_projection() {
-            Ok(pair) => pair,
+            Ok(pair) => Some(pair),
             Err(err) => {
                 eprintln!("owo-ptyd: failed to build ptyd.overview projection: {err}");
-                return;
+                None
             }
         },
-        Err(_) => return,
-    };
-    write_state_publish_notify(host, STATE_KEY_OVERVIEW, summary_state, payload);
+        Err(_) => None,
+    }
 }
 
-fn publish_telemetry_bundle_notify(
-    host: &mut DaemonHost<UnixStream>,
+fn build_telemetry_bundle_projections(
     service: &Arc<Mutex<PtydService>>,
+) -> (
+    Option<ProjectionPair>,
+    Option<ProjectionPair>,
+    Option<ProjectionPair>,
 ) {
-    let (overview, telemetry, usage) = match service.lock() {
+    match service.lock() {
         Ok(mut guard) => {
             let overview = match guard.build_state_projection() {
                 Ok(v) => Some(v),
@@ -6341,8 +6335,19 @@ fn publish_telemetry_bundle_notify(
             };
             (overview, telemetry, usage)
         }
-        Err(_) => return,
-    };
+        Err(_) => (None, None, None),
+    }
+}
+
+fn write_telemetry_bundle_notify(
+    host: &mut DaemonHost<UnixStream>,
+    bundle: (
+        Option<ProjectionPair>,
+        Option<ProjectionPair>,
+        Option<ProjectionPair>,
+    ),
+) {
+    let (overview, telemetry, usage) = bundle;
     if let Some((summary_state, payload)) = overview {
         write_state_publish_notify(host, STATE_KEY_OVERVIEW, summary_state, payload);
     }
