@@ -586,6 +586,80 @@ impl AuthRotationHook for OwodAuthRotationHook {
     }
 }
 
+fn sanitize_context_key(raw: &str) -> String {
+    let mut safe_key: String = raw
+        .trim()
+        .chars()
+        .filter(|&c| c != '\0' && !c.is_control())
+        .collect();
+    if safe_key.len() > 256 {
+        safe_key.truncate(256);
+        while !safe_key.is_char_boundary(safe_key.len()) {
+            safe_key.pop();
+        }
+    }
+    if safe_key.is_empty() {
+        "contextual".to_owned()
+    } else {
+        safe_key
+    }
+}
+
+fn is_print_context_key(context_key: &str) -> bool {
+    context_key
+        .trim()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("print:"))
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(Component::ParentDir.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn path_resolves_to_home(raw_cwd: &str, home_dir: Option<&std::ffi::OsStr>) -> bool {
+    let trimmed = raw_cwd.trim();
+    if trimmed.is_empty() || trimmed == "~" {
+        return true;
+    }
+    let expanded: PathBuf;
+    let candidate: &Path = if let Some(rest) = trimmed.strip_prefix("~/") {
+        let norm_rest = normalize_lexical_path(Path::new(rest.trim_start_matches('/')));
+        if norm_rest.as_os_str().is_empty() {
+            return true;
+        }
+        let Some(home_os) = home_dir.filter(|h| !h.is_empty()) else {
+            return false;
+        };
+        expanded = Path::new(home_os).join(norm_rest);
+        &expanded
+    } else {
+        Path::new(trimmed)
+    };
+    let Some(home_os) = home_dir.filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let home_path = Path::new(home_os);
+    if normalize_lexical_path(candidate) == normalize_lexical_path(home_path) {
+        return true;
+    }
+    match (std::fs::canonicalize(candidate), std::fs::canonicalize(home_path)) {
+        (Ok(c), Ok(h)) => c == h,
+        _ => false,
+    }
+}
+
 fn join_validated_workspace_root(root: &Path, rel: Option<&str>) -> Result<PathBuf, PtydError> {
     if !root.is_absolute() {
         return Err(PtydError::InvalidParams(
@@ -843,7 +917,7 @@ pub struct CreateSessionParams {
     /// Effort tier for a contextual session (`low` / `fast` / `medium` / `high`).
     #[serde(default)]
     pub context_effort: Option<String>,
-    /// Secret-free briefing injected once after a contextual PTY spawn.
+    /// Secret-free briefing passed via `OWO_CONTEXT_BRIEFING` env (and agent-native argv flag where supported).
     #[serde(default)]
     pub briefing: Option<String>,
 }
@@ -1920,6 +1994,7 @@ impl PtydService {
                 }
             }
         }
+        let mut contextual_launch_args: Option<Vec<String>> = None;
         if requested_role.eq_ignore_ascii_case(SESSION_ROLE_CONTEXTUAL) {
             let context_key = params
                 .context_key
@@ -1932,10 +2007,11 @@ impl PtydService {
                     )
                 })?
                 .to_owned();
+            params.context_key = Some(context_key.clone());
             if let Some(existing) = self.store.find_live_contextual_session(&context_key)? {
                 return self.session_view(&existing.session_id);
             }
-            self.prepare_contextual_launch(&mut params)?;
+            contextual_launch_args = Some(self.prepare_contextual_launch(&mut params)?);
         }
         let raw_session_id = match params.session_id {
             Some(id) if !id.trim().is_empty() => id,
@@ -1987,7 +2063,7 @@ impl PtydService {
         // Parse logical `<host>:<workspace>[/<rel>]` URIs early (failing closed on `..` or
         // invalid syntax) while keeping the logical URI in `ptyd.db` and resolving the raw OS
         // path late right before `LivePtySession::spawn`.
-        let (stored_cwd, parsed_workspace_uri) = match params.cwd.as_deref() {
+        let (mut stored_cwd, parsed_workspace_uri) = match params.cwd.as_deref() {
             Some(raw_cwd) if raw_cwd.contains(':') && !raw_cwd.starts_with('/') => {
                 let parsed = parse_workspace_uri(raw_cwd)?;
                 (Some(parsed.canonical()), Some(parsed))
@@ -1995,13 +2071,39 @@ impl PtydService {
             other => (other.map(str::to_owned), None),
         };
 
-        let resolved_spawn_cwd = match (&parsed_workspace_uri, &stored_cwd, params.spawn_pty) {
+        let mut resolved_spawn_cwd = match (&parsed_workspace_uri, &stored_cwd, params.spawn_pty) {
             (Some(uri), _, true) => {
                 Some(self.config.workspace_resolver.resolve_workspace_uri(uri)?)
             }
             (None, Some(path_str), true) => Some(PathBuf::from(path_str)),
             _ => None,
         };
+        if requested_role.eq_ignore_ascii_case(SESSION_ROLE_CONTEXTUAL) {
+            let safe_key =
+                sanitize_context_key(params.context_key.as_deref().unwrap_or("contextual"));
+            let home_dir = std::env::var_os("HOME");
+            let needs_isolated_cwd = if is_print_context_key(&safe_key) {
+                true
+            } else if let Some(ref resolved) = resolved_spawn_cwd {
+                path_resolves_to_home(&resolved.to_string_lossy(), home_dir.as_deref())
+            } else if let Some(ref uri) = parsed_workspace_uri {
+                // Resolve logical URIs even when `spawn_pty == false` so a URI targeting `$HOME`
+                // cannot persist into `ptyd.db` and later respawn inside `$HOME`.
+                let resolved = self.config.workspace_resolver.resolve_workspace_uri(uri)?;
+                path_resolves_to_home(&resolved.to_string_lossy(), home_dir.as_deref())
+            } else {
+                stored_cwd
+                    .as_deref()
+                    .is_none_or(|cwd| path_resolves_to_home(cwd, home_dir.as_deref()))
+            };
+            if needs_isolated_cwd {
+                let ctx_dir = self.ensure_contextual_cwd()?;
+                stored_cwd = Some(ctx_dir.to_string_lossy().into_owned());
+                if params.spawn_pty {
+                    resolved_spawn_cwd = Some(ctx_dir);
+                }
+            }
+        }
 
         let persisted_ssh_target = params.ssh_target.clone().or_else(|| {
             if transport == TransportKind::Local {
@@ -2062,54 +2164,10 @@ impl PtydService {
         // Always key live maps and views by the canonical trimmed `record.session_id`.
         let canonical_id = record.session_id.clone();
 
-        let mut contextual_briefing_stdin: Option<Vec<u8>> = None;
-        if requested_role.eq_ignore_ascii_case(SESSION_ROLE_CONTEXTUAL) {
-            let raw_key = params.context_key.as_deref().unwrap_or("contextual");
-            let mut safe_key: String = raw_key
-                .chars()
-                .filter(|&c| c != '\0' && !c.is_control())
-                .collect();
-            if safe_key.len() > 256 {
-                safe_key.truncate(256);
-                while !safe_key.is_char_boundary(safe_key.len()) {
-                    safe_key.pop();
-                }
-            }
-            if safe_key.is_empty() {
-                safe_key = "contextual".to_owned();
-            }
-            params
-                .env
-                .retain(|(k, _)| k != "OWO_CONTEXT_KEY" && k != "OWO_CONTEXT_BRIEFING");
-            params
-                .env
-                .push(("OWO_CONTEXT_KEY".to_owned(), safe_key.clone()));
-            if let Some(raw_briefing) = params.briefing.as_deref() {
-                let briefing = ContextBriefing::new(&safe_key, raw_briefing);
-                if !briefing.text.trim().is_empty() && !briefing.contains_raw_secret() {
-                    params
-                        .env
-                        .push(("OWO_CONTEXT_BRIEFING".to_owned(), briefing.text.clone()));
-                    let is_shell_fallback = record.agent_kind.as_deref() == Some("shell")
-                        || matches!(
-                            Path::new(&program).file_name().and_then(|n| n.to_str()),
-                            Some("sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "tcsh" | "ash")
-                        );
-                    if !is_shell_fallback {
-                        let mut bytes = briefing.text.into_bytes();
-                        if !bytes.ends_with(b"\n") {
-                            bytes.push(b'\n');
-                        }
-                        contextual_briefing_stdin = Some(bytes);
-                    }
-                }
-            }
-        }
-
         if let Some((ephemeral_non_secret, ephemeral_secrets)) = ephemeral_auth {
             let spawn_cfg = PtySpawnConfig {
                 program,
-                args,
+                args: contextual_launch_args.unwrap_or(args),
                 cwd: resolved_spawn_cwd,
                 env: params.env,
                 cols: record.cols,
@@ -2141,12 +2199,6 @@ impl PtydService {
             }
         } else {
             let _ = self.store.update_session_status(&canonical_id, "detached");
-        }
-
-        if let Some(bytes) = contextual_briefing_stdin {
-            if let Err(err) = self.send_input(&canonical_id, &bytes) {
-                eprintln!("ptyd: contextual briefing inject failed: {err}");
-            }
         }
 
         self.session_view(&canonical_id)
@@ -2259,7 +2311,17 @@ impl PtydService {
             .map(|os| os.to_string_lossy().into_owned())
     }
 
-    fn prepare_contextual_launch(&self, params: &mut CreateSessionParams) -> Result<(), PtydError> {
+    fn ensure_contextual_cwd(&self) -> Result<PathBuf, PtydError> {
+        owo_ctl::sqlite_fs::ensure_dir_0700(&self.config.artifact_home)?;
+        let ctx_dir = self.config.artifact_home.join("context");
+        owo_ctl::sqlite_fs::ensure_dir_0700(&ctx_dir)?;
+        Ok(ctx_dir)
+    }
+
+    fn prepare_contextual_launch(
+        &self,
+        params: &mut CreateSessionParams,
+    ) -> Result<Vec<String>, PtydError> {
         let registry = AgentRegistry::load_from_owo_home(&self.config.artifact_home);
         let raw_pref = params
             .context_agent
@@ -2272,6 +2334,17 @@ impl PtydService {
                 "context_agent is set to 'off'".into(),
             ));
         }
+        let safe_key = sanitize_context_key(params.context_key.as_deref().unwrap_or("contextual"));
+        if is_print_context_key(&safe_key) {
+            // Clear caller cwd so print:* never resolves an unrelated workspace URI.
+            params.cwd = None;
+        }
+        let validated_briefing = params
+            .briefing
+            .as_deref()
+            .map(|raw| ContextBriefing::new(&safe_key, raw))
+            .filter(|b| !b.text.trim().is_empty() && !b.contains_raw_secret());
+
         let force_shell = raw_pref.is_some_and(|s| s.eq_ignore_ascii_case("shell"));
         let auto_mode = raw_pref.is_none_or(|s| {
             s.eq_ignore_ascii_case("auto") || s.eq_ignore_ascii_case("buddy")
@@ -2282,20 +2355,24 @@ impl PtydService {
             .and_then(EffortLevel::parse)
             .unwrap_or(DEFAULT_CONTEXT_AGENT_EFFORT);
         let search_path = self.contextual_search_path();
-        let try_manifest = |id: &str| -> Option<(PathBuf, Vec<String>, String)> {
-            let (program, args, agent_id) = if let Some(manifest) = registry.get(id) {
-                let (prog, argv) = build_contextual_agent_argv(manifest, effort);
-                (prog, argv, manifest.id.clone())
-            } else {
-                let kind = HelperAgentKind::parse_cli(id)?;
-                (
-                    kind.program().to_owned(),
-                    Vec::new(),
-                    kind.program().to_owned(),
-                )
-            };
+        let try_manifest = |id: &str| -> Option<(PathBuf, Vec<String>, Vec<String>, String)> {
+            let (program, persisted_args, launch_args, agent_id) =
+                if let Some(manifest) = registry.get(id) {
+                    let (prog, base_argv) = build_contextual_agent_argv(manifest, effort, None);
+                    let (_, full_argv) =
+                        build_contextual_agent_argv(manifest, effort, validated_briefing.as_ref());
+                    (prog, base_argv, full_argv, manifest.id.clone())
+                } else {
+                    let kind = HelperAgentKind::parse_cli(id)?;
+                    (
+                        kind.program().to_owned(),
+                        Vec::new(),
+                        Vec::new(),
+                        kind.program().to_owned(),
+                    )
+                };
             let resolved = find_executable_in_path(&program, search_path.as_deref())?;
-            Some((resolved, args, agent_id))
+            Some((resolved, persisted_args, launch_args, agent_id))
         };
         let resolved_launch = if force_shell {
             None
@@ -2308,13 +2385,16 @@ impl PtydService {
         };
         let resolved_parent = resolved_launch
             .as_ref()
-            .and_then(|(p, _, _)| p.parent().map(Path::to_path_buf));
-        if let Some((program, args, agent_id)) = resolved_launch {
+            .and_then(|(p, _, _, _)| p.parent().map(Path::to_path_buf));
+        let launch_args = if let Some((program, persisted_args, launch_args, agent_id)) =
+            resolved_launch
+        {
             params.program = program.to_string_lossy().into_owned();
-            params.args = args;
+            params.args = persisted_args;
             params.agent_kind = Some(agent_id.clone());
             params.context_agent = Some(agent_id);
             params.context_effort = Some(effort.as_str().to_owned());
+            launch_args
         } else {
             let fallback_label = if auto_mode || force_shell {
                 "shell".to_owned()
@@ -2326,6 +2406,22 @@ impl PtydService {
             params.agent_kind = Some("shell".to_owned());
             params.context_agent = Some(fallback_label);
             params.context_effort = Some(effort.as_str().to_owned());
+            Vec::new()
+        };
+        params
+            .env
+            .retain(|(k, _)| k != "OWO_CONTEXT_KEY" && k != "OWO_CONTEXT_BRIEFING");
+        params
+            .env
+            .push(("OWO_CONTEXT_KEY".to_owned(), safe_key));
+        if let Some(briefing) = validated_briefing {
+            params
+                .env
+                .push(("OWO_CONTEXT_BRIEFING".to_owned(), briefing.text));
+        } else if std::env::var_os("OWO_CONTEXT_BRIEFING").is_some() {
+            params
+                .env
+                .push(("OWO_CONTEXT_BRIEFING".to_owned(), String::new()));
         }
         if !params.env.iter().any(|(k, _)| k == "PATH") {
             if let Some(child_path) = self.contextual_child_path(resolved_parent.as_deref()) {
@@ -2333,7 +2429,7 @@ impl PtydService {
             }
         }
         params.session_role = Some(SESSION_ROLE_CONTEXTUAL.to_owned());
-        Ok(())
+        Ok(launch_args)
     }
 
     fn effective_program_args(&self, record: &SessionRecord) -> (String, Vec<String>) {
@@ -7639,6 +7735,461 @@ mod set_cwd_tests {
             auth_err.to_string().contains("DaemonHost rpc slot"),
             "unexpected error: {auth_err}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn contextual_claude_receives_argv_system_prompt_and_env_with_zero_stdin_echo(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "owo-ptyd-701-claude-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&fake_bin)?;
+
+        // Fake `claude` records pwd, every argv element, env vars, and probes whether any raw
+        // stdin bytes were dumped immediately after spawn before interactive typing.
+        let fake_claude = fake_bin.join("claude");
+        fs::write(
+            &fake_claude,
+            concat!(
+                "#!/bin/sh\n",
+                "stty -echo 2>/dev/null || true\n",
+                "printf 'PWD:%s\\n' \"$(pwd -P)\"\n",
+                "i=0\n",
+                "for a in \"$@\"; do\n",
+                "  printf 'ARG%d:%s\\n' \"$i\" \"$a\"\n",
+                "  i=$((i + 1))\n",
+                "done\n",
+                "printf 'ENV_KEY:%s\\n' \"$OWO_CONTEXT_KEY\"\n",
+                "printf 'ENV_BRIEF_SET:%s\\n' \"${OWO_CONTEXT_BRIEFING+YES}\"\n",
+                "printf 'ENV_BRIEF:%s\\n' \"$OWO_CONTEXT_BRIEFING\"\n",
+                "python3 -c 'import select,sys\n",
+                "r,_,_=select.select([sys.stdin],[],[],0.25)\n",
+                "if r:\n",
+                "    data=sys.stdin.buffer.read1(4096)\n",
+                "    print(\"UNEXPECTED_STDIN:\" + repr(data), flush=True)\n",
+                "else:\n",
+                "    print(\"STDIN_CLEAN\", flush=True)\n",
+                "'\n",
+                "exec cat\n",
+            ),
+        )?;
+        let mut perms = fs::metadata(&fake_claude)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_claude, perms)?;
+
+        // Fake `codex` verifies non-claude agents get zero stdin echo and zero unsupported flags.
+        let fake_codex = fake_bin.join("codex");
+        fs::write(
+            &fake_codex,
+            concat!(
+                "#!/bin/sh\n",
+                "stty -echo 2>/dev/null || true\n",
+                "for a in \"$@\"; do printf 'CARG:%s\\n' \"$a\"; done\n",
+                "printf 'CENV_BRIEF:%s\\n' \"$OWO_CONTEXT_BRIEFING\"\n",
+                "python3 -c 'import select,sys\n",
+                "r,_,_=select.select([sys.stdin],[],[],0.25)\n",
+                "print(\"UNEXPECTED_STDIN:\" + repr(sys.stdin.buffer.read1(4096)) if r else \"CODEX_STDIN_CLEAN\", flush=True)\n",
+                "'\n",
+                "exec cat\n",
+            ),
+        )?;
+        let mut cperms = fs::metadata(&fake_codex)?.permissions();
+        cperms.set_mode(0o755);
+        fs::set_permissions(&fake_codex, cperms)?;
+
+        let mut cfg = PtydConfig::in_dir(&root.join("ptyd"));
+        cfg.artifact_home = root.join("owo-home");
+        let mut svc = PtydService::open(cfg)?;
+        svc.set_helper_search_path(fake_bin.into_os_string());
+
+        let home_str = std::env::var("HOME").ok();
+        // Isolated compact JSON `access_code` WITHOUT an `sk-` prefix proves key-based redaction works.
+        let created = svc.create_session(CreateSessionParams {
+            title: "Print H2C Agent".into(),
+            session_role: Some("contextual".into()),
+            context_key: Some("print:h2c".into()),
+            context_agent: Some("claude".into()),
+            context_effort: Some("low".into()),
+            briefing: Some(
+                "[OwO Print Context]\nstatus={\"stage\":\"failed\",\"access_code\":\"12345678\"}\nYou may run owo print\n"
+                    .into(),
+            ),
+            cwd: home_str.clone(),
+            spawn_pty: true,
+            ..Default::default()
+        })?;
+
+        // Persisted record stays compact (base args only, no 8 KiB briefing bloat in ptyd.db/session_list).
+        let persisted_args = created.session.args.as_deref().unwrap_or(&[]);
+        assert_eq!(
+            persisted_args,
+            &["--effort", "low"],
+            "persisted args must stay compact without duplicating briefing into ptyd.db"
+        );
+        assert!(
+            !created.session.command.contains("--append-system-prompt"),
+            "persisted command must not duplicate briefing payload"
+        );
+
+        let expected_ctx_dir = root.join("owo-home").join("context");
+        assert_eq!(
+            created.session.cwd.as_deref(),
+            Some(expected_ctx_dir.to_string_lossy().as_ref()),
+            "print contextual session must resolve cwd to artifact_home/context"
+        );
+        let ctx_mode = fs::symlink_metadata(&expected_ctx_dir)?.permissions().mode() & 0o7777;
+        assert_eq!(ctx_mode, 0o700, "context dir must be hardened 0700");
+
+        let expected_pwd = fs::canonicalize(&expected_ctx_dir)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        let mut sb = String::new();
+        while std::time::Instant::now() < deadline {
+            sb = String::from_utf8_lossy(&svc.read_scrollback(&created.session.session_id, None)?)
+                .into_owned();
+            if sb.contains("STDIN_CLEAN") || sb.contains("UNEXPECTED_STDIN:") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            sb.contains("STDIN_CLEAN") && !sb.contains("UNEXPECTED_STDIN:"),
+            "contextual launch must write zero raw stdin bytes at spawn; scrollback={sb}"
+        );
+        assert!(
+            sb.contains(&format!("PWD:{}", expected_pwd.display())),
+            "child pwd must be hardened artifact_home/context; scrollback={sb}"
+        );
+        assert!(
+            sb.contains("ARG0:--effort")
+                && sb.contains("ARG1:low")
+                && sb.contains("ARG2:--append-system-prompt")
+                && sb.contains("ARG3:[OwO Print Context]")
+                && sb.contains(r#""stage":"failed""#),
+            "child must receive --effort low --append-system-prompt <redacted> on argv; scrollback={sb}"
+        );
+        assert!(
+            sb.contains("ENV_KEY:print:h2c")
+                && sb.contains("ENV_BRIEF_SET:YES")
+                && sb.contains("ENV_BRIEF:[OwO Print Context]"),
+            "child must also receive OWO_CONTEXT_KEY and OWO_CONTEXT_BRIEFING env; scrollback={sb}"
+        );
+        assert!(
+            !sb.contains("12345678"),
+            "scrollback must never contain raw access_code; scrollback={sb}"
+        );
+
+        // Interactive user typing still flows normally after clean startup.
+        svc.send_input(&created.session.session_id, b"INTERACTIVE_701_OK\n")?;
+        let echo_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < echo_deadline {
+            sb = String::from_utf8_lossy(&svc.read_scrollback(&created.session.session_id, None)?)
+                .into_owned();
+            if sb.contains("INTERACTIVE_701_OK") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            sb.contains("INTERACTIVE_701_OK"),
+            "interactive stdin must continue to work; scrollback={sb}"
+        );
+
+        // Empty briefing must omit both --append-system-prompt on argv and OWO_CONTEXT_BRIEFING in env.
+        let blank_created = svc.create_session(CreateSessionParams {
+            title: "Print Blank Briefing".into(),
+            session_role: Some("contextual".into()),
+            context_key: Some("print:blank".into()),
+            context_agent: Some("claude".into()),
+            context_effort: Some("low".into()),
+            briefing: Some("   \n\t  ".into()),
+            spawn_pty: true,
+            ..Default::default()
+        })?;
+        let blank_deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        let mut blank_sb = String::new();
+        while std::time::Instant::now() < blank_deadline {
+            blank_sb =
+                String::from_utf8_lossy(&svc.read_scrollback(&blank_created.session.session_id, None)?)
+                    .into_owned();
+            if blank_sb.contains("STDIN_CLEAN") || blank_sb.contains("UNEXPECTED_STDIN:") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            blank_sb.contains("STDIN_CLEAN") && !blank_sb.contains("--append-system-prompt"),
+            "blank briefing must not pass --append-system-prompt; scrollback={blank_sb}"
+        );
+        assert!(
+            !blank_sb.contains("ENV_BRIEF_SET:YES") || blank_sb.contains("ENV_BRIEF:\r\n"),
+            "blank briefing must leave OWO_CONTEXT_BRIEFING unset/empty; scrollback={blank_sb}"
+        );
+
+        // Non-claude agent (`codex`) receives redacted OWO_CONTEXT_BRIEFING env with zero stdin echo
+        // and zero claude-only `--append-system-prompt` flag.
+        let codex_created = svc.create_session(CreateSessionParams {
+            title: "Print Codex Agent".into(),
+            session_role: Some("contextual".into()),
+            context_key: Some("print:codex".into()),
+            context_agent: Some("codex".into()),
+            context_effort: Some("low".into()),
+            briefing: Some("[OwO Print Context]\nprinter=H2C access_code=12345678\n".into()),
+            spawn_pty: true,
+            ..Default::default()
+        })?;
+        let codex_deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        let mut codex_sb = String::new();
+        while std::time::Instant::now() < codex_deadline {
+            codex_sb =
+                String::from_utf8_lossy(&svc.read_scrollback(&codex_created.session.session_id, None)?)
+                    .into_owned();
+            if codex_sb.contains("CODEX_STDIN_CLEAN") || codex_sb.contains("UNEXPECTED_STDIN:") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            codex_sb.contains("CODEX_STDIN_CLEAN")
+                && codex_sb.contains("CENV_BRIEF:[OwO Print Context]")
+                && !codex_sb.contains("--append-system-prompt")
+                && !codex_sb.contains("12345678"),
+            "codex must receive env briefing without stdin echo or claude flags; scrollback={codex_sb}"
+        );
+
+        let _ = svc.close_session(&created.session.session_id);
+        let _ = svc.close_session(&blank_created.session.session_id);
+        let _ = svc.close_session(&codex_created.session.session_id);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn contextual_cwd_isolates_print_and_home_fails_closed_on_tampered_dir_and_preserves_buddy_project(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!(
+            "owo-ptyd-701-cwd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let project_dir = root.join("my-project");
+        let empty_bin = root.join("empty-bin");
+        fs::create_dir_all(&project_dir)?;
+        fs::create_dir_all(&empty_bin)?;
+
+        let mut cfg = PtydConfig::in_dir(&root.join("ptyd"));
+        cfg.artifact_home = root.join("owo-home");
+        if let Some(home_os) = std::env::var_os("HOME") {
+            let mut ws = MapWorkspaceResolver::new();
+            ws.insert("local", "home", PathBuf::from(home_os));
+            cfg.workspace_resolver = Arc::new(ws);
+        }
+        let mut svc = PtydService::open(cfg)?;
+        svc.set_helper_search_path(empty_bin.into_os_string());
+
+        let expected_ctx_dir = root.join("owo-home").join("context");
+
+        // 1. print:* (including padded/uppercase keys) ALWAYS isolates to artifact_home/context.
+        for (tag, key) in [("plain", "print:h2c"), ("padded", " print:h2c-pad "), ("upper", "PRINT:h2c-up")] {
+            let print_sess = svc.create_session(CreateSessionParams {
+                title: format!("Print Agent {tag}"),
+                session_role: Some("contextual".into()),
+                context_key: Some(key.into()),
+                context_agent: Some("auto".into()),
+                cwd: Some(project_dir.to_string_lossy().into_owned()),
+                spawn_pty: true,
+                ..Default::default()
+            })?;
+            assert_eq!(
+                print_sess.session.cwd.as_deref(),
+                Some(expected_ctx_dir.to_string_lossy().as_ref()),
+                "print:* ({key:?}) contextual PTY must always isolate to artifact_home/context"
+            );
+            let _ = svc.close_session(&print_sess.session.session_id);
+        }
+
+        // 2. buddy:workspace preserves a real non-$HOME project cwd.
+        let buddy_repo = svc.create_session(CreateSessionParams {
+            title: "Buddy Repo".into(),
+            session_role: Some("contextual".into()),
+            context_key: Some("buddy:workspace".into()),
+            context_agent: Some("auto".into()),
+            cwd: Some(project_dir.to_string_lossy().into_owned()),
+            spawn_pty: true,
+            ..Default::default()
+        })?;
+        assert_eq!(
+            buddy_repo.session.cwd.as_deref(),
+            Some(project_dir.to_string_lossy().as_ref()),
+            "buddy:workspace must preserve real non-$HOME project cwd"
+        );
+        let _ = svc.close_session(&buddy_repo.session.session_id);
+
+        // 3. buddy:workspace with None, empty, tilde variants, $HOME, or a workspace URI resolving
+        //    to $HOME (for both spawn_pty=true and spawn_pty=false) falls back to artifact_home/context.
+        let home_candidates: Vec<(Option<String>, bool)> = {
+            let mut v = vec![
+                (None, true),
+                (Some(String::new()), true),
+                (Some("~".into()), true),
+                (Some("~//".into()), true),
+                (Some("~/./".into()), true),
+            ];
+            if let Ok(home) = std::env::var("HOME") {
+                v.push((Some(format!("{home}/")), true));
+                v.push((Some("local:home".into()), true));
+                v.push((Some("local:home".into()), false));
+            }
+            v
+        };
+        for (idx, (cwd_opt, spawn_pty)) in home_candidates.into_iter().enumerate() {
+            let sess = svc.create_session(CreateSessionParams {
+                title: format!("Buddy Fallback {idx}"),
+                session_role: Some("contextual".into()),
+                context_key: Some(format!("buddy:fallback-{idx}")),
+                context_agent: Some("auto".into()),
+                cwd: cwd_opt.clone(),
+                spawn_pty,
+                ..Default::default()
+            })?;
+            assert_eq!(
+                sess.session.cwd.as_deref(),
+                Some(expected_ctx_dir.to_string_lossy().as_ref()),
+                "buddy fallback cwd={cwd_opt:?} spawn_pty={spawn_pty} must resolve to artifact_home/context"
+            );
+            let _ = svc.close_session(&sess.session.session_id);
+        }
+
+        // 4. Fail-closed security: symlinked artifact_home/context OR symlinked artifact_home must fail closed.
+        let symlink_home = root.join("symlink-home");
+        fs::create_dir_all(&symlink_home)?;
+        let decoy = root.join("decoy-target");
+        fs::create_dir_all(&decoy)?;
+        symlink(&decoy, symlink_home.join("context"))?;
+        let mut sym_cfg = PtydConfig::in_dir(&root.join("ptyd-sym"));
+        sym_cfg.artifact_home = symlink_home;
+        let mut sym_svc = PtydService::open(sym_cfg)?;
+        let sym_err = sym_svc.create_session(CreateSessionParams {
+            title: "Symlink Blocked".into(),
+            session_role: Some("contextual".into()),
+            context_key: Some("print:sym".into()),
+            context_agent: Some("auto".into()),
+            spawn_pty: true,
+            ..Default::default()
+        });
+        assert!(
+            matches!(sym_err, Err(PtydError::Ctl(CtlError::SymlinkRefused(_)))),
+            "symlinked artifact_home/context must fail closed with SymlinkRefused, got {sym_err:?}"
+        );
+
+        let parent_sym_link = root.join("parent-symlink-home");
+        symlink(&decoy, &parent_sym_link)?;
+        let mut psym_cfg = PtydConfig::in_dir(&root.join("ptyd-psym"));
+        psym_cfg.artifact_home = parent_sym_link;
+        let mut psym_svc = PtydService::open(psym_cfg)?;
+        let psym_err = psym_svc.create_session(CreateSessionParams {
+            title: "Parent Symlink Blocked".into(),
+            session_role: Some("contextual".into()),
+            context_key: Some("print:psym".into()),
+            context_agent: Some("auto".into()),
+            spawn_pty: true,
+            ..Default::default()
+        });
+        assert!(
+            matches!(psym_err, Err(PtydError::Ctl(CtlError::SymlinkRefused(_)))),
+            "symlinked artifact_home parent must fail closed with SymlinkRefused, got {psym_err:?}"
+        );
+
+        // 5. Fail-closed security: 0o022 tampered context dir OR 0o022 tampered artifact_home parent must fail closed.
+        let tampered_home = root.join("tampered-home");
+        let tampered_ctx = tampered_home.join("context");
+        fs::create_dir_all(&tampered_ctx)?;
+        fs::set_permissions(&tampered_home, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&tampered_ctx, fs::Permissions::from_mode(0o777))?;
+        let mut tamp_cfg = PtydConfig::in_dir(&root.join("ptyd-tamp"));
+        tamp_cfg.artifact_home = tampered_home;
+        let mut tamp_svc = PtydService::open(tamp_cfg)?;
+        let tamp_err = tamp_svc.create_session(CreateSessionParams {
+            title: "Tampered Blocked".into(),
+            session_role: Some("contextual".into()),
+            context_key: Some("print:tamp".into()),
+            context_agent: Some("auto".into()),
+            spawn_pty: true,
+            ..Default::default()
+        });
+        assert!(
+            matches!(
+                tamp_err,
+                Err(PtydError::Ctl(CtlError::InsecurePermissions { .. }))
+            ),
+            "0777 artifact_home/context must fail closed with InsecurePermissions, got {tamp_err:?}"
+        );
+        let after_mode = fs::symlink_metadata(&tampered_ctx)?.permissions().mode() & 0o777;
+        assert_eq!(after_mode, 0o777, "fail-closed check must not silently chmod");
+        let _ = fs::set_permissions(&tampered_ctx, fs::Permissions::from_mode(0o700));
+
+        let tampered_parent = root.join("tampered-parent-home");
+        fs::create_dir_all(&tampered_parent)?;
+        fs::set_permissions(&tampered_parent, fs::Permissions::from_mode(0o777))?;
+        let mut ptamp_cfg = PtydConfig::in_dir(&root.join("ptyd-ptamp"));
+        ptamp_cfg.artifact_home = tampered_parent.clone();
+        let mut ptamp_svc = PtydService::open(ptamp_cfg)?;
+        let ptamp_err = ptamp_svc.create_session(CreateSessionParams {
+            title: "Tampered Parent Blocked".into(),
+            session_role: Some("contextual".into()),
+            context_key: Some("print:ptamp".into()),
+            context_agent: Some("auto".into()),
+            spawn_pty: true,
+            ..Default::default()
+        });
+        assert!(
+            matches!(
+                ptamp_err,
+                Err(PtydError::Ctl(CtlError::InsecurePermissions { .. }))
+            ),
+            "0777 artifact_home parent must fail closed with InsecurePermissions, got {ptamp_err:?}"
+        );
+        let _ = fs::set_permissions(&tampered_parent, fs::Permissions::from_mode(0o700));
+
+        // 6. Pure $HOME normalization covers trailing slash, dot, tilde variants, symlinks, and preserves subdirs.
+        let fake_home = root.join("fake-home");
+        let fake_project = fake_home.join("repo");
+        let fake_home_link = root.join("home-alias");
+        fs::create_dir_all(&fake_project)?;
+        symlink(&fake_home, &fake_home_link)?;
+        let home_os = fake_home.as_os_str();
+        assert!(path_resolves_to_home("", Some(home_os)));
+        assert!(path_resolves_to_home("~", Some(home_os)));
+        assert!(path_resolves_to_home("~/", Some(home_os)));
+        assert!(path_resolves_to_home("~//", Some(home_os)));
+        assert!(path_resolves_to_home("~/.", Some(home_os)));
+        assert!(path_resolves_to_home("~/./", Some(home_os)));
+        assert!(path_resolves_to_home("~/repo/..", Some(home_os)));
+        assert!(!path_resolves_to_home("~/repo", Some(home_os)));
+        assert!(path_resolves_to_home("~", Some(home_os)));
+        assert!(path_resolves_to_home("~/", Some(home_os)));
+        assert!(path_resolves_to_home(&fake_home.to_string_lossy(), Some(home_os)));
+        assert!(path_resolves_to_home(&format!("{}/", fake_home.display()), Some(home_os)));
+        assert!(path_resolves_to_home(&format!("{}/.", fake_home.display()), Some(home_os)));
+        assert!(path_resolves_to_home(&fake_home_link.to_string_lossy(), Some(home_os)));
+        assert!(!path_resolves_to_home(&fake_project.to_string_lossy(), Some(home_os)));
+
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 }

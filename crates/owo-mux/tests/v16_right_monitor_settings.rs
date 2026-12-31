@@ -5932,3 +5932,367 @@ fn ticket_683_buddy_approval_card_double_click_and_single_cmd_k_close() -> TestR
     );
     Ok(())
 }
+
+#[test]
+fn ticket_701_print_contextual_cwd_none_placeholder_no_overlap_and_initial_resize() -> TestResult {
+    use owo_ctl::{Clock, InjectEvent};
+    use owo_mux::print_view::PrintViewState;
+    use owo_mux::render_target::PIXEL_SCROLLBAR_WIDTH;
+    use owo_mux::shell::PtyShellAction;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+
+    let clock = ManualClock::new(100_000);
+    let fake_repo = PathBuf::from("/tmp/owo-701-project-repo");
+    let mut shell = BoringShell::with_v16_live_workspace(Some(fake_repo.clone()), None);
+    shell.right_panel_mut().is_open = false;
+
+    let payload = json!({
+        "device_id": "h2c",
+        "device_name": "Bambu H2C",
+        "state": "printing",
+        "stage": "Printing",
+        "progress_pct": 64
+    });
+    let pv = PrintViewState::from_state_payload(payload.as_object().ok_or("payload obj")?)
+        .ok_or("valid pv")?;
+    shell.surfaces_mut().insert_print_view(pv);
+    shell.left_rail_mut().upsert_surface_tile(
+        owo_mux::surface_registry::print_tile_from_rail_args("print:h2c", "Bambu H2C", "printing"),
+    );
+
+    // 1. Open print:h2c while right panel is collapsed so initial EnsureContextual falls back
+    //    to (40, 16) AND must pass cwd: None for print:* surfaces.
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                meta: false,
+                target_id: Some("session_tile_print:h2c".into()),
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    let print_ensure = shell.take_pty_actions().into_iter().find_map(|a| match a {
+        PtyShellAction::EnsureContextual {
+            context_key,
+            cols,
+            rows,
+            cwd,
+            ..
+        } if context_key == "print:h2c" => Some((cols, rows, cwd)),
+        _ => None,
+    });
+    let (init_cols, init_rows, print_cwd) = print_ensure.ok_or("expected print EnsureContextual")?;
+    assert_eq!((init_cols, init_rows), (40, 16));
+    assert_eq!(
+        print_cwd, None,
+        "print:* contextual ensure must pass cwd: None so ptyd assigns hardened $OWO_HOME/context"
+    );
+
+    // Open right panel before attach: nearest valid passing neighbor — empty unattached pane shows placeholder.
+    shell.right_panel_mut().is_open = true;
+    let (pre_scene, _) = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        2.0,
+        clock.now_ms(),
+    )?;
+    assert!(
+        pre_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "ctx_agent_terminal_placeholder"),
+        "unattached empty contextual terminal must still display placeholder"
+    );
+
+    // 2. Bind and attach while right panel is closed (starts at 40x16), then reopen and render:
+    //    grid must immediately sync away from (40, 16) and queue a matching ResizeSession RPC.
+    shell.right_panel_mut().is_open = false;
+    shell.bind_contextual_pty_session("print:h2c", "ctx-h2c", Some("AUTO · LOW"));
+    let (client, mut peer) = UnixStream::pair()?;
+    let _ = shell.take_pty_actions();
+    shell.attach_pty_stream_for_session("ctx-h2c", client)?;
+    assert_eq!(
+        shell
+            .terminal_for_session("ctx-h2c")
+            .map(|t| t.with_vt(|vt| (vt.cols(), vt.rows()))),
+        Some((40, 16)),
+        "hidden contextual attach starts at fallback (40, 16)"
+    );
+    shell.right_panel_mut().is_open = true;
+    let _ = shell.take_pty_actions();
+    let _ = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        2.0,
+        clock.now_ms() + 16,
+    )?;
+
+    let (synced_cols, synced_rows) = shell
+        .terminal_for_session("ctx-h2c")
+        .map(|t| t.with_vt(|vt| (vt.cols(), vt.rows())))
+        .ok_or("ctx-h2c session")?;
+    assert_ne!(
+        (synced_cols, synced_rows),
+        (40, 16),
+        "contextual layout must immediately sync grid away from 40x16 default"
+    );
+    let attach_actions = shell.take_pty_actions();
+    assert!(
+        attach_actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::ResizeSession { session_id, cols, rows }
+                if session_id == "ctx-h2c" && *cols == synced_cols && *rows == synced_rows
+        )),
+        "contextual layout must queue ResizeSession for actual embedded dims: {attach_actions:?}"
+    );
+
+    // Steady-state frame must emit zero duplicate ResizeSession RPCs.
+    let _ = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        2.0,
+        clock.now_ms() + 24,
+    )?;
+    let steady_actions = shell.take_pty_actions();
+    assert!(
+        steady_actions.iter().all(|a| !matches!(
+            a,
+            PtyShellAction::ResizeSession { session_id, .. } if session_id == "ctx-h2c"
+        )),
+        "steady-state build_scene must not emit duplicate ResizeSession: {steady_actions:?}"
+    );
+
+    // 3. Live resize drag (including mid-drag build_scene!) MUST defer contextual ResizeSession
+    //    until settled sync_terminal_grid_for_viewport commits it (#350/#687).
+    shell.set_viewport_size(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT - 120);
+    let _ = shell.resize_active_local_terminal_grid(80, 24)?;
+    let _ = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT - 120,
+        2.0,
+        clock.now_ms() + 28,
+    )?;
+    assert!(
+        shell.take_pty_actions().iter().all(|a| !matches!(
+            a,
+            PtyShellAction::ResizeSession { session_id, .. } if session_id == "ctx-h2c"
+        )),
+        "live drag local resize + build_scene must defer contextual ResizeSession RPC"
+    );
+    let _ = shell.sync_terminal_grid_for_viewport(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT - 120,
+    );
+    let (dragged_cols, dragged_rows) = shell
+        .terminal_for_session("ctx-h2c")
+        .map(|t| t.with_vt(|vt| (vt.cols(), vt.rows())))
+        .ok_or("ctx-h2c after drag")?;
+    assert_ne!(dragged_rows, synced_rows);
+    let settled_actions = shell.take_pty_actions();
+    assert!(
+        settled_actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::ResizeSession { session_id, cols, rows }
+                if session_id == "ctx-h2c" && *cols == dragged_cols && *rows == dragged_rows
+        )),
+        "settled viewport sync after local drag must emit contextual ResizeSession: {settled_actions:?}"
+    );
+
+    // 4. Write output covering full width, confirm zero right-edge clipping behind scrollbar AND
+    //    exact unclipped text content equality, then close peer (child exit / detach) and verify
+    //    AUTO · LOW placeholder NEVER overlaps output!
+    let full_row = "X".repeat(usize::from(dragged_cols));
+    peer.write_all(format!("Claude Ready\r\n{full_row}\r\n").as_bytes())?;
+    let _ = shell.poll_terminal_result()?;
+    let (live_scene, live_hits) = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT - 120,
+        2.0,
+        clock.now_ms() + 32,
+    )?;
+    let ctx_rect = find_rect(&live_hits, "ctx_agent_terminal")
+        .ok_or("ctx_agent_terminal rect")?
+        .clone();
+    assert!(
+        live_scene
+            .texts
+            .iter()
+            .any(|t| t.id.starts_with("term_run_") && t.text == full_row),
+        "full-width row ({dragged_cols} cols) must render without right-edge column clipping"
+    );
+    let max_text_right = live_scene
+        .texts
+        .iter()
+        .filter(|t| t.id.starts_with("term_run_"))
+        .map(|t| t.x + t.width)
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_text_right > ctx_rect.x,
+        "expected rendered terminal runs in contextual pane"
+    );
+    assert!(
+        max_text_right <= ctx_rect.x + ctx_rect.width - (PIXEL_SCROLLBAR_WIDTH + 2.0),
+        "contextual terminal text right={max_text_right} must stay clear of 6px scrollbar inside rect right={}",
+        ctx_rect.x + ctx_rect.width
+    );
+
+    // Close peer -> PTY EOF detaches stream while rendered screen text/scrollback remains!
+    drop(peer);
+    if let Err(err) = shell.poll_terminal_result() {
+        return Err(format!("poll_terminal_result after EOF: {err}").into());
+    }
+    assert!(
+        shell
+            .terminal_for_session("ctx-h2c")
+            .is_some_and(|t| !t.is_attached()),
+        "peer close must detach contextual stream"
+    );
+    let (detached_scene, _) = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT - 120,
+        2.0,
+        clock.now_ms() + 48,
+    )?;
+    assert!(
+        detached_scene
+            .texts
+            .iter()
+            .any(|t| t.text.contains("Claude Ready")),
+        "detached contextual terminal must preserve rendered output"
+    );
+    assert!(
+        !detached_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "ctx_agent_terminal_placeholder"),
+        "placeholder (AUTO · LOW) must stay hidden when embedded terminal has output/scrollback after exit/detach"
+    );
+
+    // 4b. Scrollback-only detached buffer (blank visible viewport, non-empty scrollback) must STILL
+    //     hide placeholder, whereas a truly empty detached buffer keeps placeholder without leaking
+    //     primary shell `$ waiting for owo-ptyd shell...` text.
+    {
+        let term = shell
+            .terminal_for_session_mut("ctx-h2c")
+            .ok_or("ctx-h2c mut")?;
+        for i in 0..40 {
+            term.feed_bytes(format!("hist-{i}\r\n").as_bytes());
+        }
+        term.feed_bytes(b"\x1b[2J\x1b[H");
+    }
+    let (scrollback_only_scene, _) = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT - 120,
+        2.0,
+        clock.now_ms() + 52,
+    )?;
+    assert!(
+        !scrollback_only_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "ctx_agent_terminal_placeholder"),
+        "detached session with scrollback history must hide placeholder even if visible viewport is cleared"
+    );
+
+    let (empty_client, empty_peer) = UnixStream::pair()?;
+    shell.bind_contextual_pty_session("print:h2c", "ctx-h2c-empty", Some("AUTO · LOW"));
+    shell.attach_pty_stream_for_session("ctx-h2c-empty", empty_client)?;
+    drop(empty_peer);
+    if let Err(err) = shell.poll_terminal_result() {
+        return Err(format!("poll_terminal_result on empty EOF: {err}").into());
+    }
+    let (empty_detached_scene, _) = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT - 120,
+        2.0,
+        clock.now_ms() + 56,
+    )?;
+    assert!(
+        empty_detached_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "ctx_agent_terminal_placeholder"),
+        "empty detached contextual session must keep contextual placeholder"
+    );
+    assert!(
+        !empty_detached_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "term_welcome_line"),
+        "empty detached contextual session must not leak primary shell welcome line"
+    );
+
+    // 5. Buddy contextual ensure passes cwd: None while on non-PTY Print session, and passes
+    //    real project cwd when a primary PTY session is active.
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "k".into(),
+                modifiers: vec!["cmd".into()],
+                count: 2,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    let _ = shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT - 120,
+        2.0,
+        clock.now_ms() + 64,
+    )?;
+    let buddy_on_print_cwd = shell.take_pty_actions().into_iter().find_map(|a| match a {
+        PtyShellAction::EnsureContextual {
+            context_key, cwd, ..
+        } if context_key == "buddy:workspace" => Some(cwd),
+        _ => None,
+    });
+    assert_eq!(
+        buddy_on_print_cwd,
+        Some(None),
+        "buddy:workspace opened on non-PTY Print session must pass cwd: None"
+    );
+
+    // Open Buddy on a primary PTY session with a real project cwd -> preserves project cwd.
+    let mut primary_shell = BoringShell::with_v16_live_workspace(Some(fake_repo.clone()), None);
+    let _ = primary_shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "k".into(),
+                modifiers: vec!["cmd".into()],
+                count: 2,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    let _ = primary_shell.build_scene(
+        DEFAULT_CAPTURE_WIDTH,
+        DEFAULT_CAPTURE_HEIGHT,
+        1.0,
+        clock.now_ms() + 80,
+    )?;
+    let buddy_on_pty_cwd = primary_shell.take_pty_actions().into_iter().find_map(|a| match a {
+        PtyShellAction::EnsureContextual {
+            context_key, cwd, ..
+        } if context_key == "buddy:workspace" => Some(cwd),
+        _ => None,
+    });
+    assert_eq!(
+        buddy_on_pty_cwd,
+        Some(Some(fake_repo.display().to_string())),
+        "buddy:workspace opened on primary PTY session must preserve real project cwd"
+    );
+
+    Ok(())
+}

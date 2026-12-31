@@ -1692,6 +1692,7 @@ pub struct BoringShell {
     terminal_mouse_button_down: Option<TerminalMouseButton>,
     last_terminal_mouse_cell: Option<(u16, u16)>,
     synced_pty_dims: HashMap<String, (u16, u16)>,
+    contextual_resize_deferred: bool,
     link_press: Option<crate::terminal_link::Activation>,
     output_select_press: bool,
     last_hit_rects: Vec<LayoutRect>,
@@ -1919,6 +1920,7 @@ impl BoringShell {
             terminal_mouse_button_down: None,
             last_terminal_mouse_cell: None,
             synced_pty_dims: HashMap::new(),
+            contextual_resize_deferred: false,
             link_press: None,
             output_select_press: false,
             last_hit_rects: Vec::new(),
@@ -2062,6 +2064,7 @@ impl BoringShell {
             terminal_mouse_button_down: None,
             last_terminal_mouse_cell: None,
             synced_pty_dims: HashMap::new(),
+            contextual_resize_deferred: false,
             link_press: None,
             output_select_press: false,
             last_hit_rects: Vec::new(),
@@ -7044,7 +7047,8 @@ impl BoringShell {
         ];
         let outcome = self.workspace.sync_slots(&specs, force_resize);
         let mut resized = outcome.any_local_resize;
-        if emit_resize_rpc {
+        let effective_emit = emit_resize_rpc && (force_resize || !self.contextual_resize_deferred);
+        if effective_emit {
             for req in outcome.resized {
                 if force_resize
                     || self.synced_pty_dims.get(&req.session_id).copied()
@@ -7052,6 +7056,32 @@ impl BoringShell {
                 {
                     self.push_resize_session_action(req.session_id, req.cols, req.rows);
                     resized = true;
+                }
+            }
+            if sync_grid {
+                // Reconcile contextual slots whose local VT already matched the embedded rect
+                // (e.g. after attach_stream or settled drag resize) while ptyd dims are still unsynced.
+                for slot_id in [
+                    TerminalSlotId::RightPanelContext,
+                    TerminalSlotId::BuddyModalContext,
+                ] {
+                    let pending = {
+                        let snap = self.workspace.slot(slot_id);
+                        snap.outer_rect.and_then(|_| {
+                            let sid = snap.session_id?;
+                            let term = snap.session?;
+                            if !term.is_attached() {
+                                return None;
+                            }
+                            let dims = term.with_vt(|vt| (vt.cols(), vt.rows()));
+                            (self.synced_pty_dims.get(sid).copied() != Some(dims))
+                                .then(|| (sid.to_owned(), dims.0, dims.1))
+                        })
+                    };
+                    if let Some((sid, cols, rows)) = pending {
+                        self.push_resize_session_action(sid, cols, rows);
+                        resized = true;
+                    }
                 }
             }
         }
@@ -7237,6 +7267,16 @@ impl BoringShell {
         else {
             return;
         };
+        let is_print_key = context_key
+            .trim()
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("print:"));
+        let active_is_pty = self
+            .left_rail
+            .active_session()
+            .is_some_and(|s| !s.kind.is_non_pty());
+        let cwd = (!is_print_key && active_is_pty)
+            .then(|| self.active_session_cwd().display().to_string());
         self.lock_outbox()
             .pty_actions
             .push(PtyShellAction::EnsureContextual {
@@ -7247,7 +7287,7 @@ impl BoringShell {
                 effort: Some(effort),
                 cols,
                 rows,
-                cwd: Some(self.active_session_cwd().display().to_string()),
+                cwd,
             });
     }
 
@@ -7281,7 +7321,8 @@ impl BoringShell {
             session_id,
             agent_pill,
         });
-        self.sync_right_panel_context_projection();
+        self.contextual_resize_deferred = false;
+        let _ = self.sync_workspace_slots(true, false);
         self.anim_dirty = true;
     }
 
@@ -8671,6 +8712,7 @@ impl BoringShell {
         )?;
         self.synced_pty_dims.remove(session_id);
         if self.is_contextual_pty_session(session_id) {
+            self.contextual_resize_deferred = false;
             let _ = self.sync_workspace_slots(true, true);
         }
         Ok(())
@@ -8816,6 +8858,7 @@ impl BoringShell {
         logical_height: u32,
     ) -> bool {
         self.last_viewport = (logical_width, logical_height);
+        self.contextual_resize_deferred = false;
         let ctx_resized = self.sync_workspace_slots(true, false);
         let (cols, rows) = self.terminal_grid_for_current_state(logical_width, logical_height);
         let cur = self.terminal();
@@ -8863,6 +8906,7 @@ impl BoringShell {
         cols: u16,
         rows: u16,
     ) -> Result<ResizeRequest, TerminalError> {
+        self.contextual_resize_deferred = true;
         let _ = self.sync_workspace_slots_inner(true, false, false);
         self.workspace.resize_primary(cols, rows, false)
     }
@@ -8875,6 +8919,7 @@ impl BoringShell {
         cols: u16,
         rows: u16,
     ) -> Result<ResizeRequest, TerminalError> {
+        self.contextual_resize_deferred = false;
         let req = self.workspace.resize_primary(cols, rows, true)?;
         if self.active_accepts_pty_input() {
             self.push_resize_session_action(req.session_id.clone(), req.cols, req.rows);
@@ -10407,7 +10452,7 @@ impl BoringShell {
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
-        let attached = self.workspace.append_embedded_slot_scene(
+        let hide_placeholder = self.workspace.append_embedded_slot_scene(
             EmbeddedSlotRender {
                 slot: TerminalSlotId::RightPanelContext,
                 bg_id: "ctx_agent_terminal_bg",
@@ -10424,7 +10469,7 @@ impl BoringShell {
             scene,
             hit_rects,
         );
-        if attached {
+        if hide_placeholder {
             scene
                 .texts
                 .retain(|t| t.id != "ctx_agent_terminal_placeholder");
@@ -14705,6 +14750,19 @@ impl BoringShell {
     ) -> Result<(RenderScene, Vec<LayoutRect>), RenderError> {
         self.last_viewport = (logical_width, logical_height);
         self.last_shell_now_ms = self.last_shell_now_ms.max(now_ms);
+        if scale.is_finite() && scale > 0.0 {
+            let eff_scale = scale.clamp(1.0, 4.0);
+            if (eff_scale - self.last_scale).abs() > 1e-3 {
+                self.last_scale = eff_scale;
+                let metrics = measure_terminal_font_metrics(
+                    &self.terminal_font_family_cache,
+                    self.terminal_font_size_cache,
+                    eff_scale,
+                );
+                self.workspace
+                    .apply_config(WorkspaceConfig::CellMetrics(metrics));
+            }
+        }
         self.top_bar.sync_biomes(self.pack_store.palettes());
         let reduce = self.reduce_motion();
         let _ = self.pack_store.apply_selection(DisplaySelectionUpdate {
@@ -14740,8 +14798,8 @@ impl BoringShell {
         self.sync_print_context_agent();
         if self.is_helper_modal_open() {
             self.queue_buddy_contextual_ensure();
+            let _ = self.sync_workspace_slots(true, false);
         }
-        let _ = self.sync_workspace_slots(false, false);
 
         // Keep System Monitor agent context & pace gauges synced with live session telemetry
         // (explicit detail fields are already projected by `sync_active_agent_telemetry`).
@@ -14790,19 +14848,6 @@ impl BoringShell {
             }
         }
 
-        if scale.is_finite() && scale > 0.0 {
-            let eff_scale = scale.clamp(1.0, 4.0);
-            if (eff_scale - self.last_scale).abs() > 1e-3 {
-                self.last_scale = eff_scale;
-                let metrics = measure_terminal_font_metrics(
-                    &self.terminal_font_family_cache,
-                    self.terminal_font_size_cache,
-                    eff_scale,
-                );
-                self.workspace
-                    .apply_config(WorkspaceConfig::CellMetrics(metrics));
-            }
-        }
         let resolved = self.pack_store.resolve_display();
         let theme = resolved.theme;
         let skin_ornaments = resolved.ornaments.to_vec();

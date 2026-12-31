@@ -754,6 +754,35 @@ impl TerminalSession {
     pub const fn is_pooled(&self) -> bool {
         self.pool_handle.is_some()
     }
+    fn has_non_empty_content(&self) -> bool {
+        self.surface.with_vt(|vt| {
+            if vt.scrollback_len() > 0
+                || vt.modes().contains(TermModes::ALT_SCREEN)
+                || !vt.image_placements().is_empty()
+            {
+                return true;
+            }
+            let mut found = false;
+            vt.visit_visible_rows(&mut |_, cell| {
+                if !found
+                    && (cell.ch != ' '
+                        || !cell.zerowidth.is_empty()
+                        || cell.attrs.fg.is_some()
+                        || cell.attrs.bg.is_some()
+                        || cell.attrs.bold
+                        || cell.attrs.dim
+                        || cell.attrs.italic
+                        || cell.attrs.underline.is_underlined()
+                        || cell.attrs.strikethrough
+                        || cell.attrs.inverse
+                        || cell.hyperlink_uri.is_some())
+                {
+                    found = true;
+                }
+            });
+            found
+        })
+    }
     pub fn detach_stream(&mut self) {
         if let Some(handle) = self.pool_handle.take() {
             handle.detach();
@@ -3348,7 +3377,8 @@ impl TerminalWorkspace {
     }
 
     /// Renders an embedded contextual slot (`RightPanelContext` or `BuddyModalContext`) into
-    /// `scene` using its synced slot rect, returning `true` when the mounted session is attached.
+    /// `scene` using its synced slot rect, returning `true` when the mounted session is attached
+    /// or retains non-empty scrollback/visible screen content (so placeholders never overlap output).
     pub fn append_embedded_slot_scene(
         &self,
         render: EmbeddedSlotRender<'_>,
@@ -3360,8 +3390,9 @@ impl TerminalWorkspace {
         let (Some(term), Some(content)) = (snap.session, snap.content_rect) else {
             return false;
         };
-        if content.width <= 0.0 || content.height <= 0.0 {
-            return term.is_attached();
+        let has_content = term.is_attached() || term.has_non_empty_content();
+        if !has_content || content.width <= 0.0 || content.height <= 0.0 {
+            return has_content;
         }
         let glow_start = scene.glows.len();
         let quad_start = scene.quads.len();
@@ -3401,7 +3432,7 @@ impl TerminalWorkspace {
                 t.z_layer = t.z_layer.saturating_add(delta);
             }
         }
-        term.is_attached()
+        true
     }
 
     /// Drains pending OSC 7 `(session_id, path, host)` changes across primary and contextual sessions.
