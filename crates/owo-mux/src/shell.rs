@@ -8059,6 +8059,70 @@ impl BoringShell {
             .unwrap_or(self.workspace_root_cwd.as_path())
     }
 
+    /// Returns `(accepts_pty_input, active_cwd)` for the currently active left-rail session
+    /// with zero heap allocations for steady-state 120 Hz scope checks.
+    #[must_use]
+    pub(crate) fn active_session_workspace_input(&self) -> (bool, Option<&Path>) {
+        let accepts_pty = self.active_accepts_pty_input();
+        let cwd = if accepts_pty {
+            Some(self.active_session_cwd())
+        } else {
+            self.session_cwd(self.left_rail.active_session_id())
+        };
+        (accepts_pty, cwd)
+    }
+
+    /// Builds open left-rail session descriptors for
+    /// [`crate::workspace_data_engine::WorkspaceDataEngine`] root sync, panel projection, and
+    /// multi-root poll scheduling.
+    #[must_use]
+    pub(crate) fn workspace_session_descriptors(
+        &self,
+    ) -> Vec<crate::workspace_data_engine::TicketSessionDescriptor> {
+        let active_sid = self.left_rail.active_session_id();
+        let active_cwd = self.active_session_cwd();
+        self.left_rail
+            .sessions()
+            .iter()
+            .map(|sess| {
+                let accepts_pty_input = !sess.kind.is_non_pty();
+                let cwd = if accepts_pty_input && sess.id == active_sid {
+                    Some(active_cwd.to_path_buf())
+                } else {
+                    self.session_cwd(&sess.id).map(Path::to_path_buf)
+                };
+                crate::workspace_data_engine::TicketSessionDescriptor {
+                    session_id: sess.id.clone(),
+                    title: self.left_rail.effective_session_title(sess).to_owned(),
+                    name: sess.name.clone(),
+                    monogram: sess.monogram_with_registry(&self.agent_registry),
+                    status: sess.status,
+                    cwd,
+                    accepts_pty_input,
+                }
+            })
+            .collect()
+    }
+
+    /// Zero-allocation iterator over `(session_id, status, effective_cwd)` for steady-state
+    /// projection fingerprint checks inside
+    /// [`crate::workspace_data_engine::WorkspaceDataEngine`].
+    pub(crate) fn workspace_session_fp_iter(
+        &self,
+    ) -> impl Iterator<Item = (&str, SessionStatus, Option<&Path>)> {
+        let active_sid = self.left_rail.active_session_id();
+        let active_cwd = self.active_session_cwd();
+        self.left_rail.sessions().iter().map(move |sess| {
+            let accepts_pty_input = !sess.kind.is_non_pty();
+            let cwd = if accepts_pty_input && sess.id == active_sid {
+                Some(active_cwd)
+            } else {
+                self.session_cwd(&sess.id)
+            };
+            (sess.id.as_str(), sess.status, cwd)
+        })
+    }
+
     /// Captures the current workspace layout (sessions, optional user folders, active session,
     /// right-panel state, and habitat customization) for persistence in `owod` `"mux.workspace"`.
     #[must_use]
@@ -15162,7 +15226,10 @@ impl BoringShell {
         }
         h.u64(self.right_panel.dictations.len() as u64);
         h.u64(self.right_panel.artifacts.len() as u64);
-        for card in [&self.right_panel.tcc_card, &self.right_panel.tickets_tcc_card] {
+        for card in [
+            self.right_panel.tcc_card(),
+            self.right_panel.tickets_tcc_card(),
+        ] {
             if let Some(c) = card {
                 h.u64(1);
                 h.bytes(c.folder.display_name().unwrap_or_default().as_bytes());
@@ -25395,14 +25462,28 @@ mod helper_intent_tests {
             );
         }
 
+        let saved_tickets = std::mem::take(&mut shell.right_panel_mut().tickets);
         let fp_no_tcc = shell.hit_rects_fingerprint(1440, 900);
-        shell.right_panel_mut().tickets_tcc_card = Some(crate::right_panel::RightPanelTccCard {
-            folder: owo_ctl::TccProtectedFolder::Documents,
-            reason: owo_ctl::TccGateBlockReason::DrUnaudited,
-            unstable_bundles: Vec::new(),
-        });
+        let _ = shell.right_panel_mut().apply_workspace_projection(
+            crate::right_panel::WorkspacePanelProjection::tcc_cards(
+                crate::right_panel::ActiveTccCardUpdate::Replace(None),
+                Some(crate::right_panel::RightPanelTccCard {
+                    folder: owo_ctl::TccProtectedFolder::Documents,
+                    reason: owo_ctl::TccGateBlockReason::DrUnaudited,
+                    unstable_bundles: Vec::new(),
+                }),
+            ),
+            crate::right_panel::PanelProjectionScope::TccCardsOnly,
+        );
         assert_ne!(fp_no_tcc, shell.hit_rects_fingerprint(1440, 900));
-        shell.right_panel_mut().tickets_tcc_card = None;
+        let _ = shell.right_panel_mut().apply_workspace_projection(
+            crate::right_panel::WorkspacePanelProjection::tcc_cards(
+                crate::right_panel::ActiveTccCardUpdate::Replace(None),
+                None,
+            ),
+            crate::right_panel::PanelProjectionScope::TccCardsOnly,
+        );
+        shell.right_panel_mut().tickets = saved_tickets;
 
         shell.set_focused_panel(Some(PanelFocus::RightPanel));
         assert_eq!(shell.right_panel().focused_item_idx, Some(0));

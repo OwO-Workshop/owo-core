@@ -1,21 +1,23 @@
-//! `Clock`-driven workspace telemetry, caches, and TCC scope-gate engine (`#604`).
+//! `Clock`-driven workspace telemetry, caches, panel projection, multi-root polling, and TCC
+//! scope-gate engine (`#604`, `#684`, `#692`).
 //!
-//! Encapsulates all workspace/host telemetry state previously scattered across `MuxRuntime`
-//! (27 fields) and `ConnectedSessionState` (6 `workspace_*` fields) behind one cohesive module
-//! parameterized by [`HostProbePort`] and [`Clock`]:
+//! Single owner of:
 //! - Host metrics (`CpuSample`, `MemorySample`, `VolumesSample`) and `DaemonProcessSampler`
 //! - Synchronous [`WorkspaceDataEngine::tick`] plus optional background [`LiveDataPoller`]
 //!   preserving `#596`'s `0.0%` idle Condvar pause gate
-//! - Per-session ticket/artifact caches and pulled artifact paths (zero cross-session leakage)
+//! - Left-rail session-root sync, cross-session ticket projection, per-session artifact isolation,
+//!   and active vs. sibling TCC-card reconciliation via [`WorkspaceDataEngine::project_panel`]
+//! - Multi-root remote `auth.workspace_status` / `workspace_refresh` scheduling, auto-prime,
+//!   `Conflict` backoff, and lost-reply timeout recovery
 //! - Fleet auth providers (`cli_auth_providers`, `authd_providers`, `authd_online`)
 //! - `#586`/`#597` TCC scope gating (`TccDrState`, local vs. remote pauses, partial audit merge)
-//! - Remote `auth.workspace_status` / `workspace_refresh` debounce & auto-prime state
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use owo_ctl::agent_profile::ProviderQuotaReading;
 use owo_ctl::{
     is_permission_denied_io_error, ArtifactRef, Clock, TccDrState, TccGateBlockReason,
     TccGateDecision, TccProtectedFolder, TccScopeGate, UptimeClock,
@@ -25,19 +27,31 @@ use serde_json::{Map, Value};
 use crate::host_probe::{HostProbePort, LiveMacOsHostProbe};
 use crate::left_rail::SessionStatus;
 use crate::live_data::{
-    artifact_entry_from_ref, extract_repo_from_github_url, is_placeholder_cwd,
-    map_service_health_to_daemons_with_sampler, merge_artifacts, merge_auth_providers, merge_permission_health_rows, parse_auth_permissions_local,
+    artifact_entry_from_ref, extract_artifact_refs, extract_repo_from_github_url,
+    format_tcc_paused_status, is_placeholder_cwd, map_auth_list_to_providers,
+    map_service_health_to_daemons_with_sampler, merge_artifacts, merge_auth_providers,
+    merge_permission_health_rows, parse_auth_permissions_local, parse_gh_issues_json,
     reconcile_daemon_versions, reconcile_mux_tcc_revocations, resolve_workspace_root_with_probe,
     sync_tcc_gate_from_permissions, validate_github_repo_slug,
     workspace_has_ticket_source_with_probe, workspace_name_from_cwd, ComponentHealthMeta,
-    DaemonProcessSampler, LiveDataPoller, LiveDataUpdate, LivePollInputs, LivePollSchedule,
-    LivePollerInit, LiveWakeCallback, SessionPollTarget, SystemMetricsSnapshot,
+    DaemonProcessSampler, IssuesRefresh, LiveDataPoller, LiveDataUpdate, LivePollInputs,
+    LivePollSchedule, LivePollerInit, LiveWakeCallback, SessionPollTarget, SystemMetricsSnapshot,
     DEFAULT_ARTIFACTS_DIR, DEFAULT_MAX_ARTIFACTS, SYSTEM_METRICS_INTERVAL,
 };
 use crate::monitor_wire::{DaemonHealthRow, MuxTccProbeEntry, PermissionHealthRow};
 use crate::right_panel::{ArtifactEntry, TicketEntry, TicketSessionRef};
-use crate::session_ledger::is_workspace_uri;
+pub use crate::right_panel::{
+    ActiveTccCardUpdate, PanelProjectionScope, RightPanelTccCard, WorkspacePanelProjection,
+};
+use crate::session_ledger::{is_workspace_uri, lexical_paths_equal};
 use crate::top_bar::AuthProviderSummary;
+
+/// Empty-state hint shown when a non-PTY tab has no repo CWD and no open session owns a ticket source.
+pub(crate) const EXTERNAL_APP_NO_REPO_TICKETS_MSG: &str = "Select a repo shell to view tickets.";
+
+/// Empty-state hint shown when a folder has neither a git repository nor local tickets.
+pub(crate) const NON_GIT_NO_TICKETS_MSG: &str =
+    "No git repository or local tickets in this folder.";
 
 /// Injectable single-directory TCC probe used by explicit `Unlock` flows (overridable in tests).
 pub type TccFolderProbe = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
@@ -68,19 +82,24 @@ pub struct CachedWorkspaceTickets {
     pub refreshing: bool,
 }
 
-/// Lightweight open-session snapshot passed into [`WorkspaceDataEngine::build_aggregated_tickets`].
+/// Lightweight open-session snapshot passed into [`WorkspaceDataEngine`] root sync, panel
+/// projection, and multi-root remote polling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TicketSessionDescriptor {
     /// Stable left-rail session ID.
     pub session_id: String,
     /// Display title of the session from the left rail.
     pub title: String,
+    /// Explicit session name used for fallback scope labels when non-empty.
+    pub name: String,
     /// Compact 3-character uppercase monogram (`SHE`, `CLD`, `AGY`, etc.).
     pub monogram: String,
     /// Current session execution status driving the fold-down status pip color.
     pub status: SessionStatus,
     /// Raw working directory path (or workspace URI) owned by this session, if any.
     pub cwd: Option<PathBuf>,
+    /// `true` for interactive PTY sessions; `false` for `ExternalApp`, `Print`, or surface tiles.
+    pub accepts_pty_input: bool,
 }
 
 /// Aggregated workspace-wide tickets projected across all open sessions.
@@ -150,46 +169,301 @@ pub(crate) fn resolve_allowed_workspace_root_with_probe(
     Some(root)
 }
 
-/// Cached per-session artifacts merging owner `ptyd.artifact_list`, workspace files, and live
-/// `owod` `ArtifactRef` state/events.
-#[derive(Debug, Clone, Default)]
-pub struct CachedSessionArtifacts {
-    pub owner_files: Vec<ArtifactEntry>,
-    pub workspace_files: Vec<ArtifactEntry>,
-    pub live_state_artifacts: BTreeMap<String, Vec<(ArtifactRef, u64)>>,
-    pub live_event_artifacts: Vec<(ArtifactRef, u64)>,
+pub(crate) fn canonical_workspace_key(probe: &dyn HostProbePort, cwd: &Path) -> PathBuf {
+    probe.canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
 }
 
-/// Read-only panel projection returned by [`WorkspaceDataEngine::snapshot_for_panel`].
+/// Evaluates whether a stale `auth.workspace_status` reply should trigger an automatic
+/// `workspace_refresh` prime, performing all [`HostProbePort`] filesystem checks strictly
+/// OUTSIDE `Mutex<MuxRuntime>`. Returns `Some(canonical_key)` when eligible.
+#[must_use]
+pub(crate) fn auto_prime_candidate_key(
+    probe: &dyn HostProbePort,
+    result: &Map<String, Value>,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    if result.get("refreshing") == Some(&Value::Bool(true))
+        || result.get("failed") == Some(&Value::Bool(true))
+        || result.get("stale") != Some(&Value::Bool(true))
+    {
+        return None;
+    }
+    if !workspace_has_ticket_source_with_probe(probe, cwd) {
+        return None;
+    }
+    Some(canonical_workspace_key(probe, cwd))
+}
+
+/// Off-lock helper resolving whether a non-refresh `auth.workspace_status` reply should enqueue
+/// an automatic `workspace_refresh` prime under `tcc_gate`. Short-circuits before any filesystem
+/// probe when the reply is TCC-paused, refreshing, failed, or not stale.
+#[must_use]
+pub(crate) fn resolve_auto_prime_key_off_lock(
+    probe: &dyn HostProbePort,
+    tcc_gate: &TccScopeGate,
+    result: &Map<String, Value>,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    if result.get("tcc_paused") == Some(&Value::Bool(true))
+        || result.get("refreshing") == Some(&Value::Bool(true))
+        || result.get("failed") == Some(&Value::Bool(true))
+        || result.get("stale") != Some(&Value::Bool(true))
+        || !tcc_gate.check_path(cwd).is_allowed()
+    {
+        return None;
+    }
+    let root = resolve_allowed_workspace_root_with_probe(probe, tcc_gate, cwd)?;
+    auto_prime_candidate_key(probe, result, &root)
+}
+
+/// Single off-lock root resolution entry `(raw_cwd, Option<(canonical_root, has_ticket_source)>)`.
+pub(crate) type ResolvedSessionCwd = (PathBuf, Option<(PathBuf, bool)>);
+
+/// Off-lock helper resolving a batch of uncached session CWDs into [`ResolvedSessionCwd`]
+/// pairs without holding `Mutex<MuxController>`.
+#[must_use]
+pub(crate) fn resolve_session_cwds_off_lock(
+    probe: &dyn HostProbePort,
+    tcc_gate: &TccScopeGate,
+    cwds: &[PathBuf],
+) -> Vec<ResolvedSessionCwd> {
+    cwds.iter()
+        .map(|raw| {
+            let resolved = resolve_allowed_workspace_root_with_probe(probe, tcc_gate, raw)
+                .map(|root| {
+                    let has_source = workspace_has_ticket_source_with_probe(probe, &root);
+                    (root, has_source)
+                });
+            (raw.clone(), resolved)
+        })
+        .collect()
+}
+
+/// Cached per-session artifacts merging owner `ptyd.artifact_list`, workspace files, live
+/// `owod` `ArtifactRef` state/events, and any per-session owner error notice.
+#[derive(Debug, Clone, Default)]
+struct CachedSessionArtifacts {
+    owner_files: Vec<ArtifactEntry>,
+    workspace_files: Vec<ArtifactEntry>,
+    live_state_artifacts: BTreeMap<String, Vec<(ArtifactRef, u64)>>,
+    live_event_artifacts: Vec<(ArtifactRef, u64)>,
+    list_error: Option<String>,
+}
+
+/// Shared left-rail and Right Panel snapshot context passed into [`WorkspaceDataEngine`]
+/// projection and status-ingest entry points.
+#[derive(Debug, Clone, Copy)]
+pub struct PanelProjectionContext<'a> {
+    /// Open left-rail sessions in display order.
+    pub sessions: &'a [TicketSessionDescriptor],
+    /// Currently active left-rail session ID.
+    pub active_session_id: &'a str,
+    /// Left-rail title revision mixed into the steady-state projection fingerprint.
+    pub title_revision: u64,
+    /// Existing `RightPanelState::tickets_empty_reason` preserved when steady-state cache has no
+    /// newer empty notice.
+    pub prev_tickets_empty_reason: Option<&'a str>,
+    /// Whether the panel was previously showing any TCC pause card so clearing TCC never leaves
+    /// a stale pause message behind in `tickets_empty_reason`.
+    pub was_showing_tcc_card: bool,
+}
+
+impl<'a> PanelProjectionContext<'a> {
+    /// Builds a clean context for `(sessions, active_session_id)` with default revision/notices.
+    #[must_use]
+    pub const fn new(sessions: &'a [TicketSessionDescriptor], active_session_id: &'a str) -> Self {
+        Self {
+            sessions,
+            active_session_id,
+            title_revision: 0,
+            prev_tickets_empty_reason: None,
+            was_showing_tcc_card: false,
+        }
+    }
+}
+
+/// Inputs for [`WorkspaceDataEngine::project_panel`].
 #[derive(Debug, Clone)]
-pub struct WorkspacePanelSnapshot {
-    pub session_id: String,
-    pub cwd: PathBuf,
-    pub tickets: Vec<TicketEntry>,
-    pub tickets_empty_reason: Option<String>,
-    pub tickets_updated_unix_ms: Option<u64>,
-    pub scope_label: Option<String>,
-    pub artifacts: Vec<ArtifactEntry>,
-    pub tcc_paused: Option<(TccProtectedFolder, TccGateBlockReason)>,
-    pub dr_state: TccDrState,
+pub struct PanelProjectionRequest<'a> {
+    /// Shared left-rail sessions and previous Right Panel notice context.
+    pub ctx: PanelProjectionContext<'a>,
+    /// Protected folders that transitioned `Paused -> Allowed` in the triggering TCC reconcile.
+    pub newly_unlocked_folders: Option<&'a BTreeSet<TccProtectedFolder>>,
+    /// Authoritatively reconcile `tcc_card` (`true` on scope/TCC changes; `false` preserves an
+    /// already-staged active TCC/audit CTA card during steady-state ticket refreshes).
+    pub reconcile_active_tcc: bool,
+    /// Emit an explicit fallback empty notice when no cached notice exists yet.
+    pub force_fallback_empty: bool,
+    /// Clear `preview_artifact_idx` and per-session artifact list error (active session/CWD switch).
+    pub reset_artifact_preview: bool,
+}
+
+impl<'a> PanelProjectionRequest<'a> {
+    /// Builds a default authoritative panel projection request for `(sessions, active_session_id)`.
+    #[must_use]
+    pub const fn authoritative(
+        sessions: &'a [TicketSessionDescriptor],
+        active_session_id: &'a str,
+    ) -> Self {
+        Self {
+            ctx: PanelProjectionContext::new(sessions, active_session_id),
+            newly_unlocked_folders: None,
+            reconcile_active_tcc: true,
+            force_fallback_empty: true,
+            reset_artifact_preview: false,
+        }
+    }
+
+    /// Builds a steady-state panel projection request from `ctx`.
+    #[must_use]
+    pub const fn steady(ctx: PanelProjectionContext<'a>, reconcile_active_tcc: bool) -> Self {
+        Self {
+            ctx,
+            newly_unlocked_folders: None,
+            reconcile_active_tcc,
+            force_fallback_empty: false,
+            reset_artifact_preview: false,
+        }
+    }
+}
+
+/// Optional buddy-reaction summary emitted when a root's cached ticket set changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketChangeNotification {
+    /// `true` when any ticket transitioned into `"done"` or `"closed"`.
+    pub completed: bool,
+    /// Representative ticket title for the buddy reaction banner.
+    pub title: String,
+}
+
+/// Inputs for [`WorkspaceDataEngine::ingest_root_tickets`].
+pub struct RootTicketsIngestInput<'a> {
+    /// Representative session ID whose workspace reported the ticket update.
+    pub target_sid: &'a str,
+    /// Raw or canonical workspace path associated with the update.
+    pub cwd: &'a Path,
+    /// Parsed issue rows and empty/stale notice.
+    pub refresh: IssuesRefresh,
+    /// Unix epoch milliseconds when the snapshot was fetched.
+    pub updated_unix_ms: u64,
+    /// Whether the refresh failed.
+    pub failed: bool,
+    /// Whether a refresh is still running.
+    pub refreshing: bool,
+    /// Shared left-rail and Right Panel snapshot context.
+    pub ctx: PanelProjectionContext<'a>,
+}
+
+/// Inputs for [`WorkspaceDataEngine::ingest_workspace_status`].
+pub struct WorkspaceStatusIngestInput<'a> {
+    /// Representative session ID associated with the `auth.workspace_*` RPC.
+    pub sid: &'a str,
+    /// Workspace path carried on the `auth.workspace_*` RPC.
+    pub cwd: &'a Path,
+    /// Parsed JSON payload on success, or `None` when `owo-authd` failed / was unavailable.
+    pub result: Option<&'a Map<String, Value>>,
+    /// Shared left-rail and Right Panel snapshot context.
+    pub ctx: PanelProjectionContext<'a>,
+}
+
+/// Side-effect summary returned by [`WorkspaceDataEngine::ingest_workspace_status`],
+/// [`WorkspaceDataEngine::on_remote_poll_reply`], and [`WorkspaceDataEngine::on_remote_poll_error`].
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceStatusIngestOutcome {
+    /// `true` when the reply belonged to a live session and updated workspace state.
+    pub accepted: bool,
+    /// `true` when CLI auth providers were refreshed (caller should sync Top Bar).
+    pub auth_providers_updated: bool,
+    /// Parsed provider quota readings to forward to `BoringShell::set_provider_quota`.
+    pub quotas: Vec<ProviderQuotaReading>,
+    /// `true` when TCC pause state changed (caller should refresh Monitor/Health surfaces).
+    pub tcc_state_changed: bool,
+    /// Optional buddy-reaction completion/change summary.
+    pub ticket_notification: Option<TicketChangeNotification>,
+    /// Unified Right Panel projection ready to apply via `RightPanelState::apply_workspace_projection`.
+    pub projection: Option<WorkspacePanelProjection>,
 }
 
 /// Cooldown between automatic `auth.workspace_refresh` primes per canonical repo root.
 pub(crate) const WORKSPACE_AUTO_PRIME_COOLDOWN: Duration = Duration::from_secs(60);
 
-/// Pure in-memory dispatch plan emitted by [`RemoteWorkspacePollState::next_workspace_poll_action`].
+/// Pure in-memory dispatch plan emitted by [`WorkspaceDataEngine::plan_remote_poll_step`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WorkspacePollAction {
+pub struct WorkspacePollAction {
+    /// Representative left-rail session ID owning the target root.
     pub sid: String,
+    /// Canonical workspace root path sent as `arguments.cwd`.
     pub cwd: String,
+    /// `true` for `auth.workspace_refresh`, `false` for read-only `auth.workspace_status`.
     pub is_refresh: bool,
+    /// `true` when initiated by explicit user `⌘R` / TCC unlock rather than background auto-prime.
     pub is_explicit: bool,
 }
 
+/// Inputs for [`WorkspaceDataEngine::plan_remote_poll_step`].
+pub struct RemotePollStepInput<'a> {
+    /// Open left-rail sessions in display order.
+    pub sessions: &'a [TicketSessionDescriptor],
+    /// Currently active left-rail session ID.
+    pub active_session_id: &'a str,
+    /// Optional urgent explicit refresh target already resolved off-lock (from `⌘R` or unlock).
+    pub urgent_refresh: Option<(String, PathBuf)>,
+    /// Optional TCC pause observed off-lock on an urgent explicit refresh target.
+    pub urgent_tcc_pause: Option<(String, String, TccProtectedFolder, TccGateBlockReason)>,
+    /// `true` when explicit `⌘R` fan-out should enqueue all sourced open roots.
+    pub refresh_all_roots: bool,
+    /// `true` when running in live workspace mode (`false` suppresses remote polling).
+    pub is_live_workspace: bool,
+    /// `true` when `owo-authd` is online.
+    pub auth_online: bool,
+    /// `true` while an `auth.workspace_*` RPC is already in flight.
+    pub workspace_pending: bool,
+}
+
+/// Result returned by [`WorkspaceDataEngine::plan_remote_poll_step`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemotePollStepOutcome {
+    /// Next serial `auth.workspace_status` / `workspace_refresh` RPC to dispatch, if any.
+    /// When `action.is_refresh` is `true`, auto-prime cooldown is already recorded atomically.
+    pub action: Option<WorkspacePollAction>,
+    /// `true` when a newly observed TCC pause changed deduplication state and requires UI refresh.
+    pub tcc_state_changed: bool,
+}
+
+/// Inputs for [`WorkspaceDataEngine::on_remote_poll_reply`].
+pub struct RemotePollReplyInput<'a> {
+    /// Representative session ID carried on the in-flight `PendingMuxReq::Workspace`.
+    pub sid: &'a str,
+    /// Workspace path carried on the in-flight `PendingMuxReq::Workspace`.
+    pub cwd: &'a Path,
+    /// Parsed `ResOk` payload returned by `owo-authd`.
+    pub result: &'a Map<String, Value>,
+    /// Optional canonical auto-prime key resolved off-lock via [`resolve_auto_prime_key_off_lock`].
+    pub auto_prime_key: Option<&'a Path>,
+    /// Shared left-rail and Right Panel snapshot context.
+    pub ctx: PanelProjectionContext<'a>,
+}
+
+/// Inputs for [`WorkspaceDataEngine::on_remote_poll_error`].
+pub struct RemotePollErrorInput<'a> {
+    /// Representative session ID carried on the failed `PendingMuxReq::Workspace`.
+    pub sid: &'a str,
+    /// Workspace path carried on the failed `PendingMuxReq::Workspace`.
+    pub cwd: &'a Path,
+    /// `true` when the failed RPC was `auth.workspace_refresh`.
+    pub is_refresh: bool,
+    /// `true` when the failed RPC was an explicit user `⌘R` / unlock refresh.
+    pub is_explicit: bool,
+    /// `true` when `owo-authd` returned `ErrorCode::Conflict` (another refresh already in flight).
+    pub is_conflict: bool,
+    /// Shared left-rail and Right Panel snapshot context.
+    pub ctx: PanelProjectionContext<'a>,
+}
+
 /// Remote `auth.workspace_status` / `workspace_refresh` multi-root serial poll & auto-prime state
-/// owned by [`WorkspaceDataEngine`] (`#604`, `#684`).
+/// owned internally by [`WorkspaceDataEngine`] (`#604`, `#684`, `#692`).
 #[derive(Debug, Clone, Default)]
-pub struct RemoteWorkspacePollState {
+struct RemoteWorkspacePollState {
     last_poll_ms_by_root: HashMap<PathBuf, u64>,
     delay_by_root: HashMap<PathBuf, Duration>,
     refreshing_root: Option<PathBuf>,
@@ -201,33 +475,28 @@ pub struct RemoteWorkspacePollState {
 }
 
 /// Inputs for [`RemoteWorkspacePollState::next_workspace_poll_action`].
-pub(crate) struct WorkspacePollContext<'a> {
-    /// Unique TCC-allowed `(representative_sid, root)` pairs in priority order (active root first).
-    pub eligible_roots: &'a [(String, PathBuf)],
-    /// Optional urgent single-root explicit refresh (e.g. post-TCC unlock or single-root `⌘R`).
-    pub workspace_refresh: Option<(String, PathBuf)>,
-    pub is_live_ws: bool,
-    pub auth_online: bool,
-    pub workspace_pending: bool,
-    pub now_ms: u64,
+struct WorkspacePollContext<'a> {
+    eligible_roots: &'a [(String, PathBuf)],
+    workspace_refresh: Option<(String, PathBuf)>,
+    is_live_ws: bool,
+    auth_online: bool,
+    workspace_pending: bool,
+    now_ms: u64,
 }
 
 impl RemoteWorkspacePollState {
-    /// Resets per-connection poll timers and deduplication keys upon a fresh `owod` connection.
-    pub fn reset(&mut self) {
+    fn reset(&mut self) {
         *self = Self::default();
     }
 
-    /// Clears cached auto-prime timestamps and forces immediate polls on next bridge tick.
-    pub fn invalidate_for_refresh(&mut self) {
+    fn invalidate_for_refresh(&mut self) {
         self.auto_primed.clear();
         self.last_poll_ms_by_root.clear();
         self.delay_by_root.clear();
         self.refreshing_root = None;
     }
 
-    /// Clears paused-banner dedup and immediate poll timers after a successful TCC unlock.
-    pub fn clear_tcc_pause(&mut self) {
+    fn clear_tcc_pause(&mut self) {
         self.tcc_paused_key = None;
         self.last_poll_ms_by_root.clear();
     }
@@ -544,8 +813,9 @@ impl RemoteWorkspacePollState {
     }
 }
 
-/// Single `Clock`-driven owner for workspace telemetry, caches, auth providers, TCC scope gating,
-/// and background polling (`#604`).
+/// Single `Clock`-driven owner for workspace telemetry, left-rail session-root sync,
+/// cross-session ticket & per-session artifact projection, active vs. sibling TCC reconciliation,
+/// multi-root remote polling, auth providers, and background polling (`#604`, `#684`, `#692`).
 pub struct WorkspaceDataEngine<P: HostProbePort = LiveMacOsHostProbe, C: Clock = UptimeClock> {
     probe: P,
     clock: C,
@@ -586,6 +856,8 @@ pub struct WorkspaceDataEngine<P: HostProbePort = LiveMacOsHostProbe, C: Clock =
     probed_set_cwds: HashMap<String, String>,
     pulled_artifact_paths: HashMap<String, PathBuf>,
     last_tickets_updated_label: Option<String>,
+    unstable_mux_or_daemon_bundles: Vec<String>,
+    last_projection_fp: u64,
     remote_poll: RemoteWorkspacePollState,
 }
 
@@ -633,6 +905,8 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
             probed_set_cwds: HashMap::new(),
             pulled_artifact_paths: HashMap::new(),
             last_tickets_updated_label: None,
+            unstable_mux_or_daemon_bundles: Vec::new(),
+            last_projection_fp: 0,
             remote_poll: RemoteWorkspacePollState::default(),
         }
     }
@@ -655,28 +929,63 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
         self.root_resolution_cache.clear();
     }
 
-    /// Invalidates cached `has_ticket_source` and root-resolution entries so an explicit refresh
-    /// picks up newly initialized git repositories or local ticket trackers.
-    pub(crate) fn invalidate_root_resolution_cache(&mut self) {
+    fn invalidate_root_resolution_cache(&mut self) {
         self.root_resolution_cache.clear();
         self.root_has_ticket_source.clear();
         self.ticket_cache_revision = self.ticket_cache_revision.wrapping_add(1);
     }
 
-    /// Monotonic revision bumped whenever cached tickets, session root mappings, or TCC state
-    /// change so steady-state 120 Hz UI ticks can skip redundant reprojection and FS probes.
-    #[must_use]
-    pub(crate) fn ticket_cache_revision(&self) -> u64 {
-        self.ticket_cache_revision
-    }
-
-    /// Returns the cached `has_ticket_source` classification for `root` without FS I/O.
-    #[must_use]
-    pub(crate) fn cached_root_has_ticket_source(&self, root: &Path) -> bool {
+    fn cached_root_has_ticket_source(&self, root: &Path) -> bool {
         self.root_has_ticket_source
             .get(root)
             .copied()
             .unwrap_or(false)
+    }
+
+    /// Returns `(tcc_gate_epoch, uncached_cwds)` for any session CWD that is not yet cached at
+    /// the current TCC epoch and passes [`TccScopeGate`], enabling callers to resolve roots
+    /// strictly off-lock via [`resolve_session_cwds_off_lock`] before [`Self::commit_resolved_session_cwds`].
+    #[must_use]
+    pub(crate) fn collect_uncached_session_cwds<'a>(
+        &self,
+        cwds: impl IntoIterator<Item = &'a Path>,
+    ) -> (u64, Vec<PathBuf>) {
+        let mut seen = HashSet::new();
+        let mut uncached = Vec::new();
+        for raw in cwds {
+            if raw.as_os_str().is_empty() || is_placeholder_cwd(raw) || is_workspace_uri(raw) {
+                continue;
+            }
+            if !self.tcc_gate.check_path(raw).is_allowed() {
+                continue;
+            }
+            let cached_current = self
+                .root_resolution_cache
+                .get(raw)
+                .is_some_and(|(ep, _)| *ep == self.tcc_gate_epoch);
+            if !cached_current && seen.insert(raw.to_path_buf()) {
+                uncached.push(raw.to_path_buf());
+            }
+        }
+        (self.tcc_gate_epoch, uncached)
+    }
+
+    /// Commits off-lock root resolution results into `root_resolution_cache` and
+    /// `root_has_ticket_source` iff `epoch` still matches `self.tcc_gate_epoch` (CAS epoch guard).
+    pub(crate) fn commit_resolved_session_cwds(
+        &mut self,
+        epoch: u64,
+        resolved: Vec<ResolvedSessionCwd>,
+    ) {
+        if epoch != self.tcc_gate_epoch {
+            return;
+        }
+        for (raw, entry) in resolved {
+            if let Some((ref root, has_source)) = entry {
+                self.root_has_ticket_source.insert(root.clone(), has_source);
+            }
+            self.root_resolution_cache.insert(raw, (epoch, entry));
+        }
     }
 
     fn resolve_and_cache_root(&mut self, raw_cwd: &Path) -> Option<PathBuf> {
@@ -760,9 +1069,7 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
         resolve_allowed_workspace_root_with_probe(&self.probe, &self.tcc_gate, raw_cwd)
     }
 
-    /// Evicts any cached root and session mapping for `raw_cwd` after a live `EPERM` or TCC block
-    /// so stale pre-revocation tickets never linger in the panel projection.
-    pub(crate) fn evict_blocked_workspace_path(&mut self, raw_cwd: &Path) {
+    fn evict_blocked_workspace_path(&mut self, raw_cwd: &Path) {
         let affected_sids: Vec<String> = self
             .session_raw_cwds
             .iter()
@@ -784,9 +1091,7 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
         self.ticket_cache_revision = self.ticket_cache_revision.wrapping_add(1);
     }
 
-    /// Re-binds live sessions referencing `raw_cwd` to a freshly resolved allowed `root` after
-    /// transient `EPERM` clears so subsequent `sync_session_workspace_roots` retains the root.
-    pub(crate) fn bind_resolved_session_root(
+    fn bind_resolved_session_root(
         &mut self,
         target_sid: &str,
         raw_cwd: &Path,
@@ -982,9 +1287,7 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
         self.ticket_cache_revision = self.ticket_cache_revision.wrapping_add(1);
     }
 
-    /// Updates status metadata (`failed`, `refreshing`, `empty_reason`) for `root` without wiping
-    /// previously cached tickets.
-    pub(crate) fn set_workspace_tickets_status(
+    fn set_workspace_tickets_status(
         &mut self,
         root: PathBuf,
         failed: bool,
@@ -1588,16 +1891,27 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
                 });
             }
         }
+        self.unstable_mux_or_daemon_bundles = perms
+            .iter()
+            .filter(|row| {
+                row.has_unstable_dr() && (row.bundle_id == "dev.owo.mux" || row.is_bare_daemon)
+            })
+            .map(|row| row.app_name.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         (perms, newly_unlocked_folders)
     }
 
     /// Explicitly unlocks a paused TCC folder scope (only when `dr_stable == true`),
-    /// propagating the reset to any running background poller and queuing an immediate refresh.
+    /// clearing remote poll TCC pause deduplication, propagating the reset to any running
+    /// background poller, and queuing an immediate refresh.
     pub fn unlock_tcc_scope(&mut self, folder: TccProtectedFolder) -> bool {
         let unlocked = self.tcc_gate.unlock_scope(folder);
         if unlocked {
             self.local_tcc_paused_scopes.remove(&folder);
             self.remote_tcc_paused_scopes.remove(&folder);
+            self.remote_poll.clear_tcc_pause();
             self.bump_tcc_gate_epoch();
             self.force_next_tick = true;
             if let Some(ref poller) = self.live_poller {
@@ -1752,52 +2066,1059 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
         self.sync_schedule.sample_metrics_now(&self.probe)
     }
 
-    /// Builds a read-only [`WorkspacePanelSnapshot`] for `session_id` without exposing internal
-    /// cache or TCC fields.
-    #[must_use]
-    pub fn snapshot_for_panel(&self, session_id: &str) -> WorkspacePanelSnapshot {
-        let cwd = if self.active_right_panel_session_id == session_id {
-            self.active_right_panel_cwd.clone()
-        } else {
-            self.session_raw_cwds
-                .get(session_id)
-                .or_else(|| self.session_workspace_roots.get(session_id))
-                .cloned()
-                .unwrap_or_default()
+    fn is_valid_workspace_cwd(&self, cwd: &Path) -> bool {
+        if is_placeholder_cwd(cwd) || is_workspace_uri(cwd) {
+            return false;
+        }
+        if !self.tcc_gate.check_path(cwd).is_allowed() {
+            return true;
+        }
+        if let Some((epoch, cached)) = self.root_resolution_cache.get(cwd) {
+            if *epoch == self.tcc_gate_epoch {
+                return cached
+                    .as_ref()
+                    .is_some_and(|(root, has_source)| *has_source || self.cached_root_has_ticket_source(root));
+            }
+        }
+        let Some(root) = self.resolve_allowed_workspace_root(cwd) else {
+            return false;
         };
-        let (tickets, tickets_empty_reason, tickets_updated_unix_ms, scope_label) = self
-            .session_workspace_roots
-            .get(session_id)
-            .and_then(|root| self.workspace_tickets_cache.get(root))
-            .map_or_else(
-                || (Vec::new(), None, None, None),
-                |c| {
-                    (
-                        c.tickets.clone(),
-                        c.empty_reason.clone(),
-                        c.updated_unix_ms,
-                        c.scope_label.clone(),
-                    )
-                },
-            );
-        let artifacts = self.merged_artifacts_for_session(session_id);
-        let tcc_paused = self.effective_tcc_pause_for_path(&cwd);
-        WorkspacePanelSnapshot {
-            session_id: session_id.to_owned(),
-            cwd,
-            tickets,
-            tickets_empty_reason,
-            tickets_updated_unix_ms,
-            scope_label,
-            artifacts,
-            tcc_paused,
-            dr_state: self.tcc_gate.dr_state(),
+        self.root_has_ticket_source
+            .get(&root)
+            .copied()
+            .unwrap_or_else(|| self.workspace_has_ticket_source(&root))
+    }
+
+    fn is_valid_workspace_cwd_mut(&mut self, cwd: &Path) -> bool {
+        if is_placeholder_cwd(cwd) || is_workspace_uri(cwd) {
+            return false;
+        }
+        if !self.tcc_gate.check_path(cwd).is_allowed() {
+            return true;
+        }
+        let Some(root) = self.resolve_and_cache_root(cwd) else {
+            return false;
+        };
+        self.cached_root_has_ticket_source(&root)
+    }
+
+    /// Zero-allocation active-session workspace CWD check for 120 Hz steady-state scope ticks.
+    #[must_use]
+    pub(crate) fn effective_tickets_cwd_for_session<'a>(
+        &self,
+        accepts_pty_input: bool,
+        cwd: Option<&'a Path>,
+    ) -> Option<&'a Path> {
+        let cwd = cwd?;
+        if !accepts_pty_input {
+            return self.is_valid_workspace_cwd(cwd).then_some(cwd);
+        }
+        (!is_placeholder_cwd(cwd) && !is_workspace_uri(cwd)).then_some(cwd)
+    }
+
+    /// Cache-populating zero-allocation active-session workspace CWD check used on the 120 Hz
+    /// `sync_active_session_scope` fast path so non-PTY sessions with plain CWDs hit
+    /// `root_resolution_cache` with zero FS probes after a single cache fill.
+    #[must_use]
+    pub(crate) fn effective_tickets_cwd_for_session_cached<'a>(
+        &mut self,
+        accepts_pty_input: bool,
+        cwd: Option<&'a Path>,
+    ) -> Option<&'a Path> {
+        let cwd = cwd?;
+        if !accepts_pty_input {
+            return self.is_valid_workspace_cwd_mut(cwd).then_some(cwd);
+        }
+        (!is_placeholder_cwd(cwd) && !is_workspace_uri(cwd)).then_some(cwd)
+    }
+
+    /// Resolves the active session's own workspace directory, returning `None` for non-PTY
+    /// surfaces (`ExternalApp`, `Print`, `RegisteredSurface`) that do not own a valid repo CWD.
+    #[must_use]
+    pub fn effective_tickets_cwd(
+        &self,
+        sessions: &[TicketSessionDescriptor],
+        active_sid: &str,
+    ) -> Option<PathBuf> {
+        let active = sessions.iter().find(|s| s.session_id == active_sid)?;
+        self.effective_tickets_cwd_for_session(active.accepts_pty_input, active.cwd.as_deref())
+            .map(Path::to_path_buf)
+    }
+
+    fn first_paused_open_session(
+        &self,
+        sessions: &[TicketSessionDescriptor],
+        active_sid: &str,
+    ) -> Option<(String, PathBuf, TccProtectedFolder, TccGateBlockReason)> {
+        let check_one = |sess: &TicketSessionDescriptor| {
+            let raw = sess.cwd.as_deref()?;
+            if is_placeholder_cwd(raw) || is_workspace_uri(raw) {
+                return None;
+            }
+            let (folder, reason) = self.effective_tcc_pause_for_path(raw)?;
+            Some((sess.session_id.clone(), raw.to_path_buf(), folder, reason))
+        };
+        if let Some(active) = sessions.iter().find(|s| s.session_id == active_sid) {
+            if let Some(found) = check_one(active) {
+                return Some(found);
+            }
+        }
+        sessions.iter().find_map(check_one)
+    }
+
+    fn any_open_session_has_ticket_source(
+        &self,
+        sessions: &[TicketSessionDescriptor],
+        allowed_roots: &[PathBuf],
+    ) -> bool {
+        if self
+            .workspace_tickets_cache
+            .values()
+            .any(|c| !c.tickets.is_empty() || c.refreshing)
+        {
+            return true;
+        }
+        if allowed_roots
+            .iter()
+            .any(|root| self.cached_root_has_ticket_source(root))
+        {
+            return true;
+        }
+        sessions.iter().any(|sess| {
+            sess.cwd.as_deref().is_some_and(|raw| {
+                !is_placeholder_cwd(raw)
+                    && !is_workspace_uri(raw)
+                    && !self.tcc_gate.check_path(raw).is_allowed()
+            })
+        })
+    }
+
+    fn derive_session_scope_label(
+        &self,
+        sessions: &[TicketSessionDescriptor],
+        session_id: &str,
+        cwd: &Path,
+    ) -> Option<String> {
+        let session_name = sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .map(|s| s.name.trim())
+            .filter(|s| !s.is_empty());
+        if let Some(name) = session_name {
+            return Some(name.to_owned());
+        }
+        if cwd != Path::new(".") {
+            if let Some(root) = self.session_workspace_root(session_id) {
+                return Some(workspace_name_from_cwd(root));
+            }
+            if let Some((epoch, cached)) = self.root_resolution_cache.get(cwd) {
+                if *epoch == self.tcc_gate_epoch {
+                    return Some(
+                        cached
+                            .as_ref()
+                            .map_or_else(|| workspace_name_from_cwd(cwd), |(r, _)| workspace_name_from_cwd(r)),
+                    );
+                }
+            }
+            if let Some(root) = self.resolve_allowed_workspace_root(cwd) {
+                return Some(workspace_name_from_cwd(&root));
+            }
+            return Some(workspace_name_from_cwd(cwd));
+        }
+        None
+    }
+
+    fn scope_label_for_tickets(
+        &self,
+        sessions: &[TicketSessionDescriptor],
+        session_id: &str,
+        cwd: &Path,
+        tickets: &[TicketEntry],
+    ) -> Option<String> {
+        if let Some(repo) = tickets
+            .iter()
+            .map(|t| t.repo.trim())
+            .find(|r| !r.is_empty())
+        {
+            let short = repo.rsplit('/').next().unwrap_or(repo).trim();
+            if !short.is_empty() {
+                return Some(short.to_owned());
+            }
+        }
+        self.derive_session_scope_label(sessions, session_id, cwd)
+    }
+
+    fn make_tcc_card(
+        &self,
+        folder: TccProtectedFolder,
+        reason: TccGateBlockReason,
+    ) -> RightPanelTccCard {
+        let unstable_bundles = if reason == TccGateBlockReason::DrUnstable {
+            self.unstable_mux_or_daemon_bundles.clone()
+        } else {
+            Vec::new()
+        };
+        RightPanelTccCard {
+            folder,
+            reason,
+            unstable_bundles,
         }
     }
 
-    /// Computes merged artifacts for `session_id` (live `ArtifactRef`s + owner/workspace files).
+    fn compute_projection_fingerprint<'a>(
+        &self,
+        active_sid: &str,
+        title_revision: u64,
+        sessions: impl IntoIterator<Item = (&'a str, SessionStatus, Option<&'a Path>)>,
+    ) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        let mix_u64 = |state: &mut u64, v: u64| {
+            *state ^= v;
+            *state = state.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        let mix_bytes = |state: &mut u64, bs: &[u8]| {
+            mix_u64(state, bs.len() as u64);
+            for &b in bs {
+                mix_u64(state, u64::from(b));
+            }
+        };
+        mix_u64(&mut h, self.ticket_cache_revision);
+        mix_bytes(&mut h, active_sid.as_bytes());
+        mix_u64(&mut h, title_revision);
+        let mut count = 0_u64;
+        for (sid, status, cwd) in sessions {
+            count = count.saturating_add(1);
+            mix_bytes(&mut h, sid.as_bytes());
+            mix_u64(&mut h, status as u64);
+            if let Some(p) = cwd {
+                mix_u64(&mut h, 1);
+                mix_bytes(&mut h, p.as_os_str().as_encoded_bytes());
+            } else {
+                mix_u64(&mut h, 0);
+            }
+        }
+        mix_u64(&mut h, count);
+        h
+    }
+
+    /// Returns `true` when the workspace projection inputs differ from the last projected snapshot.
     #[must_use]
-    pub(crate) fn merged_artifacts_for_session(&self, session_id: &str) -> Vec<ArtifactEntry> {
+    pub(crate) fn is_projection_dirty<'a>(
+        &self,
+        active_sid: &str,
+        title_revision: u64,
+        sessions: impl IntoIterator<Item = (&'a str, SessionStatus, Option<&'a Path>)>,
+    ) -> bool {
+        self.compute_projection_fingerprint(active_sid, title_revision, sessions)
+            != self.last_projection_fp
+    }
+
+    /// Single live production projection interface building a unified [`WorkspacePanelProjection`]
+    /// combining cross-session tickets, strictly per-active-session artifacts, and active vs.
+    /// sibling TCC-card reconciliation.
+    ///
+    /// Apply the returned projection atomically via `RightPanelState::apply_workspace_projection`.
+    #[must_use]
+    pub fn project_panel(&mut self, req: PanelProjectionRequest<'_>) -> WorkspacePanelProjection {
+        let ctx = req.ctx;
+        let allowed_roots = self.sync_session_workspace_roots(ctx.sessions, ctx.active_session_id);
+        let active_cwd = self.effective_tickets_cwd(ctx.sessions, ctx.active_session_id);
+
+        let proj = self.build_aggregated_tickets(ctx.sessions, ctx.active_session_id);
+        let has_any_source = !proj.tickets.is_empty()
+            || self.any_open_session_has_ticket_source(ctx.sessions, &allowed_roots);
+        let active_accepts_pty = ctx
+            .sessions
+            .iter()
+            .find(|s| s.session_id == ctx.active_session_id)
+            .is_none_or(|s| s.accepts_pty_input);
+        let active_is_non_pty_no_repo = !active_accepts_pty && active_cwd.is_none();
+
+        if req.reset_artifact_preview {
+            if let Some(cache) = self.session_artifacts_cache.get_mut(ctx.active_session_id) {
+                cache.list_error = None;
+            }
+        }
+        let artifacts = self.merged_artifacts_for_session(ctx.active_session_id);
+        let cached_artifact_error = self
+            .session_artifacts_cache
+            .get(ctx.active_session_id)
+            .and_then(|c| c.list_error.clone());
+
+        let active_pause = active_cwd
+            .as_deref()
+            .and_then(|cwd| self.effective_tcc_pause_for_path(cwd));
+        let sibling_pause = if active_pause.is_none() && proj.tickets.is_empty() {
+            self.first_paused_open_session(ctx.sessions, ctx.active_session_id)
+                .map(|(_, _, folder, reason)| (folder, reason))
+        } else {
+            None
+        };
+
+        let active_card = active_pause.map(|(f, r)| self.make_tcc_card(f, r));
+        let sibling_tickets_tcc_card = sibling_pause.map(|(f, r)| self.make_tcc_card(f, r));
+        let active_tcc_card = if req.reconcile_active_tcc || active_card.is_some() {
+            ActiveTccCardUpdate::Replace(active_card)
+        } else {
+            ActiveTccCardUpdate::PreserveExisting
+        };
+
+        let unlock_refresh_target = req.newly_unlocked_folders.and_then(|unlocked| {
+            if unlocked.is_empty() {
+                return None;
+            }
+            if let Some(cwd) = active_cwd.as_deref().filter(|c| {
+                let f = self.tcc_gate.classify_path(c);
+                f.is_protected() && unlocked.contains(&f)
+            }) {
+                return Some((
+                    ctx.active_session_id.to_owned(),
+                    cwd.to_string_lossy().into_owned(),
+                ));
+            }
+            ctx.sessions.iter().find_map(|s| {
+                let c = s.cwd.as_deref()?;
+                let f = self.tcc_gate.classify_path(c);
+                (f.is_protected() && unlocked.contains(&f))
+                    .then(|| (s.session_id.clone(), c.to_string_lossy().into_owned()))
+            })
+        });
+        let any_unlocked = unlock_refresh_target.is_some();
+
+        let effective_tickets_pause = active_pause.or(sibling_pause);
+        let tickets_empty_reason = if !proj.tickets.is_empty() {
+            proj.empty_reason
+        } else if let Some((folder, reason)) = effective_tickets_pause {
+            Some(format_tcc_paused_status(folder, reason))
+        } else if any_unlocked {
+            Some("Refreshing issues…".to_owned())
+        } else if ctx.sessions.is_empty() {
+            Some("No open issues".to_owned())
+        } else if let Some(reason) = proj.empty_reason {
+            if !has_any_source && active_is_non_pty_no_repo {
+                Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG.to_owned())
+            } else {
+                Some(reason)
+            }
+        } else if !has_any_source && active_is_non_pty_no_repo {
+            Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG.to_owned())
+        } else if req.force_fallback_empty || ctx.was_showing_tcc_card {
+            Some(if self.has_live_poller() && has_any_source {
+                "Refreshing issues…".to_owned()
+            } else {
+                "No open issues".to_owned()
+            })
+        } else {
+            ctx.prev_tickets_empty_reason.map(str::to_owned)
+        };
+
+        let artifact_list_error = if let Some((folder, reason)) = active_pause {
+            if artifacts.is_empty() {
+                Some(format_tcc_paused_status(folder, reason))
+            } else {
+                cached_artifact_error
+            }
+        } else {
+            cached_artifact_error
+        };
+
+        let scope_label = proj.scope_label.or_else(|| {
+            active_cwd
+                .as_deref()
+                .and_then(|cwd| self.derive_session_scope_label(ctx.sessions, ctx.active_session_id, cwd))
+        });
+
+        self.last_projection_fp = self.compute_projection_fingerprint(
+            ctx.active_session_id,
+            ctx.title_revision,
+            ctx.sessions
+                .iter()
+                .map(|s| (s.session_id.as_str(), s.status, s.cwd.as_deref())),
+        );
+
+        WorkspacePanelProjection {
+            tickets: proj.tickets,
+            tickets_empty_reason,
+            tickets_updated_unix_ms: proj.updated_unix_ms,
+            scope_label,
+            artifacts,
+            reset_artifact_preview: req.reset_artifact_preview,
+            artifact_list_error,
+            active_tcc_card,
+            sibling_tickets_tcc_card,
+            unlock_refresh_target,
+        }
+    }
+
+    /// Ingests a root-scoped ticket refresh (from local offline polling or `owo-authd`), handling
+    /// EPERM eviction/rebind, root cache upsert, buddy change detection, and unified panel projection.
+    #[must_use]
+    pub fn ingest_root_tickets(
+        &mut self,
+        input: RootTicketsIngestInput<'_>,
+    ) -> (WorkspacePanelProjection, Option<TicketChangeNotification>) {
+        self.ingest_root_tickets_inner(input, false)
+    }
+
+    fn ingest_root_tickets_inner(
+        &mut self,
+        input: RootTicketsIngestInput<'_>,
+        reconcile_active_tcc: bool,
+    ) -> (WorkspacePanelProjection, Option<TicketChangeNotification>) {
+        let ctx = input.ctx;
+        let _ = self.sync_session_workspace_roots(ctx.sessions, ctx.active_session_id);
+        let Some(root) = self
+            .resolve_allowed_workspace_root(input.cwd)
+            .or_else(|| (input.cwd == Path::new(".")).then(|| input.cwd.to_path_buf()))
+        else {
+            self.evict_blocked_workspace_path(input.cwd);
+            let proj = self.project_panel(PanelProjectionRequest::steady(ctx, reconcile_active_tcc));
+            return (proj, None);
+        };
+        self.bind_resolved_session_root(input.target_sid, input.cwd, &root);
+        let prev_tickets = self
+            .workspace_tickets_cache
+            .get(&root)
+            .map(|c| c.tickets.clone());
+        let scope_label = self.scope_label_for_tickets(
+            ctx.sessions,
+            input.target_sid,
+            &root,
+            &input.refresh.tickets,
+        );
+        let cached = CachedWorkspaceTickets {
+            tickets: input.refresh.tickets,
+            empty_reason: (!input.refresh.empty_message.is_empty())
+                .then_some(input.refresh.empty_message),
+            updated_unix_ms: Some(input.updated_unix_ms),
+            scope_label,
+            failed: input.failed,
+            refreshing: input.refreshing,
+        };
+        let next_tickets = cached.tickets.clone();
+        self.upsert_workspace_tickets(root, cached);
+
+        let notification = prev_tickets.and_then(|prev| {
+            let newly_done = next_tickets.iter().find(|next| {
+                matches!(next.status.as_str(), "done" | "closed")
+                    && prev
+                        .iter()
+                        .find(|p| p.id == next.id)
+                        .is_some_and(|p| !matches!(p.status.as_str(), "done" | "closed"))
+            });
+            if let Some(done_ticket) = newly_done {
+                Some(TicketChangeNotification {
+                    completed: true,
+                    title: done_ticket.title.clone(),
+                })
+            } else if prev != next_tickets {
+                Some(TicketChangeNotification {
+                    completed: false,
+                    title: next_tickets
+                        .first()
+                        .map_or_else(|| "tickets updated".to_owned(), |t| t.title.clone()),
+                })
+            } else {
+                None
+            }
+        });
+
+        let proj = self.project_panel(PanelProjectionRequest::steady(ctx, reconcile_active_tcc));
+        (proj, notification)
+    }
+
+    /// Ingests an `auth.workspace_status` / `auth.workspace_refresh` payload (or `None` on RPC
+    /// unavailability) into the root-keyed ticket cache, CLI auth providers, quotas, and remote
+    /// TCC pause state, returning a unified [`WorkspacePanelProjection`].
+    #[must_use]
+    pub fn ingest_workspace_status(
+        &mut self,
+        input: WorkspaceStatusIngestInput<'_>,
+    ) -> WorkspaceStatusIngestOutcome {
+        let mut outcome = WorkspaceStatusIngestOutcome::default();
+        let ctx = input.ctx;
+        let _ = self.sync_session_workspace_roots(ctx.sessions, ctx.active_session_id);
+        let reply_path = input.cwd;
+        let resolved_reply_root = self.resolve_allowed_workspace_root(reply_path);
+
+        let belongs_to_live_session = ctx.sessions.iter().any(|sess| {
+            if sess
+                .cwd
+                .as_deref()
+                .is_some_and(|raw| lexical_paths_equal(raw, reply_path))
+            {
+                return true;
+            }
+            if let Some(ref reply_root) = resolved_reply_root {
+                if self
+                    .session_workspace_root(&sess.session_id)
+                    .is_some_and(|live_root| live_root == reply_root.as_path())
+                {
+                    return true;
+                }
+            }
+            false
+        });
+        if !belongs_to_live_session {
+            return outcome;
+        }
+        outcome.accepted = true;
+
+        let Some(data) = input.result else {
+            let Some(cache_root) = resolved_reply_root
+                .or_else(|| (reply_path == Path::new(".")).then(|| reply_path.to_path_buf()))
+            else {
+                return outcome;
+            };
+            self.set_workspace_tickets_status(
+                cache_root,
+                true,
+                false,
+                Some("OwO Auth unavailable. Retry with ⌘R.".to_owned()),
+            );
+            outcome.projection = Some(self.project_panel(PanelProjectionRequest::steady(ctx, false)));
+            return outcome;
+        };
+
+        let now_unix_ms = self.probe.unix_now_ms();
+        self.cli_auth_providers = map_auth_list_to_providers(data, now_unix_ms);
+        outcome.auth_providers_updated = true;
+
+        if let Some(items) = data.get("quotas").and_then(Value::as_array) {
+            for value in items {
+                match serde_json::from_value::<ProviderQuotaReading>(value.clone()) {
+                    Ok(reading) => outcome.quotas.push(reading),
+                    Err(err) => eprintln!("Invalid owner quota: {err}"),
+                }
+            }
+        }
+
+        if data.get("tcc_paused") == Some(&Value::Bool(true)) {
+            let (_, _, tcc_changed) = self.record_tcc_paused_reply(reply_path, data);
+            outcome.tcc_state_changed = tcc_changed;
+            outcome.projection =
+                Some(self.project_panel(PanelProjectionRequest::steady(ctx, tcc_changed)));
+            return outcome;
+        }
+
+        let cleared_remote_tcc = self.clear_remote_tcc_pause_for_path(reply_path);
+        outcome.tcc_state_changed = cleared_remote_tcc;
+
+        let Some(cache_root) = resolved_reply_root
+            .or_else(|| (reply_path == Path::new(".")).then(|| reply_path.to_path_buf()))
+        else {
+            self.evict_blocked_workspace_path(reply_path);
+            outcome.projection =
+                Some(self.project_panel(PanelProjectionRequest::steady(ctx, cleared_remote_tcc)));
+            return outcome;
+        };
+
+        self.bind_resolved_session_root(input.sid, reply_path, &cache_root);
+        let missing_ticket_source = !self
+            .root_has_ticket_source
+            .get(&cache_root)
+            .copied()
+            .unwrap_or_else(|| self.workspace_has_ticket_source(&cache_root));
+        let failed = data.get("failed") == Some(&Value::Bool(true));
+        let refreshing = data.get("refreshing") == Some(&Value::Bool(true));
+        let Some(updated) = data.get("updated_unix_ms").and_then(Value::as_u64) else {
+            let message = if refreshing {
+                "Refreshing issues…"
+            } else if failed {
+                "Refresh failed. Check gh and retry with ⌘R."
+            } else if missing_ticket_source {
+                NON_GIT_NO_TICKETS_MSG
+            } else {
+                "Press ⌘R to refresh issues."
+            };
+            self.set_workspace_tickets_status(
+                cache_root,
+                failed,
+                refreshing,
+                Some(message.to_owned()),
+            );
+            outcome.projection =
+                Some(self.project_panel(PanelProjectionRequest::steady(ctx, cleared_remote_tcc)));
+            return outcome;
+        };
+
+        if let Some(rows) = data.get("tickets") {
+            match parse_gh_issues_json(&rows.to_string(), None) {
+                Ok(tickets) => {
+                    let empty_message = if failed {
+                        "Refresh failed. Showing cached issues."
+                    } else if tickets.is_empty() && missing_ticket_source {
+                        NON_GIT_NO_TICKETS_MSG
+                    } else if data.get("stale") == Some(&Value::Bool(true)) {
+                        "Cached issues. Refresh with ⌘R."
+                    } else if tickets.is_empty() {
+                        "No open issues"
+                    } else {
+                        ""
+                    };
+                    let (proj, note) = self.ingest_root_tickets_inner(
+                        RootTicketsIngestInput {
+                            target_sid: input.sid,
+                            cwd: &cache_root,
+                            refresh: IssuesRefresh {
+                                tickets,
+                                empty_message: empty_message.to_owned(),
+                            },
+                            updated_unix_ms: updated,
+                            failed,
+                            refreshing,
+                            ctx,
+                        },
+                        cleared_remote_tcc,
+                    );
+                    outcome.projection = Some(proj);
+                    outcome.ticket_notification = note;
+                }
+                Err(err) => {
+                    eprintln!("Invalid ticket snapshot: {err}");
+                    if cleared_remote_tcc {
+                        outcome.projection =
+                            Some(self.project_panel(PanelProjectionRequest::steady(ctx, true)));
+                    }
+                }
+            }
+        } else if cleared_remote_tcc {
+            outcome.projection = Some(self.project_panel(PanelProjectionRequest::steady(ctx, true)));
+        }
+
+        outcome
+    }
+
+    /// Plans the urgent `(session_id, cwd)` target for an explicit `⌘R` refresh after invalidating
+    /// root-resolution caches. Returns `None` when no open session has a TCC-paused folder, active
+    /// repo CWD, or cached ticket source.
+    #[must_use]
+    pub(crate) fn plan_explicit_refresh(
+        &mut self,
+        sessions: &[TicketSessionDescriptor],
+        active_sid: &str,
+    ) -> Option<(String, String)> {
+        self.invalidate_root_resolution_cache();
+        let allowed_roots = self.sync_session_workspace_roots(sessions, active_sid);
+        if let Some((paused_sid, paused_cwd, _, _)) =
+            self.first_paused_open_session(sessions, active_sid)
+        {
+            return Some((paused_sid, paused_cwd.to_string_lossy().into_owned()));
+        }
+        if let Some(eff_cwd) = self.effective_tickets_cwd(sessions, active_sid) {
+            return Some((active_sid.to_owned(), eff_cwd.to_string_lossy().into_owned()));
+        }
+        allowed_roots
+            .iter()
+            .find(|r| self.cached_root_has_ticket_source(r))
+            .map(|first_root| {
+                let rep_sid = sessions
+                    .iter()
+                    .find(|s| {
+                        self.session_workspace_root(&s.session_id)
+                            .is_some_and(|r| r == first_root.as_path())
+                    })
+                    .map_or_else(|| active_sid.to_owned(), |s| s.session_id.clone());
+                (rep_sid, first_root.to_string_lossy().into_owned())
+            })
+    }
+
+    fn eligible_ticket_poll_roots_for(
+        &mut self,
+        sessions: &[TicketSessionDescriptor],
+        active_sid: &str,
+    ) -> Vec<(String, PathBuf)> {
+        let allowed_roots = self.sync_session_workspace_roots(sessions, active_sid);
+        let mut out = Vec::with_capacity(allowed_roots.len());
+        for root in allowed_roots.into_iter().take(MAX_TICKET_ROOTS) {
+            let rep_sid = if self
+                .session_workspace_root(active_sid)
+                .is_some_and(|r| r == root.as_path())
+            {
+                active_sid.to_owned()
+            } else {
+                sessions
+                    .iter()
+                    .find(|s| {
+                        self.session_workspace_root(&s.session_id)
+                            .is_some_and(|r| r == root.as_path())
+                    })
+                    .map_or_else(|| active_sid.to_owned(), |s| s.session_id.clone())
+            };
+            out.push((rep_sid, root));
+        }
+        out
+    }
+
+    /// Resets per-connection remote workspace poll timers and deduplication keys.
+    pub(crate) fn reset_remote_poll(&mut self) {
+        self.remote_poll.reset();
+    }
+
+    /// Clears auto-prime cooldowns and forces immediate remote status polls on the next tick.
+    pub(crate) fn invalidate_remote_poll(&mut self) {
+        self.remote_poll.invalidate_for_refresh();
+    }
+
+    /// Records a remote TCC pause deduplication key after an explicit unlock probe latches `EPERM`.
+    pub(crate) fn record_remote_tcc_pause_key(
+        &mut self,
+        sid: &str,
+        cwd: &str,
+        folder: TccProtectedFolder,
+        reason: TccGateBlockReason,
+    ) {
+        self.remote_poll.set_tcc_pause_key(sid, cwd, folder, reason);
+    }
+
+    /// Executes one atomic multi-root remote poll scheduling step driven by [`Self::clock`]:
+    /// syncs eligible session roots, handles explicit `⌘R` fan-out, records newly observed TCC
+    /// pauses, selects the next serial RPC action, and records auto-prime cooldown atomically.
+    #[must_use]
+    pub fn plan_remote_poll_step(
+        &mut self,
+        input: RemotePollStepInput<'_>,
+    ) -> RemotePollStepOutcome {
+        let mut outcome = RemotePollStepOutcome::default();
+        if !input.is_live_workspace {
+            return outcome;
+        }
+        let mut eligible_roots =
+            self.eligible_ticket_poll_roots_for(input.sessions, input.active_session_id);
+        if let Some((ref ref_sid, ref resolved_root)) = input.urgent_refresh {
+            if !eligible_roots.iter().any(|(_, r)| r == resolved_root) {
+                eligible_roots.insert(0, (ref_sid.clone(), resolved_root.clone()));
+            }
+        }
+        if let Some((ref_sid, ref_cwd, folder, reason)) = input.urgent_tcc_pause.as_ref() {
+            if self
+                .remote_poll
+                .record_tcc_pause_if_changed(ref_sid, ref_cwd, *folder, *reason)
+            {
+                let _ = self.record_tcc_scope_paused(Path::new(ref_cwd), *folder, *reason, false);
+                outcome.tcc_state_changed = true;
+            }
+        }
+        if input.refresh_all_roots && !eligible_roots.is_empty() {
+            let sourced: Vec<(String, PathBuf)> = eligible_roots
+                .iter()
+                .filter(|(_, root)| self.cached_root_has_ticket_source(root))
+                .cloned()
+                .collect();
+            let refresh_targets = if sourced.is_empty() {
+                eligible_roots.iter().take(1).cloned().collect()
+            } else {
+                sourced
+            };
+            self.remote_poll.queue_explicit_refreshes(refresh_targets);
+        }
+        if let Some((paused_sid, paused_path, folder, reason)) =
+            self.first_paused_open_session(input.sessions, input.active_session_id)
+        {
+            let paused_cwd = paused_path.to_string_lossy().into_owned();
+            if self
+                .remote_poll
+                .record_tcc_pause_if_changed(&paused_sid, &paused_cwd, folder, reason)
+            {
+                let _ = self.record_tcc_scope_paused(&paused_path, folder, reason, false);
+                outcome.tcc_state_changed = true;
+            }
+        } else if input.urgent_tcc_pause.is_none() {
+            self.remote_poll.clear_tcc_pause_key();
+        }
+
+        if !eligible_roots.is_empty() || input.urgent_refresh.is_some() {
+            let now_ms = self.clock.now_ms();
+            let action = self.remote_poll.next_workspace_poll_action(WorkspacePollContext {
+                eligible_roots: &eligible_roots,
+                workspace_refresh: input.urgent_refresh,
+                is_live_ws: input.is_live_workspace,
+                auth_online: input.auth_online,
+                workspace_pending: input.workspace_pending,
+                now_ms,
+            });
+            if let Some(ref plan) = action {
+                if plan.is_refresh {
+                    self.remote_poll
+                        .record_auto_primed(PathBuf::from(&plan.cwd), now_ms);
+                }
+            }
+            outcome.action = action;
+        }
+        outcome
+    }
+
+    /// Rolls back auto-prime cooldown and re-queues explicit `⌘R` refreshes when socket dispatch
+    /// fails before the request leaves `owo-mux`.
+    pub(crate) fn on_remote_poll_dispatch_failed(
+        &mut self,
+        sid: String,
+        cwd: PathBuf,
+        is_refresh: bool,
+        is_explicit: bool,
+    ) {
+        if is_refresh {
+            self.remote_poll.rollback_auto_primed(&cwd);
+        }
+        if is_explicit {
+            self.remote_poll.requeue_explicit_refresh(sid, cwd);
+        }
+    }
+
+    /// Records a `ResOk` reply for `auth.workspace_status` / `workspace_refresh`, advancing
+    /// per-root cadence and auto-prime queues before ingesting the payload into caches & projection.
+    #[must_use]
+    pub fn on_remote_poll_reply(
+        &mut self,
+        input: RemotePollReplyInput<'_>,
+    ) -> WorkspaceStatusIngestOutcome {
+        let is_refreshing = input.result.get("refreshing") == Some(&Value::Bool(true));
+        let next_delay = if is_refreshing {
+            Duration::from_millis(250)
+        } else {
+            MULTI_ROOT_STATUS_INTERVAL
+        };
+        let now_ms = self.clock.now_ms();
+        self.remote_poll.record_workspace_poll_result(
+            input.sid,
+            input.cwd,
+            is_refreshing,
+            next_delay,
+            input.auto_prime_key,
+            now_ms,
+        );
+        self.ingest_workspace_status(WorkspaceStatusIngestInput {
+            sid: input.sid,
+            cwd: input.cwd,
+            result: Some(input.result),
+            ctx: input.ctx,
+        })
+    }
+
+    /// Handles a `ResErr` reply for `auth.workspace_status` / `workspace_refresh`:
+    /// `Conflict` on refresh backs off 500ms and preserves cached state without error banners;
+    /// other errors reset root cadence and mark the root unavailable while preserving cached tickets.
+    #[must_use]
+    pub fn on_remote_poll_error(
+        &mut self,
+        input: RemotePollErrorInput<'_>,
+    ) -> WorkspaceStatusIngestOutcome {
+        if input.is_refresh && input.is_conflict {
+            let now_ms = self.clock.now_ms();
+            self.remote_poll.record_workspace_poll_conflict(
+                input.sid,
+                input.cwd,
+                input.is_explicit,
+                now_ms,
+            );
+            return WorkspaceStatusIngestOutcome::default();
+        }
+        self.remote_poll.record_workspace_poll_error(input.cwd);
+        self.ingest_workspace_status(WorkspaceStatusIngestInput {
+            sid: input.sid,
+            cwd: input.cwd,
+            result: None,
+            ctx: input.ctx,
+        })
+    }
+
+    /// Handles a lost-reply timeout swept for `PendingMuxReq::Workspace`: clears `refreshing_root`,
+    /// rolls back `auto_primed` on refresh, and resets root cadence while preserving cached snapshots.
+    pub fn on_remote_poll_timeout(&mut self, root: &Path, is_refresh: bool) {
+        self.remote_poll
+            .record_workspace_poll_timeout(root, is_refresh);
+    }
+
+    /// Records a local (`is_remote == false`) or peer-daemon (`is_remote == true`) TCC folder
+    /// pause on the gate and pause maps.
+    ///
+    /// Returns `true` strictly when the gate decision or recorded pause reason actually changed
+    /// (idempotent on repeated identical pauses, avoiding redundant `root_resolution_cache` wipes).
+    pub(crate) fn record_tcc_scope_paused(
+        &mut self,
+        cwd: &Path,
+        folder: TccProtectedFolder,
+        reason: TccGateBlockReason,
+        is_remote: bool,
+    ) -> bool {
+        if !folder.is_protected() {
+            return false;
+        }
+        let gate_before = self.tcc_gate.check_folder(folder);
+        if reason == TccGateBlockReason::EpermLatched {
+            self.tcc_gate.latch_eperm(folder);
+        } else {
+            let _ = self.tcc_gate.gate_path(cwd);
+        }
+        let gate_changed = self.tcc_gate.check_folder(folder) != gate_before;
+        let remote_changed =
+            is_remote && self.remote_tcc_paused_scopes.insert(folder, reason) != Some(reason);
+        let local_changed = self.local_tcc_paused_scopes.insert(folder, reason) != Some(reason);
+        let changed = gate_changed || remote_changed || local_changed;
+        if changed {
+            self.bump_tcc_gate_epoch();
+        }
+        changed
+    }
+
+    fn record_tcc_paused_reply(
+        &mut self,
+        cwd: &Path,
+        payload: &Map<String, Value>,
+    ) -> (TccProtectedFolder, TccGateBlockReason, bool) {
+        let folder = payload
+            .get("tcc_folder")
+            .and_then(Value::as_str)
+            .and_then(TccProtectedFolder::from_permission_slug)
+            .unwrap_or_else(|| self.tcc_gate.classify_path(cwd));
+        let reason = TccGateBlockReason::parse(payload.get("tcc_reason").and_then(Value::as_str));
+        let changed = self.record_tcc_scope_paused(cwd, folder, reason, true);
+        (folder, reason, changed)
+    }
+
+    fn clear_remote_tcc_pause_for_path(&mut self, cwd: &Path) -> bool {
+        let folder = self.tcc_gate.classify_path(cwd);
+        if folder.is_protected() && self.remote_tcc_paused_scopes.remove(&folder).is_some() {
+            if self.tcc_gate.check_folder(folder).is_allowed() {
+                self.local_tcc_paused_scopes.remove(&folder);
+            }
+            self.bump_tcc_gate_epoch();
+            return true;
+        }
+        false
+    }
+
+    /// Records a successful explicit folder read probe on the local [`TccScopeGate`].
+    pub(crate) fn observe_tcc_probe_success(&mut self, path: &Path) {
+        self.tcc_gate.observe_success(path);
+        self.bump_tcc_gate_epoch();
+    }
+
+    /// Clears `auth:permissions.local` rows and remote TCC pause overlays when the state key is removed.
+    pub(crate) fn clear_auth_permissions_local(&mut self) {
+        self.auth_permissions_local.clear();
+        self.auth_permissions_local_received = false;
+        self.remote_tcc_paused_scopes.clear();
+        self.bump_tcc_gate_epoch();
+    }
+
+    /// Replaces workspace-scanned artifact files for `session_id`.
+    pub(crate) fn set_session_workspace_files(
+        &mut self,
+        session_id: impl Into<String>,
+        files: Vec<ArtifactEntry>,
+    ) {
+        self.session_artifacts_cache
+            .entry(session_id.into())
+            .or_default()
+            .workspace_files = files;
+    }
+
+    /// Applies an `Ok` `ptyd.artifact_list` reply (`owner_files` + optional `tcc_paused`),
+    /// clearing any prior owner list error and returning `true` only when remote TCC pause state
+    /// actually changed.
+    pub(crate) fn apply_owner_artifacts(
+        &mut self,
+        session_id: &str,
+        cwd: &Path,
+        files: Vec<ArtifactEntry>,
+        payload: &Map<String, Value>,
+    ) -> bool {
+        let is_tcc_paused = payload.get("tcc_paused") == Some(&Value::Bool(true));
+        let entry = self
+            .session_artifacts_cache
+            .entry(session_id.to_owned())
+            .or_default();
+        entry.owner_files = files;
+        entry.list_error = None;
+        if is_tcc_paused {
+            self.record_tcc_paused_reply(cwd, payload).2
+        } else {
+            self.clear_remote_tcc_pause_for_path(cwd)
+        }
+    }
+
+    /// Records or clears an owner `ptyd.artifact_list` error message for `session_id`.
+    pub(crate) fn set_session_artifact_error(&mut self, session_id: &str, err: Option<String>) {
+        self.session_artifacts_cache
+            .entry(session_id.to_owned())
+            .or_default()
+            .list_error = err;
+    }
+
+    /// Applies an `owod` `state.delta` artifact table entry (`removed` or JSON payload), returning
+    /// `true` when `active_sid`'s merged artifacts may have changed.
+    pub(crate) fn apply_state_artifacts_delta(
+        &mut self,
+        state_key: String,
+        active_sid: &str,
+        removed: bool,
+        payload: Option<&Map<String, Value>>,
+    ) -> bool {
+        let explicit_sid = payload
+            .and_then(|obj| obj.get("session_id").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if removed {
+            if let Some(ref target_sid) = explicit_sid {
+                if let Some(entry) = self.session_artifacts_cache.get_mut(target_sid) {
+                    entry.live_state_artifacts.remove(&state_key);
+                }
+            } else {
+                for entry in self.session_artifacts_cache.values_mut() {
+                    entry.live_state_artifacts.remove(&state_key);
+                }
+            }
+            return explicit_sid.as_deref().is_none_or(|s| s == active_sid);
+        }
+        let Some(obj) = payload else {
+            return false;
+        };
+        let target_sid = explicit_sid.unwrap_or_else(|| active_sid.to_owned());
+        let refs = extract_artifact_refs(obj);
+        if refs.is_empty() {
+            if let Some(entry) = self.session_artifacts_cache.get_mut(&target_sid) {
+                entry.live_state_artifacts.remove(&state_key);
+            }
+        } else {
+            let ts = self.probe.unix_now_ms();
+            self.session_artifacts_cache
+                .entry(target_sid.clone())
+                .or_default()
+                .live_state_artifacts
+                .insert(state_key, refs.into_iter().map(|r| (r, ts)).collect());
+        }
+        target_sid == active_sid
+    }
+
+    /// Ingests live `owod` event artifact references for `target_sid`, deduplicating by
+    /// `artifact_id` / `path` and bounding to [`DEFAULT_MAX_ARTIFACTS`].
+    pub(crate) fn ingest_event_artifacts(
+        &mut self,
+        target_sid: &str,
+        refs: Vec<ArtifactRef>,
+    ) {
+        let ts = self.probe.unix_now_ms();
+        let cache = self
+            .session_artifacts_cache
+            .entry(target_sid.to_owned())
+            .or_default();
+        for art in refs {
+            cache.live_event_artifacts.retain(|(existing, _)| {
+                existing.artifact_id != art.artifact_id && existing.path != art.path
+            });
+            cache.live_event_artifacts.insert(0, (art, ts));
+        }
+        cache.live_event_artifacts.truncate(DEFAULT_MAX_ARTIFACTS);
+    }
+
+    /// Records the local cached path for a pulled remote `ptyd` artifact ID.
+    pub(crate) fn record_pulled_artifact_path(&mut self, artifact_id: String, local_path: PathBuf) {
+        self.pulled_artifact_paths.insert(artifact_id, local_path);
+    }
+
+    fn merged_artifacts_for_session(&self, session_id: &str) -> Vec<ArtifactEntry> {
         let Some(cached) = self.session_artifacts_cache.get(session_id) else {
             return Vec::new();
         };
@@ -1832,10 +3153,7 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
         merge_artifacts(&dir_files, &live_entries, DEFAULT_MAX_ARTIFACTS)
     }
 
-    /// Returns the effective TCC pause for `cwd`, checking local [`TccScopeGate`] first and
-    /// falling back to peer-daemon (`owo-authd`/`owo-ptyd`) reported pauses (`#597`).
-    #[must_use]
-    pub(crate) fn effective_tcc_pause_for_path(
+    fn effective_tcc_pause_for_path(
         &self,
         cwd: &Path,
     ) -> Option<(TccProtectedFolder, TccGateBlockReason)> {
@@ -1853,9 +3171,7 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
         }
     }
 
-    /// Returns `true` when `cwd` has a local or git ticket source (probed through [`Self::probe`]).
-    #[must_use]
-    pub(crate) fn workspace_has_ticket_source(&self, cwd: &Path) -> bool {
+    fn workspace_has_ticket_source(&self, cwd: &Path) -> bool {
         workspace_has_ticket_source_with_probe(&self.probe, cwd)
     }
 
@@ -2012,14 +3328,6 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
         &self.active_right_panel_cwd
     }
 
-    pub(crate) fn artifacts_cache_mut(&mut self) -> &mut HashMap<String, CachedSessionArtifacts> {
-        &mut self.session_artifacts_cache
-    }
-
-    pub(crate) fn pulled_artifact_paths_mut(&mut self) -> &mut HashMap<String, PathBuf> {
-        &mut self.pulled_artifact_paths
-    }
-
     pub(crate) fn last_tickets_updated_label(&self) -> Option<&str> {
         self.last_tickets_updated_label.as_deref()
     }
@@ -2063,16 +3371,8 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
         &mut self.permissions_by_service
     }
 
-    pub(crate) fn auth_permissions_local_mut(&mut self) -> &mut Vec<PermissionHealthRow> {
-        &mut self.auth_permissions_local
-    }
-
     pub(crate) fn auth_permissions_local_received(&self) -> bool {
         self.auth_permissions_local_received
-    }
-
-    pub(crate) fn set_auth_permissions_local_received(&mut self, received: bool) {
-        self.auth_permissions_local_received = received;
     }
 
     pub(crate) fn auto_perm_audit_fallback(&self) -> bool {
@@ -2083,35 +3383,12 @@ impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
         self.auto_perm_audit_fallback = enabled;
     }
 
-    pub(crate) fn tcc_gate_mut(&mut self) -> &mut TccScopeGate {
-        self.bump_tcc_gate_epoch();
-        &mut self.tcc_gate
-    }
-
-    pub(crate) fn local_tcc_paused_scopes_mut(
-        &mut self,
-    ) -> &mut BTreeMap<TccProtectedFolder, TccGateBlockReason> {
-        self.bump_tcc_gate_epoch();
-        &mut self.local_tcc_paused_scopes
-    }
-
-    pub(crate) fn remote_tcc_paused_scopes_mut(
-        &mut self,
-    ) -> &mut BTreeMap<TccProtectedFolder, TccGateBlockReason> {
-        self.bump_tcc_gate_epoch();
-        &mut self.remote_tcc_paused_scopes
-    }
-
     pub(crate) fn ptyd_session_targets(&self) -> &[SessionPollTarget] {
         &self.ptyd_session_targets
     }
 
     pub(crate) fn probed_set_cwds_mut(&mut self) -> &mut HashMap<String, String> {
         &mut self.probed_set_cwds
-    }
-
-    pub(crate) fn remote_poll_mut(&mut self) -> &mut RemoteWorkspacePollState {
-        &mut self.remote_poll
     }
 }
 
@@ -2124,6 +3401,14 @@ impl<C: Clock> WorkspaceDataEngine<Arc<dyn HostProbePort>, C> {
         }
         let probe = Arc::clone(&self.probe);
         Arc::new(move |path: &Path| probe.probe_tcc_folder(path))
+    }
+}
+
+#[cfg(test)]
+impl<P: HostProbePort, C: Clock> WorkspaceDataEngine<P, C> {
+    pub(crate) fn tcc_gate_mut(&mut self) -> &mut TccScopeGate {
+        self.bump_tcc_gate_epoch();
+        &mut self.tcc_gate
     }
 }
 
@@ -2195,6 +3480,16 @@ mod tests {
         let mut engine = WorkspaceDataEngine::new(probe.clone(), clock.clone());
         engine.set_tcc_home_override(Some(fake_home));
         engine.set_active_workspace("sess-beta", other_repo.clone());
+        let beta_only = vec![TicketSessionDescriptor {
+            session_id: "sess-beta".into(),
+            title: "proj-beta".into(),
+            name: String::new(),
+            monogram: "SHE".into(),
+            status: SessionStatus::Running,
+            cwd: Some(other_repo.clone()),
+            accepts_pty_input: true,
+        }];
+        let _ = engine.sync_session_workspace_roots(&beta_only, "sess-beta");
 
         // Initial tick at t=10_000 fires metrics + artifacts + tickets immediately.
         assert!(engine.tick() >= 3);
@@ -2207,7 +3502,8 @@ mod tests {
                 volumes: Some(_)
             }
         )));
-        let snap_beta = engine.snapshot_for_panel("sess-beta");
+        let snap_beta =
+            engine.project_panel(PanelProjectionRequest::authoritative(&beta_only, "sess-beta"));
         assert_eq!(snap_beta.artifacts.len(), 1);
         assert_eq!(snap_beta.artifacts[0].title, "beta.md");
         assert_eq!(snap_beta.tickets.len(), 1);
@@ -2235,15 +3531,28 @@ mod tests {
 
         // Switch active workspace to TCC-protected Documents folder -> DrUnaudited pauses with ZERO FS probes.
         let rdir_before_docs = probe.counts().read_dir;
+        let alpha_only = vec![TicketSessionDescriptor {
+            session_id: "sess-alpha".into(),
+            title: "proj-alpha".into(),
+            name: String::new(),
+            monogram: "SHE".into(),
+            status: SessionStatus::Running,
+            cwd: Some(docs_repo.clone()),
+            accepts_pty_input: true,
+        }];
         engine.set_active_workspace("sess-alpha", docs_repo.clone());
         assert!(engine.tick() >= 1);
-        let snap_alpha_paused = engine.snapshot_for_panel("sess-alpha");
+        let snap_alpha_paused = engine.project_panel(PanelProjectionRequest::authoritative(
+            &alpha_only,
+            "sess-alpha",
+        ));
         assert_eq!(
-            snap_alpha_paused.tcc_paused,
-            Some((
-                TccProtectedFolder::Documents,
-                TccGateBlockReason::DrUnaudited
-            ))
+            snap_alpha_paused.active_tcc_card,
+            ActiveTccCardUpdate::Replace(Some(RightPanelTccCard {
+                folder: TccProtectedFolder::Documents,
+                reason: TccGateBlockReason::DrUnaudited,
+                unstable_bundles: Vec::new(),
+            }))
         );
         assert!(
             snap_alpha_paused.tickets.is_empty(),
@@ -2295,8 +3604,14 @@ mod tests {
         assert!(engine.unlock_tcc_scope(TccProtectedFolder::Documents));
         let _ = engine.tick();
         let _ = engine.drain_updates();
-        let snap_alpha_live = engine.snapshot_for_panel("sess-alpha");
-        assert_eq!(snap_alpha_live.tcc_paused, None);
+        let snap_alpha_live = engine.project_panel(PanelProjectionRequest::authoritative(
+            &alpha_only,
+            "sess-alpha",
+        ));
+        assert_eq!(
+            snap_alpha_live.active_tcc_card,
+            ActiveTccCardUpdate::Replace(None)
+        );
         assert_eq!(snap_alpha_live.artifacts.len(), 1);
         assert_eq!(snap_alpha_live.artifacts[0].title, "design.md");
         assert_eq!(snap_alpha_live.tickets.len(), 1);
@@ -2409,9 +3724,19 @@ mod tests {
                 stderr: String::new(),
             }),
         );
-        engine.set_active_workspace("sess-gh", gh_repo);
+        engine.set_active_workspace("sess-gh", gh_repo.clone());
         let _ = engine.tick();
-        let snap = engine.snapshot_for_panel("sess-gh");
+        let gh_sessions = vec![TicketSessionDescriptor {
+            session_id: "sess-gh".into(),
+            title: "gh-repo".into(),
+            name: String::new(),
+            monogram: "SHE".into(),
+            status: SessionStatus::Running,
+            cwd: Some(gh_repo),
+            accepts_pty_input: true,
+        }];
+        let snap =
+            engine.project_panel(PanelProjectionRequest::authoritative(&gh_sessions, "sess-gh"));
         assert_eq!(snap.tickets.len(), 1);
         assert_eq!(snap.tickets[0].id, "#604");
         assert_eq!(snap.tickets[0].status, "in_progress");
@@ -2450,7 +3775,7 @@ mod tests {
             "poller started in paused state must execute zero host probes before resume"
         );
 
-        // 2. Switching CWD for the same session invalidates stale tickets in snapshot_for_panel.
+        // 2. Switching CWD for the same session invalidates stale tickets in project_panel.
         let dir_a = PathBuf::from("/sim/work/a");
         let dir_b = PathBuf::from("/sim/work/b");
         probe.add_file(
@@ -2460,12 +3785,37 @@ mod tests {
         );
         probe.add_dir(&dir_b);
         let mut sync_engine = WorkspaceDataEngine::new(probe.clone(), ManualClock::new(10_000));
-        sync_engine.set_active_workspace("local-1", dir_a);
+        sync_engine.set_active_workspace("local-1", dir_a.clone());
         let _ = sync_engine.tick();
-        assert_eq!(sync_engine.snapshot_for_panel("local-1").tickets.len(), 1);
+        let sess_a = vec![TicketSessionDescriptor {
+            session_id: "local-1".into(),
+            title: "a".into(),
+            name: String::new(),
+            monogram: "SHE".into(),
+            status: SessionStatus::Running,
+            cwd: Some(dir_a),
+            accepts_pty_input: true,
+        }];
+        assert_eq!(
+            sync_engine
+                .project_panel(PanelProjectionRequest::authoritative(&sess_a, "local-1"))
+                .tickets
+                .len(),
+            1
+        );
         sync_engine.set_active_workspace("local-1", dir_b.clone());
-        let snap_b = sync_engine.snapshot_for_panel("local-1");
-        assert_eq!(snap_b.cwd, dir_b);
+        let sess_b = vec![TicketSessionDescriptor {
+            session_id: "local-1".into(),
+            title: "b".into(),
+            name: String::new(),
+            monogram: "SHE".into(),
+            status: SessionStatus::Running,
+            cwd: Some(dir_b.clone()),
+            accepts_pty_input: true,
+        }];
+        let snap_b =
+            sync_engine.project_panel(PanelProjectionRequest::authoritative(&sess_b, "local-1"));
+        assert_eq!(sync_engine.active_panel_cwd(), dir_b.as_path());
         assert!(
             snap_b.tickets.is_empty(),
             "stale dir_a tickets must not leak after same-session CWD change"
@@ -2493,33 +3843,50 @@ mod tests {
     }
 
     #[test]
-    fn workspace_data_engine_prod_has_zero_os_io_unsafe_or_wall_clock() {
+    fn workspace_data_engine_prod_has_zero_os_io_unsafe_or_wall_clock(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let src = include_str!("workspace_data_engine.rs");
-        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
-        let forbidden_instant = concat!("Instant", "::now(");
-        let forbidden_fs = concat!("std::", "fs::");
+        let (prod_raw, _) = src
+            .split_once("\n#[cfg(test)]\n")
+            .ok_or("workspace_data_engine.rs missing #[cfg(test)] boundary")?;
+        let prod = strip_rust_comments_and_strings(prod_raw);
+        let prod_compact = collapse_whitespace(&prod);
+        let forbidden_instant = concat!("Instant", "::now");
+        let forbidden_sys_time = concat!("SystemTime", "::now");
+        let forbidden_fs = concat!("std::", "fs");
         let forbidden_cmd = concat!("Command", "::new");
+        let forbidden_proc_cmd = concat!("std::process::", "Command");
         let forbidden_allow = concat!("#[", "allow(");
+        let forbidden_inner_allow = concat!("#![", "allow(");
         assert!(
-            !prod.contains(forbidden_instant),
+            !prod_compact.contains(forbidden_instant)
+                && !prod_compact.contains("std::time::Instant"),
             "workspace_data_engine.rs production code must route time through Clock"
         );
         assert!(
-            !prod.contains(forbidden_fs),
+            !prod_compact.contains(forbidden_sys_time)
+                && !prod_compact.contains("std::time::SystemTime"),
+            "workspace_data_engine.rs production code must not read wall-clock SystemTime"
+        );
+        assert!(
+            !prod_compact.contains(forbidden_fs),
             "workspace_data_engine.rs production code must route filesystem reads through HostProbePort"
         );
         assert!(
-            !prod.contains(forbidden_cmd),
+            !prod_compact.contains(forbidden_cmd) && !prod_compact.contains(forbidden_proc_cmd),
             "workspace_data_engine.rs production code must route CLI probes through HostProbePort"
         );
         assert!(
-            !prod.contains("unsafe "),
+            !has_rust_keyword(&prod, "unsafe"),
             "workspace_data_engine.rs production code must contain zero unsafe blocks"
         );
         assert!(
-            !prod.contains(forbidden_allow),
-            "workspace_data_engine.rs production code must contain zero #[allow(...)] suppressions"
+            !prod_compact.contains(forbidden_allow)
+                && !prod_compact.contains(forbidden_inner_allow)
+                && !prod_compact.contains("allow("),
+            "workspace_data_engine.rs production code must contain zero #[allow(...)] / #![allow(...)] suppressions"
         );
+        Ok(())
     }
 
     #[test]
@@ -2560,51 +3927,65 @@ mod tests {
             TicketSessionDescriptor {
                 session_id: "s-docs".into(),
                 title: "docs-paused".into(),
+                name: String::new(),
                 monogram: "SHE".into(),
                 status: SessionStatus::Idle,
                 cwd: Some(docs_repo.clone()),
+                accepts_pty_input: true,
             },
             TicketSessionDescriptor {
                 session_id: "s-a-main".into(),
                 title: "core-main".into(),
+                name: String::new(),
                 monogram: "CLD".into(),
                 status: SessionStatus::Running,
                 cwd: Some(repo_a_main.clone()),
+                accepts_pty_input: true,
             },
             TicketSessionDescriptor {
                 session_id: "s-a-sub".into(),
                 title: "core-sub".into(),
+                name: String::new(),
                 monogram: "AGY".into(),
                 status: SessionStatus::Thinking,
                 cwd: Some(repo_a_sub.clone()),
+                accepts_pty_input: true,
             },
             TicketSessionDescriptor {
                 session_id: "s-a-wt".into(),
                 title: "core-wt".into(),
+                name: String::new(),
                 monogram: "SHE".into(),
                 status: SessionStatus::NeedsAttention,
                 cwd: Some(repo_a_wt.clone()),
+                accepts_pty_input: true,
             },
             TicketSessionDescriptor {
                 session_id: "s-local-b".into(),
                 title: "local-b".into(),
+                name: String::new(),
                 monogram: "SHE".into(),
                 status: SessionStatus::Idle,
                 cwd: Some(local_b.clone()),
+                accepts_pty_input: true,
             },
             TicketSessionDescriptor {
                 session_id: "s-local-c".into(),
                 title: "local-c".into(),
+                name: String::new(),
                 monogram: "SHE".into(),
                 status: SessionStatus::Idle,
                 cwd: Some(local_c.clone()),
+                accepts_pty_input: true,
             },
             TicketSessionDescriptor {
                 session_id: "osrs:main".into(),
                 title: "OSRS".into(),
+                name: String::new(),
                 monogram: "OSR".into(),
                 status: SessionStatus::Running,
                 cwd: None,
+                accepts_pty_input: false,
             },
         ];
 
@@ -2887,30 +4268,38 @@ mod tests {
             TicketSessionDescriptor {
                 session_id: "s-sym-docs".into(),
                 title: "sym-docs".into(),
+                name: String::new(),
                 monogram: "SHE".into(),
                 status: SessionStatus::Idle,
                 cwd: Some(symlink_docs.clone()),
+                accepts_pty_input: true,
             },
             TicketSessionDescriptor {
                 session_id: "s-sym-eperm".into(),
                 title: "sym-eperm".into(),
+                name: String::new(),
                 monogram: "SHE".into(),
                 status: SessionStatus::Idle,
                 cwd: Some(symlink_eperm.clone()),
+                accepts_pty_input: true,
             },
             TicketSessionDescriptor {
                 session_id: "s-git".into(),
                 title: "repo-a".into(),
+                name: String::new(),
                 monogram: "CLD".into(),
                 status: SessionStatus::Running,
                 cwd: Some(git_repo.clone()),
+                accepts_pty_input: true,
             },
             TicketSessionDescriptor {
                 session_id: "s-plain".into(),
                 title: "plain".into(),
+                name: String::new(),
                 monogram: "SHE".into(),
                 status: SessionStatus::Idle,
                 cwd: Some(plain_dir.clone()),
+                accepts_pty_input: true,
             },
         ];
 
@@ -3131,6 +4520,954 @@ mod tests {
             })
             .ok_or("auto-prime refresh must unblock after timeout rollback")?;
         assert!(after_to.is_refresh && !after_to.is_explicit);
+        Ok(())
+    }
+
+    fn strip_rust_comments_and_strings(src: &str) -> String {
+        let bytes = src.as_bytes();
+        let mut out = String::with_capacity(src.len());
+        let mut i = 0usize;
+        let mut in_line_comment = false;
+        let mut block_depth = 0usize;
+        let mut in_string = false;
+        let is_ident_continue = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+        while i < bytes.len() {
+            if in_line_comment {
+                if bytes[i] == b'\n' {
+                    in_line_comment = false;
+                    out.push('\n');
+                }
+                i += 1;
+                continue;
+            }
+            if block_depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    block_depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if in_string {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    let next_len = src[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    if bytes[i + 1] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1 + next_len;
+                } else if bytes[i] == b'"' {
+                    in_string = false;
+                    out.push('"');
+                    i += 1;
+                } else {
+                    let ch_len = src[i..].chars().next().map_or(1, char::len_utf8);
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += ch_len;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                in_line_comment = true;
+                i += 2;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth = 1;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'r' {
+                let valid_prefix = if i == 0 || !is_ident_continue(bytes[i - 1]) {
+                    true
+                } else {
+                    matches!(bytes[i - 1], b'b' | b'c')
+                        && (i < 2 || !is_ident_continue(bytes[i - 2]))
+                };
+                if valid_prefix {
+                    let mut hashes = 0usize;
+                    let mut j = i + 1;
+                    while j < bytes.len() && bytes[j] == b'#' {
+                        hashes += 1;
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        out.push_str("\"\"");
+                        j += 1;
+                        while j < bytes.len() {
+                            if bytes[j] == b'"' {
+                                let mut closing = 0usize;
+                                while closing < hashes
+                                    && j + 1 + closing < bytes.len()
+                                    && bytes[j + 1 + closing] == b'#'
+                                {
+                                    closing += 1;
+                                }
+                                if closing == hashes {
+                                    j += 1 + hashes;
+                                    break;
+                                }
+                            }
+                            let ch_len = src[j..].chars().next().map_or(1, char::len_utf8);
+                            if bytes[j] == b'\n' {
+                                out.push('\n');
+                            }
+                            j += ch_len;
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            if bytes[i] == b'\'' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'\\' {
+                    let mut j = i + 2;
+                    if j < bytes.len() {
+                        j += src[j..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                        j += src[j..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    if j < bytes.len() && bytes[j] == b'\'' {
+                        out.push_str("''");
+                        i = j + 1;
+                        continue;
+                    }
+                } else if bytes[i + 1] != b'\'' && bytes[i + 1] != b'\n' {
+                    let ch_len = src[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    if i + 1 + ch_len < bytes.len() && bytes[i + 1 + ch_len] == b'\'' {
+                        out.push_str("''");
+                        i += 2 + ch_len;
+                        continue;
+                    }
+                }
+            }
+            if bytes[i] == b'"' {
+                in_string = true;
+                out.push('"');
+                i += 1;
+                continue;
+            }
+            let ch_len = src[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&src[i..i + ch_len]);
+            i += ch_len;
+        }
+        out
+    }
+
+    fn collapse_whitespace(src: &str) -> String {
+        let mut out = String::with_capacity(src.len());
+        for ch in src.chars() {
+            if !ch.is_whitespace() {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    fn has_rust_keyword(src: &str, kw: &str) -> bool {
+        let bytes = src.as_bytes();
+        let kw_bytes = kw.as_bytes();
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let mut pos = 0usize;
+        while let Some(rel) = src[pos..].find(kw) {
+            let start = pos + rel;
+            let end = start + kw_bytes.len();
+            let before_ok = start == 0 || !is_ident(bytes[start - 1]);
+            let after_ok = end == bytes.len() || !is_ident(bytes[end]);
+            if before_ok && after_ok {
+                return true;
+            }
+            pos = start + 1;
+        }
+        false
+    }
+
+    #[test]
+    fn strip_rust_comments_and_strings_handles_nested_comments_raw_strings_chars_and_lifetimes() {
+        let sample = concat!(
+            "fn f<'a>(c: char) -> &'a str {\n",
+            "    // line comment with unsafe { std::fs::read }\n",
+            "    /* outer /* nested \"comment\" unsafe{} */ still comment */\n",
+            "    let q = '\"';\n",
+            "    let bq = b'\"';\n",
+            "    let sq = '\\'';\n",
+            "    let bs = '\\\\';\n",
+            "    let u = '\\u{22}';\n",
+            "    let s = \"escaped \\\" quote \\\\ unsafe{}\";\n",
+            "    let raw = r#\"reconcile_right_panel_tcc_state\"#;\n",
+            "    let braw = br#\"remote_poll_mut\"#;\n",
+            "    let craw = cr#\"Instant::now()\"#;\n",
+            "    let real = project_panel(c);\n",
+            "    real\n",
+            "}\n",
+        );
+        let stripped = strip_rust_comments_and_strings(sample);
+        assert!(stripped.contains("fn f<'a>(c: char) -> &'a str"));
+        assert!(stripped.contains("let real = project_panel(c);"));
+        assert!(!has_rust_keyword(&stripped, "unsafe"));
+        assert!(!stripped.contains("std::fs"));
+        assert!(!stripped.contains("reconcile_right_panel_tcc_state"));
+        assert!(!stripped.contains("remote_poll_mut"));
+        assert!(!stripped.contains("Instant::now"));
+    }
+
+    #[test]
+    fn project_panel_and_right_panel_apply_enforce_tickets_artifacts_and_tcc_precedence(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::right_panel::RightPanelState;
+
+        let probe = FakeHostProbe::new();
+        let fake_home = PathBuf::from("/sim/home");
+        let plain_dir = PathBuf::from("/sim/work/plain");
+        let repo_a = PathBuf::from("/sim/work/repo-a");
+        let docs_repo = fake_home.join("Documents/secret-repo");
+        let dl_repo = fake_home.join("Downloads/dl-repo");
+
+        probe.set_env("HOME", &fake_home);
+        probe.set_unix_now_ms(1_750_000_000_000);
+        probe.add_dir(&plain_dir);
+        probe.add_dir(repo_a.join(".git"));
+        probe.add_dir(docs_repo.join(".git"));
+        probe.add_dir(dl_repo.join(".git"));
+
+        let clock = ManualClock::new(20_000);
+        let mut engine = WorkspaceDataEngine::new(probe.clone(), clock);
+        engine.set_tcc_home_override(Some(fake_home));
+
+        let sessions = vec![
+            TicketSessionDescriptor {
+                session_id: "s-plain".into(),
+                title: "plain".into(),
+                name: String::new(),
+                monogram: "SHE".into(),
+                status: SessionStatus::Running,
+                cwd: Some(plain_dir.clone()),
+                accepts_pty_input: true,
+            },
+            TicketSessionDescriptor {
+                session_id: "s-repo-a".into(),
+                title: "repo-a".into(),
+                name: String::new(),
+                monogram: "CLD".into(),
+                status: SessionStatus::Idle,
+                cwd: Some(repo_a.clone()),
+                accepts_pty_input: true,
+            },
+            TicketSessionDescriptor {
+                session_id: "s-docs".into(),
+                title: "docs".into(),
+                name: String::new(),
+                monogram: "AGY".into(),
+                status: SessionStatus::Idle,
+                cwd: Some(docs_repo.clone()),
+                accepts_pty_input: true,
+            },
+            TicketSessionDescriptor {
+                session_id: "s-dl".into(),
+                title: "downloads".into(),
+                name: String::new(),
+                monogram: "SHE".into(),
+                status: SessionStatus::Idle,
+                cwd: Some(dl_repo.clone()),
+                accepts_pty_input: true,
+            },
+        ];
+
+        // 1. Active plain session with TCC-paused sibling and 0 tickets:
+        //    sibling card appears ONLY on `tickets_tcc_card`, never on `tcc_card` or `artifact_list_error`.
+        let mut panel = RightPanelState::empty_live();
+        engine.set_session_workspace_files(
+            "s-plain",
+            vec![ArtifactEntry {
+                title: "plain-note.md".into(),
+                kind: "Plan".into(),
+                updated_label: "now".into(),
+                preview: String::new(),
+                path: Some(plain_dir.join("artifacts/plain-note.md")),
+                remote_ref: None,
+            }],
+        );
+        let proj0 = engine.project_panel(PanelProjectionRequest::authoritative(&sessions, "s-plain"));
+        assert_eq!(proj0.active_tcc_card, ActiveTccCardUpdate::Replace(None));
+        assert_eq!(
+            proj0.sibling_tickets_tcc_card,
+            Some(RightPanelTccCard {
+                folder: TccProtectedFolder::Documents,
+                reason: TccGateBlockReason::DrUnaudited,
+                unstable_bundles: Vec::new(),
+            })
+        );
+        assert!(proj0.artifact_list_error.is_none());
+        let _ = panel.apply_workspace_projection(proj0, PanelProjectionScope::Full);
+        assert!(panel.tcc_card().is_none());
+        assert!(panel.tickets_tcc_card().is_some());
+        assert!(panel.artifact_list_error.is_none());
+        assert_eq!(panel.artifacts.len(), 1);
+        assert_eq!(panel.artifacts[0].title, "plain-note.md");
+
+        // 1b. With empty tickets, active Documents pause takes precedence over sibling Downloads pause.
+        let proj_active_over_sibling =
+            engine.project_panel(PanelProjectionRequest::authoritative(&sessions, "s-docs"));
+        let _ = panel.apply_workspace_projection(proj_active_over_sibling, PanelProjectionScope::Full);
+        assert_eq!(
+            panel.tcc_card().map(|c| c.folder),
+            Some(TccProtectedFolder::Documents)
+        );
+        assert!(
+            panel.tickets_tcc_card().is_none(),
+            "active TCC pause must suppress sibling Downloads card even when tickets are empty"
+        );
+
+        // Return to s-plain and open artifact preview; steady-state refresh preserves preview text.
+        let _ = panel.apply_workspace_projection(
+            engine.project_panel(PanelProjectionRequest::authoritative(&sessions, "s-plain")),
+            PanelProjectionScope::Full,
+        );
+        panel.preview_artifact_idx = Some(0);
+        panel.artifacts[0].preview = "loaded inline preview".into();
+
+        // 2. Delivering tickets for sibling `repo-a` projects cross-session tickets onto `s-plain`,
+        //    suppresses `tickets_tcc_card`, and preserves open artifact preview across refresh.
+        let status_ok = json!({
+            "refreshing": false,
+            "failed": false,
+            "stale": false,
+            "updated_unix_ms": 1_750_000_000_000_u64,
+            "tickets": [{ "number": 692, "title": "Deepen WorkspaceDataEngine", "repo": "OwO-Workshop/repo-a" }]
+        });
+        let outcome = engine.ingest_workspace_status(WorkspaceStatusIngestInput {
+            sid: "s-repo-a",
+            cwd: &repo_a,
+            result: status_ok.as_object(),
+            ctx: PanelProjectionContext {
+                sessions: &sessions,
+                active_session_id: "s-plain",
+                title_revision: 0,
+                prev_tickets_empty_reason: panel.tickets_empty_reason.as_deref(),
+                was_showing_tcc_card: panel.is_showing_tcc_card(),
+            },
+        });
+        assert!(outcome.accepted);
+        let proj1 = outcome.projection.ok_or("expected projection")?;
+        let _ = panel.apply_workspace_projection(proj1, PanelProjectionScope::Full);
+        assert_eq!(panel.tickets.len(), 1);
+        assert_eq!(panel.tickets[0].id, "#692");
+        assert!(panel.tickets_tcc_card().is_none());
+        assert_eq!(panel.artifacts.len(), 1);
+        assert_eq!(panel.preview_artifact_idx, Some(0));
+        assert_eq!(panel.artifacts[0].preview, "loaded inline preview");
+
+        // 3. Switching active session to TCC-paused `s-docs` with `reset_artifact_preview: true`
+        //    clears preview & resets artifacts (zero bleed), populates `tcc_card` + `artifact_list_error`.
+        let mut req_docs = PanelProjectionRequest::authoritative(&sessions, "s-docs");
+        req_docs.reset_artifact_preview = true;
+        let proj_docs = engine.project_panel(req_docs);
+        let _ = panel.apply_workspace_projection(proj_docs, PanelProjectionScope::Full);
+        assert!(panel.artifacts.is_empty(), "s-plain artifacts must not bleed onto s-docs");
+        assert_eq!(panel.preview_artifact_idx, None, "session switch must reset artifact preview");
+        assert_eq!(
+            panel.tcc_card().map(|c| (c.folder, c.reason)),
+            Some((TccProtectedFolder::Documents, TccGateBlockReason::DrUnaudited))
+        );
+        assert!(panel.tickets_tcc_card().is_none());
+        assert!(panel.artifact_list_error.is_some());
+        assert_eq!(panel.tickets.len(), 1, "cross-session tickets stay visible on paused session");
+
+        // 4. Staged active `tcc_card` (applied through `apply_workspace_projection`) survives
+        //    steady-state `PreserveExisting` refresh, even with empty tickets + paused sibling.
+        let _ = panel.apply_workspace_projection(
+            engine.project_panel(PanelProjectionRequest::authoritative(&sessions, "s-plain")),
+            PanelProjectionScope::Full,
+        );
+        panel.tickets.clear();
+        let _ = panel.apply_workspace_projection(
+            WorkspacePanelProjection::tcc_cards(
+                ActiveTccCardUpdate::Replace(Some(RightPanelTccCard {
+                    folder: TccProtectedFolder::Documents,
+                    reason: TccGateBlockReason::DrUnstable,
+                    unstable_bundles: vec!["OwO Mux".to_owned()],
+                })),
+                Some(RightPanelTccCard {
+                    folder: TccProtectedFolder::Downloads,
+                    reason: TccGateBlockReason::DrUnaudited,
+                    unstable_bundles: Vec::new(),
+                }),
+            ),
+            PanelProjectionScope::TccCardsOnly,
+        );
+        assert!(panel.tcc_card().is_some());
+        assert!(panel.tickets_tcc_card().is_none());
+        let steady = engine.project_panel(PanelProjectionRequest::steady(
+            PanelProjectionContext {
+                sessions: &sessions,
+                active_session_id: "s-plain",
+                title_revision: 0,
+                prev_tickets_empty_reason: panel.tickets_empty_reason.as_deref(),
+                was_showing_tcc_card: true,
+            },
+            false,
+        ));
+        assert_eq!(steady.active_tcc_card, ActiveTccCardUpdate::PreserveExisting);
+        let _ = panel.apply_workspace_projection(steady, PanelProjectionScope::Full);
+        assert!(panel.tcc_card().is_some(), "steady-state update must preserve staged active tcc_card");
+        assert!(panel.tickets_tcc_card().is_none());
+
+        // 5. Granting DR + Documents permission reports `newly_unlocked_folders` -> `unlock_refresh_target`
+        //    and authoritatively clears `tcc_card`.
+        let granted = json!({
+            "items": [
+                { "bundle_id": "dev.owo.mux", "id": "code_signing", "status": "granted", "dr_stable": true },
+                { "bundle_id": "dev.owo.mux", "id": "documents_folder", "status": "granted", "dr_stable": true }
+            ]
+        });
+        engine.ingest_permissions_projection(granted.as_object().ok_or("obj")?, true);
+        let (_rows, unlocked) = engine.reconcile_tcc_permissions_and_pauses(Some(docs_repo.as_path()));
+        assert!(unlocked.contains(&TccProtectedFolder::Documents));
+        let proj_unlocked = engine.project_panel(PanelProjectionRequest {
+            ctx: PanelProjectionContext {
+                sessions: &sessions,
+                active_session_id: "s-docs",
+                title_revision: 0,
+                prev_tickets_empty_reason: None,
+                was_showing_tcc_card: true,
+            },
+            newly_unlocked_folders: Some(&unlocked),
+            reconcile_active_tcc: true,
+            force_fallback_empty: false,
+            reset_artifact_preview: false,
+        });
+        assert_eq!(
+            proj_unlocked.unlock_refresh_target,
+            Some(("s-docs".to_owned(), docs_repo.to_string_lossy().into_owned()))
+        );
+        let _ = panel.apply_workspace_projection(proj_unlocked, PanelProjectionScope::Full);
+        assert!(panel.tcc_card().is_none());
+        assert!(panel.artifact_list_error.is_none());
+
+        // 6. Repeated identical remote `tcc_paused: true` replies are idempotent: zero epoch bumps,
+        //    zero FS re-probes on cached roots, and non-paused malformed reply still clears remote pause.
+        let remote_pause = json!({
+            "refreshing": false,
+            "failed": false,
+            "stale": true,
+            "tickets": null,
+            "tcc_paused": true,
+            "tcc_folder": "documents_folder",
+            "tcc_reason": "dr_unaudited"
+        });
+        let first_remote = engine.ingest_workspace_status(WorkspaceStatusIngestInput {
+            sid: "s-docs",
+            cwd: &docs_repo,
+            result: remote_pause.as_object(),
+            ctx: PanelProjectionContext::new(&sessions, "s-plain"),
+        });
+        assert!(first_remote.tcc_state_changed);
+        let _ = engine.project_panel(PanelProjectionRequest::authoritative(&sessions, "s-plain"));
+        let repo_a_probes_before = probe.path_probe_count(&repo_a);
+        let second_remote = engine.ingest_workspace_status(WorkspaceStatusIngestInput {
+            sid: "s-docs",
+            cwd: &docs_repo,
+            result: remote_pause.as_object(),
+            ctx: PanelProjectionContext::new(&sessions, "s-plain"),
+        });
+        assert!(
+            !second_remote.tcc_state_changed,
+            "identical repeated remote tcc_paused reply must be idempotent"
+        );
+        assert_eq!(
+            probe.path_probe_count(&repo_a),
+            repo_a_probes_before,
+            "repeated identical remote tcc_paused reply must not clear cache and re-probe open roots"
+        );
+        let malformed_clear = json!({
+            "refreshing": false,
+            "failed": false,
+            "stale": false,
+            "updated_unix_ms": 1_750_000_050_000_u64,
+            "tickets": "not-an-array"
+        });
+        let cleared_out = engine.ingest_workspace_status(WorkspaceStatusIngestInput {
+            sid: "s-docs",
+            cwd: &docs_repo,
+            result: malformed_clear.as_object(),
+            ctx: PanelProjectionContext::new(&sessions, "s-docs"),
+        });
+        assert!(cleared_out.tcc_state_changed);
+        assert!(
+            cleared_out.projection.is_some(),
+            "clearing remote pause with malformed tickets must still emit a clearing projection"
+        );
+        assert!(
+            !engine.local_tcc_paused_scopes.contains_key(&TccProtectedFolder::Documents),
+            "clearing remote pause when local gate is Allowed must also clear local_tcc_paused_scopes"
+        );
+
+        // 7. `apply_owner_artifacts` with `Ok(tcc_paused: true)` clears prior `list_error` so
+        //    stale owner errors never resurrect once TCC clears.
+        engine.set_session_artifact_error("s-docs", Some("ptyd restarting".into()));
+        let paused_art = json!({
+            "tcc_paused": true,
+            "tcc_folder": "documents_folder",
+            "tcc_reason": "dr_unaudited"
+        });
+        assert!(engine.apply_owner_artifacts(
+            "s-docs",
+            &docs_repo,
+            Vec::new(),
+            paused_art.as_object().ok_or("obj")?,
+        ));
+        assert!(
+            !engine.apply_owner_artifacts(
+                "s-docs",
+                &docs_repo,
+                Vec::new(),
+                paused_art.as_object().ok_or("obj")?,
+            ),
+            "repeated identical paused artifact_list reply must be idempotent"
+        );
+        let ok_art = json!({ "tcc_paused": false });
+        assert!(engine.apply_owner_artifacts(
+            "s-docs",
+            &docs_repo,
+            Vec::new(),
+            ok_art.as_object().ok_or("obj")?,
+        ));
+        let after_art_clear =
+            engine.project_panel(PanelProjectionRequest::authoritative(&sessions, "s-docs"));
+        assert_eq!(
+            after_art_clear.artifact_list_error, None,
+            "stale owner artifact error must not resurrect after Ok(tcc_paused: true) -> Ok(tcc_paused: false)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn multi_root_remote_poll_eperm_eviction_urgent_cmd_r_conflict_backoff_and_lost_reply_timeout(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::right_panel::RightPanelState;
+
+        let probe = FakeHostProbe::new();
+        let repo_a = PathBuf::from("/sim/work/repo-a");
+        let repo_b = PathBuf::from("/sim/work/repo-b");
+        probe.add_dir(repo_a.join(".git"));
+        probe.add_dir(repo_b.join(".git"));
+        probe.set_unix_now_ms(1_750_000_000_000);
+
+        let clock = ManualClock::new(10_000);
+        let mut engine = WorkspaceDataEngine::new(probe.clone(), clock.clone());
+        let sessions = vec![
+            TicketSessionDescriptor {
+                session_id: "s-a".into(),
+                title: "repo-a".into(),
+                name: String::new(),
+                monogram: "CLD".into(),
+                status: SessionStatus::Running,
+                cwd: Some(repo_a.clone()),
+                accepts_pty_input: true,
+            },
+            TicketSessionDescriptor {
+                session_id: "s-b".into(),
+                title: "repo-b".into(),
+                name: String::new(),
+                monogram: "SHE".into(),
+                status: SessionStatus::Idle,
+                cwd: Some(repo_b.clone()),
+                accepts_pty_input: true,
+            },
+        ];
+
+        // 0. Off-lock multi-root sync planning resolves uncached roots and commits via CAS epoch.
+        let (ep, uncached) =
+            engine.collect_uncached_session_cwds(sessions.iter().filter_map(|s| s.cwd.as_deref()));
+        assert_eq!(uncached.len(), 2);
+        let resolved_off_lock = resolve_session_cwds_off_lock(&probe, engine.tcc_gate(), &uncached);
+        engine.commit_resolved_session_cwds(ep, resolved_off_lock);
+        let (_ep2, uncached_after) =
+            engine.collect_uncached_session_cwds(sessions.iter().filter_map(|s| s.cwd.as_deref()));
+        assert!(uncached_after.is_empty());
+
+        // 1. Explicit ⌘R refresh targets active root and fans out to both sourced roots serially.
+        let urgent = engine
+            .plan_explicit_refresh(&sessions, "s-a")
+            .ok_or("expected urgent target")?;
+        assert_eq!(urgent.0, "s-a");
+        assert_eq!(urgent.1, repo_a.to_string_lossy());
+
+        let step1 = engine.plan_remote_poll_step(RemotePollStepInput {
+            sessions: &sessions,
+            active_session_id: "s-a",
+            urgent_refresh: Some(("s-a".into(), repo_a.clone())),
+            urgent_tcc_pause: None,
+            refresh_all_roots: true,
+            is_live_workspace: true,
+            auth_online: true,
+            workspace_pending: false,
+        });
+        let act1 = step1.action.ok_or("expected explicit refresh for repo-a")?;
+        assert!(act1.is_refresh && act1.is_explicit);
+        assert_eq!(act1.cwd, repo_a.to_string_lossy());
+
+        // 2. Successful reply populates cached tickets; Conflict on repo-b backs off 500ms without
+        //    wiping cached tickets or spamming retries before backoff elapses.
+        let reply_a = json!({
+            "refreshing": false,
+            "failed": false,
+            "stale": false,
+            "updated_unix_ms": 1_750_000_010_000_u64,
+            "tickets": [{ "number": 10, "title": "Alpha", "repo": "OwO-Workshop/repo-a" }]
+        });
+        let out_a = engine.on_remote_poll_reply(RemotePollReplyInput {
+            sid: "s-a",
+            cwd: &repo_a,
+            result: reply_a.as_object().ok_or("obj")?,
+            auto_prime_key: None,
+            ctx: PanelProjectionContext::new(&sessions, "s-a"),
+        });
+        let mut panel = RightPanelState::empty_live();
+        let _ = panel.apply_workspace_projection(out_a.projection.ok_or("proj")?, PanelProjectionScope::Full);
+        assert_eq!(panel.tickets.len(), 1);
+
+        clock.advance_ms(50);
+        let step2 = engine.plan_remote_poll_step(RemotePollStepInput {
+            sessions: &sessions,
+            active_session_id: "s-a",
+            urgent_refresh: None,
+            urgent_tcc_pause: None,
+            refresh_all_roots: false,
+            is_live_workspace: true,
+            auth_online: true,
+            workspace_pending: false,
+        });
+        let act2 = step2.action.ok_or("expected queued explicit refresh for repo-b")?;
+        assert!(act2.is_refresh && act2.is_explicit);
+        assert_eq!(act2.cwd, repo_b.to_string_lossy());
+
+        let conflict = engine.on_remote_poll_error(RemotePollErrorInput {
+            sid: "s-b",
+            cwd: &repo_b,
+            is_refresh: true,
+            is_explicit: true,
+            is_conflict: true,
+            ctx: PanelProjectionContext::new(&sessions, "s-a"),
+        });
+        assert!(conflict.projection.is_none(), "Conflict must not overwrite cached panel state");
+
+        // During 500ms conflict backoff, explicit refresh for repo-b is NOT re-dispatched.
+        clock.advance_ms(200);
+        let during_backoff = engine.plan_remote_poll_step(RemotePollStepInput {
+            sessions: &sessions,
+            active_session_id: "s-a",
+            urgent_refresh: None,
+            urgent_tcc_pause: None,
+            refresh_all_roots: false,
+            is_live_workspace: true,
+            auth_online: true,
+            workspace_pending: false,
+        });
+        assert!(
+            during_backoff
+                .action
+                .as_ref()
+                .is_none_or(|a| !a.is_refresh),
+            "must not re-fire refresh during Conflict backoff"
+        );
+
+        // After 500ms backoff elapses, explicit refresh for repo-b retries once.
+        clock.advance_ms(350);
+        let retry_step = engine.plan_remote_poll_step(RemotePollStepInput {
+            sessions: &sessions,
+            active_session_id: "s-a",
+            urgent_refresh: None,
+            urgent_tcc_pause: None,
+            refresh_all_roots: false,
+            is_live_workspace: true,
+            auth_online: true,
+            workspace_pending: false,
+        });
+        let retry_act = retry_step.action.ok_or("expected retry for repo-b")?;
+        assert!(retry_act.is_refresh && retry_act.is_explicit);
+        assert_eq!(retry_act.cwd, repo_b.to_string_lossy());
+
+        // 3. Socket dispatch failure rolls back auto_primed and re-queues explicit refresh.
+        engine.on_remote_poll_dispatch_failed("s-b".into(), repo_b.clone(), true, true);
+        let redispatch = engine
+            .plan_remote_poll_step(RemotePollStepInput {
+                sessions: &sessions,
+                active_session_id: "s-a",
+                urgent_refresh: None,
+                urgent_tcc_pause: None,
+                refresh_all_roots: false,
+                is_live_workspace: true,
+                auth_online: true,
+                workspace_pending: false,
+            })
+            .action
+            .ok_or("expected re-queued explicit refresh after dispatch failure")?;
+        assert!(redispatch.is_refresh && redispatch.is_explicit);
+
+        // 4. Lost-reply timeout unlocks refreshing_root + rolls back auto_primed while preserving
+        //    cached repo-a tickets without conflict storms (verified via `plan_remote_poll_step`).
+        let refreshing_reply = json!({ "refreshing": true, "failed": false, "stale": true });
+        let _ = engine.on_remote_poll_reply(RemotePollReplyInput {
+            sid: "s-b",
+            cwd: &repo_b,
+            result: refreshing_reply.as_object().ok_or("obj")?,
+            auto_prime_key: None,
+            ctx: PanelProjectionContext::new(&sessions, "s-a"),
+        });
+        // While repo-b is refreshing, an urgent refresh for repo-a must NOT dispatch yet.
+        let blocked_by_refresh = engine.plan_remote_poll_step(RemotePollStepInput {
+            sessions: &sessions,
+            active_session_id: "s-a",
+            urgent_refresh: Some(("s-a".into(), repo_a.clone())),
+            urgent_tcc_pause: None,
+            refresh_all_roots: false,
+            is_live_workspace: true,
+            auth_online: true,
+            workspace_pending: false,
+        });
+        assert!(
+            blocked_by_refresh.action.as_ref().is_none_or(|a| !a.is_refresh),
+            "refreshing_root must block concurrent refresh dispatch before timeout"
+        );
+        // Timeout clears refreshing_root AND rolls back repo-b auto_primed within the 60s window.
+        engine.on_remote_poll_timeout(&repo_b, true);
+        let unblocked = engine
+            .plan_remote_poll_step(RemotePollStepInput {
+                sessions: &sessions,
+                active_session_id: "s-a",
+                urgent_refresh: None,
+                urgent_tcc_pause: None,
+                refresh_all_roots: false,
+                is_live_workspace: true,
+                auth_online: true,
+                workspace_pending: false,
+            })
+            .action
+            .ok_or("queued repo-a refresh must dispatch once timeout unlocks refreshing_root")?;
+        assert!(unblocked.is_refresh && unblocked.is_explicit);
+        assert_eq!(unblocked.cwd, repo_a.to_string_lossy());
+        // A stale status reply for repo-b within the 60s cooldown re-enqueues auto-prime refresh,
+        // proving `on_remote_poll_timeout(&repo_b, true)` rolled back `auto_primed`.
+        let stale_b = json!({ "refreshing": false, "failed": false, "stale": true });
+        let _ = engine.on_remote_poll_reply(RemotePollReplyInput {
+            sid: "s-b",
+            cwd: &repo_b,
+            result: stale_b.as_object().ok_or("obj")?,
+            auto_prime_key: Some(&repo_b),
+            ctx: PanelProjectionContext::new(&sessions, "s-a"),
+        });
+        let auto_prime_after_timeout = engine
+            .plan_remote_poll_step(RemotePollStepInput {
+                sessions: &sessions,
+                active_session_id: "s-a",
+                urgent_refresh: None,
+                urgent_tcc_pause: None,
+                refresh_all_roots: false,
+                is_live_workspace: true,
+                auth_online: true,
+                workspace_pending: false,
+            })
+            .action
+            .ok_or("repo-b auto-prime refresh must schedule after timeout rolled back cooldown")?;
+        assert!(auto_prime_after_timeout.is_refresh && !auto_prime_after_timeout.is_explicit);
+        assert_eq!(auto_prime_after_timeout.cwd, repo_b.to_string_lossy());
+        let after_timeout_proj =
+            engine.project_panel(PanelProjectionRequest::authoritative(&sessions, "s-a"));
+        assert_eq!(
+            after_timeout_proj.tickets.len(),
+            1,
+            "lost-reply timeout must preserve cached repo-a tickets"
+        );
+        assert_eq!(after_timeout_proj.tickets[0].id, "#10");
+
+        // 5. EPERM on repo-b evicts stale repo-b tickets; clearing EPERM rebinds & recovers.
+        let (p_b, _) = engine.ingest_root_tickets(RootTicketsIngestInput {
+            target_sid: "s-b",
+            cwd: &repo_b,
+            refresh: IssuesRefresh {
+                tickets: vec![TicketEntry {
+                    id: "#20".into(),
+                    repo: "OwO-Workshop/repo-b".into(),
+                    title: "Beta".into(),
+                    status: "open".into(),
+                    ..TicketEntry::default()
+                }],
+                empty_message: String::new(),
+            },
+            updated_unix_ms: 1_750_000_020_000,
+            failed: false,
+            refreshing: false,
+            ctx: PanelProjectionContext::new(&sessions, "s-a"),
+        });
+        assert_eq!(p_b.tickets.len(), 2);
+
+        probe.set_path_error(&repo_b, Some(io::ErrorKind::PermissionDenied));
+        let (p_evicted, _) = engine.ingest_root_tickets(RootTicketsIngestInput {
+            target_sid: "s-b",
+            cwd: &repo_b,
+            refresh: IssuesRefresh {
+                tickets: vec![TicketEntry {
+                    id: "#21".into(),
+                    repo: "OwO-Workshop/repo-b".into(),
+                    title: "Blocked".into(),
+                    status: "open".into(),
+                    ..TicketEntry::default()
+                }],
+                empty_message: String::new(),
+            },
+            updated_unix_ms: 1_750_000_030_000,
+            failed: false,
+            refreshing: false,
+            ctx: PanelProjectionContext::new(&sessions, "s-a"),
+        });
+        assert_eq!(
+            p_evicted.tickets.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["#10"],
+            "EPERM must evict stale repo-b tickets"
+        );
+
+        probe.set_path_error(&repo_b, None);
+        let (p_recovered, _) = engine.ingest_root_tickets(RootTicketsIngestInput {
+            target_sid: "s-b",
+            cwd: &repo_b,
+            refresh: IssuesRefresh {
+                tickets: vec![TicketEntry {
+                    id: "#22".into(),
+                    repo: "OwO-Workshop/repo-b".into(),
+                    title: "Recovered".into(),
+                    status: "open".into(),
+                    ..TicketEntry::default()
+                }],
+                empty_message: String::new(),
+            },
+            updated_unix_ms: 1_750_000_040_000,
+            failed: false,
+            refreshing: false,
+            ctx: PanelProjectionContext::new(&sessions, "s-a"),
+        });
+        assert_eq!(
+            p_recovered.tickets.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["#10", "#22"],
+            "clearing EPERM must rebind repo-b and restore tickets"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_data_engine_owns_projection_polling_and_tcc_reconciliation(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (wde_raw, _) = include_str!("workspace_data_engine.rs")
+            .split_once("\n#[cfg(test)]\n")
+            .ok_or("workspace_data_engine.rs missing #[cfg(test)] boundary")?;
+        let (rb_raw, _) = include_str!("runtime_bridge.rs")
+            .split_once("\n#[cfg(test)]\nmod tests")
+            .ok_or("runtime_bridge.rs missing #[cfg(test)] mod tests boundary")?;
+        let (rp_raw, _) = include_str!("right_panel.rs")
+            .split_once("\n#[cfg(test)]\nmod tests")
+            .ok_or("right_panel.rs missing #[cfg(test)] mod tests boundary")?;
+        let (sh_raw, _) = include_str!("shell.rs")
+            .split_once("\n#[cfg(test)]\n")
+            .ok_or("shell.rs missing #[cfg(test)] boundary")?;
+
+        let wde_code = strip_rust_comments_and_strings(wde_raw);
+        let rb_code = strip_rust_comments_and_strings(rb_raw);
+        let rp_code = strip_rust_comments_and_strings(rp_raw);
+        let sh_code = strip_rust_comments_and_strings(sh_raw);
+
+        let wde_compact = collapse_whitespace(&wde_code);
+        let rb_compact = collapse_whitespace(&rb_code);
+        let rp_compact = collapse_whitespace(&rp_code);
+        let sh_compact = collapse_whitespace(&sh_code);
+
+        // (a) Production projection API has live production callers; dead snapshot_for_panel is gone;
+        //     RightPanelState::tcc_card & tickets_tcc_card are private behind apply_workspace_projection.
+        assert!(
+            wde_compact.contains("pubfnproject_panel("),
+            "WorkspaceDataEngine must expose live production project_panel interface"
+        );
+        assert!(
+            rp_compact.contains("pubfnapply_workspace_projection("),
+            "RightPanelState must expose single apply_workspace_projection setter"
+        );
+        assert!(
+            !rp_compact.contains("pubtcc_card:") && !rp_compact.contains("pubtickets_tcc_card:"),
+            "RightPanelState::tcc_card and tickets_tcc_card must stay private"
+        );
+        assert!(
+            rb_compact.contains(".project_panel(") && rb_compact.contains("rp.apply_workspace_projection("),
+            "runtime_bridge.rs must invoke WorkspaceDataEngine::project_panel and RightPanelState::apply_workspace_projection in production"
+        );
+        assert!(
+            !wde_code.contains("snapshot_for_panel") && !wde_code.contains("WorkspacePanelSnapshot"),
+            "dead snapshot_for_panel / WorkspacePanelSnapshot must stay deleted"
+        );
+
+        // (b) runtime_bridge.rs and shell.rs have zero direct .tcc_card / .tickets_tcc_card
+        //     field mutations, zero remote_poll_mut reach-throughs, and zero duplicate helpers.
+        for (file, compact) in [("runtime_bridge.rs", &rb_compact), ("shell.rs", &sh_compact)] {
+            for forbidden in [".tcc_card=", ".tickets_tcc_card=", ".tcc_card.", ".tickets_tcc_card."] {
+                assert!(
+                    !compact.contains(forbidden),
+                    "{file} production code must not access raw tcc_card fields (`{forbidden}`)"
+                );
+            }
+        }
+        for forbidden in [
+            "remote_poll_mut",
+            "reconcile_right_panel_tcc_state",
+            "reconcile_sibling_tickets_tcc_card",
+            "reproject_aggregated_tickets_with_descriptors",
+            "ticket_session_descriptors",
+            "eligible_ticket_poll_roots",
+            "apply_root_tickets_update",
+            "fnauto_prime_candidate_key(",
+        ] {
+            assert!(
+                !rb_compact.contains(forbidden),
+                "runtime_bridge.rs production code must not contain `{forbidden}`"
+            );
+        }
+
+        // (c) workspace_data_engine.rs preserves strict zero OS I/O, unsafe, wall clock, or #[allow].
+        let forbidden_instant = concat!("Instant", "::now");
+        let forbidden_sys_time = concat!("SystemTime", "::now");
+        let forbidden_fs = concat!("std::", "fs");
+        let forbidden_cmd = concat!("Command", "::new");
+        let forbidden_proc_cmd = concat!("std::process::", "Command");
+        let forbidden_allow = concat!("#[", "allow(");
+        let forbidden_inner_allow = concat!("#![", "allow(");
+        assert!(
+            !has_rust_keyword(&wde_code, "unsafe"),
+            "workspace_data_engine.rs production code must contain zero unsafe blocks"
+        );
+        for (needle, reason) in [
+            (forbidden_instant, "wall clock Instant::now"),
+            ("std::time::Instant", "wall clock std::time::Instant"),
+            (forbidden_sys_time, "wall clock SystemTime::now"),
+            ("std::time::SystemTime", "wall clock std::time::SystemTime"),
+            (forbidden_fs, "direct std::fs OS I/O"),
+            (forbidden_cmd, "direct Command::new subprocess"),
+            (forbidden_proc_cmd, "direct std::process::Command"),
+            (forbidden_allow, "#[allow(...)] suppression"),
+            (forbidden_inner_allow, "#![allow(...)] suppression"),
+            ("allow(", "attribute allow(...) suppression"),
+        ] {
+            assert!(
+                !wde_compact.contains(needle),
+                "workspace_data_engine.rs production code must contain zero {reason}"
+            );
+        }
         Ok(())
     }
 }

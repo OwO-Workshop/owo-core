@@ -718,12 +718,23 @@ pub(super) fn perm_audit() -> Result {
             fixture.press_key("Escape", false, false)?;
             {
                 let mut c = fixture.controller().lock().map_err(|_| "mux rt poisoned")?;
-                c.runtime_mut().shell_mut().right_panel_mut().tcc_card =
-                    Some(owo_mux::right_panel::RightPanelTccCard {
-                        folder: owo_ctl::TccProtectedFolder::Documents,
-                        reason: owo_ctl::TccGateBlockReason::DrUnstable,
-                        unstable_bundles: vec!["OwO Mux".to_owned()],
-                    });
+                let _ = c
+                    .runtime_mut()
+                    .shell_mut()
+                    .right_panel_mut()
+                    .apply_workspace_projection(
+                        owo_mux::right_panel::WorkspacePanelProjection::tcc_cards(
+                            owo_mux::right_panel::ActiveTccCardUpdate::Replace(Some(
+                                owo_mux::right_panel::RightPanelTccCard {
+                                    folder: owo_ctl::TccProtectedFolder::Documents,
+                                    reason: owo_ctl::TccGateBlockReason::DrUnstable,
+                                    unstable_bundles: vec!["OwO Mux".to_owned()],
+                                },
+                            )),
+                            None,
+                        ),
+                        owo_mux::right_panel::PanelProjectionScope::TccCardsOnly,
+                    );
             }
             fixture.click_target("right_tickets_empty_audit")?;
             until(|| Ok(mux_audit_calls.load(Ordering::Acquire) == 2))?;
