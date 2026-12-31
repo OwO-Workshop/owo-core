@@ -3,7 +3,7 @@
 //! `2s` on-demand hung-daemon eviction, and `hub.draining` graceful `launchd` handoff.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
@@ -31,7 +31,7 @@ use owo_ctl::{
     IdempotencyAbortGuard, IdempotencyDecision, IdempotencyTable, InbandFrame, InflightTracker,
     LogLevel, PeerAuthPolicy, PeerCodeSigningIdentity, PeerRole,
     ProtocolCompat, RawEnvelope, RawWireFrame, RegisterParams, ResolvedPeerAuth, RpcCancelParams,
-    RpcCancelResult, ServerConfig, ServiceCallParams, ServiceHealthStatus, StateDeltaParams,
+    RpcCancelResult, ServerConfig, ServiceHealthStatus, StateDeltaParams,
     StateGetParams, StatePublishParams, StateWatchParams, StreamCloseParams, StreamCreditParams,
     StreamFdKind, StreamOpenNotify, StreamOpenParams, StreamTransport, UptimeClock, VerifiedPeer,
     APPROVALS_DIR_NAME, APP_NAP_PING_INTERVAL_MS, FEATURE_CALLER_IDENTITY, FEATURE_SCM_RIGHTS,
@@ -1061,31 +1061,32 @@ struct WireErrorCodeHeader {
     code: ErrorCode,
 }
 
-/// Typed effect produced by the authoritative 5-verb + `rpc.cancel` dispatch state machine.
+/// Typed effect emitted by `MicrokernelHub`'s authoritative 5-primitive + `rpc.cancel`
+/// dispatch state machine for in-process or live `ReactorRuntime` execution.
+#[must_use = "DispatchEffect must be executed and never discarded"]
 #[derive(Debug, Clone, PartialEq)]
 pub enum DispatchEffect {
-    /// Immediate successful reply.
+    /// Immediate successful reply ready to encode and deliver to the caller.
     ReplyOk {
         /// JSON result object.
         result: Map<String, Value>,
     },
-    /// Immediate error reply.
-    ReplyErr {
-        /// Typed control-plane error.
-        error: ErrorObject,
-    },
-    /// Forward a `service.call` to an online target session.
+    /// Forward a validated `service.call` to an online target session.
     ForwardCall {
         /// Target service id.
         service_id: String,
-        /// Target session id.
+        /// Target session id registered in `ServiceRegistry`.
         target_session_id: String,
-        /// Caller request id.
+        /// Caller request id on the caller's session.
         caller_req_id: u64,
-        /// Effective timeout in milliseconds.
+        /// Even request id allocated on the target session.
+        target_req_id: u64,
+        /// Effective timeout budget in milliseconds.
         timeout_ms: u64,
+        /// Pre-framed zero-parse `u32 BE` wire packet with raw `arguments` untouched.
+        wire_frame: Vec<u8>,
     },
-    /// Queue a cold-start waiter and launch the offline component.
+    /// Queue a cold-start waiter on an offline launchable component.
     EnqueueColdStart {
         /// Service to launch.
         service_id: String,
@@ -1093,29 +1094,26 @@ pub enum DispatchEffect {
         caller_session_id: String,
         /// Caller request id.
         caller_req_id: u64,
-        /// Optional caller timeout override.
+        /// Optional caller timeout override in milliseconds.
         timeout_ms: Option<u64>,
         /// Waiter kind (`service.call`, `service.start`, or `stream.open`).
         kind: String,
+        /// `true` for the singleflight leader that must spawn the component launch;
+        /// `false` when coalesced onto an already in-flight launch.
+        should_launch: bool,
     },
-    /// Offload blocking work to the worker pool.
-    OffloadWorker {
-        /// Method name.
-        method: String,
-    },
-    /// Stop a service, optionally notifying the target and failing waiters.
+    /// Stop a service after `MicrokernelHub` has marked it stopped, queued `lifecycle.quit`,
+    /// and failed in-flight forwarded calls and cold-start waiters.
     StopService {
         /// Target service id.
         service_id: String,
-        /// Emit `lifecycle.quit` to the target peer.
+        /// `true` when `MicrokernelHub` queued a `lifecycle.quit` notify for the running peer.
         notify_quit: bool,
-        /// Fail in-flight waiters targeting this service.
+        /// `true` when `MicrokernelHub` failed in-flight forwarded waiters for `service_id`.
         fail_waiters: bool,
-        /// Fail pending cold-start waiters for this service.
+        /// `true` when `MicrokernelHub` failed pending cold-start waiters for `service_id`.
         fail_cold_starts: bool,
-        /// Offload `launcher.stop_component` to the worker pool.
-        worker_stop: bool,
-        /// Clean self-stop skips process kill.
+        /// `true` for an authenticated clean self-stop (skips launcher process kill).
         clean_self_stop: bool,
         /// Whether the service was online when stop was decided.
         was_running: bool,
@@ -1127,34 +1125,26 @@ pub enum DispatchEffect {
         /// Target service id.
         service_id: String,
     },
-    /// Cancel an in-flight caller request and optionally forward `rpc.cancel`.
+    /// Cancel an in-flight caller request on `MicrokernelHub`'s session tracker.
     CancelPeerRequest {
         /// Target request id being cancelled.
         target_id: u64,
-        /// Whether the request was active and is now cancelled.
+        /// `true` when the request was active and transitioned to cancelled.
         cancelled: bool,
-        /// Whether a forwarded cancel notify must be sent to the target service.
+        /// `true` when `MicrokernelHub` queued a forwarded `rpc.cancel` notify for the target.
         forward_to_target: bool,
     },
-    /// Flush live `log.subscribe` / state / event deliveries.
-    FlushSubscriptions,
-    /// One-way notify emitted by a dispatch decision (`lifecycle.quit`, `rpc.cancel`).
-    Notify {
-        /// Destination session id.
-        session_id: String,
-        /// Notify method.
-        method: String,
-        /// Notify params.
-        params: Map<String, Value>,
-    },
-    /// Request accepted; terminal reply arrives later.
+    /// Request accepted asynchronously; terminal reply arrives later via completion, replay,
+    /// cancel, stop, disconnect, or deadline expiry.
     Pending,
 }
 
 #[derive(Debug, Clone)]
 struct HubDispatchSession {
     ctx: SessionContext,
+    live_transport: bool,
     inflight: InflightTracker,
+    next_even_id: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1162,9 +1152,17 @@ struct HubForwardedCall {
     caller_session_id: String,
     caller_req_id: u64,
     target_session_id: String,
+    target_req_id: u64,
     target_service_id: String,
     deadline_mono_ms: u64,
     skip_journal: bool,
+}
+
+#[derive(Debug, Clone)]
+enum HubColdStartWaiterPayload {
+    ServiceStart,
+    ServiceCall { raw_params: String },
+    StreamOpen { raw_params: String },
 }
 
 #[derive(Debug, Clone)]
@@ -1172,18 +1170,82 @@ struct HubColdStartWaiter {
     caller_session_id: String,
     caller_req_id: u64,
     deadline_mono_ms: u64,
-    kind: String,
-    cancelled: bool,
-    skip_journal: bool,
+    payload: HubColdStartWaiterPayload,
+}
+
+#[derive(Clone, Copy)]
+struct RawCallDispatchOpts {
+    max_frame_bytes: usize,
+    allow_cold_start: bool,
+    require_live_target: bool,
+    defer_journal: bool,
+}
+
+struct ServiceCallJournalInput<'a> {
+    service_id: &'a str,
+    action: &'a str,
+    effective_timeout_ms: u64,
+    raw_args_json: Option<&'a str>,
+    raw_params_len: usize,
+}
+
+struct DeferredServiceCallJournal {
+    service_id: String,
+    action: String,
+    effective_timeout_ms: u64,
+    raw_args_json: Option<String>,
+    raw_params_len: usize,
+    redact_args: Vec<String>,
+}
+
+struct ColdStartEnqueue<'a> {
+    service_id: &'a str,
+    caller_session_id: &'a str,
+    caller_req_id: u64,
+    timeout_ms: Option<u64>,
+    payload: HubColdStartWaiterPayload,
 }
 
 #[derive(Debug, Clone)]
 struct HubColdStart {
+    launch_gen: u64,
     deadline_mono_ms: u64,
+    timeout_budget_ms: u64,
+    launch_detail: Option<String>,
+    recovery_cmd: String,
     waiters: Vec<HubColdStartWaiter>,
+    supervisor_initiated: bool,
 }
 
-/// Notify queued by the in-process dispatch executor.
+#[derive(Debug, Clone)]
+enum HubColdStartReplay {
+    ServiceCall {
+        caller_session_id: String,
+        caller_req_id: u64,
+        raw_params: String,
+    },
+    StreamOpen {
+        caller_session_id: String,
+        caller_req_id: u64,
+        raw_params: String,
+    },
+}
+
+struct PendingColdStartLaunch {
+    service_id: String,
+    launch_gen: u64,
+    spec: ComponentLaunchSpec,
+    launcher: Arc<dyn ComponentLauncher>,
+    socket_path: Option<PathBuf>,
+}
+
+enum TargetReqIdAlloc {
+    Fixed(u64),
+    SessionEven { require_live_transport: bool },
+}
+
+/// One-way notify queued by `MicrokernelHub` dispatch (`lifecycle.quit`, forwarded `rpc.cancel`)
+/// for delivery by either `ReactorRuntime::flush_dispatch_io` or in-process callers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HubPendingNotify {
     /// Destination session id.
@@ -1194,7 +1256,11 @@ pub struct HubPendingNotify {
     pub params: Map<String, Value>,
 }
 
-/// Terminal reply queued for a waiter (cancel, timeout, cold-start resume).
+/// Terminal reply queued by `MicrokernelHub` for an asynchronous waiter (cancel, timeout, stop,
+/// disconnect, or cold-start completion/failure).
+///
+/// Every entry is already gated through the caller session's [`InflightTracker`] before queueing
+/// and must be emitted directly without a second inflight completion check.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HubPendingTerminal {
     /// Caller session id.
@@ -1206,7 +1272,8 @@ pub struct HubPendingTerminal {
 }
 
 /// Core 5-primitive microkernel hub owning `ServiceRegistry`, `ConfigStore`, `StateTable`,
-/// `EventBus`, `LogStore`, `StreamBroker`, and `ProcExitWatcher`.
+/// `EventBus`, `LogStore`, `StreamBroker`, `ProcExitWatcher`, and the sole dispatch state machine
+/// for in-flight requests, forwarded calls, singleflight cold-starts, cancellation, and deadlines.
 pub struct MicrokernelHub {
     config: HubConfig,
     clock: Arc<dyn Clock + Send + Sync>,
@@ -1228,14 +1295,16 @@ pub struct MicrokernelHub {
     draining: Option<HubDrainingParams>,
     enforce_live_pid_watch: bool,
     rpc_journal_count: u64,
-    inflight_calls: u64,
     expired_calls: u64,
+    next_cold_start_gen: u64,
     dispatch_sessions: HashMap<String, HubDispatchSession>,
     forwarded_calls: HashMap<(String, u64), HubForwardedCall>,
+    forwarded_by_target: HashMap<(String, u64), (String, u64)>,
     cold_starts: HashMap<String, HubColdStart>,
     pending_notifies: Vec<HubPendingNotify>,
     pending_terminals: Vec<HubPendingTerminal>,
-    last_effects: Vec<DispatchEffect>,
+    pending_pings: Vec<String>,
+    pending_replays: Vec<HubColdStartReplay>,
 }
 
 impl MicrokernelHub {
@@ -1323,14 +1392,16 @@ impl MicrokernelHub {
             draining: None,
             enforce_live_pid_watch: false,
             rpc_journal_count: 0,
-            inflight_calls: 0,
             expired_calls: 0,
+            next_cold_start_gen: 1,
             dispatch_sessions: HashMap::new(),
             forwarded_calls: HashMap::new(),
+            forwarded_by_target: HashMap::new(),
             cold_starts: HashMap::new(),
             pending_notifies: Vec::new(),
             pending_terminals: Vec::new(),
-            last_effects: Vec::new(),
+            pending_pings: Vec::new(),
+            pending_replays: Vec::new(),
         })
     }
 
@@ -1438,8 +1509,9 @@ impl MicrokernelHub {
         }
     }
 
-    /// Returns the earliest monotonic maintenance deadline (`CLOCK_UPTIME_RAW` state/lease TTL
-    /// expiry, `2s` hung-daemon eviction probe, or supervisor timer), or `None` when idle.
+    /// Returns the earliest monotonic maintenance or dispatch deadline (`CLOCK_UPTIME_RAW`
+    /// state/lease TTL expiry, `2s` hung-daemon eviction probe, supervisor timer, forwarded
+    /// `service.call` deadline, or cold-start waiter deadline), or `None` when idle.
     #[must_use]
     pub fn next_maintenance_deadline_ms(&self) -> Option<u64> {
         let state_dl = self.state_table.next_expiry_mono_ms();
@@ -1451,7 +1523,23 @@ impl MicrokernelHub {
                 .as_ref()
                 .and_then(Supervisor::next_deadline_ms)
         };
-        [state_dl, hung_dl, sup_dl].into_iter().flatten().min()
+        let fwd_dl = self
+            .forwarded_calls
+            .values()
+            .map(|f| f.deadline_mono_ms)
+            .min();
+        let cold_dl = self
+            .cold_starts
+            .values()
+            .flat_map(|g| {
+                std::iter::once(g.deadline_mono_ms)
+                    .chain(g.waiters.iter().map(|w| w.deadline_mono_ms))
+            })
+            .min();
+        [state_dl, hung_dl, sup_dl, fwd_dl, cold_dl]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn arm_supervisor_on_boot(&mut self) {
@@ -1677,6 +1765,7 @@ impl MicrokernelHub {
         let hung = self.registry.evict_hung_services(now_mono_ms);
         self.notify_supervisor_evictions(&hung, now_mono_ms);
         for ev in hung {
+            self.fail_hub_waiters_for_session(&ev.session_id, "evicted");
             let cleanup = self.state_table.cleanup_owner(ev.owner, now_unix);
             let streams = self.stream_broker.cleanup_owner(ev.owner);
             report
@@ -1699,6 +1788,9 @@ impl MicrokernelHub {
         let now_unix = now_unix_ms();
         let evicted_services = self.registry.handle_owner_exit(owner, now_mono_ms);
         self.notify_supervisor_evictions(&evicted_services, now_mono_ms);
+        for ev in &evicted_services {
+            self.fail_hub_waiters_for_session(&ev.session_id, "evicted");
+        }
         let CleanupSummary {
             removed_state_deltas,
             released_leases,
@@ -1714,8 +1806,9 @@ impl MicrokernelHub {
         }
     }
 
-    /// Cleans up subscriptions, services, state entries, leases, and stream slots scoped strictly
-    /// to `ctx.session_id` without disturbing sibling sessions owned by the same process.
+    /// Cleans up subscriptions, services, state entries, leases, stream slots, and dispatch
+    /// state scoped strictly to `ctx.session_id` without disturbing sibling sessions owned by
+    /// the same process.
     pub fn cleanup_session(&mut self, ctx: &SessionContext) -> MaintenanceReport {
         let now_mono_ms = self.clock.now_ms();
         let now_unix = now_unix_ms();
@@ -1728,6 +1821,7 @@ impl MicrokernelHub {
             EvictionReason::PeerDisconnected,
         );
         self.notify_supervisor_evictions(&evicted_services, now_mono_ms);
+        self.cleanup_dispatch_session(&ctx.session_id);
         let CleanupSummary {
             removed_state_deltas,
             released_leases,
@@ -1821,7 +1915,7 @@ impl MicrokernelHub {
             registry_rev: self.registry.registry_rev(),
             services: self.registry.health_snapshot(),
             supervised,
-            inflight_calls: self.inflight_calls,
+            inflight_calls: self.forwarded_calls.len() as u64,
             expired_calls: self.expired_calls,
             log_failed_batches: log_stats.failed_batches,
             log_dropped_pending_rows: log_stats.dropped_pending_rows,
@@ -1880,49 +1974,19 @@ impl MicrokernelHub {
             wire.params,
             raw_json_payload.len(),
             max_frame_bytes,
-            |_| Ok(target_req_id),
+            TargetReqIdAlloc::Fixed(target_req_id),
         )
     }
 
-    /// Single-pass live-socket variant taking `params: &RawValue` already borrowed from
-    /// `BorrowedRawEnvelope::Req` so live `service.call` frames never re-scan the outer envelope.
-    fn prepare_zero_parse_service_call_from_params<F>(
-        &mut self,
-        ctx: &SessionContext,
-        caller_req_id: u64,
-        params_raw: &RawValue,
-        max_frame_bytes: usize,
-        alloc_target_req_id: F,
-    ) -> Result<ForwardedRawCall, CtlError>
-    where
-        F: FnOnce(&ValidatedCall) -> Result<u64, CtlError>,
-    {
-        let header: BorrowedServiceCallHeader<'_> = serde_json::from_str(params_raw.get())
-            .map_err(|err| {
-                CtlError::InvalidParams(format!("invalid service.call params: {err}"))
-            })?;
-        self.prepare_zero_parse_header(
-            ctx,
-            caller_req_id,
-            header,
-            params_raw.get().len().saturating_add(64),
-            max_frame_bytes,
-            alloc_target_req_id,
-        )
-    }
-
-    fn prepare_zero_parse_header<F>(
+    fn prepare_zero_parse_header(
         &mut self,
         ctx: &SessionContext,
         caller_req_id: u64,
         header: BorrowedServiceCallHeader<'_>,
         estimated_len: usize,
         max_frame_bytes: usize,
-        alloc_target_req_id: F,
-    ) -> Result<ForwardedRawCall, CtlError>
-    where
-        F: FnOnce(&ValidatedCall) -> Result<u64, CtlError>,
-    {
+        target_req_id_alloc: TargetReqIdAlloc,
+    ) -> Result<ForwardedRawCall, CtlError> {
         if self.draining.is_some() {
             return Err(crate::kernel_policy::draining_error());
         }
@@ -2010,12 +2074,21 @@ impl MicrokernelHub {
             None
         };
 
-        let target_req_id = match alloc_target_req_id(&routing) {
-            Ok(id) => id,
-            Err(err) => {
-                self.registry.release_half_open_probe(&routing.service_id);
-                return Err(err);
-            }
+        let target_req_id = match target_req_id_alloc {
+            TargetReqIdAlloc::Fixed(id) => id,
+            TargetReqIdAlloc::SessionEven {
+                require_live_transport,
+            } => match self.alloc_target_even_id(
+                &routing.target_session_id,
+                &routing.service_id,
+                require_live_transport,
+            ) {
+                Ok(id) => id,
+                Err(err) => {
+                    self.registry.release_half_open_probe(&routing.service_id);
+                    return Err(err);
+                }
+            },
         };
 
         let (stamped_pid, stamped_role, stamped_svc) = if routing.caller_identity_enabled {
@@ -2149,18 +2222,37 @@ impl MicrokernelHub {
         Ok((frame, err_code))
     }
 
-    /// Registers an in-process or live session so dispatch can track inflight IDs and cancels.
+    /// Attaches an in-process (`live_transport: false`) session so [`Self::dispatch_effects`]
+    /// and [`Self::track_dispatch_request`] track its inflight request IDs, forwarded calls, and
+    /// cancels. Live socket peers attach via the reactor handshake instead.
     pub fn attach_dispatch_session(&mut self, ctx: SessionContext) {
         self.dispatch_sessions.insert(
             ctx.session_id.clone(),
             HubDispatchSession {
                 ctx,
+                live_transport: false,
                 inflight: InflightTracker::new(),
+                next_even_id: 2,
+            },
+        );
+    }
+
+    fn attach_live_dispatch_session(&mut self, ctx: SessionContext, inflight: InflightTracker) {
+        self.dispatch_sessions.insert(
+            ctx.session_id.clone(),
+            HubDispatchSession {
+                ctx,
+                live_transport: true,
+                inflight,
+                next_even_id: 2,
             },
         );
     }
 
     /// Tracks an incoming request ID on the session's hub-owned [`InflightTracker`].
+    ///
+    /// Returns [`ErrorCode::Unavailable`] if `session_id` has not been attached, or the
+    /// underlying tracker error (`InvalidFrame` / `TooManyInflight` / `DuplicateRequestId`).
     pub fn track_dispatch_request(
         &mut self,
         session_id: &str,
@@ -2172,24 +2264,130 @@ impl MicrokernelHub {
         session.inflight.track_incoming(req_id)
     }
 
-    /// Returns the effects produced by the most recent [`Self::dispatch_effects`] call.
-    #[must_use]
-    pub fn last_dispatch_effects(&self) -> &[DispatchEffect] {
-        &self.last_effects
+    fn evict_uncompleted_forwarded_call(
+        &mut self,
+        caller_key: &(String, u64),
+    ) -> Option<HubForwardedCall> {
+        let fwd = self.forwarded_calls.remove(caller_key)?;
+        self.forwarded_by_target
+            .remove(&(fwd.target_session_id.clone(), fwd.target_req_id));
+        // Release any in-flight `HalfOpen` probe so cancels/disconnects cannot wedge recovery.
+        self.registry.release_half_open_probe(&fwd.target_service_id);
+        Some(fwd)
     }
 
-    /// Drains notifies queued by in-process dispatch (`lifecycle.quit`, forwarded `rpc.cancel`).
+    fn take_completed_forwarded_call_by_caller(
+        &mut self,
+        caller_session_id: &str,
+        caller_req_id: u64,
+    ) -> Option<HubForwardedCall> {
+        let fwd = self
+            .forwarded_calls
+            .remove(&(caller_session_id.to_owned(), caller_req_id))?;
+        self.forwarded_by_target
+            .remove(&(fwd.target_session_id.clone(), fwd.target_req_id));
+        Some(fwd)
+    }
+
+    fn complete_inflight_only(&mut self, session_id: &str, req_id: u64) -> bool {
+        self.dispatch_sessions
+            .get_mut(session_id)
+            .is_some_and(|session| session.inflight.complete(req_id))
+    }
+
+    fn complete_dispatch_request(&mut self, session_id: &str, req_id: u64) -> bool {
+        let _ = self.evict_uncompleted_forwarded_call(&(session_id.to_owned(), req_id));
+        self.complete_inflight_only(session_id, req_id)
+    }
+
+    fn is_dispatch_request_active(&self, session_id: &str, req_id: u64) -> bool {
+        self.dispatch_sessions
+            .get(session_id)
+            .is_some_and(|session| session.inflight.is_active(req_id))
+    }
+
+    fn alloc_cold_start_gen(&mut self) -> u64 {
+        let gen_id = self.next_cold_start_gen;
+        self.next_cold_start_gen = self.next_cold_start_gen.saturating_add(1);
+        gen_id
+    }
+
+    fn alloc_target_even_id(
+        &mut self,
+        target_session_id: &str,
+        service_id: &str,
+        require_live_transport: bool,
+    ) -> Result<u64, CtlError> {
+        if require_live_transport {
+            let Some(session) = self
+                .dispatch_sessions
+                .get_mut(target_session_id)
+                .filter(|s| s.live_transport)
+            else {
+                return Err(CtlError::stream(
+                    ErrorCode::Unavailable,
+                    format!("target service '{service_id}' peer connection is offline"),
+                ));
+            };
+            let id = session.next_even_id;
+            session.next_even_id = session.next_even_id.saturating_add(2);
+            return Ok(id);
+        }
+        let session = self
+            .dispatch_sessions
+            .entry(target_session_id.to_owned())
+            .or_insert_with(|| HubDispatchSession {
+                ctx: SessionContext {
+                    session_id: target_session_id.to_owned(),
+                    client_id: format!("inproc-{service_id}"),
+                    subscriber_id: 0,
+                    role: PeerRole::Product,
+                    service_id: Some(service_id.to_owned()),
+                    owner: OwnerIdentity::new(0, 0),
+                    direct_local_socket: true,
+                    negotiated_features: Vec::new(),
+                    peer_code_signing: None,
+                    protocol_version: None,
+                    negotiated_protocol_version: None,
+                    protocol_compat: None,
+                },
+                live_transport: false,
+                inflight: InflightTracker::new(),
+                next_even_id: 2,
+            });
+        let id = session.next_even_id;
+        session.next_even_id = session.next_even_id.saturating_add(2);
+        Ok(id)
+    }
+
+    /// Drains one-way notifies queued by dispatch (`lifecycle.quit`, forwarded `rpc.cancel`).
+    ///
+    /// Shared by `ReactorRuntime::flush_dispatch_io` and direct in-process callers.
     pub fn take_pending_notifies(&mut self) -> Vec<HubPendingNotify> {
         std::mem::take(&mut self.pending_notifies)
     }
 
-    /// Drains terminal waiter replies queued by cancel, timeout, stop, or cold-start resume.
+    /// Drains terminal waiter replies queued by cancel, timeout, stop, disconnect, or cold-start
+    /// completion/failure. Each entry has already completed its `InflightTracker` slot.
     pub fn take_pending_terminals(&mut self) -> Vec<HubPendingTerminal> {
         std::mem::take(&mut self.pending_terminals)
     }
 
-    /// Authoritative 5-verb + `rpc.cancel` decision entry. Records [`DispatchEffect`]s and
-    /// mutates hub-owned inflight, forwarded-call, and cold-start tables.
+    fn take_pending_pings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_pings)
+    }
+
+    fn take_pending_replays(&mut self) -> Vec<HubColdStartReplay> {
+        std::mem::take(&mut self.pending_replays)
+    }
+
+    /// Authoritative 5-primitive + `rpc.cancel` dispatch decision entry point.
+    ///
+    /// Enforces `hub.draining` (except `service.health` / `health.get`), mutates hub-owned
+    /// inflight, forwarded-call, and cold-start state, journals redacted `service.call`
+    /// arguments inline on the synchronous path, and returns concrete [`DispatchEffect`]s that
+    /// the caller must execute.
+    #[must_use = "returned DispatchEffects must be executed by the caller"]
     pub fn dispatch_effects(
         &mut self,
         ctx: &mut SessionContext,
@@ -2204,19 +2402,58 @@ impl MicrokernelHub {
         if self.draining.is_some() && !matches!(method, "service.health" | "health.get") {
             return Err(crate::kernel_policy::draining_error());
         }
-        let effects = match method {
-            "service.start" => self.plan_service_start(ctx, params, req_id)?,
-            "service.stop" => self.plan_service_stop(ctx, params, req_id)?,
-            "service.call" => self.plan_service_call(ctx, params, req_id)?,
-            "stream.open" => self.plan_stream_open(ctx, params, req_id)?,
-            "rpc.cancel" => self.plan_rpc_cancel(ctx, params, req_id)?,
+        match method {
+            "service.start" => self.plan_service_start(ctx, params, req_id),
+            "service.stop" => self.plan_service_stop(ctx, params, req_id),
+            "service.call" => self.plan_service_call(ctx, params, req_id),
+            "stream.open" => {
+                let parsed: StreamOpenParams = parse_params(params, "stream.open")?;
+                self.plan_stream_open(ctx, &parsed, req_id, None, true)
+            }
+            "rpc.cancel" => self.plan_rpc_cancel(ctx, params, req_id),
             other => {
                 let result = self.dispatch_request_inner(ctx, other, params)?;
-                vec![DispatchEffect::ReplyOk { result }]
+                Ok(vec![DispatchEffect::ReplyOk { result }])
             }
-        };
-        self.last_effects = effects.clone();
-        Ok(effects)
+        }
+    }
+
+    #[must_use = "returned DispatchEffects must be executed by the caller"]
+    fn dispatch_live_service_call_effects(
+        &mut self,
+        ctx: &SessionContext,
+        caller_req_id: u64,
+        params_raw: &RawValue,
+        max_frame_bytes: usize,
+        allow_cold_start: bool,
+    ) -> Result<(Vec<DispatchEffect>, Option<DeferredServiceCallJournal>), CtlError> {
+        self.dispatch_raw_service_call(
+            ctx,
+            caller_req_id,
+            params_raw,
+            RawCallDispatchOpts {
+                max_frame_bytes,
+                allow_cold_start,
+                require_live_target: true,
+                defer_journal: true,
+            },
+        )
+    }
+
+    #[must_use = "returned DispatchEffects must be executed by the caller"]
+    fn dispatch_live_stream_open_effects(
+        &mut self,
+        ctx: &SessionContext,
+        parsed: &StreamOpenParams,
+        raw_params: &str,
+        req_id: u64,
+        allow_cold_start: bool,
+    ) -> Result<Vec<DispatchEffect>, CtlError> {
+        self.ensure_dispatch_session(ctx);
+        if self.draining.is_some() {
+            return Err(crate::kernel_policy::draining_error());
+        }
+        self.plan_stream_open(ctx, parsed, req_id, Some(raw_params), allow_cold_start)
     }
 
     fn ensure_dispatch_session(&mut self, ctx: &SessionContext) {
@@ -2224,8 +2461,20 @@ impl MicrokernelHub {
             .entry(ctx.session_id.clone())
             .or_insert_with(|| HubDispatchSession {
                 ctx: ctx.clone(),
+                live_transport: false,
                 inflight: InflightTracker::new(),
+                next_even_id: 2,
             });
+    }
+
+    fn insert_forwarded_call(&mut self, fwd: HubForwardedCall) {
+        let caller_key = (fwd.caller_session_id.clone(), fwd.caller_req_id);
+        let target_key = (fwd.target_session_id.clone(), fwd.target_req_id);
+        if self.forwarded_calls.contains_key(&caller_key) {
+            let _ = self.evict_uncompleted_forwarded_call(&caller_key);
+        }
+        self.forwarded_calls.insert(caller_key.clone(), fwd);
+        self.forwarded_by_target.insert(target_key, caller_key);
     }
 
     fn plan_service_start(
@@ -2265,15 +2514,16 @@ impl MicrokernelHub {
         }
         let _spec = resolve_launchable_spec(&self.registry, &parsed.service_id)?;
         self.mark_supervisor_started(&parsed.service_id, now_mono);
-        let timeout_ms = parsed.timeout_ms;
-        self.enqueue_hub_cold_start(
-            &parsed.service_id,
-            &ctx.session_id,
-            req_id,
+        let timeout_ms = parsed
+            .timeout_ms
+            .map(|ms| ms.clamp(100, DEFAULT_COLD_START_TIMEOUT_MS));
+        let should_launch = self.enqueue_hub_cold_start(ColdStartEnqueue {
+            service_id: &parsed.service_id,
+            caller_session_id: &ctx.session_id,
+            caller_req_id: req_id,
             timeout_ms,
-            "service.start",
-            false,
-        );
+            payload: HubColdStartWaiterPayload::ServiceStart,
+        });
         Ok(vec![
             DispatchEffect::EnqueueColdStart {
                 service_id: parsed.service_id,
@@ -2281,9 +2531,7 @@ impl MicrokernelHub {
                 caller_req_id: req_id,
                 timeout_ms,
                 kind: "service.start".to_owned(),
-            },
-            DispatchEffect::OffloadWorker {
-                method: "service.start".to_owned(),
+                should_launch,
             },
             DispatchEffect::Pending,
         ])
@@ -2339,17 +2587,14 @@ impl MicrokernelHub {
                 "owo doctor",
             ));
         }
-        let hello_service = self
-            .dispatch_sessions
-            .get(&ctx.session_id)
-            .and_then(|s| s.ctx.service_id.clone())
-            .or_else(|| ctx.service_id.clone());
+        // `ctx.service_id` is set only after verified `service.register` (never from `hello`),
+        // blocking unauthenticated clients or impostor products from skipping launcher stop.
         let is_clean_self_stop = match running.as_ref() {
             Some((_, running_sid)) => ctx.session_id == *running_sid,
             None => {
                 parsed.self_stop
                     && ctx.role == PeerRole::Product
-                    && hello_service.as_deref() == Some(parsed.service_id.as_str())
+                    && ctx.service_id.as_deref() == Some(parsed.service_id.as_str())
             }
         };
         let now_mono = self.clock.now_ms();
@@ -2370,39 +2615,21 @@ impl MicrokernelHub {
                 self.pending_notifies.push(HubPendingNotify {
                     session_id: target_session.clone(),
                     method: "lifecycle.quit".to_owned(),
-                    params: quit_params.clone(),
+                    params: quit_params,
                 });
             }
         }
         self.fail_hub_waiters_for_service(&parsed.service_id, "stopped");
         self.fail_hub_cold_starts(&parsed.service_id);
-        let mut effects = vec![DispatchEffect::StopService {
-            service_id: parsed.service_id.clone(),
+        Ok(vec![DispatchEffect::StopService {
+            service_id: parsed.service_id,
             notify_quit,
             fail_waiters: true,
             fail_cold_starts: true,
-            worker_stop: !is_clean_self_stop,
             clean_self_stop: is_clean_self_stop,
             was_running,
             running_pid: running.as_ref().map(|(pid, _)| *pid),
-        }];
-        if notify_quit {
-            if let Some((_, ref target_session)) = running {
-                let mut quit_params = Map::new();
-                quit_params.insert(
-                    "service_id".into(),
-                    Value::String(parsed.service_id.clone()),
-                );
-                quit_params.insert("reason".into(), Value::String("service.stop".to_owned()));
-                effects.push(DispatchEffect::Notify {
-                    session_id: target_session.clone(),
-                    method: "lifecycle.quit".to_owned(),
-                    params: quit_params,
-                });
-            }
-        }
-        let _ = (spec, was_running);
-        Ok(effects)
+        }])
     }
 
     fn plan_service_call(
@@ -2411,130 +2638,209 @@ impl MicrokernelHub {
         params: Map<String, Value>,
         req_id: u64,
     ) -> Result<Vec<DispatchEffect>, CtlError> {
+        let raw = serde_json::value::to_raw_value(&params)
+            .map_err(|err| CtlError::InvalidParams(format!("invalid service.call params: {err}")))?;
+        let (effects, _) = self.dispatch_raw_service_call(
+            ctx,
+            req_id,
+            raw.as_ref(),
+            RawCallDispatchOpts {
+                max_frame_bytes: MAX_FRAME_BYTES,
+                allow_cold_start: true,
+                require_live_target: false,
+                defer_journal: false,
+            },
+        )?;
+        Ok(effects)
+    }
+
+    fn dispatch_raw_service_call(
+        &mut self,
+        ctx: &SessionContext,
+        caller_req_id: u64,
+        params_raw: &RawValue,
+        opts: RawCallDispatchOpts,
+    ) -> Result<(Vec<DispatchEffect>, Option<DeferredServiceCallJournal>), CtlError> {
+        self.ensure_dispatch_session(ctx);
         if self.draining.is_some() {
             return Err(crate::kernel_policy::draining_error());
         }
-        let parsed: ServiceCallParams = parse_params(params, "service.call")?;
-        parsed.validate()?;
-        let timeout_ms = parsed.timeout_ms.unwrap_or(30_000);
-        if let Some(svc) = self.registry.get(&parsed.service_id) {
-            if svc.online {
-                let requires_approval = crate::registry::check_advertised_command_approval(
-                    &svc.abilities.commands,
-                    &parsed.service_id,
-                    &parsed.action,
-                )?;
-                if requires_approval {
-                    let digest = canonical_args_digest(&parsed.arguments);
-                    let mut store = self
-                        .approval_store
-                        .lock()
-                        .map_err(|_| CtlError::LockPoisoned)?;
-                    if let Some(verified) = store.verify_or_challenge(&ApprovalCheckRequest {
-                        caller_role: ctx.role,
-                        caller_service_id: ctx.service_id.as_deref(),
-                        caller_pid: ctx.owner.pid,
-                        target_service: &parsed.service_id,
-                        action_or_keys: &parsed.action,
-                        canonical_args_digest: &digest,
-                        approval_token: parsed.approval_token.as_deref(),
-                        required: true,
-                        now_unix_ms: now_unix_ms(),
-                    })? {
-                        store.consume(verified)?;
+        let header: BorrowedServiceCallHeader<'_> = serde_json::from_str(params_raw.get())
+            .map_err(|err| {
+                CtlError::InvalidParams(format!("invalid service.call params: {err}"))
+            })?;
+        let caller_timeout = header.timeout_ms;
+        let raw_args_json = header.arguments.map(RawValue::get);
+        let raw_params_len = params_raw.get().len();
+
+        match self.prepare_zero_parse_header(
+            ctx,
+            caller_req_id,
+            header,
+            raw_params_len.saturating_add(64),
+            opts.max_frame_bytes,
+            TargetReqIdAlloc::SessionEven {
+                require_live_transport: opts.require_live_target,
+            },
+        ) {
+            Ok(forwarded) => {
+                let call_policy = crate::kernel_policy::resolve_call_policy(
+                    &self.registry,
+                    &forwarded.routing.service_id,
+                    &forwarded.routing.action,
+                );
+                let deadline = self
+                    .clock
+                    .now_ms()
+                    .saturating_add(forwarded.routing.effective_timeout_ms);
+                self.insert_forwarded_call(HubForwardedCall {
+                    caller_session_id: ctx.session_id.clone(),
+                    caller_req_id,
+                    target_session_id: forwarded.routing.target_session_id.clone(),
+                    target_req_id: forwarded.target_req_id,
+                    target_service_id: forwarded.routing.service_id.clone(),
+                    deadline_mono_ms: deadline,
+                    skip_journal: call_policy.skip_journal,
+                });
+                let deferred_journal = if call_policy.skip_journal {
+                    None
+                } else if opts.defer_journal {
+                    Some(DeferredServiceCallJournal {
+                        service_id: forwarded.routing.service_id.clone(),
+                        action: forwarded.routing.action.clone(),
+                        effective_timeout_ms: forwarded.routing.effective_timeout_ms,
+                        raw_args_json: (raw_params_len <= MAX_JOURNALED_SERVICE_CALL_BYTES)
+                            .then(|| raw_args_json.map(str::to_owned))
+                            .flatten(),
+                        raw_params_len,
+                        redact_args: call_policy.redact_args,
+                    })
+                } else {
+                    self.journal_service_call(
+                        ctx,
+                        ServiceCallJournalInput {
+                            service_id: &forwarded.routing.service_id,
+                            action: &forwarded.routing.action,
+                            effective_timeout_ms: forwarded.routing.effective_timeout_ms,
+                            raw_args_json,
+                            raw_params_len,
+                        },
+                        &call_policy.redact_args,
+                    );
+                    None
+                };
+                Ok((
+                    vec![
+                        DispatchEffect::ForwardCall {
+                            service_id: forwarded.routing.service_id,
+                            target_session_id: forwarded.routing.target_session_id,
+                            caller_req_id,
+                            target_req_id: forwarded.target_req_id,
+                            timeout_ms: forwarded.routing.effective_timeout_ms,
+                            wire_frame: forwarded.wire_frame,
+                        },
+                        DispatchEffect::Pending,
+                    ],
+                    deferred_journal,
+                ))
+            }
+            Err(err) => {
+                if opts.allow_cold_start {
+                    if let Some(target_service_id) = extract_offline_service_id(&err) {
+                        if self
+                            .registry
+                            .launch_spec(&target_service_id)
+                            .is_some_and(ComponentLaunchSpec::is_launchable)
+                        {
+                            let should_launch = self.enqueue_hub_cold_start(ColdStartEnqueue {
+                                service_id: &target_service_id,
+                                caller_session_id: &ctx.session_id,
+                                caller_req_id,
+                                timeout_ms: caller_timeout,
+                                payload: HubColdStartWaiterPayload::ServiceCall {
+                                    raw_params: params_raw.get().to_owned(),
+                                },
+                            });
+                            return Ok((
+                                vec![
+                                    DispatchEffect::EnqueueColdStart {
+                                        service_id: target_service_id,
+                                        caller_session_id: ctx.session_id.clone(),
+                                        caller_req_id,
+                                        timeout_ms: caller_timeout,
+                                        kind: "service.call".to_owned(),
+                                        should_launch,
+                                    },
+                                    DispatchEffect::Pending,
+                                ],
+                                None,
+                            ));
+                        }
                     }
                 }
-                let target_session_id = svc.session_id.clone();
-                let deadline = self.clock.now_ms().saturating_add(timeout_ms);
-                let skip_journal = crate::kernel_policy::resolve_call_policy(
-                    &self.registry,
-                    &parsed.service_id,
-                    &parsed.action,
-                )
-                .skip_journal;
-                self.forwarded_calls.insert(
-                    (ctx.session_id.clone(), req_id),
-                    HubForwardedCall {
-                        caller_session_id: ctx.session_id.clone(),
-                        caller_req_id: req_id,
-                        target_session_id: target_session_id.clone(),
-                        target_service_id: parsed.service_id.clone(),
-                        deadline_mono_ms: deadline,
-                        skip_journal,
-                    },
-                );
-                self.inflight_calls = self.inflight_calls.saturating_add(1);
-                if !skip_journal {
-                    self.record_rpc_journal(
-                        Some(&ctx.session_id),
-                        ctx.service_id.as_deref().unwrap_or(&ctx.client_id),
-                        "service.call",
-                        {
-                            let mut journal = Map::new();
-                            journal.insert(
-                                "service_id".into(),
-                                Value::String(parsed.service_id.clone()),
-                            );
-                            journal.insert("action".into(), Value::String(parsed.action.clone()));
-                            journal
-                        },
-                    );
-                }
-                return Ok(vec![
-                    DispatchEffect::ForwardCall {
-                        service_id: parsed.service_id,
-                        target_session_id,
-                        caller_req_id: req_id,
-                        timeout_ms,
-                    },
-                    DispatchEffect::Pending,
-                ]);
+                Err(err)
             }
         }
-        let now_mono = self.clock.now_ms();
-        if self.registry.is_in_boot_reconcile(now_mono) {
-            let remaining = self.registry.boot_reconcile_remaining_ms(now_mono).max(50);
-            return Err(unavailable_service_error(
-                &parsed.service_id,
-                "boot_reconciling",
-                Some(remaining),
-                true,
-            ));
-        }
-        resolve_launchable_spec(&self.registry, &parsed.service_id)?;
-        let skip_journal = crate::kernel_policy::resolve_call_policy(
-            &self.registry,
-            &parsed.service_id,
-            &parsed.action,
-        )
-        .skip_journal;
-        self.enqueue_hub_cold_start(
-            &parsed.service_id,
-            &ctx.session_id,
-            req_id,
-            parsed.timeout_ms,
-            "service.call",
-            skip_journal,
-        );
-        Ok(vec![
-            DispatchEffect::EnqueueColdStart {
-                service_id: parsed.service_id,
-                caller_session_id: ctx.session_id.clone(),
-                caller_req_id: req_id,
-                timeout_ms: parsed.timeout_ms,
-                kind: "service.call".to_owned(),
+    }
+
+    fn record_deferred_service_call_journal(
+        &mut self,
+        ctx: &SessionContext,
+        pending: DeferredServiceCallJournal,
+    ) {
+        self.journal_service_call(
+            ctx,
+            ServiceCallJournalInput {
+                service_id: &pending.service_id,
+                action: &pending.action,
+                effective_timeout_ms: pending.effective_timeout_ms,
+                raw_args_json: pending.raw_args_json.as_deref(),
+                raw_params_len: pending.raw_params_len,
             },
-            DispatchEffect::Pending,
-        ])
+            &pending.redact_args,
+        );
+    }
+
+    fn journal_service_call(
+        &mut self,
+        ctx: &SessionContext,
+        input: ServiceCallJournalInput<'_>,
+        redact_args: &[String],
+    ) {
+        let mut call_params = Map::new();
+        call_params.insert(
+            "service_id".into(),
+            Value::String(input.service_id.to_owned()),
+        );
+        call_params.insert("action".into(), Value::String(input.action.to_owned()));
+        call_params.insert("timeout_ms".into(), Value::from(input.effective_timeout_ms));
+        if input.raw_params_len <= MAX_JOURNALED_SERVICE_CALL_BYTES {
+            if let Some(raw_args) = input.raw_args_json {
+                if let Ok(Value::Object(mut args)) = serde_json::from_str::<Value>(raw_args) {
+                    crate::kernel_policy::redact_journal_arguments(&mut args, redact_args);
+                    call_params.insert("arguments".into(), Value::Object(args));
+                }
+            }
+        } else {
+            let mut trunc = Map::new();
+            trunc.insert(
+                "_truncated_bytes".into(),
+                Value::from(input.raw_params_len as u64),
+            );
+            call_params.insert("arguments".into(), Value::Object(trunc));
+        }
+        let actor = ctx.service_id.as_deref().unwrap_or(&ctx.client_id);
+        self.record_rpc_journal(Some(&ctx.session_id), actor, "service.call", call_params);
     }
 
     fn plan_stream_open(
         &mut self,
         ctx: &SessionContext,
-        params: Map<String, Value>,
+        parsed: &StreamOpenParams,
         req_id: u64,
+        raw_params: Option<&str>,
+        allow_cold_start: bool,
     ) -> Result<Vec<DispatchEffect>, CtlError> {
-        let parsed: StreamOpenParams = parse_params(params.clone(), "stream.open")?;
         let target_online = self
             .registry
             .get(&parsed.service_id)
@@ -2542,7 +2848,7 @@ impl MicrokernelHub {
         if target_online {
             return Ok(vec![
                 DispatchEffect::BrokerStreamHandoff {
-                    service_id: parsed.service_id,
+                    service_id: parsed.service_id.clone(),
                 },
                 DispatchEffect::Pending,
             ]);
@@ -2552,22 +2858,33 @@ impl MicrokernelHub {
         // as UNAVAILABLE without turning them into INVALID_PARAMS.
         if is_valid_service_id(&parsed.service_id) {
             parsed.validate()?;
-            if resolve_launchable_spec(&self.registry, &parsed.service_id).is_ok() {
-                self.enqueue_hub_cold_start(
-                    &parsed.service_id,
-                    &ctx.session_id,
-                    req_id,
-                    None,
-                    "stream.open",
-                    false,
-                );
+            if allow_cold_start
+                && !self.registry.is_in_boot_reconcile(self.clock.now_ms())
+                && resolve_launchable_spec(&self.registry, &parsed.service_id).is_ok()
+            {
+                let owned_raw = match raw_params {
+                    Some(raw) => raw.to_owned(),
+                    None => serde_json::to_string(parsed).map_err(|err| {
+                        CtlError::InvalidParams(format!("serialize stream.open params: {err}"))
+                    })?,
+                };
+                let should_launch = self.enqueue_hub_cold_start(ColdStartEnqueue {
+                    service_id: &parsed.service_id,
+                    caller_session_id: &ctx.session_id,
+                    caller_req_id: req_id,
+                    timeout_ms: None,
+                    payload: HubColdStartWaiterPayload::StreamOpen {
+                        raw_params: owned_raw,
+                    },
+                });
                 return Ok(vec![
                     DispatchEffect::EnqueueColdStart {
-                        service_id: parsed.service_id,
+                        service_id: parsed.service_id.clone(),
                         caller_session_id: ctx.session_id.clone(),
                         caller_req_id: req_id,
                         timeout_ms: None,
                         kind: "stream.open".to_owned(),
+                        should_launch,
                     },
                     DispatchEffect::Pending,
                 ]);
@@ -2575,13 +2892,63 @@ impl MicrokernelHub {
         }
         // In-process origin path: broker even when the target is unregistered so
         // Team-ID, quota, and transport checks still run. The live reactor fail-closes
-        // unknown/offline peers as UNAVAILABLE after consulting these effects.
+        // unknown/offline peers as UNAVAILABLE when executing BrokerStreamHandoff.
         Ok(vec![
             DispatchEffect::BrokerStreamHandoff {
-                service_id: parsed.service_id,
+                service_id: parsed.service_id.clone(),
             },
             DispatchEffect::Pending,
         ])
+    }
+
+    fn cancel_request_inner(
+        &mut self,
+        session_id: &str,
+        target_id: u64,
+        reason: Option<&str>,
+    ) -> Result<(RpcCancelResult, bool), CtlError> {
+        let (res, should_emit) = {
+            let session = self.dispatch_sessions.get_mut(session_id).ok_or_else(|| {
+                CtlError::stream(ErrorCode::Unavailable, "dispatch session is not attached")
+            })?;
+            session.inflight.cancel(target_id, reason)?
+        };
+        let mut forwarded_to_target = false;
+        if should_emit {
+            self.remove_cold_start_waiter(session_id, target_id);
+            let msg = match reason {
+                Some(r) => format!("request {target_id} cancelled: {r}"),
+                None => format!("request {target_id} cancelled"),
+            };
+            if let Some(fwd) =
+                self.evict_uncompleted_forwarded_call(&(session_id.to_owned(), target_id))
+            {
+                let mut cancel_params = Map::new();
+                cancel_params.insert("target_id".into(), Value::from(fwd.target_req_id));
+                if let Some(r) = reason {
+                    cancel_params.insert("reason".into(), Value::String(r.to_owned()));
+                }
+                self.pending_notifies.push(HubPendingNotify {
+                    session_id: fwd.target_session_id,
+                    method: "rpc.cancel".to_owned(),
+                    params: cancel_params,
+                });
+                forwarded_to_target = true;
+                if !fwd.skip_journal {
+                    self.record_terminal_call_outcome(
+                        Some(session_id),
+                        "service.call",
+                        "cancelled",
+                    );
+                }
+            }
+            self.pending_terminals.push(HubPendingTerminal {
+                session_id: session_id.to_owned(),
+                req_id: target_id,
+                outcome: Err(ErrorObject::new(ErrorCode::Cancelled, msg)),
+            });
+        }
+        Ok((res, forwarded_to_target))
     }
 
     fn plan_rpc_cancel(
@@ -2593,135 +2960,205 @@ impl MicrokernelHub {
         let parsed: RpcCancelParams = parse_params(params, "rpc.cancel")?;
         parsed.validate()?;
         self.ensure_dispatch_session(ctx);
-        let (cancelled, already_completed, forward) = {
-            let session = self
-                .dispatch_sessions
-                .get_mut(&ctx.session_id)
-                .ok_or_else(|| {
-                    CtlError::stream(ErrorCode::Unavailable, "dispatch session is not attached")
-                })?;
-            let (res, should_emit) = session
-                .inflight
-                .cancel(parsed.target_id, parsed.reason.as_deref())?;
-            (res.cancelled, res.already_completed, should_emit)
-        };
-        let mut forward_to_target = false;
-        if cancelled {
-            self.cancel_hub_cold_start_waiter(&ctx.session_id, parsed.target_id);
-            if let Some(fwd) = self
-                .forwarded_calls
-                .remove(&(ctx.session_id.clone(), parsed.target_id))
-            {
-                self.inflight_calls = self.inflight_calls.saturating_sub(1);
-                forward_to_target = true;
-                let mut cancel_params = Map::new();
-                cancel_params.insert("target_id".into(), Value::from(fwd.caller_req_id));
-                if let Some(reason) = parsed.reason.as_deref() {
-                    cancel_params.insert("reason".into(), Value::String(reason.to_owned()));
-                }
-                self.pending_notifies.push(HubPendingNotify {
-                    session_id: fwd.target_session_id.clone(),
-                    method: "rpc.cancel".to_owned(),
-                    params: cancel_params.clone(),
-                });
-                let msg = match parsed.reason.as_deref() {
-                    Some(r) => format!("request {} cancelled: {r}", parsed.target_id),
-                    None => format!("request {} cancelled", parsed.target_id),
-                };
-                self.pending_terminals.push(HubPendingTerminal {
-                    session_id: ctx.session_id.clone(),
-                    req_id: parsed.target_id,
-                    outcome: Err(ErrorObject::new(ErrorCode::Cancelled, msg)),
-                });
-                if !fwd.skip_journal {
-                    self.record_terminal_call_outcome(
-                        Some(&ctx.session_id),
-                        "service.call",
-                        "cancelled",
-                    );
-                }
-            } else {
-                let msg = match parsed.reason.as_deref() {
-                    Some(r) => format!("request {} cancelled: {r}", parsed.target_id),
-                    None => format!("request {} cancelled", parsed.target_id),
-                };
-                self.pending_terminals.push(HubPendingTerminal {
-                    session_id: ctx.session_id.clone(),
-                    req_id: parsed.target_id,
-                    outcome: Err(ErrorObject::new(ErrorCode::Cancelled, msg)),
-                });
-            }
-        }
+        let (res, forward_to_target) =
+            self.cancel_request_inner(&ctx.session_id, parsed.target_id, parsed.reason.as_deref())?;
         let mut out = Map::new();
-        out.insert("target_id".into(), Value::from(parsed.target_id));
-        out.insert("cancelled".into(), Value::Bool(cancelled));
-        out.insert("already_completed".into(), Value::Bool(already_completed));
-        let mut effects = vec![DispatchEffect::CancelPeerRequest {
-            target_id: parsed.target_id,
-            cancelled,
-            forward_to_target,
-        }];
-        if forward_to_target {
-            effects.push(DispatchEffect::Notify {
-                session_id: self
-                    .pending_notifies
-                    .last()
-                    .map(|n| n.session_id.clone())
-                    .unwrap_or_default(),
-                method: "rpc.cancel".to_owned(),
-                params: self
-                    .pending_notifies
-                    .last()
-                    .map(|n| n.params.clone())
-                    .unwrap_or_default(),
-            });
-        }
-        effects.push(DispatchEffect::ReplyOk { result: out });
-        let _ = forward;
-        Ok(effects)
+        out.insert("target_id".into(), Value::from(res.target_id));
+        out.insert("cancelled".into(), Value::Bool(res.cancelled));
+        out.insert(
+            "already_completed".into(),
+            Value::Bool(res.already_completed),
+        );
+        Ok(vec![
+            DispatchEffect::CancelPeerRequest {
+                target_id: res.target_id,
+                cancelled: res.cancelled,
+                forward_to_target,
+            },
+            DispatchEffect::ReplyOk { result: out },
+        ])
     }
 
-    fn enqueue_hub_cold_start(
+    fn enqueue_hub_cold_start(&mut self, req: ColdStartEnqueue<'_>) -> bool {
+        let now = self.clock.now_ms();
+        let group_budget_ms = self.config.cold_start_timeout_ms.max(50);
+        let group_deadline = now.saturating_add(group_budget_ms);
+        let waiter_budget_ms = req
+            .timeout_ms
+            .map(|ms| ms.min(group_budget_ms))
+            .unwrap_or(group_budget_ms)
+            .max(50);
+        let waiter_deadline = now.saturating_add(waiter_budget_ms);
+        let waiter = HubColdStartWaiter {
+            caller_session_id: req.caller_session_id.to_owned(),
+            caller_req_id: req.caller_req_id,
+            deadline_mono_ms: waiter_deadline,
+            payload: req.payload,
+        };
+        if let Some(group) = self.cold_starts.get_mut(req.service_id) {
+            group.deadline_mono_ms = group.deadline_mono_ms.max(waiter_deadline);
+            group.timeout_budget_ms = group.timeout_budget_ms.max(waiter_budget_ms);
+            group.waiters.push(waiter);
+            return false;
+        }
+        let launch_gen = self.alloc_cold_start_gen();
+        self.cold_starts.insert(
+            req.service_id.to_owned(),
+            HubColdStart {
+                launch_gen,
+                deadline_mono_ms: group_deadline,
+                timeout_budget_ms: group_budget_ms,
+                launch_detail: None,
+                recovery_cmd: format!("owo component restart {}", req.service_id),
+                waiters: vec![waiter],
+                supervisor_initiated: false,
+            },
+        );
+        true
+    }
+
+    fn build_cold_start_launch_job(&self, service_id: &str) -> Option<PendingColdStartLaunch> {
+        let launch_gen = self.cold_starts.get(service_id)?.launch_gen;
+        let spec = self
+            .registry
+            .launch_spec(service_id)
+            .filter(|s| s.is_launchable())
+            .cloned()?;
+        Some(PendingColdStartLaunch {
+            service_id: service_id.to_owned(),
+            launch_gen,
+            spec,
+            launcher: self.launcher(),
+            socket_path: self.socket_path_clone(),
+        })
+    }
+
+    fn enqueue_supervisor_launch(&mut self, service_id: &str) -> Option<PendingColdStartLaunch> {
+        if self.is_draining()
+            || self.cold_starts.contains_key(service_id)
+            || self
+                .registry
+                .get(service_id)
+                .is_some_and(|svc| svc.online)
+        {
+            return None;
+        }
+        let spec = self
+            .registry
+            .launch_spec(service_id)
+            .filter(|s| s.is_launchable())
+            .cloned()?;
+        let launch_gen = self.alloc_cold_start_gen();
+        let now_mono = self.clock.now_ms();
+        let group_budget_ms = self
+            .config
+            .cold_start_timeout_ms
+            .min(self.supervisor_boot_grace_ms())
+            .max(50);
+        self.cold_starts.insert(
+            service_id.to_owned(),
+            HubColdStart {
+                launch_gen,
+                deadline_mono_ms: now_mono.saturating_add(group_budget_ms),
+                timeout_budget_ms: group_budget_ms,
+                launch_detail: None,
+                recovery_cmd: format!("owo component restart {service_id}"),
+                waiters: Vec::new(),
+                supervisor_initiated: true,
+            },
+        );
+        Some(PendingColdStartLaunch {
+            service_id: service_id.to_owned(),
+            launch_gen,
+            spec,
+            launcher: self.launcher(),
+            socket_path: self.socket_path_clone(),
+        })
+    }
+
+    fn poll_supervisor_launches(&mut self) -> Vec<PendingColdStartLaunch> {
+        let due = self.poll_supervisor_due();
+        due.into_iter()
+            .filter_map(|service_id| self.enqueue_supervisor_launch(&service_id))
+            .collect()
+    }
+
+    fn on_cold_start_launch_completed(
         &mut self,
         service_id: &str,
-        caller_session_id: &str,
-        caller_req_id: u64,
-        timeout_ms: Option<u64>,
-        kind: &str,
-        skip_journal: bool,
+        launch_gen: u64,
+        result: Result<LaunchOutcome, LaunchFailure>,
     ) {
-        let now = self.clock.now_ms();
-        let budget = timeout_ms
-            .unwrap_or(self.config.cold_start_timeout_ms)
-            .clamp(50, self.config.cold_start_timeout_ms.max(50));
-        let deadline = now.saturating_add(budget);
-        let waiter = HubColdStartWaiter {
-            caller_session_id: caller_session_id.to_owned(),
-            caller_req_id,
-            deadline_mono_ms: deadline,
-            kind: kind.to_owned(),
-            cancelled: false,
-            skip_journal,
-        };
-        self.cold_starts
-            .entry(service_id.to_owned())
-            .and_modify(|group| {
-                group.deadline_mono_ms = group.deadline_mono_ms.max(deadline);
-                group.waiters.push(waiter.clone());
-            })
-            .or_insert(HubColdStart {
-                deadline_mono_ms: deadline,
-                waiters: vec![waiter],
-            });
-    }
-
-    fn cancel_hub_cold_start_waiter(&mut self, session_id: &str, req_id: u64) {
-        for group in self.cold_starts.values_mut() {
-            for waiter in &mut group.waiters {
-                if waiter.caller_session_id == session_id && waiter.caller_req_id == req_id {
-                    waiter.cancelled = true;
+        let already_online = self.registry.get(service_id).is_some_and(|s| s.online);
+        if already_online {
+            self.resume_cold_starts_after_register(service_id);
+            return;
+        }
+        // Ignore stale completions from an expired or superseded singleflight launch.
+        if !self
+            .cold_starts
+            .get(service_id)
+            .is_some_and(|g| g.launch_gen == launch_gen)
+        {
+            return;
+        }
+        match result {
+            Ok(outcome) => {
+                if let Some(group) = self.cold_starts.get_mut(service_id) {
+                    if outcome.detail.is_some() {
+                        group.launch_detail = outcome.detail;
+                    }
                 }
             }
+            Err(failure) => {
+                self.fail_cold_start_launch(service_id, Some(launch_gen), failure);
+            }
+        }
+    }
+
+    fn fail_cold_start_launch(
+        &mut self,
+        service_id: &str,
+        expected_gen: Option<u64>,
+        failure: LaunchFailure,
+    ) {
+        if let Some(gen_id) = expected_gen {
+            if !self
+                .cold_starts
+                .get(service_id)
+                .is_some_and(|g| g.launch_gen == gen_id)
+            {
+                return;
+            }
+        }
+        let Some(group) = self.cold_starts.remove(service_id) else {
+            return;
+        };
+        let err = cold_start_error(
+            ErrorCode::Unavailable,
+            service_id,
+            "cold_start_failed",
+            &failure.message,
+            failure.stderr_tail.as_deref(),
+            &failure.recovery_cmd,
+        )
+        .to_error_object();
+        for waiter in group.waiters {
+            if self.complete_inflight_only(&waiter.caller_session_id, waiter.caller_req_id) {
+                self.pending_terminals.push(HubPendingTerminal {
+                    session_id: waiter.caller_session_id,
+                    req_id: waiter.caller_req_id,
+                    outcome: Err(err.clone()),
+                });
+            }
+        }
+    }
+
+    fn remove_cold_start_waiter(&mut self, session_id: &str, req_id: u64) {
+        for group in self.cold_starts.values_mut() {
+            group
+                .waiters
+                .retain(|w| !(w.caller_session_id == session_id && w.caller_req_id == req_id));
         }
     }
 
@@ -2737,14 +3174,13 @@ impl MicrokernelHub {
             )
             .to_error_object();
             for waiter in group.waiters {
-                if waiter.cancelled {
-                    continue;
+                if self.complete_inflight_only(&waiter.caller_session_id, waiter.caller_req_id) {
+                    self.pending_terminals.push(HubPendingTerminal {
+                        session_id: waiter.caller_session_id,
+                        req_id: waiter.caller_req_id,
+                        outcome: Err(err.clone()),
+                    });
                 }
-                self.pending_terminals.push(HubPendingTerminal {
-                    session_id: waiter.caller_session_id,
-                    req_id: waiter.caller_req_id,
-                    outcome: Err(err.clone()),
-                });
             }
         }
     }
@@ -2756,44 +3192,155 @@ impl MicrokernelHub {
             .filter(|(_, fwd)| fwd.target_service_id == service_id)
             .map(|(k, _)| k.clone())
             .collect();
+        self.fail_forwarded_call_keys(keys, reason);
+    }
+
+    fn fail_hub_waiters_for_session(&mut self, target_session_id: &str, reason: &str) {
+        let keys: Vec<(String, u64)> = self
+            .forwarded_calls
+            .iter()
+            .filter(|(_, fwd)| fwd.target_session_id == target_session_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        self.fail_forwarded_call_keys(keys, reason);
+    }
+
+    fn fail_forwarded_call_keys(&mut self, keys: Vec<(String, u64)>, reason: &str) {
         for key in keys {
-            if let Some(fwd) = self.forwarded_calls.remove(&key) {
-                self.inflight_calls = self.inflight_calls.saturating_sub(1);
-                self.pending_terminals.push(HubPendingTerminal {
-                    session_id: fwd.caller_session_id,
-                    req_id: fwd.caller_req_id,
-                    outcome: Err(ErrorObject::new(
-                        ErrorCode::Unavailable,
-                        format!("service '{service_id}' {reason}"),
-                    )),
-                });
+            if let Some(fwd) = self.evict_uncompleted_forwarded_call(&key) {
+                if self.complete_inflight_only(&fwd.caller_session_id, fwd.caller_req_id) {
+                    self.pending_terminals.push(HubPendingTerminal {
+                        session_id: fwd.caller_session_id,
+                        req_id: fwd.caller_req_id,
+                        outcome: Err(ErrorObject::new(
+                            ErrorCode::Unavailable,
+                            format!(
+                                "service '{}' became unavailable ({reason})",
+                                fwd.target_service_id
+                            ),
+                        )
+                        .with_retryable(true)),
+                    });
+                }
             }
         }
     }
 
-    /// Completes a forwarded call and journals the terminal outcome.
+    fn cleanup_dispatch_session(&mut self, session_id: &str) {
+        self.dispatch_sessions.remove(session_id);
+        for group in self.cold_starts.values_mut() {
+            group
+                .waiters
+                .retain(|w| w.caller_session_id != session_id);
+        }
+        self.pending_notifies
+            .retain(|n| n.session_id != session_id);
+        self.pending_pings.retain(|sid| sid != session_id);
+        self.pending_terminals
+            .retain(|t| t.session_id != session_id);
+        self.pending_replays.retain(|r| match r {
+            HubColdStartReplay::ServiceCall {
+                caller_session_id, ..
+            }
+            | HubColdStartReplay::StreamOpen {
+                caller_session_id, ..
+            } => caller_session_id != session_id,
+        });
+        let caller_keys: Vec<(String, u64)> = self
+            .forwarded_calls
+            .keys()
+            .filter(|(sid, _)| sid == session_id)
+            .cloned()
+            .collect();
+        for key in caller_keys {
+            let _ = self.evict_uncompleted_forwarded_call(&key);
+        }
+        self.fail_hub_waiters_for_session(session_id, "disconnected");
+    }
+
+    fn pending_target_req_ids(&self, target_session_id: &str) -> HashSet<u64> {
+        self.forwarded_by_target
+            .keys()
+            .filter(|(sid, _)| sid == target_session_id)
+            .map(|(_, req_id)| *req_id)
+            .collect()
+    }
+
+    fn take_forwarded_call_by_target(
+        &mut self,
+        target_session_id: &str,
+        target_req_id: u64,
+    ) -> Option<HubForwardedCall> {
+        let caller_key = self
+            .forwarded_by_target
+            .remove(&(target_session_id.to_owned(), target_req_id))?;
+        self.forwarded_calls.remove(&caller_key)
+    }
+
+    fn record_forwarded_call_completion(
+        &mut self,
+        fwd: &HubForwardedCall,
+        err_code: Option<ErrorCode>,
+    ) -> bool {
+        let now = self.clock.now_ms();
+        match err_code {
+            None => self
+                .registry
+                .record_call_success(&fwd.target_service_id, now),
+            Some(code) => self
+                .registry
+                .record_call_error(&fwd.target_service_id, code, now),
+        }
+        let completed = self.complete_inflight_only(&fwd.caller_session_id, fwd.caller_req_id);
+        if completed && !fwd.skip_journal {
+            let label = err_code.map_or("ok", ErrorCode::as_str);
+            self.record_terminal_call_outcome(
+                Some(&fwd.caller_session_id),
+                "service.call",
+                label,
+            );
+        }
+        completed
+    }
+
+    fn abort_forwarded_call(
+        &mut self,
+        caller_session_id: &str,
+        caller_req_id: u64,
+        err: ErrorObject,
+    ) {
+        if self
+            .evict_uncompleted_forwarded_call(&(caller_session_id.to_owned(), caller_req_id))
+            .is_some()
+            && self.complete_inflight_only(caller_session_id, caller_req_id)
+        {
+            self.pending_terminals.push(HubPendingTerminal {
+                session_id: caller_session_id.to_owned(),
+                req_id: caller_req_id,
+                outcome: Err(err),
+            });
+        }
+    }
+
+    /// Completes an in-flight forwarded `service.call`, records its circuit-breaker outcome,
+    /// journals `service.call.<outcome>` unless `skip_journal` applies, and queues the terminal
+    /// reply in [`Self::take_pending_terminals`].
+    ///
+    /// Returns `false` if no active forwarded call or inflight request matched.
     pub fn complete_forwarded_call(
         &mut self,
         caller_session_id: &str,
         caller_req_id: u64,
         outcome: Result<Map<String, Value>, ErrorObject>,
     ) -> bool {
-        let Some(fwd) = self
-            .forwarded_calls
-            .remove(&(caller_session_id.to_owned(), caller_req_id))
+        let Some(fwd) =
+            self.take_completed_forwarded_call_by_caller(caller_session_id, caller_req_id)
         else {
             return false;
         };
-        self.inflight_calls = self.inflight_calls.saturating_sub(1);
-        if let Some(session) = self.dispatch_sessions.get_mut(caller_session_id) {
-            let _ = session.inflight.complete(caller_req_id);
-        }
-        let label = match &outcome {
-            Ok(_) => "ok",
-            Err(err) => err.code.as_str(),
-        };
-        if !fwd.skip_journal {
-            self.record_terminal_call_outcome(Some(caller_session_id), "service.call", label);
+        let err_code = outcome.as_ref().err().map(|e| e.code);
+        if !self.record_forwarded_call_completion(&fwd, err_code) {
+            return false;
         }
         self.pending_terminals.push(HubPendingTerminal {
             session_id: caller_session_id.to_owned(),
@@ -2803,7 +3350,13 @@ impl MicrokernelHub {
         true
     }
 
-    /// Sweeps expired forwarded calls and cold-start waiters using the hub clock.
+    /// Sweeps expired forwarded calls and cold-start waiters using the hub's monotonic clock.
+    ///
+    /// For expired forwarded calls: increments `expired_calls`, records a `Timeout` error on the
+    /// target circuit breaker, schedules a health-probe `Ping` when the target uses a live
+    /// transport, journals `service.call.timeout` unless `skip_journal` applies, and queues a
+    /// `Timeout` terminal reply. For expired cold-start waiters: queues a `cold_start_timeout`
+    /// terminal error carrying any recent `stderr_tail`.
     pub fn sweep_dispatch_deadlines(&mut self) {
         let now = self.clock.now_ms();
         let expired_keys: Vec<(String, u64)> = self
@@ -2812,96 +3365,211 @@ impl MicrokernelHub {
             .filter(|(_, fwd)| now >= fwd.deadline_mono_ms)
             .map(|(k, _)| k.clone())
             .collect();
-        for key in expired_keys {
-            if let Some(fwd) = self.forwarded_calls.remove(&key) {
-                self.inflight_calls = self.inflight_calls.saturating_sub(1);
+        for (caller_sid, caller_req_id) in expired_keys {
+            if let Some(fwd) =
+                self.take_completed_forwarded_call_by_caller(&caller_sid, caller_req_id)
+            {
                 self.expired_calls = self.expired_calls.saturating_add(1);
-                if let Some(session) = self.dispatch_sessions.get_mut(&fwd.caller_session_id) {
-                    let _ = session.inflight.complete(fwd.caller_req_id);
+                self.registry
+                    .record_call_error(&fwd.target_service_id, ErrorCode::Timeout, now);
+                let target_is_live = self
+                    .dispatch_sessions
+                    .get(&fwd.target_session_id)
+                    .is_some_and(|s| s.live_transport);
+                if self
+                    .registry
+                    .begin_health_probe(&fwd.target_service_id, now)
+                    .is_ok()
+                    && target_is_live
+                {
+                    self.pending_pings.push(fwd.target_session_id);
                 }
-                if !fwd.skip_journal {
-                    self.record_terminal_call_outcome(
-                        Some(&fwd.caller_session_id),
-                        "service.call",
-                        "timeout",
-                    );
-                }
-                self.pending_terminals.push(HubPendingTerminal {
-                    session_id: fwd.caller_session_id,
-                    req_id: fwd.caller_req_id,
-                    outcome: Err(ErrorObject::new(
-                        ErrorCode::Timeout,
-                        format!("service.call to '{}' timed out", fwd.target_service_id),
-                    )),
-                });
-            }
-        }
-        let expired_services: Vec<String> = self
-            .cold_starts
-            .iter()
-            .filter(|(_, group)| now >= group.deadline_mono_ms)
-            .map(|(sid, _)| sid.clone())
-            .collect();
-        for service_id in expired_services {
-            if let Some(group) = self.cold_starts.remove(&service_id) {
-                for waiter in group.waiters {
-                    if waiter.cancelled {
-                        continue;
+                if self.complete_inflight_only(&fwd.caller_session_id, fwd.caller_req_id) {
+                    if !fwd.skip_journal {
+                        self.record_terminal_call_outcome(
+                            Some(&fwd.caller_session_id),
+                            "service.call",
+                            "timeout",
+                        );
                     }
                     self.pending_terminals.push(HubPendingTerminal {
-                        session_id: waiter.caller_session_id,
-                        req_id: waiter.caller_req_id,
+                        session_id: fwd.caller_session_id,
+                        req_id: fwd.caller_req_id,
                         outcome: Err(ErrorObject::new(
                             ErrorCode::Timeout,
-                            format!("cold-start of '{service_id}' timed out"),
-                        )),
+                            format!("service.call to '{}' timed out", fwd.target_service_id),
+                        )
+                        .with_retryable(true)),
                     });
                 }
+            }
+        }
+        let mut timed_out_cold_starts: Vec<(String, u64, Option<String>, String, HubColdStartWaiter)> =
+            Vec::new();
+        let mut empty_cold_starts: Vec<String> = Vec::new();
+        for (service_id, group) in &mut self.cold_starts {
+            let group_expired = now >= group.deadline_mono_ms;
+            let mut remaining = Vec::new();
+            for waiter in group.waiters.drain(..) {
+                if group_expired || now >= waiter.deadline_mono_ms {
+                    timed_out_cold_starts.push((
+                        service_id.clone(),
+                        group.timeout_budget_ms,
+                        group.launch_detail.clone(),
+                        group.recovery_cmd.clone(),
+                        waiter,
+                    ));
+                } else {
+                    remaining.push(waiter);
+                }
+            }
+            group.waiters = remaining;
+            if group_expired || (!group.supervisor_initiated && group.waiters.is_empty()) {
+                empty_cold_starts.push(service_id.clone());
+            }
+        }
+        for service_id in empty_cold_starts {
+            self.cold_starts.remove(&service_id);
+        }
+        for (service_id, budget_ms, launch_detail, recovery_cmd, waiter) in timed_out_cold_starts {
+            if self.complete_inflight_only(&waiter.caller_session_id, waiter.caller_req_id) {
+                let stderr_tail = self
+                    .launcher
+                    .recent_stderr_tail(&service_id)
+                    .or(launch_detail);
+                let err = cold_start_error(
+                    ErrorCode::Timeout,
+                    &service_id,
+                    "cold_start_timeout",
+                    &format!(
+                        "cold-start for service '{service_id}' timed out after {budget_ms}ms waiting for service.register"
+                    ),
+                    stderr_tail.as_deref(),
+                    &recovery_cmd,
+                )
+                .to_error_object();
+                self.pending_terminals.push(HubPendingTerminal {
+                    session_id: waiter.caller_session_id,
+                    req_id: waiter.caller_req_id,
+                    outcome: Err(err),
+                });
             }
         }
     }
 
-    /// Replays non-cancelled cold-start waiters after `service.register`.
+    /// Resumes non-cancelled cold-start waiters after `service_id` completes `service.register`.
+    ///
+    /// Completes `service.start` waiters into [`Self::take_pending_terminals`], queues live
+    /// `service.call` / `stream.open` waiters for `ReactorRuntime::flush_dispatch_io`, and
+    /// replays in-process `service.call` / `stream.open` waiters through the same validation,
+    /// Pillar 5 approval, journaling, and stream-broker path.
     pub fn resume_cold_starts_after_register(&mut self, service_id: &str) {
         let Some(group) = self.cold_starts.remove(service_id) else {
             return;
         };
+        let online_pid = self
+            .registry
+            .get(service_id)
+            .filter(|s| s.online)
+            .and_then(|s| u32::try_from(s.owner.pid).ok());
         for waiter in group.waiters {
-            if waiter.cancelled {
+            if !self.is_dispatch_request_active(&waiter.caller_session_id, waiter.caller_req_id) {
                 continue;
             }
-            match waiter.kind.as_str() {
-                "service.start" => {
-                    let mut out = Map::new();
-                    out.insert("started".into(), Value::Bool(true));
-                    out.insert("already_running".into(), Value::Bool(false));
-                    out.insert("service_id".into(), Value::String(service_id.to_owned()));
-                    self.pending_terminals.push(HubPendingTerminal {
-                        session_id: waiter.caller_session_id,
-                        req_id: waiter.caller_req_id,
-                        outcome: Ok(out),
-                    });
+            let Some((caller_is_live, caller_ctx)) = self
+                .dispatch_sessions
+                .get(&waiter.caller_session_id)
+                .map(|s| (s.live_transport, s.ctx.clone()))
+            else {
+                continue;
+            };
+            match waiter.payload {
+                HubColdStartWaiterPayload::ServiceStart => {
+                    if self.complete_inflight_only(&waiter.caller_session_id, waiter.caller_req_id)
+                    {
+                        let mut out = Map::new();
+                        out.insert("started".into(), Value::Bool(true));
+                        out.insert("already_running".into(), Value::Bool(false));
+                        out.insert("service_id".into(), Value::String(service_id.to_owned()));
+                        if let Some(pid) = online_pid {
+                            out.insert("pid".into(), Value::from(pid));
+                        }
+                        self.pending_terminals.push(HubPendingTerminal {
+                            session_id: waiter.caller_session_id,
+                            req_id: waiter.caller_req_id,
+                            outcome: Ok(out),
+                        });
+                    }
                 }
-                "service.call" => {
-                    if let Some(svc) = self.registry.get(service_id) {
-                        if svc.online {
-                            let target_session_id = svc.session_id.clone();
-                            self.forwarded_calls.insert(
-                                (waiter.caller_session_id.clone(), waiter.caller_req_id),
-                                HubForwardedCall {
-                                    caller_session_id: waiter.caller_session_id.clone(),
-                                    caller_req_id: waiter.caller_req_id,
-                                    target_session_id,
-                                    target_service_id: service_id.to_owned(),
-                                    deadline_mono_ms: waiter.deadline_mono_ms,
-                                    skip_journal: waiter.skip_journal,
-                                },
-                            );
-                            self.inflight_calls = self.inflight_calls.saturating_add(1);
+                HubColdStartWaiterPayload::ServiceCall { raw_params } => {
+                    if caller_is_live {
+                        self.pending_replays.push(HubColdStartReplay::ServiceCall {
+                            caller_session_id: waiter.caller_session_id,
+                            caller_req_id: waiter.caller_req_id,
+                            raw_params,
+                        });
+                    } else {
+                        let replay_res = RawValue::from_string(raw_params)
+                            .map_err(|err| {
+                                CtlError::InvalidParams(format!(
+                                    "invalid cold-start service.call params: {err}"
+                                ))
+                            })
+                            .and_then(|owned| {
+                                self.dispatch_raw_service_call(
+                                    &caller_ctx,
+                                    waiter.caller_req_id,
+                                    owned.as_ref(),
+                                    RawCallDispatchOpts {
+                                        max_frame_bytes: MAX_FRAME_BYTES,
+                                        allow_cold_start: false,
+                                        require_live_target: false,
+                                        defer_journal: false,
+                                    },
+                                )
+                            });
+                        if let Err(err) = replay_res {
+                            if self.complete_inflight_only(
+                                &waiter.caller_session_id,
+                                waiter.caller_req_id,
+                            ) {
+                                self.pending_terminals.push(HubPendingTerminal {
+                                    session_id: waiter.caller_session_id,
+                                    req_id: waiter.caller_req_id,
+                                    outcome: Err(err.to_error_object()),
+                                });
+                            }
                         }
                     }
                 }
-                _ => {}
+                HubColdStartWaiterPayload::StreamOpen { raw_params } => {
+                    if caller_is_live {
+                        self.pending_replays.push(HubColdStartReplay::StreamOpen {
+                            caller_session_id: waiter.caller_session_id,
+                            caller_req_id: waiter.caller_req_id,
+                            raw_params,
+                        });
+                    } else {
+                        let outcome = serde_json::from_str::<StreamOpenParams>(&raw_params)
+                            .map_err(|err| {
+                                CtlError::InvalidParams(format!(
+                                    "invalid cold-start stream.open params: {err}"
+                                ))
+                            })
+                            .and_then(|parsed| self.open_stream(&caller_ctx, &parsed))
+                            .and_then(|brokered| to_result_map(&brokered.result))
+                            .map_err(|err| err.to_error_object());
+                        if self
+                            .complete_inflight_only(&waiter.caller_session_id, waiter.caller_req_id)
+                        {
+                            self.pending_terminals.push(HubPendingTerminal {
+                                session_id: waiter.caller_session_id,
+                                req_id: waiter.caller_req_id,
+                                outcome,
+                            });
+                        }
+                    }
+                }
             }
         }
     }
@@ -2916,55 +3584,6 @@ impl MicrokernelHub {
         params.insert("outcome".into(), Value::String(outcome.to_owned()));
         params.insert("method".into(), Value::String(method.to_owned()));
         self.record_rpc_journal(session_id, "owod", &format!("{method}.{outcome}"), params);
-    }
-
-    /// Records a live forwarded `service.call` so `service.health` can report in-flight work.
-    pub fn note_live_forwarded_call(&mut self) {
-        self.inflight_calls = self.inflight_calls.saturating_add(1);
-    }
-
-    /// Tracks a live forwarded call in the hub table used by cancel, stop, and health.
-    pub fn track_live_forwarded_call(
-        &mut self,
-        caller_session_id: &str,
-        caller_req_id: u64,
-        target_session_id: &str,
-        target_service_id: &str,
-        timeout_ms: u64,
-        skip_journal: bool,
-    ) {
-        let deadline = self.clock.now_ms().saturating_add(timeout_ms);
-        let inserted = self
-            .forwarded_calls
-            .insert(
-                (caller_session_id.to_owned(), caller_req_id),
-                HubForwardedCall {
-                    caller_session_id: caller_session_id.to_owned(),
-                    caller_req_id,
-                    target_session_id: target_session_id.to_owned(),
-                    target_service_id: target_service_id.to_owned(),
-                    deadline_mono_ms: deadline,
-                    skip_journal,
-                },
-            )
-            .is_none();
-        if inserted {
-            self.inflight_calls = self.inflight_calls.saturating_add(1);
-        }
-    }
-
-    /// Records a live forwarded-call completion.
-    ///
-    /// Terminal journaling belongs to [`Self::complete_forwarded_call`], which knows
-    /// whether the original dispatch skipped the wire-replay journal.
-    pub fn note_live_forwarded_complete(&mut self, _session_id: Option<&str>, _outcome: &str) {
-        self.inflight_calls = self.inflight_calls.saturating_sub(1);
-    }
-
-    /// Records a live forwarded-call deadline expiry.
-    pub fn note_live_forwarded_timeout(&mut self, _session_id: Option<&str>) {
-        self.inflight_calls = self.inflight_calls.saturating_sub(1);
-        self.expired_calls = self.expired_calls.saturating_add(1);
     }
 
     /// Dispatches one request belonging strictly to the 5 frozen kernel primitives:
@@ -3022,54 +3641,52 @@ impl MicrokernelHub {
         effects: Vec<DispatchEffect>,
     ) -> Result<Map<String, Value>, CtlError> {
         let mut reply_ok = None;
-        let mut reply_err = None;
-        let mut start_service = None;
-        let mut stop_service: Option<(String, bool, bool, bool, Option<i32>)> = None;
+        let mut start_service: Option<(String, bool)> = None;
+        let mut stop_service: Option<(String, bool, bool, Option<i32>)> = None;
         let mut broker_stream = false;
         let mut pending = false;
         for effect in effects {
             match effect {
                 DispatchEffect::ReplyOk { result } => reply_ok = Some(result),
-                DispatchEffect::ReplyErr { error } => reply_err = Some(error),
                 DispatchEffect::EnqueueColdStart {
-                    service_id, kind, ..
-                } if kind == "service.start" => start_service = Some(service_id),
+                    service_id,
+                    kind,
+                    should_launch,
+                    ..
+                } if kind == "service.start" => start_service = Some((service_id, should_launch)),
                 DispatchEffect::StopService {
                     service_id,
-                    worker_stop,
                     clean_self_stop,
                     was_running,
                     running_pid,
                     ..
-                } => {
-                    stop_service = Some((
-                        service_id,
-                        worker_stop,
-                        clean_self_stop,
-                        was_running,
-                        running_pid,
-                    ))
-                }
+                } => stop_service = Some((service_id, clean_self_stop, was_running, running_pid)),
                 DispatchEffect::BrokerStreamHandoff { .. } => broker_stream = true,
                 DispatchEffect::Pending
                 | DispatchEffect::EnqueueColdStart { .. }
                 | DispatchEffect::ForwardCall { .. } => pending = true,
-                DispatchEffect::OffloadWorker { .. }
-                | DispatchEffect::CancelPeerRequest { .. }
-                | DispatchEffect::Notify { .. }
-                | DispatchEffect::FlushSubscriptions => {}
+                DispatchEffect::CancelPeerRequest { .. } => {}
             }
         }
         let finish = |hub: &mut Self, result: Result<Map<String, Value>, CtlError>| {
-            if let Some(session) = hub.dispatch_sessions.get_mut(&ctx.session_id) {
-                let _ = session.inflight.complete(req_id);
-            }
+            let _ = hub.complete_inflight_only(&ctx.session_id, req_id);
             result
         };
-        if let Some(error) = reply_err {
-            return finish(self, Err(CtlError::Remote(error)));
-        }
-        if let Some(service_id) = start_service {
+        if let Some((service_id, should_launch)) = start_service {
+            if !should_launch {
+                let mut pending_map = Map::new();
+                pending_map.insert("pending".into(), Value::Bool(true));
+                pending_map.insert("req_id".into(), Value::from(req_id));
+                return Ok(pending_map);
+            }
+            self.remove_cold_start_waiter(&ctx.session_id, req_id);
+            if self
+                .cold_starts
+                .get(&service_id)
+                .is_some_and(|g| !g.supervisor_initiated && g.waiters.is_empty())
+            {
+                self.cold_starts.remove(&service_id);
+            }
             let spec = match resolve_launchable_spec(&self.registry, &service_id) {
                 Ok(spec) => spec,
                 Err(err) => return finish(self, Err(err)),
@@ -3107,11 +3724,9 @@ impl MicrokernelHub {
             }
             return finish(self, Ok(out));
         }
-        if let Some((service_id, worker_stop, clean_self_stop, was_running, running_pid)) =
-            stop_service
-        {
+        if let Some((service_id, clean_self_stop, was_running, running_pid)) = stop_service {
             let spec = self.registry.launch_spec(&service_id).cloned();
-            let detail = if clean_self_stop || !worker_stop {
+            let detail = if clean_self_stop {
                 "clean self-stop".to_owned()
             } else {
                 match self
@@ -3221,6 +3836,9 @@ impl MicrokernelHub {
                     sup.on_online(&parsed.service_id);
                 }
                 ctx.service_id = Some(parsed.service_id);
+                if let Some(session) = self.dispatch_sessions.get_mut(&ctx.session_id) {
+                    session.ctx = ctx.clone();
+                }
                 to_result_map(&res)
             }
             "service.discover" | "abilities.get" => {
@@ -3262,140 +3880,6 @@ impl MicrokernelHub {
                 };
                 let res = self.registry.components(parsed.include_stopped);
                 to_result_map(&res)
-            }
-            "service.start" => {
-                let parsed: ServiceStartWireParams = parse_params(params, method)?;
-                if !is_valid_service_id(&parsed.service_id) {
-                    return Err(CtlError::InvalidParams(format!(
-                        "invalid service_id '{}'",
-                        parsed.service_id
-                    )));
-                }
-                if let Some(svc) = self.registry.get(&parsed.service_id) {
-                    if svc.online {
-                        let mut out = Map::new();
-                        out.insert("started".into(), Value::Bool(true));
-                        out.insert("already_running".into(), Value::Bool(true));
-                        out.insert("service_id".into(), Value::String(parsed.service_id));
-                        if let Ok(pid) = u32::try_from(svc.owner.pid) {
-                            out.insert("pid".into(), Value::from(pid));
-                        }
-                        return Ok(out);
-                    }
-                }
-                let now_mono = self.clock.now_ms();
-                if self.registry.is_in_boot_reconcile(now_mono) {
-                    let remaining = self
-                        .registry
-                        .boot_reconcile_remaining_ms(now_mono)
-                        .max(50);
-                    return Err(unavailable_service_error(
-                        &parsed.service_id,
-                        "boot_reconciling",
-                        Some(remaining),
-                        true,
-                    ));
-                }
-                let spec = resolve_launchable_spec(&self.registry, &parsed.service_id)?;
-                self.mark_supervisor_started(&parsed.service_id, now_mono);
-                let outcome = self
-                    .launcher
-                    .start_component(&parsed.service_id, &spec, self.socket_path.as_deref())
-                    .map_err(|failure| {
-                        cold_start_error(
-                            ErrorCode::Unavailable,
-                            &parsed.service_id,
-                            "cold_start_failed",
-                            &failure.message,
-                            failure.stderr_tail.as_deref(),
-                            &failure.recovery_cmd,
-                        )
-                    })?;
-                let mut out = Map::new();
-                out.insert("started".into(), Value::Bool(true));
-                out.insert("already_running".into(), Value::Bool(false));
-                out.insert("service_id".into(), Value::String(parsed.service_id));
-                out.insert("method".into(), Value::String(outcome.method));
-                if let Some(pid) = outcome.pid {
-                    out.insert("pid".into(), Value::from(pid));
-                }
-                if let Some(detail) = outcome.detail {
-                    out.insert("detail".into(), Value::String(detail));
-                }
-                Ok(out)
-            }
-            "service.stop" => {
-                let parsed: ServiceStopWireParams = parse_params(params, method)?;
-                if !is_valid_service_id(&parsed.service_id) {
-                    return Err(CtlError::InvalidParams(format!(
-                        "invalid service_id '{}'",
-                        parsed.service_id
-                    )));
-                }
-                let running_pid = self
-                    .registry
-                    .get(&parsed.service_id)
-                    .filter(|svc| svc.online)
-                    .map(|svc| svc.owner.pid);
-                let spec = self.registry.launch_spec(&parsed.service_id).cloned();
-                let known_component = self.registry.component_info(&parsed.service_id).is_some();
-                if running_pid.is_none() && !known_component {
-                    return Err(cold_start_error(
-                        ErrorCode::Unavailable,
-                        &parsed.service_id,
-                        "unknown_component",
-                        &format!("service '{}' is not registered or discovered", parsed.service_id),
-                        None,
-                        "owo component list",
-                    ));
-                }
-                if running_pid.is_none()
-                    && !spec.as_ref().is_some_and(ComponentLaunchSpec::is_launchable)
-                {
-                    return Err(cold_start_error(
-                        ErrorCode::Unavailable,
-                        &parsed.service_id,
-                        "cold_start_unsupported",
-                        &format!(
-                            "component '{}' is not running and has no launch spec",
-                            parsed.service_id
-                        ),
-                        None,
-                        "owo doctor",
-                    ));
-                }
-                let is_clean_self_stop = match running_pid {
-                    Some(_) => ctx.service_id.as_deref() == Some(parsed.service_id.as_str()),
-                    None => parsed.self_stop && ctx.role == PeerRole::Product,
-                };
-                let detail = if is_clean_self_stop {
-                    "clean self-stop".to_owned()
-                } else {
-                    self.launcher
-                        .stop_component(&parsed.service_id, spec.as_ref(), running_pid)
-                        .map_err(|failure| {
-                            cold_start_error(
-                                ErrorCode::Unavailable,
-                                &parsed.service_id,
-                                "stop_failed",
-                                &failure.message,
-                                failure.stderr_tail.as_deref(),
-                                &failure.recovery_cmd,
-                            )
-                        })?
-                };
-                let now_mono = self.clock.now_ms();
-                self.mark_supervisor_stopped(&parsed.service_id);
-                let was_running = self
-                    .registry
-                    .mark_service_stopped(&parsed.service_id, now_mono)
-                    .is_some();
-                let mut out = Map::new();
-                out.insert("stopped".into(), Value::Bool(true));
-                out.insert("was_running".into(), Value::Bool(was_running));
-                out.insert("service_id".into(), Value::String(parsed.service_id));
-                out.insert("detail".into(), Value::String(detail));
-                Ok(out)
             }
 
             // 2. `config.*` primitive family
@@ -3621,23 +4105,6 @@ impl MicrokernelHub {
                 Ok(out)
             }
 
-            // 5. `stream.open` primitive
-            "stream.open" => {
-                let parsed: StreamOpenParams = parse_params(params, method)?;
-                let brokered = self.open_stream(ctx, &parsed)?;
-                to_result_map(&brokered.result)
-            }
-
-            // Protocol control verb (cancel)
-            "rpc.cancel" => {
-                let parsed: RpcCancelParams = parse_params(params, method)?;
-                parsed.validate()?;
-                let mut out = Map::new();
-                out.insert("target_id".into(), Value::from(parsed.target_id));
-                out.insert("cancelled".into(), Value::Bool(false));
-                Ok(out)
-            }
-
             // Strict 5-primitive freeze: reject any 6th kernel verb fail-closed.
             other => Err(CtlError::stream(
                 ErrorCode::MethodNotFound,
@@ -3694,6 +4161,12 @@ impl MicrokernelHub {
             "rpc.cancel" => {
                 let parsed: RpcCancelParams = parse_params(params, method)?;
                 parsed.validate()?;
+                self.ensure_dispatch_session(ctx);
+                let _ = self.cancel_request_inner(
+                    &ctx.session_id,
+                    parsed.target_id,
+                    parsed.reason.as_deref(),
+                )?;
                 Ok(())
             }
             other => Err(CtlError::stream(
@@ -4555,6 +5028,7 @@ enum WorkerJob {
     },
     ColdStartLaunch {
         service_id: String,
+        launch_gen: u64,
         spec: ComponentLaunchSpec,
         launcher: Arc<dyn ComponentLauncher>,
         socket_path: Option<PathBuf>,
@@ -4596,6 +5070,7 @@ enum WorkerCompletion {
     },
     ColdStartLaunched {
         service_id: String,
+        launch_gen: u64,
         result: Result<LaunchOutcome, LaunchFailure>,
     },
     ComponentStopped {
@@ -4772,12 +5247,17 @@ fn execute_worker_job(job: WorkerJob) -> WorkerCompletion {
         }
         WorkerJob::ColdStartLaunch {
             service_id,
+            launch_gen,
             spec,
             launcher,
             socket_path,
         } => {
             let result = launcher.start_component(&service_id, &spec, socket_path.as_deref());
-            WorkerCompletion::ColdStartLaunched { service_id, result }
+            WorkerCompletion::ColdStartLaunched {
+                service_id,
+                launch_gen,
+                result,
+            }
         }
         WorkerJob::StopComponent {
             peer_token,
@@ -4888,20 +5368,6 @@ fn execute_worker_job(job: WorkerJob) -> WorkerCompletion {
     }
 }
 
-/// Non-blocking waiter stored on the target service's reactor peer state so mutual/concurrent
-/// `service.call`s between two services never block or deadlock.
-struct PendingForward {
-    caller_token: usize,
-    caller_req_id: u64,
-    target_service_id: String,
-    deadline_mono_ms: u64,
-}
-
-struct ForwardedCallHandle {
-    target_token: usize,
-    target_req_id: u64,
-}
-
 /// Non-blocking state while awaiting the caller's single `SCM_RIGHTS` `O_RDONLY` regular-file FD
 /// immediately following a `stream.open` (`transport: "fd", fd_kind: "blob"`) request.
 struct PendingBlobHandoff {
@@ -4927,20 +5393,8 @@ enum OutboundItem {
 struct ActivePeer {
     ctx: SessionContext,
     max_frame_bytes: usize,
-    next_even_id: u64,
-    inflight: InflightTracker,
-    pending: HashMap<u64, PendingForward>,
-    forwarded_calls: HashMap<u64, ForwardedCallHandle>,
     pending_blob: Option<PendingBlobHandoff>,
     registered_service: Option<String>,
-}
-
-impl ActivePeer {
-    fn alloc_even_id(&mut self) -> u64 {
-        let id = self.next_even_id;
-        self.next_even_id = self.next_even_id.saturating_add(2);
-        id
-    }
 }
 
 enum PeerPhase {
@@ -5128,7 +5582,6 @@ impl HubServer {
                     worker_pool,
                     peers: HashMap::new(),
                     session_to_token: HashMap::new(),
-                    inflight_cold_starts: HashMap::new(),
                     next_seq: 1,
                     next_token: TOKEN_PEER_BASE,
                 };
@@ -5223,28 +5676,6 @@ impl Drop for HubServer {
     }
 }
 
-enum ColdStartWaiterKind {
-    ServiceCall { params_raw: Box<RawValue> },
-    ServiceStart,
-    StreamOpen { raw_params: String },
-}
-
-struct ColdStartWaiter {
-    caller_token: usize,
-    caller_req_id: u64,
-    deadline_mono_ms: u64,
-    kind: ColdStartWaiterKind,
-}
-
-struct InflightColdStart {
-    deadline_mono_ms: u64,
-    timeout_budget_ms: u64,
-    launch_detail: Option<String>,
-    recovery_cmd: String,
-    waiters: Vec<ColdStartWaiter>,
-    supervisor_initiated: bool,
-}
-
 struct ReactorRuntime {
     listener: CtlUnixListener,
     reactor: Reactor,
@@ -5253,7 +5684,6 @@ struct ReactorRuntime {
     worker_pool: WorkerPool,
     peers: HashMap<usize, PeerState>,
     session_to_token: HashMap<String, usize>,
-    inflight_cold_starts: HashMap<String, InflightColdStart>,
     next_seq: u64,
     next_token: usize,
 }
@@ -5350,6 +5780,7 @@ impl ReactorRuntime {
             match cmd {
                 ReactorCommand::Stop => return true,
                 ReactorCommand::Wake => {
+                    self.flush_dispatch_io();
                     self.flush_hub_subscriptions();
                 }
                 ReactorCommand::DrainAndStop { notify, ack } => {
@@ -5484,19 +5915,9 @@ impl ReactorRuntime {
                 consider(blocked_since.saturating_add(SLOW_CONSUMER_WRITE_DEADLINE_MS));
             }
             if let PeerPhase::Active(ref active) = peer.phase {
-                for waiter in active.pending.values() {
-                    consider(waiter.deadline_mono_ms);
-                }
                 if let Some(ref blob) = active.pending_blob {
                     consider(blob.deadline_mono_ms);
                 }
-            }
-        }
-
-        for inflight in self.inflight_cold_starts.values() {
-            consider(inflight.deadline_mono_ms);
-            for waiter in &inflight.waiters {
-                consider(waiter.deadline_mono_ms);
             }
         }
 
@@ -5560,165 +5981,31 @@ impl ReactorRuntime {
             );
         }
 
-        // 2. Sweep timed-out forwarded RPC waiters and arm on-demand 2s health probes.
-        let mut expired_entries: Vec<(usize, PendingForward)> = Vec::new();
-        for (&target_token, peer) in &mut self.peers {
-            if let PeerPhase::Active(ref mut active) = peer.phase {
-                let expired_ids: Vec<u64> = active
-                    .pending
-                    .iter()
-                    .filter(|(_, w)| now_mono_ms >= w.deadline_mono_ms)
-                    .map(|(&id, _)| id)
-                    .collect();
-                for id in expired_ids {
-                    if let Some(waiter) = active.pending.remove(&id) {
-                        expired_entries.push((target_token, waiter));
-                    }
-                }
-            }
-        }
-        for (target_token, waiter) in expired_entries {
-            let mut armed_probe = false;
-            if let Ok(mut guard) = self.hub.lock() {
-                guard.registry_mut().record_call_error(
-                    &waiter.target_service_id,
-                    ErrorCode::Timeout,
-                    now_mono_ms,
-                );
-                let caller_session =
-                    self.peers
-                        .get(&waiter.caller_token)
-                        .and_then(|p| match &p.phase {
-                            PeerPhase::Active(active) => Some(active.ctx.session_id.clone()),
-                            PeerPhase::Handshaking { .. } => None,
-                        });
-                if let Some(session_id) = caller_session.as_deref() {
-                    if !guard.complete_forwarded_call(
-                        session_id,
-                        waiter.caller_req_id,
-                        Err(ErrorObject::new(
-                            ErrorCode::Timeout,
-                            format!("service.call to '{}' timed out", waiter.target_service_id),
-                        )),
-                    ) {
-                        guard.note_live_forwarded_timeout(Some(session_id));
-                    } else {
-                        guard.expired_calls = guard.expired_calls.saturating_add(1);
-                        let _ = guard.take_pending_terminals();
-                    }
-                } else {
-                    guard.note_live_forwarded_timeout(None);
-                }
-                armed_probe = guard
-                    .registry_mut()
-                    .begin_health_probe(&waiter.target_service_id, now_mono_ms)
-                    .is_ok();
-            }
-            if armed_probe {
-                self.enqueue_envelope(
-                    target_token,
-                    &Envelope::Ping {
-                        ts_ms: now_unix_ms(),
-                    },
-                );
-            }
-            self.finish_peer_request_err(
-                waiter.caller_token,
-                waiter.caller_req_id,
-                ErrorObject::new(
-                    ErrorCode::Timeout,
-                    format!("service.call to '{}' timed out", waiter.target_service_id),
-                )
-                .with_retryable(true),
-            );
-        }
+        let (evicted, due_launches) = if let Ok(mut guard) = self.hub.lock() {
+            guard.sweep_dispatch_deadlines();
+            let evicted = guard
+                .run_maintenance(Duration::ZERO)
+                .ok()
+                .map(|r| r.evicted_services)
+                .unwrap_or_default();
+            let due_launches = guard.poll_supervisor_launches();
+            (evicted, due_launches)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
-        // 3. Sweep timed-out cold-start waiters (`<= 5s` bounded registration timeout).
-        let mut timed_out_cold_starts: Vec<(String, u64, Option<String>, String, ColdStartWaiter)> =
-            Vec::new();
-        let mut empty_cold_starts: Vec<String> = Vec::new();
-        for (service_id, inflight) in &mut self.inflight_cold_starts {
-            let group_expired = now_mono_ms >= inflight.deadline_mono_ms;
-            let mut remaining = Vec::new();
-            for waiter in inflight.waiters.drain(..) {
-                if group_expired || now_mono_ms >= waiter.deadline_mono_ms {
-                    timed_out_cold_starts.push((
-                        service_id.clone(),
-                        inflight.timeout_budget_ms,
-                        inflight.launch_detail.clone(),
-                        inflight.recovery_cmd.clone(),
-                        waiter,
-                    ));
-                } else {
-                    remaining.push(waiter);
-                }
-            }
-            inflight.waiters = remaining;
-            if group_expired || (!inflight.supervisor_initiated && inflight.waiters.is_empty()) {
-                empty_cold_starts.push(service_id.clone());
-            }
-        }
-        for service_id in empty_cold_starts {
-            self.inflight_cold_starts.remove(&service_id);
-        }
-        if !timed_out_cold_starts.is_empty() {
-            let launcher = self.hub.lock().ok().map(|g| g.launcher());
-            for (service_id, budget_ms, launch_detail, recovery_cmd, waiter) in
-                timed_out_cold_starts
-            {
-                let stderr_tail = launcher
-                    .as_ref()
-                    .and_then(|l| l.recent_stderr_tail(&service_id))
-                    .or(launch_detail);
-                let err = cold_start_error(
-                    ErrorCode::Timeout,
-                    &service_id,
-                    "cold_start_timeout",
-                    &format!(
-                        "cold-start for service '{service_id}' timed out after {budget_ms}ms waiting for service.register"
-                    ),
-                    stderr_tail.as_deref(),
-                    &recovery_cmd,
-                );
-                self.finish_peer_request_err(
-                    waiter.caller_token,
-                    waiter.caller_req_id,
-                    err.to_error_object(),
-                );
-            }
-        }
-
-        // 4. Maintenance sweep: EVFILT_PROC exits, TTL expiry, and 2s hung-daemon eviction.
-        let evicted = self
-            .hub
-            .lock()
-            .ok()
-            .and_then(|mut g| g.run_maintenance(Duration::ZERO).ok())
-            .map(|r| r.evicted_services)
-            .unwrap_or_default();
         for ev in evicted {
-            if let Some(&target_token) = self.session_to_token.get(&ev.session_id) {
-                self.fail_all_waiters(target_token, &ev.service_id, "evicted");
-                if ev.reason == EvictionReason::HungTimeout {
+            if ev.reason == EvictionReason::HungTimeout {
+                if let Some(&target_token) = self.session_to_token.get(&ev.session_id) {
                     self.disconnect_peer(target_token);
                 }
             }
         }
 
-        // 5. Supervisor due launches (coalesced into inflight_cold_starts; skipped while draining).
-        let due_launches = self
-            .hub
-            .lock()
-            .ok()
-            .map(|mut g| g.poll_supervisor_due())
-            .unwrap_or_default();
-        for service_id in due_launches {
-            self.try_enqueue_supervisor_launch(&service_id);
+        for launch in due_launches {
+            self.submit_pending_cold_start_launch(launch);
         }
 
-        if let Ok(mut guard) = self.hub.lock() {
-            guard.sweep_dispatch_deadlines();
-        }
         self.flush_dispatch_io();
         self.flush_hub_subscriptions();
     }
@@ -5731,6 +6018,7 @@ impl ReactorRuntime {
         }
 
         let mut need_flush_subs = false;
+        let mut need_flush_dispatch = false;
         for item in completions.drain(..) {
             match item {
                 WorkerCompletion::ComponentRescan {
@@ -5751,47 +6039,16 @@ impl ReactorRuntime {
                         }
                     }
                 }
-                WorkerCompletion::ColdStartLaunched { service_id, result } => match result {
-                    Ok(outcome) => {
-                        if let Some(inflight) = self.inflight_cold_starts.get_mut(&service_id) {
-                            if outcome.detail.is_some() {
-                                inflight.launch_detail = outcome.detail;
-                            }
-                        }
-                        // If the service registered before the launch worker finished, resume now.
-                        let already_online = self.hub.lock().ok().is_some_and(|g| {
-                            g.registry().get(&service_id).is_some_and(|s| s.online)
-                        });
-                        if already_online {
-                            self.resume_cold_start_waiters(&service_id);
-                        }
+                WorkerCompletion::ColdStartLaunched {
+                    service_id,
+                    launch_gen,
+                    result,
+                } => {
+                    if let Ok(mut guard) = self.hub.lock() {
+                        guard.on_cold_start_launch_completed(&service_id, launch_gen, result);
+                        need_flush_dispatch = true;
                     }
-                    Err(failure) => {
-                        let already_online = self.hub.lock().ok().is_some_and(|g| {
-                            g.registry().get(&service_id).is_some_and(|s| s.online)
-                        });
-                        if already_online {
-                            self.resume_cold_start_waiters(&service_id);
-                        } else if let Some(inflight) = self.inflight_cold_starts.remove(&service_id)
-                        {
-                            let err = cold_start_error(
-                                ErrorCode::Unavailable,
-                                &service_id,
-                                "cold_start_failed",
-                                &failure.message,
-                                failure.stderr_tail.as_deref(),
-                                &failure.recovery_cmd,
-                            );
-                            for waiter in inflight.waiters {
-                                self.finish_peer_request_err(
-                                    waiter.caller_token,
-                                    waiter.caller_req_id,
-                                    err.to_error_object(),
-                                );
-                            }
-                        }
-                    }
-                },
+                }
                 WorkerCompletion::ComponentStopped {
                     peer_token,
                     req_id,
@@ -5827,11 +6084,24 @@ impl ReactorRuntime {
                     start_buddy_for_enabled,
                     journal,
                 } => {
+                    let mut autostart_launches = Vec::new();
                     if config_changed.is_some() || journal.is_some() {
                         if let Ok(mut guard) = self.hub.lock() {
                             if let Some(outcome) = config_changed.as_ref() {
                                 guard.emit_config_changed(outcome);
                                 need_flush_subs = true;
+                                if start_buddy_for_enabled {
+                                    let now_mono = guard.now_mono_ms();
+                                    let targets = guard.autostart_targets_after_config(outcome);
+                                    for service_id in targets {
+                                        if let Some(launch) =
+                                            guard.enqueue_supervisor_launch(&service_id)
+                                        {
+                                            guard.mark_supervisor_started(&service_id, now_mono);
+                                            autostart_launches.push(launch);
+                                        }
+                                    }
+                                }
                             }
                             if let Some(entry) = journal {
                                 guard.record_rpc_journal(
@@ -5844,32 +6114,8 @@ impl ReactorRuntime {
                             }
                         }
                     }
-                    if start_buddy_for_enabled {
-                        let targets = if let (Ok(guard), Some(outcome)) =
-                            (self.hub.lock(), config_changed.as_ref())
-                        {
-                            guard.autostart_targets_after_config(outcome)
-                        } else {
-                            Vec::new()
-                        };
-                        let mut needs_direct_start = false;
-                        for service_id in &targets {
-                            if self.try_enqueue_supervisor_launch(service_id) {
-                                if let Ok(mut guard) = self.hub.lock() {
-                                    let now_mono = guard.now_mono_ms();
-                                    guard.mark_supervisor_started(service_id, now_mono);
-                                }
-                            } else {
-                                needs_direct_start = true;
-                            }
-                        }
-                        if needs_direct_start {
-                            if let (Ok(mut guard), Some(outcome)) =
-                                (self.hub.lock(), config_changed.as_ref())
-                            {
-                                guard.autostart_from_config_change(outcome);
-                            }
-                        }
+                    for launch in autostart_launches {
+                        self.submit_pending_cold_start_launch(launch);
                     }
                     match result {
                         Ok(ok_map) => self.finish_peer_request_ok(peer_token, req_id, ok_map),
@@ -5881,6 +6127,9 @@ impl ReactorRuntime {
             }
         }
 
+        if need_flush_dispatch {
+            self.flush_dispatch_io();
+        }
         if need_flush_subs {
             self.flush_hub_subscriptions();
         }
@@ -6125,7 +6374,7 @@ impl ReactorRuntime {
         };
 
         if let Ok(mut guard) = self.hub.lock() {
-            guard.attach_dispatch_session(ctx.clone());
+            guard.attach_live_dispatch_session(ctx.clone(), inflight);
         }
 
         if let Some(peer) = self.peers.get_mut(&token) {
@@ -6133,10 +6382,6 @@ impl ReactorRuntime {
             peer.phase = PeerPhase::Active(Box::new(ActivePeer {
                 ctx,
                 max_frame_bytes,
-                next_even_id: 2,
-                inflight,
-                pending: HashMap::new(),
-                forwarded_calls: HashMap::new(),
                 pending_blob: None,
                 registered_service: hello.client.service_id,
             }));
@@ -6255,13 +6500,7 @@ impl ReactorRuntime {
                 } else if method == METHOD_STREAM_CLOSE {
                     self.handle_live_stream_close(token, seq, ts_ms, params.get());
                 } else if method == "rpc.cancel" {
-                    if let Ok(parsed) = serde_json::from_str::<RpcCancelParams>(params.get()) {
-                        let _ = self.cancel_peer_request(
-                            token,
-                            parsed.target_id,
-                            parsed.reason.as_deref(),
-                        );
-                    }
+                    self.handle_live_rpc_cancel_notify(token, params.get());
                 } else if let Ok(map) = serde_json::from_str::<Map<String, Value>>(params.get()) {
                     let ok = {
                         let Some(PeerPhase::Active(ref mut active)) =
@@ -6282,14 +6521,24 @@ impl ReactorRuntime {
                 self.peers.contains_key(&token)
             }
             RawEnvelope::Req { id, method, params } => {
-                let track_res = match self.peers.get_mut(&token) {
-                    Some(PeerState {
-                        phase: PeerPhase::Active(active),
-                        ..
-                    }) => active.inflight.track_incoming(id),
-                    _ => return false,
+                let track_res = {
+                    let Some(session_id) = self.peers.get(&token).and_then(|p| match &p.phase {
+                        PeerPhase::Active(active) => Some(active.ctx.session_id.clone()),
+                        PeerPhase::Handshaking { .. } => None,
+                    }) else {
+                        return false;
+                    };
+                    match self.hub.lock() {
+                        Ok(mut guard) => guard.track_dispatch_request(&session_id, id),
+                        Err(_) => Err(CtlError::LockPoisoned),
+                    }
                 };
                 if let Err(err) = track_res {
+                    if matches!(err, CtlError::LockPoisoned) {
+                        if let Some(peer) = self.peers.get_mut(&token) {
+                            peer.close_after_flush = true;
+                        }
+                    }
                     self.enqueue_envelope(
                         token,
                         &Envelope::ResErr {
@@ -6298,15 +6547,6 @@ impl ReactorRuntime {
                         },
                     );
                     return self.peers.contains_key(&token);
-                }
-                if let Some(PeerState {
-                    phase: PeerPhase::Active(active),
-                    ..
-                }) = self.peers.get(&token)
-                {
-                    if let Ok(mut guard) = self.hub.lock() {
-                        let _ = guard.track_dispatch_request(&active.ctx.session_id, id);
-                    }
                 }
 
                 if method == "rpc.cancel" {
@@ -6467,9 +6707,8 @@ impl ReactorRuntime {
             if let Ok(mut guard) = self.hub.lock() {
                 guard.resume_cold_starts_after_register(&service_id);
             }
-            self.resume_cold_start_waiters(&service_id);
-            self.flush_dispatch_io();
         }
+        self.flush_dispatch_io();
         self.flush_hub_subscriptions();
     }
 
@@ -6480,6 +6719,7 @@ impl ReactorRuntime {
         })
     }
 
+    #[must_use = "returned DispatchEffects must be executed by the caller"]
     fn live_dispatch_effects(
         &mut self,
         token: usize,
@@ -6501,23 +6741,28 @@ impl ReactorRuntime {
         guard.dispatch_effects(&mut ctx, method, params, req_id)
     }
 
-    fn drain_dispatch_io(&mut self) {
-        if let Ok(mut guard) = self.hub.lock() {
-            let _ = guard.take_pending_notifies();
-            let _ = guard.take_pending_terminals();
-        }
-    }
-
     fn flush_dispatch_io(&mut self) {
-        let (notifies, terminals) = {
+        let (pings, notifies, terminals, replays) = {
             let Ok(mut guard) = self.hub.lock() else {
                 return;
             };
             (
+                guard.take_pending_pings(),
                 guard.take_pending_notifies(),
                 guard.take_pending_terminals(),
+                guard.take_pending_replays(),
             )
         };
+        for target_session_id in pings {
+            if let Some(&target_token) = self.session_to_token.get(&target_session_id) {
+                self.enqueue_envelope(
+                    target_token,
+                    &Envelope::Ping {
+                        ts_ms: now_unix_ms(),
+                    },
+                );
+            }
+        }
         for notify in notifies {
             if let Some(&target_token) = self.session_to_token.get(&notify.session_id) {
                 self.enqueue_envelope(
@@ -6531,46 +6776,164 @@ impl ReactorRuntime {
                 );
             }
         }
+        // `MicrokernelHub` gates every `HubPendingTerminal` through `session.inflight` before
+        // queuing it, so each terminal is emitted directly without a second completion check.
         for terminal in terminals {
             if let Some(&caller_token) = self.session_to_token.get(&terminal.session_id) {
                 match terminal.outcome {
                     Ok(result) => {
-                        self.finish_peer_request_ok(caller_token, terminal.req_id, result);
+                        self.enqueue_envelope(
+                            caller_token,
+                            &Envelope::ResOk {
+                                id: terminal.req_id,
+                                result,
+                            },
+                        );
                     }
                     Err(error) => {
-                        self.finish_peer_request_err(caller_token, terminal.req_id, error);
+                        self.enqueue_envelope(
+                            caller_token,
+                            &Envelope::ResErr {
+                                id: terminal.req_id,
+                                error,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        for replay in replays {
+            match replay {
+                HubColdStartReplay::ServiceCall {
+                    caller_session_id,
+                    caller_req_id,
+                    raw_params,
+                } => {
+                    if let Some(&caller_token) = self.session_to_token.get(&caller_session_id) {
+                        match RawValue::from_string(raw_params) {
+                            Ok(owned) => {
+                                // Retry once (`allow_cold_start = false`) so forwarding cannot loop.
+                                self.dispatch_live_service_call(
+                                    caller_token,
+                                    caller_req_id,
+                                    owned.as_ref(),
+                                    false,
+                                );
+                            }
+                            Err(err) => {
+                                self.finish_peer_request_err(
+                                    caller_token,
+                                    caller_req_id,
+                                    CtlError::InvalidParams(format!(
+                                        "invalid replayed service.call params: {err}"
+                                    ))
+                                    .to_error_object(),
+                                );
+                            }
+                        }
+                    }
+                }
+                HubColdStartReplay::StreamOpen {
+                    caller_session_id,
+                    caller_req_id,
+                    raw_params,
+                } => {
+                    if let Some(&caller_token) = self.session_to_token.get(&caller_session_id) {
+                        // Retry once (`allow_cold_start = false`) so stream.open cannot loop.
+                        self.dispatch_live_stream_open(
+                            caller_token,
+                            caller_req_id,
+                            &raw_params,
+                            false,
+                        );
                     }
                 }
             }
         }
     }
 
+    fn cancel_pending_blob_if_matching(&mut self, token: usize, target_id: u64) {
+        let blob_sid = match self.peers.get_mut(&token) {
+            Some(PeerState {
+                phase: PeerPhase::Active(active),
+                ..
+            }) if active
+                .pending_blob
+                .as_ref()
+                .is_some_and(|b| b.req_id == target_id) =>
+            {
+                active.pending_blob.take().map(|b| b.stream_id)
+            }
+            _ => None,
+        };
+        if let Some(stream_id) = blob_sid {
+            if let Ok(mut guard) = self.hub.lock() {
+                let _ = guard.stream_broker.close_stream(stream_id);
+            }
+        }
+    }
+
+    fn handle_live_rpc_cancel_notify(&mut self, token: usize, raw_params: &str) {
+        let Ok(map) = serde_json::from_str::<Map<String, Value>>(raw_params) else {
+            return;
+        };
+        let target_id = map.get("target_id").and_then(Value::as_u64);
+        let cancelled = {
+            let Some(PeerPhase::Active(ref mut active)) =
+                self.peers.get_mut(&token).map(|p| &mut p.phase)
+            else {
+                return;
+            };
+            let Ok(mut guard) = self.hub.lock() else {
+                return;
+            };
+            if guard.dispatch_notify(&mut active.ctx, "rpc.cancel", map).is_ok() {
+                target_id.filter(|&tid| !guard.is_dispatch_request_active(&active.ctx.session_id, tid))
+            } else {
+                None
+            }
+        };
+        if let Some(tid) = cancelled {
+            self.cancel_pending_blob_if_matching(token, tid);
+        }
+        self.flush_dispatch_io();
+    }
+
     fn handle_live_rpc_cancel(&mut self, token: usize, req_id: u64, raw_params: &str) {
         match self.live_dispatch_effects(token, "rpc.cancel", raw_params, req_id) {
             Ok(effects) => {
-                self.drain_dispatch_io();
-                let parsed = serde_json::from_str::<RpcCancelParams>(raw_params);
-                let cancel_outcome = parsed
-                    .map_err(|err| {
-                        CtlError::InvalidParams(format!("invalid rpc.cancel params: {err}"))
-                    })
-                    .and_then(|parsed| {
-                        self.cancel_peer_request(token, parsed.target_id, parsed.reason.as_deref())
-                    })
-                    .and_then(|res| to_result_map(&res));
-                match cancel_outcome {
-                    Ok(res_map) => self.finish_peer_request_ok(token, req_id, res_map),
-                    Err(err) => {
-                        let fallback = effects.into_iter().find_map(|effect| match effect {
-                            DispatchEffect::ReplyOk { result } => Some(result),
-                            _ => None,
-                        });
-                        if let Some(res_map) = fallback {
-                            self.finish_peer_request_ok(token, req_id, res_map);
-                        } else {
-                            self.finish_peer_request_err(token, req_id, err.to_error_object());
+                let mut reply_ok = None;
+                for effect in effects {
+                    match effect {
+                        DispatchEffect::CancelPeerRequest {
+                            target_id,
+                            cancelled: true,
+                            ..
+                        } => {
+                            self.cancel_pending_blob_if_matching(token, target_id);
                         }
+                        DispatchEffect::ReplyOk { result } => reply_ok = Some(result),
+                        DispatchEffect::CancelPeerRequest { .. }
+                        | DispatchEffect::Pending
+                        | DispatchEffect::ForwardCall { .. }
+                        | DispatchEffect::EnqueueColdStart { .. }
+                        | DispatchEffect::StopService { .. }
+                        | DispatchEffect::BrokerStreamHandoff { .. } => {}
                     }
+                }
+                self.flush_dispatch_io();
+                if let Some(res_map) = reply_ok {
+                    self.finish_peer_request_ok(token, req_id, res_map);
+                } else {
+                    self.finish_peer_request_err(
+                        token,
+                        req_id,
+                        CtlError::stream(
+                            ErrorCode::InternalError,
+                            "rpc.cancel produced no ReplyOk effect",
+                        )
+                        .to_error_object(),
+                    );
                 }
             }
             Err(err) => self.finish_peer_request_err(token, req_id, err.to_error_object()),
@@ -6583,34 +6946,38 @@ impl ReactorRuntime {
         target_req_id: u64,
         body: Result<Box<RawValue>, Box<RawValue>>,
     ) {
-        let waiter = match self.peers.get_mut(&target_token) {
-            Some(PeerState {
-                phase: PeerPhase::Active(active),
-                ..
-            }) => active.pending.remove(&target_req_id),
-            _ => None,
+        let Some(target_session_id) = self.peers.get(&target_token).map(|p| p.session_id.clone())
+        else {
+            return;
         };
-        let Some(waiter) = waiter else {
+        self.handle_forwarded_response_for_session(&target_session_id, target_req_id, body);
+    }
+
+    fn handle_forwarded_response_for_session(
+        &mut self,
+        target_session_id: &str,
+        target_req_id: u64,
+        body: Result<Box<RawValue>, Box<RawValue>>,
+    ) {
+        let fwd = {
+            let Ok(mut guard) = self.hub.lock() else {
+                return;
+            };
+            guard.take_forwarded_call_by_target(target_session_id, target_req_id)
+        };
+        let Some(fwd) = fwd else {
             return;
         };
 
-        self.deliver_forwarded_response(waiter, body);
-    }
-
-    fn deliver_forwarded_response(
-        &mut self,
-        waiter: PendingForward,
-        body: Result<Box<RawValue>, Box<RawValue>>,
-    ) {
-        let caller_max = self
-            .peers
-            .get(&waiter.caller_token)
+        let caller_token = self.session_to_token.get(&fwd.caller_session_id).copied();
+        let caller_max = caller_token
+            .and_then(|tok| self.peers.get(&tok))
             .map_or(MAX_FRAME_BYTES, PeerState::max_frame_bytes);
 
         let rewritten = match body {
             Ok(result) => encode_borrowed_raw_frame(
                 &BorrowedRawEnvelope::ResOk {
-                    id: waiter.caller_req_id,
+                    id: fwd.caller_req_id,
                     result: result.as_ref(),
                 },
                 caller_max,
@@ -6622,7 +6989,7 @@ impl ReactorRuntime {
                     .unwrap_or(ErrorCode::InternalError);
                 encode_borrowed_raw_frame(
                     &BorrowedRawEnvelope::ResErr {
-                        id: waiter.caller_req_id,
+                        id: fwd.caller_req_id,
                         error: error.as_ref(),
                     },
                     caller_max,
@@ -6633,62 +7000,30 @@ impl ReactorRuntime {
 
         match rewritten {
             Ok((frame, err_code)) => {
-                if let Ok(mut guard) = self.hub.lock() {
-                    let now = guard.now_mono_ms();
-                    match err_code {
-                        None => guard
-                            .registry_mut()
-                            .record_call_success(&waiter.target_service_id, now),
-                        Some(code) => guard.registry_mut().record_call_error(
-                            &waiter.target_service_id,
-                            code,
-                            now,
-                        ),
-                    }
-                    let outcome = match err_code {
-                        None => "ok",
-                        Some(code) => code.as_str(),
-                    };
-                    let caller_session =
-                        self.peers
-                            .get(&waiter.caller_token)
-                            .and_then(|p| match &p.phase {
-                                PeerPhase::Active(active) => Some(active.ctx.session_id.clone()),
-                                PeerPhase::Handshaking { .. } => None,
-                            });
-                    if let Some(session_id) = caller_session.as_deref() {
-                        let terminal = match err_code {
-                            None => Ok(Map::new()),
-                            Some(code) => Err(ErrorObject::new(code, "forwarded call failed")),
-                        };
-                        if !guard.complete_forwarded_call(
-                            session_id,
-                            waiter.caller_req_id,
-                            terminal,
-                        ) {
-                            guard.note_live_forwarded_complete(Some(session_id), outcome);
-                        }
-                        let _ = guard.take_pending_terminals();
-                    } else {
-                        guard.note_live_forwarded_complete(None, outcome);
+                let completed = self.hub.lock().ok().is_some_and(|mut guard| {
+                    guard.record_forwarded_call_completion(&fwd, err_code)
+                });
+                if completed {
+                    if let Some(tok) = caller_token {
+                        self.enqueue_bytes(tok, frame);
                     }
                 }
-                self.finish_peer_request_raw(waiter.caller_token, waiter.caller_req_id, frame);
             }
             Err(err) => {
-                if let Ok(mut guard) = self.hub.lock() {
-                    let now = guard.now_mono_ms();
-                    guard.registry_mut().record_call_error(
-                        &waiter.target_service_id,
-                        err.error_code(),
-                        now,
-                    );
+                let completed = self.hub.lock().ok().is_some_and(|mut guard| {
+                    guard.record_forwarded_call_completion(&fwd, Some(err.error_code()))
+                });
+                if completed {
+                    if let Some(tok) = caller_token {
+                        self.enqueue_envelope(
+                            tok,
+                            &Envelope::ResErr {
+                                id: fwd.caller_req_id,
+                                error: err.to_error_object(),
+                            },
+                        );
+                    }
                 }
-                self.finish_peer_request_err(
-                    waiter.caller_token,
-                    waiter.caller_req_id,
-                    err.to_error_object(),
-                );
             }
         }
     }
@@ -6717,8 +7052,7 @@ impl ReactorRuntime {
             _ => return,
         };
 
-        let mut target_token_slot: Option<usize> = None;
-        let prep_result = {
+        let dispatched = {
             let Ok(mut guard) = self.hub.lock() else {
                 self.finish_peer_request_err(
                     caller_token,
@@ -6727,264 +7061,104 @@ impl ReactorRuntime {
                 );
                 return;
             };
-            let now_mono = guard.now_mono_ms();
-            let session_map = &self.session_to_token;
-            let peers_map = &mut self.peers;
-            guard
-                .prepare_zero_parse_service_call_from_params(
-                    &caller_ctx,
-                    caller_req_id,
-                    params_raw,
-                    caller_max,
-                    |routing| {
-                        let Some(&target_tok) = session_map.get(&routing.target_session_id) else {
-                            return Err(CtlError::stream(
-                                ErrorCode::Unavailable,
-                                format!(
-                                    "target service '{}' peer connection is offline",
-                                    routing.service_id
-                                ),
-                            ));
-                        };
-                        let Some(PeerState {
-                            phase: PeerPhase::Active(target_active),
-                            ..
-                        }) = peers_map.get_mut(&target_tok)
-                        else {
-                            return Err(CtlError::stream(
-                                ErrorCode::Unavailable,
-                                format!(
-                                    "target service '{}' peer connection is offline",
-                                    routing.service_id
-                                ),
-                            ));
-                        };
-                        let even_id = target_active.alloc_even_id();
-                        target_token_slot = Some(target_tok);
-                        Ok(even_id)
-                    },
-                )
-                .and_then(|fwd| {
-                    target_token_slot
-                        .take()
-                        .map(|tok| (tok, fwd, now_mono))
-                        .ok_or(CtlError::LockPoisoned)
-                })
+            guard.dispatch_live_service_call_effects(
+                &caller_ctx,
+                caller_req_id,
+                params_raw,
+                caller_max,
+                allow_cold_start,
+            )
         };
 
-        let (target_token, forwarded, now_mono) = match prep_result {
-            Ok(triple) => triple,
-            Err(err) => {
-                if allow_cold_start {
-                    if let Some(target_service_id) = extract_offline_service_id(&err) {
-                        let caller_timeout =
-                            serde_json::from_str::<BorrowedServiceCallHeader<'_>>(params_raw.get())
-                                .ok()
-                                .and_then(|h| h.timeout_ms);
-                        if let Ok(effects) = self.live_dispatch_effects(
-                            caller_token,
-                            "service.call",
-                            params_raw.get(),
+        match dispatched {
+            Ok((effects, mut deferred_journal)) => {
+                for effect in effects {
+                    match effect {
+                        DispatchEffect::ForwardCall {
+                            service_id,
+                            target_session_id,
                             caller_req_id,
-                        ) {
-                            self.drain_dispatch_io();
-                            let _ = effects;
-                        }
-                        if let Ok(owned_params) = RawValue::from_string(params_raw.get().to_owned())
-                        {
-                            if self.try_enqueue_cold_start(
-                                &target_service_id,
-                                caller_token,
-                                caller_req_id,
-                                caller_timeout,
-                                ColdStartWaiterKind::ServiceCall {
-                                    params_raw: owned_params,
-                                },
-                            ) {
-                                return;
+                            wire_frame,
+                            ..
+                        } => {
+                            if let Some(&target_token) =
+                                self.session_to_token.get(&target_session_id)
+                            {
+                                // Enqueue the zero-parse wire frame before any DOM-parsed journal
+                                // write so the HFT forwarding hot path incurs zero added latency.
+                                self.enqueue_bytes(target_token, wire_frame);
+                                if let Some(pending) = deferred_journal.take() {
+                                    if let Ok(mut guard) = self.hub.lock() {
+                                        guard.record_deferred_service_call_journal(
+                                            &caller_ctx,
+                                            pending,
+                                        );
+                                    }
+                                }
+                            } else {
+                                if let Ok(mut guard) = self.hub.lock() {
+                                    guard.abort_forwarded_call(
+                                        &caller_ctx.session_id,
+                                        caller_req_id,
+                                        crate::kernel_policy::target_disconnected_error(&service_id)
+                                            .to_error_object(),
+                                    );
+                                }
+                                self.flush_dispatch_io();
                             }
                         }
+                        DispatchEffect::EnqueueColdStart {
+                            service_id,
+                            should_launch: true,
+                            ..
+                        } => {
+                            self.submit_cold_start_launch(&service_id);
+                        }
+                        DispatchEffect::ReplyOk { result } => {
+                            self.finish_peer_request_ok(caller_token, caller_req_id, result);
+                        }
+                        DispatchEffect::EnqueueColdStart {
+                            should_launch: false,
+                            ..
+                        }
+                        | DispatchEffect::Pending
+                        | DispatchEffect::StopService { .. }
+                        | DispatchEffect::BrokerStreamHandoff { .. }
+                        | DispatchEffect::CancelPeerRequest { .. } => {}
                     }
                 }
+            }
+            Err(err) => {
                 self.finish_peer_request_err(caller_token, caller_req_id, err.to_error_object());
-                return;
             }
-        };
-
-        if let Some(PeerState {
-            phase: PeerPhase::Active(caller_active),
-            ..
-        }) = self.peers.get_mut(&caller_token)
-        {
-            caller_active.forwarded_calls.insert(
-                caller_req_id,
-                ForwardedCallHandle {
-                    target_token,
-                    target_req_id: forwarded.target_req_id,
-                },
-            );
-        }
-
-        let waiter = PendingForward {
-            caller_token,
-            caller_req_id,
-            target_service_id: forwarded.routing.service_id.clone(),
-            deadline_mono_ms: now_mono.saturating_add(forwarded.routing.effective_timeout_ms),
-        };
-        if let Some(PeerState {
-            phase: PeerPhase::Active(target_active),
-            ..
-        }) = self.peers.get_mut(&target_token)
-        {
-            target_active
-                .pending
-                .insert(forwarded.target_req_id, waiter);
-        } else {
-            if let Some(PeerState {
-                phase: PeerPhase::Active(caller_active),
-                ..
-            }) = self.peers.get_mut(&caller_token)
-            {
-                caller_active.forwarded_calls.remove(&caller_req_id);
-            }
-            self.finish_peer_request_err(
-                caller_token,
-                caller_req_id,
-                crate::kernel_policy::target_disconnected_error(&forwarded.routing.service_id)
-                    .to_error_object(),
-            );
-            return;
-        }
-
-        self.enqueue_bytes(target_token, forwarded.wire_frame);
-
-        let call_policy = if let Ok(guard) = self.hub.lock() {
-            crate::kernel_policy::resolve_call_policy(
-                guard.registry(),
-                &forwarded.routing.service_id,
-                &forwarded.routing.action,
-            )
-        } else {
-            crate::kernel_policy::ResolvedCallPolicy::default_policy()
-        };
-
-        if let Ok(mut guard) = self.hub.lock() {
-            guard.track_live_forwarded_call(
-                &caller_ctx.session_id,
-                caller_req_id,
-                &forwarded.routing.target_session_id,
-                &forwarded.routing.service_id,
-                forwarded.routing.effective_timeout_ms,
-                call_policy.skip_journal,
-            );
-        }
-        // Skip RPC journaling for high-frequency bulk display blits/uploads so 3–60 fps rendering
-        // never floods `owo-log.db` / `logs_fts` or triggers constant `state.checkpoint` rows.
-        if call_policy.skip_journal {
-            return;
-        }
-
-        // Journal the dispatched `service.call` non-blockingly after enqueuing the wire frame
-        // so the HFT forwarding hot path incurs zero added latency before target delivery.
-        let mut call_params = Map::new();
-        call_params.insert(
-            "service_id".into(),
-            Value::String(forwarded.routing.service_id),
-        );
-        call_params.insert("action".into(), Value::String(forwarded.routing.action));
-        call_params.insert(
-            "timeout_ms".into(),
-            Value::from(forwarded.routing.effective_timeout_ms),
-        );
-        if params_raw.get().len() <= MAX_JOURNALED_SERVICE_CALL_BYTES {
-            if let Ok(Value::Object(parsed_obj)) = serde_json::from_str::<Value>(params_raw.get()) {
-                if let Some(args) = parsed_obj.get("arguments") {
-                    call_params.insert("arguments".into(), args.clone());
-                }
-            }
-        } else {
-            let mut trunc = Map::new();
-            trunc.insert(
-                "_truncated_bytes".into(),
-                Value::from(params_raw.get().len() as u64),
-            );
-            call_params.insert("arguments".into(), Value::Object(trunc));
-        }
-        // Declared redact_args (for example PTY input) journal only byte counts.
-        if let Some(Value::Object(args)) = call_params.get_mut("arguments") {
-            crate::kernel_policy::redact_journal_arguments(args, &call_policy.redact_args);
-        }
-        if let Ok(mut guard) = self.hub.lock() {
-            let actor = caller_ctx
-                .service_id
-                .as_deref()
-                .unwrap_or(&caller_ctx.client_id);
-            guard.record_rpc_journal(
-                Some(&caller_ctx.session_id),
-                actor,
-                "service.call",
-                call_params,
-            );
         }
     }
 
     fn handle_live_service_start(&mut self, caller_token: usize, req_id: u64, raw_params: &str) {
         match self.live_dispatch_effects(caller_token, "service.start", raw_params, req_id) {
             Ok(effects) => {
-                self.drain_dispatch_io();
-                let mut replied = false;
                 for effect in effects {
                     match effect {
                         DispatchEffect::ReplyOk { result } => {
                             self.finish_peer_request_ok(caller_token, req_id, result);
-                            replied = true;
-                        }
-                        DispatchEffect::ReplyErr { error } => {
-                            self.finish_peer_request_err(caller_token, req_id, error);
-                            replied = true;
                         }
                         DispatchEffect::EnqueueColdStart {
                             service_id,
-                            timeout_ms,
+                            should_launch: true,
                             ..
                         } => {
-                            let requested_timeout =
-                                timeout_ms.map(|ms| ms.clamp(100, DEFAULT_COLD_START_TIMEOUT_MS));
-                            if !self.try_enqueue_cold_start(
-                                &service_id,
-                                caller_token,
-                                req_id,
-                                requested_timeout,
-                                ColdStartWaiterKind::ServiceStart,
-                            ) {
-                                let err = cold_start_error(
-                                    ErrorCode::Unavailable,
-                                    &service_id,
-                                    "cold_start_unsupported",
-                                    &format!("unable to schedule cold-start for '{service_id}'"),
-                                    None,
-                                    "owo doctor",
-                                );
-                                self.finish_peer_request_err(
-                                    caller_token,
-                                    req_id,
-                                    err.to_error_object(),
-                                );
-                                replied = true;
-                            }
+                            self.submit_cold_start_launch(&service_id);
                         }
-                        _ => {}
+                        DispatchEffect::EnqueueColdStart {
+                            should_launch: false,
+                            ..
+                        }
+                        | DispatchEffect::Pending
+                        | DispatchEffect::ForwardCall { .. }
+                        | DispatchEffect::StopService { .. }
+                        | DispatchEffect::BrokerStreamHandoff { .. }
+                        | DispatchEffect::CancelPeerRequest { .. } => {}
                     }
-                }
-                if !replied
-                    && !self.peers.get(&caller_token).is_some_and(|peer| {
-                        matches!(
-                            &peer.phase,
-                            PeerPhase::Active(active) if active.inflight.is_active(req_id)
-                        )
-                    })
-                {
-                    // Cold-start waiter owns the eventual reply.
                 }
             }
             Err(err) => {
@@ -6994,39 +7168,6 @@ impl ReactorRuntime {
     }
 
     fn handle_live_service_stop(&mut self, caller_token: usize, req_id: u64, raw_params: &str) {
-        let parsed: ServiceStopWireParams = match serde_json::from_str(raw_params) {
-            Ok(p) => p,
-            Err(err) => {
-                self.finish_peer_request_err(
-                    caller_token,
-                    req_id,
-                    CtlError::InvalidParams(format!("invalid service.stop params: {err}"))
-                        .to_error_object(),
-                );
-                return;
-            }
-        };
-        let (spec, launcher, target_session) = {
-            let Ok(guard) = self.hub.lock() else {
-                self.finish_peer_request_err(
-                    caller_token,
-                    req_id,
-                    CtlError::LockPoisoned.to_error_object(),
-                );
-                return;
-            };
-            let target_session = guard
-                .registry()
-                .get(&parsed.service_id)
-                .filter(|svc| svc.online)
-                .map(|svc| svc.session_id.clone());
-            (
-                guard.registry().launch_spec(&parsed.service_id).cloned(),
-                guard.launcher(),
-                target_session,
-            )
-        };
-
         let effects =
             match self.live_dispatch_effects(caller_token, "service.stop", raw_params, req_id) {
                 Ok(effects) => effects,
@@ -7035,45 +7176,23 @@ impl ReactorRuntime {
                     return;
                 }
             };
+        self.flush_dispatch_io();
 
         let mut stop = None;
-        for effect in &effects {
+        for effect in effects {
             if let DispatchEffect::StopService {
                 service_id,
-                notify_quit,
-                fail_waiters,
-                fail_cold_starts,
-                worker_stop,
                 clean_self_stop,
                 was_running,
                 running_pid,
+                ..
             } = effect
             {
-                stop = Some((
-                    service_id.clone(),
-                    *notify_quit,
-                    *fail_waiters,
-                    *fail_cold_starts,
-                    *worker_stop,
-                    *clean_self_stop,
-                    *was_running,
-                    *running_pid,
-                ));
+                stop = Some((service_id, clean_self_stop, was_running, running_pid));
             }
         }
-        self.flush_dispatch_io();
 
-        let Some((
-            service_id,
-            notify_quit,
-            fail_waiters,
-            fail_cold_starts,
-            worker_stop,
-            clean_self_stop,
-            was_running,
-            running_pid,
-        )) = stop
-        else {
+        let Some((service_id, clean_self_stop, was_running, running_pid)) = stop else {
             self.finish_peer_request_err(
                 caller_token,
                 req_id,
@@ -7086,36 +7205,7 @@ impl ReactorRuntime {
             return;
         };
 
-        if let Some(session_id) = target_session {
-            if let Some(&target_token) = self.session_to_token.get(&session_id) {
-                if fail_waiters {
-                    self.fail_all_waiters(target_token, &service_id, "stopped");
-                }
-                let _ = notify_quit;
-            }
-        }
-
-        if fail_cold_starts {
-            if let Some(inflight) = self.inflight_cold_starts.remove(&service_id) {
-                let err = cold_start_error(
-                    ErrorCode::Unavailable,
-                    &service_id,
-                    "service_stopped",
-                    &format!("service '{service_id}' was stopped during cold-start"),
-                    None,
-                    &format!("owo component restart {service_id}"),
-                );
-                for waiter in inflight.waiters {
-                    self.finish_peer_request_err(
-                        waiter.caller_token,
-                        waiter.caller_req_id,
-                        err.to_error_object(),
-                    );
-                }
-            }
-        }
-
-        if clean_self_stop || !worker_stop {
+        if clean_self_stop {
             let mut out = Map::new();
             out.insert("stopped".into(), Value::Bool(true));
             out.insert("was_running".into(), Value::Bool(was_running));
@@ -7124,6 +7214,21 @@ impl ReactorRuntime {
             self.finish_peer_request_ok(caller_token, req_id, out);
             return;
         }
+
+        let (spec, launcher) = {
+            let Ok(guard) = self.hub.lock() else {
+                self.finish_peer_request_err(
+                    caller_token,
+                    req_id,
+                    CtlError::LockPoisoned.to_error_object(),
+                );
+                return;
+            };
+            (
+                guard.registry().launch_spec(&service_id).cloned(),
+                guard.launcher(),
+            )
+        };
 
         let job = WorkerJob::StopComponent {
             peer_token: caller_token,
@@ -7139,197 +7244,53 @@ impl ReactorRuntime {
         }
     }
 
-    /// Coalesces a caller onto an in-flight singleflight cold-start for `service_id`, or launches
-    /// one via the blocking [`WorkerPool`] without holding `hub.lock()`.
-    fn try_enqueue_cold_start(
-        &mut self,
-        service_id: &str,
-        caller_token: usize,
-        caller_req_id: u64,
-        explicit_timeout_ms: Option<u64>,
-        kind: ColdStartWaiterKind,
-    ) -> bool {
-        let lookup = {
-            let Ok(guard) = self.hub.lock() else {
-                return false;
-            };
-            if guard.is_draining() {
-                return false;
+    fn submit_cold_start_launch(&mut self, service_id: &str) {
+        let launch = self
+            .hub
+            .lock()
+            .ok()
+            .and_then(|guard| guard.build_cold_start_launch_job(service_id));
+        let Some(launch) = launch else {
+            if let Ok(mut guard) = self.hub.lock() {
+                guard.fail_cold_start_launch(
+                    service_id,
+                    None,
+                    LaunchFailure {
+                        message: format!("unable to schedule cold-start for '{service_id}'"),
+                        stderr_tail: None,
+                        recovery_cmd: "owo doctor".to_owned(),
+                    },
+                );
             }
-            let now_mono = guard.now_mono_ms();
-            if guard.registry().is_in_boot_reconcile(now_mono) {
-                return false;
-            }
-            let Some(spec) = guard
-                .registry()
-                .launch_spec(service_id)
-                .filter(|s| s.is_launchable())
-                .cloned()
-            else {
-                return false;
-            };
-            (
-                spec,
-                guard.launcher(),
-                guard.socket_path_clone(),
-                now_mono,
-                guard.cold_start_timeout_ms(),
-            )
-        };
-
-        let (spec, launcher, socket_path, now_mono, default_budget_ms) = lookup;
-        let group_budget_ms = default_budget_ms.max(50);
-        let group_deadline = now_mono.saturating_add(group_budget_ms);
-        let waiter_budget_ms = explicit_timeout_ms
-            .map(|ms| ms.min(group_budget_ms))
-            .unwrap_or(group_budget_ms)
-            .max(50);
-        let waiter_deadline = now_mono.saturating_add(waiter_budget_ms);
-        let waiter = ColdStartWaiter {
-            caller_token,
-            caller_req_id,
-            deadline_mono_ms: waiter_deadline,
-            kind,
-        };
-
-        if let Some(existing) = self.inflight_cold_starts.get_mut(service_id) {
-            existing.deadline_mono_ms = existing.deadline_mono_ms.max(waiter_deadline);
-            existing.waiters.push(waiter);
-            return true;
-        }
-
-        let recovery_cmd = format!("owo component restart {service_id}");
-        let job = WorkerJob::ColdStartLaunch {
-            service_id: service_id.to_owned(),
-            spec,
-            launcher,
-            socket_path,
-        };
-        if self.worker_pool.try_submit(job).is_err() {
-            return false;
-        }
-        self.inflight_cold_starts.insert(
-            service_id.to_owned(),
-            InflightColdStart {
-                deadline_mono_ms: group_deadline,
-                timeout_budget_ms: group_budget_ms,
-                launch_detail: None,
-                recovery_cmd,
-                waiters: vec![waiter],
-                supervisor_initiated: false,
-            },
-        );
-        true
-    }
-
-    /// Launches a supervised component through the shared `inflight_cold_starts` singleflight
-    /// table (waiter-less entry) so concurrent `service.start`/`service.call` coalesce instead of
-    /// spawning a duplicate process.
-    fn try_enqueue_supervisor_launch(&mut self, service_id: &str) -> bool {
-        if self.inflight_cold_starts.contains_key(service_id) {
-            return false;
-        }
-        let lookup = {
-            let Ok(guard) = self.hub.lock() else {
-                return false;
-            };
-            if guard.is_draining() {
-                return false;
-            }
-            if guard
-                .registry()
-                .get(service_id)
-                .is_some_and(|svc| svc.online)
-            {
-                return false;
-            }
-            let Some(spec) = guard
-                .registry()
-                .launch_spec(service_id)
-                .filter(|s| s.is_launchable())
-                .cloned()
-            else {
-                return false;
-            };
-            (
-                spec,
-                guard.launcher(),
-                guard.socket_path_clone(),
-                guard.now_mono_ms(),
-                guard.cold_start_timeout_ms(),
-                guard.supervisor_boot_grace_ms(),
-            )
-        };
-        let (spec, launcher, socket_path, now_mono, cold_start_timeout_ms, supervisor_grace_ms) =
-            lookup;
-        let group_budget_ms = cold_start_timeout_ms.min(supervisor_grace_ms).max(50);
-        let job = WorkerJob::ColdStartLaunch {
-            service_id: service_id.to_owned(),
-            spec,
-            launcher,
-            socket_path,
-        };
-        if self.worker_pool.try_submit(job).is_err() {
-            return false;
-        }
-        self.inflight_cold_starts.insert(
-            service_id.to_owned(),
-            InflightColdStart {
-                deadline_mono_ms: now_mono.saturating_add(group_budget_ms),
-                timeout_budget_ms: group_budget_ms,
-                launch_detail: None,
-                recovery_cmd: format!("owo component restart {service_id}"),
-                waiters: Vec::new(),
-                supervisor_initiated: true,
-            },
-        );
-        true
-    }
-
-    fn resume_cold_start_waiters(&mut self, service_id: &str) {
-        let Some(inflight) = self.inflight_cold_starts.remove(service_id) else {
+            self.flush_dispatch_io();
             return;
         };
-        let pid = self.hub.lock().ok().and_then(|g| {
-            g.registry()
-                .get(service_id)
-                .filter(|s| s.online)
-                .and_then(|s| u32::try_from(s.owner.pid).ok())
-        });
-        for waiter in inflight.waiters {
-            if !self.peers.contains_key(&waiter.caller_token) {
-                continue;
+        self.submit_pending_cold_start_launch(launch);
+    }
+
+    fn submit_pending_cold_start_launch(&mut self, launch: PendingColdStartLaunch) {
+        let service_id = launch.service_id.clone();
+        let launch_gen = launch.launch_gen;
+        let job = WorkerJob::ColdStartLaunch {
+            service_id: launch.service_id,
+            launch_gen,
+            spec: launch.spec,
+            launcher: launch.launcher,
+            socket_path: launch.socket_path,
+        };
+        if let Err(err) = self.worker_pool.try_submit(job) {
+            if let Ok(mut guard) = self.hub.lock() {
+                guard.fail_cold_start_launch(
+                    &service_id,
+                    Some(launch_gen),
+                    LaunchFailure {
+                        message: err.to_string(),
+                        stderr_tail: None,
+                        recovery_cmd: format!("owo component restart {service_id}"),
+                    },
+                );
             }
-            match waiter.kind {
-                ColdStartWaiterKind::ServiceStart => {
-                    let mut out = Map::new();
-                    out.insert("started".into(), Value::Bool(true));
-                    out.insert("already_running".into(), Value::Bool(false));
-                    out.insert("service_id".into(), Value::String(service_id.to_owned()));
-                    if let Some(p) = pid {
-                        out.insert("pid".into(), Value::from(p));
-                    }
-                    self.finish_peer_request_ok(waiter.caller_token, waiter.caller_req_id, out);
-                }
-                ColdStartWaiterKind::ServiceCall { params_raw } => {
-                    // Retry exactly once (`allow_cold_start = false`) so forwarding can never loop.
-                    self.dispatch_live_service_call(
-                        waiter.caller_token,
-                        waiter.caller_req_id,
-                        params_raw.as_ref(),
-                        false,
-                    );
-                }
-                ColdStartWaiterKind::StreamOpen { raw_params } => {
-                    // Retry exactly once (`allow_cold_start = false`) so stream.open cannot loop.
-                    self.dispatch_live_stream_open(
-                        waiter.caller_token,
-                        waiter.caller_req_id,
-                        &raw_params,
-                        false,
-                    );
-                }
-            }
+            self.flush_dispatch_io();
         }
     }
 
@@ -7478,42 +7439,59 @@ impl ReactorRuntime {
             _ => return,
         };
 
-        if allow_cold_start {
-            match self.live_dispatch_effects(caller_token, "stream.open", raw_params, req_id) {
-                Ok(effects) => {
-                    self.drain_dispatch_io();
-                    if effects
-                        .iter()
-                        .any(|effect| matches!(effect, DispatchEffect::EnqueueColdStart { .. }))
-                    {
-                        if self.try_enqueue_cold_start(
-                            &params.service_id,
-                            caller_token,
-                            req_id,
-                            None,
-                            ColdStartWaiterKind::StreamOpen {
-                                raw_params: raw_params.to_owned(),
-                            },
-                        ) {
-                            return;
-                        }
-                        self.finish_peer_request_err(
-                            caller_token,
-                            req_id,
-                            ErrorObject::new(
-                                ErrorCode::Unavailable,
-                                format!("target service '{}' is offline", params.service_id),
-                            )
-                            .with_retryable(true),
-                        );
-                        return;
+        let effects = {
+            let Ok(mut guard) = self.hub.lock() else {
+                self.finish_peer_request_err(
+                    caller_token,
+                    req_id,
+                    CtlError::LockPoisoned.to_error_object(),
+                );
+                return;
+            };
+            guard.dispatch_live_stream_open_effects(
+                &caller_ctx,
+                &params,
+                raw_params,
+                req_id,
+                allow_cold_start,
+            )
+        };
+        let effects = match effects {
+            Ok(effects) => effects,
+            Err(err) => {
+                self.finish_peer_request_err(caller_token, req_id, err.to_error_object());
+                return;
+            }
+        };
+
+        let mut should_broker = false;
+        for effect in effects {
+            match effect {
+                DispatchEffect::EnqueueColdStart {
+                    service_id,
+                    should_launch,
+                    ..
+                } => {
+                    if should_launch {
+                        self.submit_cold_start_launch(&service_id);
                     }
-                }
-                Err(err) => {
-                    self.finish_peer_request_err(caller_token, req_id, err.to_error_object());
                     return;
                 }
+                DispatchEffect::BrokerStreamHandoff { .. } => {
+                    should_broker = true;
+                }
+                DispatchEffect::ReplyOk { result } => {
+                    self.finish_peer_request_ok(caller_token, req_id, result);
+                    return;
+                }
+                DispatchEffect::Pending
+                | DispatchEffect::ForwardCall { .. }
+                | DispatchEffect::StopService { .. }
+                | DispatchEffect::CancelPeerRequest { .. } => {}
             }
+        }
+        if !should_broker {
+            return;
         }
 
         let (brokered, target_token) = {
@@ -7536,25 +7514,6 @@ impl ReactorRuntime {
                 .filter(|tok| self.peers.contains_key(tok));
             let Some(tp) = target_tok else {
                 drop(guard);
-                if is_valid_service_id(&params.service_id) {
-                    if let Err(err) = params.validate() {
-                        self.finish_peer_request_err(caller_token, req_id, err.to_error_object());
-                        return;
-                    }
-                    if allow_cold_start
-                        && self.try_enqueue_cold_start(
-                            &params.service_id,
-                            caller_token,
-                            req_id,
-                            None,
-                            ColdStartWaiterKind::StreamOpen {
-                                raw_params: raw_params.to_owned(),
-                            },
-                        )
-                    {
-                        return;
-                    }
-                }
                 self.finish_peer_request_err(
                     caller_token,
                     req_id,
@@ -7836,102 +7795,17 @@ impl ReactorRuntime {
         Ok(())
     }
 
-    fn cancel_peer_request(
-        &mut self,
-        token: usize,
-        target_id: u64,
-        reason: Option<&str>,
-    ) -> Result<RpcCancelResult, CtlError> {
-        let (res, should_emit, fwd_handle, cancelled_blob_stream) = {
-            let Some(PeerState {
-                phase: PeerPhase::Active(active),
-                ..
-            }) = self.peers.get_mut(&token)
-            else {
-                return Err(CtlError::stream(
-                    ErrorCode::Unavailable,
-                    "peer disconnected",
-                ));
-            };
-            let (res, should_emit) = active.inflight.cancel(target_id, reason)?;
-            let fwd = if should_emit {
-                active.forwarded_calls.remove(&target_id)
-            } else {
-                None
-            };
-            let blob_sid = if should_emit
-                && active
-                    .pending_blob
-                    .as_ref()
-                    .is_some_and(|b| b.req_id == target_id)
-            {
-                active.pending_blob.take().map(|b| b.stream_id)
-            } else {
-                None
-            };
-            (res, should_emit, fwd, blob_sid)
-        };
-
-        if let Some(stream_id) = cancelled_blob_stream {
-            if let Ok(mut guard) = self.hub.lock() {
-                let _ = guard.stream_broker.close_stream(stream_id);
-            }
-        }
-
-        if should_emit {
-            for inflight in self.inflight_cold_starts.values_mut() {
-                inflight
-                    .waiters
-                    .retain(|w| !(w.caller_token == token && w.caller_req_id == target_id));
-            }
-            let msg = match reason {
-                Some(r) => format!("request {target_id} cancelled: {r}"),
-                None => format!("request {target_id} cancelled"),
-            };
-            self.enqueue_envelope(
-                token,
-                &Envelope::ResErr {
-                    id: target_id,
-                    error: ErrorObject::new(ErrorCode::Cancelled, msg),
-                },
-            );
-            if let Some(handle) = fwd_handle {
-                if let Some(PeerState {
-                    phase: PeerPhase::Active(target_active),
-                    ..
-                }) = self.peers.get_mut(&handle.target_token)
-                {
-                    target_active.pending.remove(&handle.target_req_id);
-                }
-                let mut cancel_params = Map::new();
-                cancel_params.insert("target_id".into(), Value::from(handle.target_req_id));
-                if let Some(r) = reason {
-                    cancel_params.insert("reason".into(), Value::String(r.to_owned()));
-                }
-                self.enqueue_envelope(
-                    handle.target_token,
-                    &Envelope::Notify {
-                        method: "rpc.cancel".to_owned(),
-                        seq: None,
-                        ts_ms: Some(now_unix_ms()),
-                        params: cancel_params,
-                    },
-                );
-            }
-        }
-        Ok(res)
-    }
-
     fn complete_peer_inflight(&mut self, token: usize, id: u64) -> bool {
-        let Some(PeerState {
-            phase: PeerPhase::Active(active),
-            ..
-        }) = self.peers.get_mut(&token)
-        else {
+        let Some(session_id) = self.peers.get(&token).and_then(|peer| match &peer.phase {
+            PeerPhase::Active(active) => Some(active.ctx.session_id.clone()),
+            PeerPhase::Handshaking { .. } => None,
+        }) else {
             return false;
         };
-        active.forwarded_calls.remove(&id);
-        active.inflight.complete(id)
+        self.hub
+            .lock()
+            .ok()
+            .is_some_and(|mut guard| guard.complete_dispatch_request(&session_id, id))
     }
 
     fn finish_peer_request_ok(&mut self, token: usize, id: u64, result: Map<String, Value>) {
@@ -7942,17 +7816,27 @@ impl ReactorRuntime {
     }
 
     fn finish_peer_request_err(&mut self, token: usize, id: u64, error: ErrorObject) {
-        if !self.complete_peer_inflight(token, id) {
+        let Some(session_id) = self.peers.get(&token).and_then(|peer| match &peer.phase {
+            PeerPhase::Active(active) => Some(active.ctx.session_id.clone()),
+            PeerPhase::Handshaking { .. } => None,
+        }) else {
+            return;
+        };
+        let completed = match self.hub.lock() {
+            Ok(mut guard) => guard.complete_dispatch_request(&session_id, id),
+            Err(_) => {
+                // Poisoned-mutex replies cannot re-lock `self.hub`; emit directly and close after
+                // flush so clients fail closed instead of hanging.
+                if let Some(peer) = self.peers.get_mut(&token) {
+                    peer.close_after_flush = true;
+                }
+                true
+            }
+        };
+        if !completed {
             return;
         }
         self.enqueue_envelope(token, &Envelope::ResErr { id, error });
-    }
-
-    fn finish_peer_request_raw(&mut self, token: usize, id: u64, raw_frame: Vec<u8>) {
-        if !self.complete_peer_inflight(token, id) {
-            return;
-        }
-        self.enqueue_bytes(token, raw_frame);
     }
 
     fn finish_peer_request_ok_with_fd(
@@ -7975,34 +7859,25 @@ impl ReactorRuntime {
         }
     }
 
-    fn fail_all_waiters(&mut self, target_token: usize, service_id: &str, reason: &str) {
-        let drained: Vec<PendingForward> = match self.peers.get_mut(&target_token) {
-            Some(PeerState {
-                phase: PeerPhase::Active(active),
-                ..
-            }) => active.pending.drain().map(|(_, w)| w).collect(),
-            _ => return,
-        };
-        for waiter in drained {
-            let err = ErrorObject::new(
-                ErrorCode::Unavailable,
-                format!("service '{service_id}' became unavailable ({reason})"),
-            )
-            .with_retryable(true);
-            self.finish_peer_request_err(waiter.caller_token, waiter.caller_req_id, err);
-        }
-    }
-
     // A failed write (e.g. state.delta to an exiting service) can precede
     // the read of its final reply. Drain only complete, already available
     // responses for outstanding calls. Never dispatch more work on teardown.
     #[inline(never)]
     fn drain_final_replies(&mut self, peer: &mut PeerState) {
+        let mut pending_ids = self
+            .hub
+            .lock()
+            .ok()
+            .map(|guard| guard.pending_target_req_ids(&peer.session_id))
+            .unwrap_or_default();
+        if pending_ids.is_empty() {
+            return;
+        }
         let drained = {
             let PeerPhase::Active(active) = &mut peer.phase else {
                 return;
             };
-            if active.pending_blob.is_some() || active.pending.is_empty() {
+            if active.pending_blob.is_some() {
                 return;
             }
             let hard_cap = FRAME_HEADER_LEN
@@ -8011,7 +7886,7 @@ impl ReactorRuntime {
             let mut remaining = MAX_READ_BYTES_PER_TURN;
             let mut buf: Option<Vec<u8>> = None;
             let mut replies = Vec::new();
-            while !active.pending.is_empty() {
+            while !pending_ids.is_empty() {
                 let (id, body) = match peer.decoder.next_raw_wire_frame() {
                     Ok(Some(RawWireFrame::Control(RawEnvelope::ResOk { id, result }))) => {
                         (id, Ok(result))
@@ -8038,14 +7913,14 @@ impl ReactorRuntime {
                     }
                     Ok(None) | Err(_) => break,
                 };
-                if let Some(waiter) = active.pending.remove(&id) {
-                    replies.push((waiter, body));
+                if pending_ids.remove(&id) {
+                    replies.push((id, body));
                 }
             }
             replies
         };
-        for (waiter, body) in drained {
-            self.deliver_forwarded_response(waiter, body);
+        for (target_req_id, body) in drained {
+            self.handle_forwarded_response_for_session(&peer.session_id, target_req_id, body);
         }
     }
 
@@ -8054,9 +7929,6 @@ impl ReactorRuntime {
     }
 
     fn close_peer(&mut self, token: usize, write_failed: bool) {
-        for inflight in self.inflight_cold_starts.values_mut() {
-            inflight.waiters.retain(|w| w.caller_token != token);
-        }
         let Some(mut peer) = self.peers.remove(&token) else {
             return;
         };
@@ -8068,27 +7940,10 @@ impl ReactorRuntime {
         }
 
         if let PeerPhase::Active(active) = peer.phase {
-            for (_, handle) in active.forwarded_calls {
-                if let Some(PeerState {
-                    phase: PeerPhase::Active(target_active),
-                    ..
-                }) = self.peers.get_mut(&handle.target_token)
-                {
-                    target_active.pending.remove(&handle.target_req_id);
-                }
-            }
-            let svc_label = active.ctx.service_id.as_deref().unwrap_or("peer");
-            for (_, waiter) in active.pending {
-                let err = ErrorObject::new(
-                    ErrorCode::Unavailable,
-                    format!("service '{svc_label}' became unavailable (disconnected)"),
-                )
-                .with_retryable(true);
-                self.finish_peer_request_err(waiter.caller_token, waiter.caller_req_id, err);
-            }
             if let Ok(mut guard) = self.hub.lock() {
                 let _ = guard.cleanup_session(&active.ctx);
             }
+            self.flush_dispatch_io();
             self.flush_hub_subscriptions();
         }
     }
@@ -9022,6 +8877,10 @@ mod tests {
             protocol_compat: None,
         };
 
+        let mut caller_inflight = InflightTracker::new();
+        caller_inflight.track_incoming(41)?;
+        hub_inner.attach_live_dispatch_session(caller_ctx.clone(), caller_inflight);
+        hub_inner.attach_live_dispatch_session(target_ctx.clone(), InflightTracker::new());
         let listener = CtlUnixListener::bind(&sock_path)?;
         let (reactor, waker) = Reactor::new(listener.as_raw_fd(), None)?;
         let hub = Arc::new(Mutex::new(hub_inner));
@@ -9042,8 +8901,6 @@ mod tests {
         caller_client_sock.set_read_timeout(Some(Duration::from_secs(2)))?;
         target_client_sock.set_nonblocking(true)?;
 
-        let mut caller_inflight = InflightTracker::new();
-        caller_inflight.track_incoming(41)?;
         let caller_token = TOKEN_PEER_BASE;
         let target_token = TOKEN_PEER_BASE + 1;
         let mut peers = HashMap::new();
@@ -9062,10 +8919,6 @@ mod tests {
                 phase: PeerPhase::Active(Box::new(ActivePeer {
                     ctx: caller_ctx,
                     max_frame_bytes: MAX_FRAME_BYTES,
-                    next_even_id: 2,
-                    inflight: caller_inflight,
-                    pending: HashMap::new(),
-                    forwarded_calls: HashMap::new(),
                     pending_blob: None,
                     registered_service: None,
                 })),
@@ -9086,10 +8939,6 @@ mod tests {
                 phase: PeerPhase::Active(Box::new(ActivePeer {
                     ctx: target_ctx,
                     max_frame_bytes: 64,
-                    next_even_id: 2,
-                    inflight: InflightTracker::new(),
-                    pending: HashMap::new(),
-                    forwarded_calls: HashMap::new(),
                     pending_blob: None,
                     registered_service: Some("print".into()),
                 })),
@@ -9108,7 +8957,6 @@ mod tests {
             worker_pool,
             peers,
             session_to_token,
-            inflight_cold_starts: HashMap::new(),
             next_seq: 3,
             next_token: TOKEN_PEER_BASE + 2,
         };
@@ -9157,6 +9005,1303 @@ mod tests {
         assert!(
             matches!(read_res, Err(ref e) if e.kind() == io::ErrorKind::WouldBlock),
             "target must receive no frame on encode failure, got {read_res:?}"
+        );
+
+        runtime.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    struct ManualTestClock {
+        now_ms: AtomicU64,
+    }
+
+    impl ManualTestClock {
+        fn new(start_ms: u64) -> Self {
+            Self {
+                now_ms: AtomicU64::new(start_ms),
+            }
+        }
+
+        fn advance_ms(&self, delta_ms: u64) {
+            self.now_ms.fetch_add(delta_ms, Ordering::AcqRel);
+        }
+    }
+
+    impl Clock for ManualTestClock {
+        fn now_ms(&self) -> u64 {
+            self.now_ms.load(Ordering::Acquire)
+        }
+
+        fn sleep(&self, duration: Duration) {
+            self.advance_ms(u64::try_from(duration.as_millis()).unwrap_or(0));
+        }
+    }
+
+    struct CountingTestLauncher {
+        starts: AtomicU64,
+        stops: AtomicU64,
+    }
+
+    impl CountingTestLauncher {
+        fn new() -> Self {
+            Self {
+                starts: AtomicU64::new(0),
+                stops: AtomicU64::new(0),
+            }
+        }
+    }
+
+    impl ComponentLauncher for CountingTestLauncher {
+        fn start_component(
+            &self,
+            service_id: &str,
+            _spec: &ComponentLaunchSpec,
+            _socket_path: Option<&Path>,
+        ) -> Result<LaunchOutcome, LaunchFailure> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Ok(LaunchOutcome {
+                pid: Some(4242),
+                method: "mock".into(),
+                detail: Some(format!("started {service_id}")),
+            })
+        }
+
+        fn stop_component(
+            &self,
+            _service_id: &str,
+            _spec: Option<&ComponentLaunchSpec>,
+            _running_pid: Option<i32>,
+        ) -> Result<String, LaunchFailure> {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            Ok("stopped".into())
+        }
+    }
+
+    fn make_test_session(
+        session_id: &str,
+        subscriber_id: u64,
+        role: PeerRole,
+        service_id: Option<&str>,
+    ) -> Result<SessionContext, Box<dyn std::error::Error>> {
+        let pid_i32 = i32::try_from(std::process::id())?;
+        let pidver_i32 = i32::try_from(subscriber_id)?;
+        Ok(SessionContext {
+            session_id: session_id.to_owned(),
+            client_id: format!("cli-{session_id}"),
+            subscriber_id,
+            role,
+            service_id: service_id.map(str::to_owned),
+            owner: OwnerIdentity::new(pid_i32, pidver_i32),
+            direct_local_socket: true,
+            negotiated_features: vec![FEATURE_RPC_CANCEL.to_owned()],
+            peer_code_signing: None,
+            protocol_version: None,
+            negotiated_protocol_version: None,
+            protocol_compat: None,
+        })
+    }
+
+    fn attach_pair_peer(
+        runtime: &mut ReactorRuntime,
+        ctx: SessionContext,
+        registered_service: Option<String>,
+    ) -> Result<(usize, UnixStream), Box<dyn std::error::Error>> {
+        let (hub_sock, client_sock) = UnixStream::pair()?;
+        hub_sock.set_nonblocking(true)?;
+        client_sock.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let token = runtime.next_token;
+        runtime.next_token = runtime.next_token.saturating_add(1);
+        let seq_num = runtime.next_seq;
+        runtime.next_seq = runtime.next_seq.saturating_add(1);
+        let session_id = ctx.session_id.clone();
+        if let Ok(mut guard) = runtime.hub.lock() {
+            guard.attach_live_dispatch_session(ctx.clone(), InflightTracker::new());
+        }
+        runtime.peers.insert(
+            token,
+            PeerState {
+                seq_num,
+                session_id: session_id.clone(),
+                stream: hub_sock,
+                decoder: FrameDecoder::new(MAX_FRAME_BYTES),
+                outbound: VecDeque::new(),
+                outbound_bytes: 0,
+                write_armed: false,
+                write_blocked_since_ms: None,
+                close_after_flush: false,
+                phase: PeerPhase::Active(Box::new(ActivePeer {
+                    ctx,
+                    max_frame_bytes: MAX_FRAME_BYTES,
+                    pending_blob: None,
+                    registered_service,
+                })),
+            },
+        );
+        runtime.session_to_token.insert(session_id, token);
+        Ok((token, client_sock))
+    }
+
+    fn build_pair_runtime(
+        dir: &Path,
+        clock: Arc<ManualTestClock>,
+        launcher: Arc<CountingTestLauncher>,
+    ) -> Result<ReactorRuntime, Box<dyn std::error::Error>> {
+        let sock_path = dir.join("owod.sock");
+        let mut cfg = HubConfig::in_dir(dir);
+        cfg.boot_reconcile_window_ms = 0;
+        cfg.cold_start_timeout_ms = 200;
+        let hub_inner = MicrokernelHub::open_with_clock(
+            cfg,
+            Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
+        )?
+        .with_launcher(launcher as Arc<dyn ComponentLauncher>);
+        let listener = CtlUnixListener::bind(&sock_path)?;
+        let (reactor, waker) = Reactor::new(listener.as_raw_fd(), None)?;
+        let worker_pool = WorkerPool::start(waker.clone())?;
+        let worker_completed = worker_pool.completed_counter();
+        let control = Arc::new(ReactorControl {
+            shutdown: AtomicBool::new(false),
+            commands: Mutex::new(VecDeque::new()),
+            waker,
+            wakeup_count: AtomicU64::new(0),
+            worker_completed,
+        });
+        Ok(ReactorRuntime {
+            listener,
+            reactor,
+            hub: Arc::new(Mutex::new(hub_inner)),
+            control,
+            worker_pool,
+            peers: HashMap::new(),
+            session_to_token: HashMap::new(),
+            next_seq: 1,
+            next_token: TOKEN_PEER_BASE,
+        })
+    }
+
+    #[test]
+    fn reactor_live_and_sync_service_call_journal_redacted_arguments_identically(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = test_tmp_dir("journal-parity")?;
+        let comp_dir = dir.join("components");
+        fs::create_dir_all(&comp_dir)?;
+        fs::set_permissions(&comp_dir, fs::Permissions::from_mode(0o700))?;
+        let manifest_path = comp_dir.join("policy-svc.json");
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 2,
+                "service_id": "policy-svc",
+                "display_name": "Policy Service",
+                "version": "2.0.0",
+                "kernel": {
+                    "commands": {
+                        "write": { "redact_args": ["input"] },
+                        "blit": { "journal_policy": "skip" }
+                    }
+                }
+            }))?,
+        )?;
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600))?;
+
+        let clock = Arc::new(ManualTestClock::new(20_000));
+        let launcher = Arc::new(CountingTestLauncher::new());
+        let mut runtime = build_pair_runtime(&dir, clock, launcher)?;
+
+        let svc_ctx = make_test_session("ses-policy-svc", 1, PeerRole::Product, None)?;
+        let (svc_tok, mut svc_sock) =
+            attach_pair_peer(&mut runtime, svc_ctx, Some("policy-svc".into()))?;
+        let caller_ctx = make_test_session("ses-parity-caller", 2, PeerRole::Client, None)?;
+        let (caller_tok, mut caller_sock) = attach_pair_peer(&mut runtime, caller_ctx.clone(), None)?;
+
+        let reg_params = RawValue::from_string(
+            serde_json::json!({
+                "service_id": "policy-svc",
+                "version": "2.0.0",
+                "pid": std::process::id().max(1),
+                "capabilities": ["service.call"],
+                "abilities": {}
+            })
+            .to_string(),
+        )?;
+        assert!(runtime.handle_live_envelope(
+            svc_tok,
+            RawEnvelope::Req {
+                id: 1,
+                method: "service.register".into(),
+                params: reg_params,
+            },
+        ));
+        assert!(matches!(
+            read_frame(&mut svc_sock, MAX_FRAME_BYTES)?,
+            Envelope::ResOk { id: 1, .. }
+        ));
+
+        let write_payload = serde_json::json!({
+            "service_id": "policy-svc",
+            "action": "write",
+            "arguments": {
+                "input": "typed-secret",
+                "api_key": "sk-live-secret",
+                "session_id": "s-42"
+            },
+            "timeout_ms": 2500
+        });
+
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 1,
+                method: "service.call".into(),
+                params: RawValue::from_string(write_payload.to_string())?,
+            },
+        ));
+        let fwd_frame = read_frame(&mut svc_sock, MAX_FRAME_BYTES)?;
+        match fwd_frame {
+            Envelope::Req { id: 2, method, params } => {
+                assert_eq!(method, "service.call");
+                assert_eq!(
+                    params.get("arguments").and_then(|a| a.get("input")).and_then(Value::as_str),
+                    Some("typed-secret")
+                );
+            }
+            other => return Err(format!("expected forwarded Req id=2, got {other:?}").into()),
+        }
+
+        {
+            let mut guard = runtime.hub.lock().map_err(|_| "hub lock poisoned")?;
+            let mut sync_ctx = caller_ctx.clone();
+            guard.track_dispatch_request(&sync_ctx.session_id, 3)?;
+            let Value::Object(sync_map) = write_payload else {
+                return Err("expected json object".into());
+            };
+            let _ = guard.dispatch_effects(&mut sync_ctx, "service.call", sync_map, 3)?;
+        }
+
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 5,
+                method: "service.call".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({
+                        "service_id": "policy-svc",
+                        "action": "blit",
+                        "arguments": { "pixels": "never_logged_blit" }
+                    })
+                    .to_string(),
+                )?,
+            },
+        ));
+        let _ = read_frame(&mut svc_sock, MAX_FRAME_BYTES)?;
+
+        let big_payload = serde_json::json!({
+            "service_id": "policy-svc",
+            "action": "write",
+            "arguments": { "blob": "x".repeat(MAX_JOURNALED_SERVICE_CALL_BYTES + 256) },
+            "timeout_ms": 2500
+        });
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 7,
+                method: "service.call".into(),
+                params: RawValue::from_string(big_payload.to_string())?,
+            },
+        ));
+        let _ = read_frame(&mut svc_sock, MAX_FRAME_BYTES)?;
+        {
+            let mut guard = runtime.hub.lock().map_err(|_| "hub lock poisoned")?;
+            let mut sync_ctx = caller_ctx.clone();
+            guard.track_dispatch_request(&sync_ctx.session_id, 9)?;
+            let Value::Object(big_map) = big_payload else {
+                return Err("expected json object".into());
+            };
+            let _ = guard.dispatch_effects(&mut sync_ctx, "service.call", big_map, 9)?;
+        }
+
+        let records: Vec<Value> = {
+            let mut guard = runtime.hub.lock().map_err(|_| "hub lock poisoned")?;
+            let mut qctx = caller_ctx.clone();
+            let queried = guard.dispatch_request(
+                &mut qctx,
+                "log.query",
+                to_result_map(&serde_json::json!({ "kind": "rpc", "limit": 20 }))?,
+            )?;
+            queried
+                .get("records")
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or("missing rpc records")?
+        };
+        assert_eq!(
+            records.len(),
+            4,
+            "expected 2 redacted + 2 truncated service.call journal records (0 blit), got {records:?}"
+        );
+        let serialized = serde_json::to_string(&records)?;
+        assert!(!serialized.contains("typed-secret"));
+        assert!(!serialized.contains("sk-live-secret"));
+        assert!(!serialized.contains("never_logged_blit"));
+
+        let params_at = |idx: usize| -> Result<&Map<String, Value>, Box<dyn std::error::Error>> {
+            records[idx]
+                .get("payload")
+                .and_then(|p| p.get("params_redacted"))
+                .and_then(Value::as_object)
+                .ok_or_else(|| format!("missing params_redacted at {idx}").into())
+        };
+        let live_small = params_at(0)?;
+        let sync_small = params_at(1)?;
+        assert_eq!(
+            live_small, sync_small,
+            "live and sync service.call journals must match identically"
+        );
+        let small_args = live_small
+            .get("arguments")
+            .and_then(Value::as_object)
+            .ok_or("missing small arguments")?;
+        assert_eq!(small_args.get("input_bytes").and_then(Value::as_u64), Some(12));
+        assert!(small_args.get("input").is_none());
+        assert_eq!(
+            small_args.get("api_key").and_then(Value::as_str),
+            Some(REDACTED)
+        );
+        assert_eq!(live_small.get("timeout_ms").and_then(Value::as_u64), Some(2500));
+
+        let live_big = params_at(2)?;
+        let sync_big = params_at(3)?;
+        assert_eq!(
+            live_big, sync_big,
+            "live and sync oversized service.call journals must truncate identically"
+        );
+        assert!(live_big
+            .get("arguments")
+            .and_then(|a| a.get("_truncated_bytes"))
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > MAX_JOURNALED_SERVICE_CALL_BYTES as u64));
+
+        assert!(runtime.handle_live_envelope(
+            svc_tok,
+            RawEnvelope::ResOk {
+                id: 2,
+                result: RawValue::from_string("{\"ok\":true}".to_owned())?,
+            },
+        ));
+        assert!(matches!(
+            read_frame(&mut caller_sock, MAX_FRAME_BYTES)?,
+            Envelope::ResOk { id: 1, .. }
+        ));
+        {
+            let mut guard = runtime.hub.lock().map_err(|_| "hub lock poisoned")?;
+            assert!(guard.complete_forwarded_call(&caller_ctx.session_id, 3, Ok(Map::new())));
+            let _ = guard.take_pending_terminals();
+        }
+        assert!(runtime.handle_live_envelope(
+            svc_tok,
+            RawEnvelope::ResOk {
+                id: 6,
+                result: RawValue::from_string("{\"ok\":true}".to_owned())?,
+            },
+        ));
+        assert!(matches!(
+            read_frame(&mut caller_sock, MAX_FRAME_BYTES)?,
+            Envelope::ResOk { id: 5, .. }
+        ));
+        if let Some(PeerState {
+            phase: PeerPhase::Active(active),
+            ..
+        }) = runtime.peers.get_mut(&caller_tok)
+        {
+            active.max_frame_bytes = 256;
+        }
+        let oversized_res = serde_json::json!({ "pad": "z".repeat(300) }).to_string();
+        assert!(runtime.handle_live_envelope(
+            svc_tok,
+            RawEnvelope::ResOk {
+                id: 8,
+                result: RawValue::from_string(oversized_res)?,
+            },
+        ));
+        assert!(matches!(
+            read_frame(&mut caller_sock, MAX_FRAME_BYTES)?,
+            Envelope::ResErr { id: 7, error } if error.code == ErrorCode::FrameTooLarge
+        ));
+        if let Some(PeerState {
+            phase: PeerPhase::Active(active),
+            ..
+        }) = runtime.peers.get_mut(&caller_tok)
+        {
+            active.max_frame_bytes = MAX_FRAME_BYTES;
+        }
+        {
+            let mut guard = runtime.hub.lock().map_err(|_| "hub lock poisoned")?;
+            assert!(guard.complete_forwarded_call(
+                &caller_ctx.session_id,
+                9,
+                Err(ErrorObject::new(ErrorCode::FrameTooLarge, "too big")),
+            ));
+            let _ = guard.take_pending_terminals();
+        }
+
+        let saved_target_tok = runtime.session_to_token.remove("ses-policy-svc");
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 11,
+                method: "service.call".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({
+                        "service_id": "policy-svc",
+                        "action": "write",
+                        "arguments": { "session_id": "phantom-check" }
+                    })
+                    .to_string(),
+                )?,
+            },
+        ));
+        assert!(matches!(
+            read_frame(&mut caller_sock, MAX_FRAME_BYTES)?,
+            Envelope::ResErr { id: 11, error } if error.code == ErrorCode::Unavailable
+        ));
+        if let Some(tok) = saved_target_tok {
+            runtime.session_to_token.insert("ses-policy-svc".into(), tok);
+        }
+
+        let after_term_records: Vec<Value> = {
+            let mut guard = runtime.hub.lock().map_err(|_| "hub lock poisoned")?;
+            let mut qctx = caller_ctx;
+            let queried = guard.dispatch_request(
+                &mut qctx,
+                "log.query",
+                to_result_map(&serde_json::json!({ "kind": "rpc", "limit": 50 }))?,
+            )?;
+            queried
+                .get("records")
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or("missing rpc records after terminals")?
+        };
+        let msgs: Vec<&str> = after_term_records
+            .iter()
+            .filter_map(|r| r.get("message").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            msgs.iter().filter(|&&m| m == "service.call.ok").count(),
+            2,
+            "live and sync ok completions must both journal service.call.ok (blit skipped): {msgs:?}"
+        );
+        assert_eq!(
+            msgs.iter()
+                .filter(|&&m| m == "service.call.FRAME_TOO_LARGE")
+                .count(),
+            2,
+            "live rewrite FrameTooLarge and sync FrameTooLarge must both journal service.call.FRAME_TOO_LARGE: {msgs:?}"
+        );
+        assert!(
+            !serde_json::to_string(&after_term_records)?.contains("phantom-check"),
+            "aborted undelivered live call must write 0 phantom journal rows"
+        );
+        assert!(
+            runtime.earliest_deadline_ms().is_none(),
+            "idle runtime after all completions must report None deadline"
+        );
+
+        caller_sock.set_nonblocking(true)?;
+        let mut probe = [0u8; 8];
+        assert!(matches!(
+            caller_sock.read(&mut probe),
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+
+        runtime.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn reactor_live_single_owner_cancel_timeout_disconnect_and_cold_start_singleflight(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = test_tmp_dir("live-single-owner")?;
+        let comp_dir = dir.join("components");
+        fs::create_dir_all(&comp_dir)?;
+        fs::set_permissions(&comp_dir, fs::Permissions::from_mode(0o700))?;
+        let manifest_path = comp_dir.join("cold-live.json");
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 2,
+                "service_id": "cold-live",
+                "display_name": "Cold Live",
+                "version": "2.0.0",
+                "launch": { "bin_rel": "libexec/cold-live" }
+            }))?,
+        )?;
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600))?;
+
+        let clock = Arc::new(ManualTestClock::new(30_000));
+        let launcher = Arc::new(CountingTestLauncher::new());
+        let mut runtime =
+            build_pair_runtime(&dir, Arc::clone(&clock), Arc::clone(&launcher))?;
+
+        let svc_ctx = make_test_session("ses-svc-live", 1, PeerRole::Product, None)?;
+        let (svc_tok, mut svc_sock) =
+            attach_pair_peer(&mut runtime, svc_ctx, Some("svc-live".into()))?;
+        let caller_ctx = make_test_session("ses-caller-live", 2, PeerRole::Client, None)?;
+        let (caller_tok, mut caller_sock) = attach_pair_peer(&mut runtime, caller_ctx, None)?;
+
+        let reg_live = RawValue::from_string(
+            serde_json::json!({
+                "service_id": "svc-live",
+                "version": "2.0.0",
+                "pid": std::process::id().max(1),
+                "capabilities": ["service.call"],
+                "abilities": {}
+            })
+            .to_string(),
+        )?;
+        assert!(runtime.handle_live_envelope(
+            svc_tok,
+            RawEnvelope::Req {
+                id: 1,
+                method: "service.register".into(),
+                params: reg_live,
+            },
+        ));
+        assert!(matches!(
+            read_frame(&mut svc_sock, MAX_FRAME_BYTES)?,
+            Envelope::ResOk { id: 1, .. }
+        ));
+
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 3,
+                method: "service.call".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({
+                        "service_id": "svc-live",
+                        "action": "work",
+                        "arguments": { "n": 1 },
+                        "timeout_ms": 500
+                    })
+                    .to_string(),
+                )?,
+            },
+        ));
+        let Envelope::Req { id: target_id_1, .. } = read_frame(&mut svc_sock, MAX_FRAME_BYTES)?
+        else {
+            return Err("expected forwarded Req #1".into());
+        };
+        assert_eq!(target_id_1, 2);
+
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 5,
+                method: "rpc.cancel".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({ "target_id": 3, "reason": "user_abort" }).to_string(),
+                )?,
+            },
+        ));
+        let f1 = read_frame(&mut caller_sock, MAX_FRAME_BYTES)?;
+        let f2 = read_frame(&mut caller_sock, MAX_FRAME_BYTES)?;
+        let mut saw_cancelled_3 = false;
+        let mut saw_cancel_ok_5 = false;
+        for f in [f1, f2] {
+            match f {
+                Envelope::ResErr { id: 3, error } => {
+                    assert_eq!(error.code, ErrorCode::Cancelled);
+                    saw_cancelled_3 = true;
+                }
+                Envelope::ResOk { id: 5, result } => {
+                    assert_eq!(result.get("cancelled"), Some(&Value::Bool(true)));
+                    assert_eq!(result.get("already_completed"), Some(&Value::Bool(false)));
+                    saw_cancel_ok_5 = true;
+                }
+                other => return Err(format!("unexpected cancel frame: {other:?}").into()),
+            }
+        }
+        assert!(saw_cancelled_3 && saw_cancel_ok_5);
+
+        match read_frame(&mut svc_sock, MAX_FRAME_BYTES)? {
+            Envelope::Notify { method, params, .. } if method == "rpc.cancel" => {
+                assert_eq!(params.get("target_id"), Some(&serde_json::json!(target_id_1)));
+                assert_eq!(params.get("reason"), Some(&serde_json::json!("user_abort")));
+            }
+            other => return Err(format!("expected forwarded rpc.cancel, got {other:?}").into()),
+        }
+
+        assert!(runtime.handle_live_envelope(
+            svc_tok,
+            RawEnvelope::ResOk {
+                id: target_id_1,
+                result: RawValue::from_string("{\"late\":true}".to_owned())?,
+            },
+        ));
+
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 7,
+                method: "service.call".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({
+                        "service_id": "svc-live",
+                        "action": "work",
+                        "arguments": { "n": 2 },
+                        "timeout_ms": 500
+                    })
+                    .to_string(),
+                )?,
+            },
+        ));
+        let Envelope::Req { id: target_id_2, .. } = read_frame(&mut svc_sock, MAX_FRAME_BYTES)?
+        else {
+            return Err("expected forwarded Req #2".into());
+        };
+        assert_eq!(target_id_2, 4);
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Notify {
+                method: "rpc.cancel".into(),
+                seq: None,
+                ts_ms: None,
+                params: RawValue::from_string(
+                    serde_json::json!({ "target_id": 7, "reason": "notify_abort" }).to_string(),
+                )?,
+            },
+        ));
+        assert!(matches!(
+            read_frame(&mut caller_sock, MAX_FRAME_BYTES)?,
+            Envelope::ResErr { id: 7, error } if error.code == ErrorCode::Cancelled
+        ));
+        assert!(matches!(
+            read_frame(&mut svc_sock, MAX_FRAME_BYTES)?,
+            Envelope::Notify { ref method, ref params, .. }
+                if method == "rpc.cancel" && params.get("target_id") == Some(&serde_json::json!(target_id_2))
+        ));
+
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 9,
+                method: "service.call".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({
+                        "service_id": "svc-live",
+                        "action": "hang",
+                        "arguments": {},
+                        "timeout_ms": 100
+                    })
+                    .to_string(),
+                )?,
+            },
+        ));
+        let _ = read_frame(&mut svc_sock, MAX_FRAME_BYTES)?;
+        clock.advance_ms(200);
+        runtime.sweep_deadlines_and_maintenance();
+        runtime.disconnect_peer(svc_tok);
+
+        assert!(matches!(
+            read_frame(&mut svc_sock, MAX_FRAME_BYTES)?,
+            Envelope::Ping { .. }
+        ));
+        assert!(matches!(
+            read_frame(&mut caller_sock, MAX_FRAME_BYTES)?,
+            Envelope::ResErr { id: 9, error } if error.code == ErrorCode::Timeout
+        ));
+        assert!(runtime.handle_live_envelope(caller_tok, RawEnvelope::Ping { ts_ms: 99 }));
+        assert_eq!(
+            read_frame(&mut caller_sock, MAX_FRAME_BYTES)?,
+            Envelope::Pong { ts_ms: 99 }
+        );
+
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 11,
+                method: "service.call".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({
+                        "service_id": "cold-live",
+                        "action": "echo",
+                        "arguments": { "n": 11 }
+                    })
+                    .to_string(),
+                )?,
+            },
+        ));
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 13,
+                method: "service.call".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({
+                        "service_id": "cold-live",
+                        "action": "echo",
+                        "arguments": { "n": 13 }
+                    })
+                    .to_string(),
+                )?,
+            },
+        ));
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Notify {
+                method: "rpc.cancel".into(),
+                seq: None,
+                ts_ms: None,
+                params: RawValue::from_string(serde_json::json!({ "target_id": 11 }).to_string())?,
+            },
+        ));
+        assert!(matches!(
+            read_frame(&mut caller_sock, MAX_FRAME_BYTES)?,
+            Envelope::ResErr { id: 11, error } if error.code == ErrorCode::Cancelled
+        ));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut completions = Vec::new();
+        while runtime.control.worker_completed.load(Ordering::Acquire) < 1
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        runtime.process_worker_completions(&mut completions);
+        assert_eq!(
+            launcher.starts.load(Ordering::SeqCst),
+            1,
+            "singleflight cold-start must invoke launcher exactly once"
+        );
+
+        let cold_ctx = make_test_session("ses-cold-live", 3, PeerRole::Product, None)?;
+        let (cold_tok, mut cold_sock) =
+            attach_pair_peer(&mut runtime, cold_ctx, Some("cold-live".into()))?;
+        assert!(runtime.handle_live_envelope(
+            cold_tok,
+            RawEnvelope::Req {
+                id: 1,
+                method: "service.register".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({
+                        "service_id": "cold-live",
+                        "version": "2.0.0",
+                        "pid": std::process::id().max(1),
+                        "capabilities": ["service.call"],
+                        "abilities": {}
+                    })
+                    .to_string(),
+                )?,
+            },
+        ));
+        assert!(matches!(
+            read_frame(&mut cold_sock, MAX_FRAME_BYTES)?,
+            Envelope::ResOk { id: 1, .. }
+        ));
+        let Envelope::Req {
+            id: cold_fwd_id,
+            params: cold_fwd_params,
+            ..
+        } = read_frame(&mut cold_sock, MAX_FRAME_BYTES)?
+        else {
+            return Err("expected replayed service.call for id=13".into());
+        };
+        assert_eq!(
+            cold_fwd_params
+                .get("arguments")
+                .and_then(|a| a.get("n"))
+                .and_then(Value::as_u64),
+            Some(13),
+            "only uncancelled waiter 13 must be replayed"
+        );
+        assert!(runtime.handle_live_envelope(
+            cold_tok,
+            RawEnvelope::ResOk {
+                id: cold_fwd_id,
+                result: RawValue::from_string("{\"replayed\":13}".to_owned())?,
+            },
+        ));
+        assert!(matches!(
+            read_frame(&mut caller_sock, MAX_FRAME_BYTES)?,
+            Envelope::ResOk { id: 13, ref result }
+                if result.get("replayed") == Some(&serde_json::json!(13))
+        ));
+
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 15,
+                method: "service.call".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({
+                        "service_id": "cold-live",
+                        "action": "hold",
+                        "arguments": {}
+                    })
+                    .to_string(),
+                )?,
+            },
+        ));
+        match read_frame(&mut cold_sock, MAX_FRAME_BYTES)? {
+            Envelope::Req { params, .. } => {
+                assert_eq!(params.get("action").and_then(Value::as_str), Some("hold"));
+            }
+            other => return Err(format!("expected forwarded hold Req, got {other:?}").into()),
+        }
+        let before_workers = runtime.control.worker_completed.load(Ordering::Acquire);
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 17,
+                method: "service.stop".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({ "service_id": "cold-live" }).to_string(),
+                )?,
+            },
+        ));
+        assert!(matches!(
+            read_frame(&mut cold_sock, MAX_FRAME_BYTES)?,
+            Envelope::Notify { ref method, .. } if method == "lifecycle.quit"
+        ));
+        assert!(matches!(
+            read_frame(&mut caller_sock, MAX_FRAME_BYTES)?,
+            Envelope::ResErr { id: 15, error } if error.code == ErrorCode::Unavailable
+        ));
+        let stop_deadline = Instant::now() + Duration::from_secs(2);
+        while runtime.control.worker_completed.load(Ordering::Acquire) <= before_workers
+            && Instant::now() < stop_deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        runtime.process_worker_completions(&mut completions);
+        assert!(matches!(
+            read_frame(&mut caller_sock, MAX_FRAME_BYTES)?,
+            Envelope::ResOk { id: 17, ref result }
+                if result.get("stopped") == Some(&Value::Bool(true))
+                    && result.get("was_running") == Some(&Value::Bool(true))
+        ));
+        assert_eq!(launcher.stops.load(Ordering::SeqCst), 1);
+        assert!(
+            runtime.earliest_deadline_ms().is_none(),
+            "idle runtime after service.stop must have None deadline"
+        );
+
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 19,
+                method: "service.call".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({
+                        "service_id": "cold-live",
+                        "action": "queued",
+                        "arguments": {}
+                    })
+                    .to_string(),
+                )?,
+            },
+        ));
+        assert!(runtime.earliest_deadline_ms().is_some());
+        let before_stop_2 = runtime.control.worker_completed.load(Ordering::Acquire);
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 21,
+                method: "service.stop".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({ "service_id": "cold-live" }).to_string(),
+                )?,
+            },
+        ));
+        assert!(matches!(
+            read_frame(&mut caller_sock, MAX_FRAME_BYTES)?,
+            Envelope::ResErr { id: 19, ref error }
+                if error.code == ErrorCode::Unavailable
+                    && error.data.as_ref().and_then(|d| d.get("reason")).and_then(Value::as_str)
+                        == Some("service_stopped")
+        ));
+        let stop2_dl = Instant::now() + Duration::from_secs(2);
+        while runtime.control.worker_completed.load(Ordering::Acquire) <= before_stop_2
+            && Instant::now() < stop2_dl
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        runtime.process_worker_completions(&mut completions);
+        assert!(matches!(
+            read_frame(&mut caller_sock, MAX_FRAME_BYTES)?,
+            Envelope::ResOk { id: 21, .. }
+        ));
+        assert!(
+            runtime.earliest_deadline_ms().is_none(),
+            "idle runtime after cold-start stop must have None deadline"
+        );
+
+        let rev_ctx = make_test_session("ses-rev-live", 4, PeerRole::Product, None)?;
+        let (rev_tok, mut rev_sock) =
+            attach_pair_peer(&mut runtime, rev_ctx, Some("rev-live".into()))?;
+        assert!(runtime.handle_live_envelope(
+            rev_tok,
+            RawEnvelope::Req {
+                id: 1,
+                method: "service.register".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({
+                        "service_id": "rev-live",
+                        "version": "2.0.0",
+                        "pid": std::process::id().max(1),
+                        "capabilities": ["service.call", "streams"],
+                        "abilities": {}
+                    })
+                    .to_string(),
+                )?,
+            },
+        ));
+        let _ = read_frame(&mut rev_sock, MAX_FRAME_BYTES)?;
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 23,
+                method: "service.call".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({
+                        "service_id": "rev-live",
+                        "action": "ping",
+                        "arguments": {},
+                        "timeout_ms": 100
+                    })
+                    .to_string(),
+                )?,
+            },
+        ));
+        let _ = read_frame(&mut rev_sock, MAX_FRAME_BYTES)?;
+        runtime.disconnect_peer(rev_tok);
+        clock.advance_ms(300);
+        runtime.sweep_deadlines_and_maintenance();
+        assert!(matches!(
+            read_frame(&mut caller_sock, MAX_FRAME_BYTES)?,
+            Envelope::ResErr { id: 23, error } if error.code == ErrorCode::Unavailable
+        ));
+        assert!(runtime.handle_live_envelope(caller_tok, RawEnvelope::Ping { ts_ms: 123 }));
+        assert_eq!(
+            read_frame(&mut caller_sock, MAX_FRAME_BYTES)?,
+            Envelope::Pong { ts_ms: 123 }
+        );
+        assert!(runtime.earliest_deadline_ms().is_none());
+
+        let blob_svc_ctx = make_test_session("ses-blob-svc", 5, PeerRole::Product, None)?;
+        let (blob_svc_tok, mut blob_svc_sock) =
+            attach_pair_peer(&mut runtime, blob_svc_ctx, Some("blob-svc".into()))?;
+        assert!(runtime.handle_live_envelope(
+            blob_svc_tok,
+            RawEnvelope::Req {
+                id: 1,
+                method: "service.register".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({
+                        "service_id": "blob-svc",
+                        "version": "2.0.0",
+                        "pid": std::process::id().max(1),
+                        "capabilities": ["streams"],
+                        "abilities": {}
+                    })
+                    .to_string(),
+                )?,
+            },
+        ));
+        let _ = read_frame(&mut blob_svc_sock, MAX_FRAME_BYTES)?;
+        if let Some(PeerState {
+            phase: PeerPhase::Active(active),
+            ..
+        }) = runtime.peers.get_mut(&caller_tok)
+        {
+            active.ctx.negotiated_features.push(FEATURE_SCM_RIGHTS.into());
+        }
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 25,
+                method: "stream.open".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({
+                        "service_id": "blob-svc",
+                        "purpose": "blob_upload",
+                        "transports": ["fd"],
+                        "fd_kind": "blob"
+                    })
+                    .to_string(),
+                )?,
+            },
+        ));
+        assert!(matches!(
+            runtime.peers.get(&caller_tok).map(|p| &p.phase),
+            Some(PeerPhase::Active(a)) if a.pending_blob.is_some()
+        ));
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 27,
+                method: "rpc.cancel".into(),
+                params: RawValue::from_string(serde_json::json!({ "target_id": 25 }).to_string())?,
+            },
+        ));
+        let bf1 = read_frame(&mut caller_sock, MAX_FRAME_BYTES)?;
+        let bf2 = read_frame(&mut caller_sock, MAX_FRAME_BYTES)?;
+        assert!(
+            matches!((&bf1, &bf2), (Envelope::ResErr { id: 25, error }, Envelope::ResOk { id: 27, .. })
+                | (Envelope::ResOk { id: 27, .. }, Envelope::ResErr { id: 25, error })
+                if error.code == ErrorCode::Cancelled),
+            "pending_blob cancel must emit Cancelled for 25 and ResOk for 27, got {bf1:?}, {bf2:?}"
+        );
+        assert!(matches!(
+            runtime.peers.get(&caller_tok).map(|p| &p.phase),
+            Some(PeerPhase::Active(a)) if a.pending_blob.is_none()
+        ));
+        assert_eq!(
+            runtime
+                .hub
+                .lock()
+                .map_err(|_| "hub lock poisoned")?
+                .stream_broker
+                .active_count_for_session("ses-caller-live"),
+            0,
+            "cancelled pending_blob must close stream_broker slot"
+        );
+        assert!(runtime.earliest_deadline_ms().is_none());
+
+        runtime.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn reactor_live_cold_start_failure_timeout_stale_gen_cleanup_and_poisoned_lock(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = test_tmp_dir("live-edge-cases")?;
+        let comp_dir = dir.join("components");
+        fs::create_dir_all(&comp_dir)?;
+        fs::set_permissions(&comp_dir, fs::Permissions::from_mode(0o700))?;
+        for svc in ["cold-gen", "cold-fail", "cold-to"] {
+            let manifest_path = comp_dir.join(format!("{svc}.json"));
+            fs::write(
+                &manifest_path,
+                serde_json::to_vec(&serde_json::json!({
+                    "schema_version": 2,
+                    "service_id": svc,
+                    "display_name": svc,
+                    "version": "2.0.0",
+                    "launch": { "bin_rel": format!("libexec/{svc}") }
+                }))?,
+            )?;
+            fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600))?;
+        }
+
+        let clock = Arc::new(ManualTestClock::new(50_000));
+        let launcher = Arc::new(CountingTestLauncher::new());
+        let mut runtime =
+            build_pair_runtime(&dir, Arc::clone(&clock), Arc::clone(&launcher))?;
+
+        let caller_ctx = make_test_session("ses-edge-caller", 1, PeerRole::Client, None)?;
+        let (caller_tok, mut caller_sock) = attach_pair_peer(&mut runtime, caller_ctx, None)?;
+
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 1,
+                method: "service.start".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({ "service_id": "cold-to", "timeout_ms": 100 }).to_string(),
+                )?,
+            },
+        ));
+        assert!(runtime.earliest_deadline_ms().is_some());
+        clock.advance_ms(300);
+        runtime.sweep_deadlines_and_maintenance();
+        assert!(matches!(
+            read_frame(&mut caller_sock, MAX_FRAME_BYTES)?,
+            Envelope::ResErr { id: 1, ref error }
+                if error.code == ErrorCode::Timeout
+                    && error.data.as_ref().and_then(|d| d.get("reason")).and_then(Value::as_str)
+                        == Some("cold_start_timeout")
+        ));
+        assert!(runtime.earliest_deadline_ms().is_none());
+
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 3,
+                method: "service.start".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({ "service_id": "cold-gen", "timeout_ms": 100 }).to_string(),
+                )?,
+            },
+        ));
+        let gen1 = runtime
+            .hub
+            .lock()
+            .map_err(|_| "hub lock poisoned")?
+            .cold_starts
+            .get("cold-gen")
+            .map(|g| g.launch_gen)
+            .ok_or("missing gen1 cold_start")?;
+        clock.advance_ms(300);
+        runtime.sweep_deadlines_and_maintenance();
+        assert!(matches!(
+            read_frame(&mut caller_sock, MAX_FRAME_BYTES)?,
+            Envelope::ResErr { id: 3, error } if error.code == ErrorCode::Timeout
+        ));
+
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 5,
+                method: "service.start".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({ "service_id": "cold-gen", "timeout_ms": 200 }).to_string(),
+                )?,
+            },
+        ));
+        let gen2 = runtime
+            .hub
+            .lock()
+            .map_err(|_| "hub lock poisoned")?
+            .cold_starts
+            .get("cold-gen")
+            .map(|g| g.launch_gen)
+            .ok_or("missing gen2 cold_start")?;
+        assert!(gen2 > gen1);
+
+        {
+            let mut guard = runtime.hub.lock().map_err(|_| "hub lock poisoned")?;
+            guard.on_cold_start_launch_completed(
+                "cold-gen",
+                gen1,
+                Err(LaunchFailure {
+                    message: "stale launch 1 failed".into(),
+                    stderr_tail: None,
+                    recovery_cmd: "owo doctor".into(),
+                }),
+            );
+            assert!(
+                guard.cold_starts.contains_key("cold-gen"),
+                "stale launch_gen completion must not abort active gen2 group"
+            );
+        }
+        runtime.flush_dispatch_io();
+
+        assert!(runtime.handle_live_envelope(
+            caller_tok,
+            RawEnvelope::Req {
+                id: 7,
+                method: "service.start".into(),
+                params: RawValue::from_string(
+                    serde_json::json!({ "service_id": "cold-fail" }).to_string(),
+                )?,
+            },
+        ));
+        {
+            let mut guard = runtime.hub.lock().map_err(|_| "hub lock poisoned")?;
+            let fail_gen = guard
+                .cold_starts
+                .get("cold-fail")
+                .map(|g| g.launch_gen)
+                .ok_or("missing cold-fail group")?;
+            guard.on_cold_start_launch_completed(
+                "cold-fail",
+                fail_gen,
+                Err(LaunchFailure {
+                    message: "binary missing".into(),
+                    stderr_tail: Some("ENOENT".into()),
+                    recovery_cmd: "owo component restart cold-fail".into(),
+                }),
+            );
+        }
+        runtime.flush_dispatch_io();
+        assert!(matches!(
+            read_frame(&mut caller_sock, MAX_FRAME_BYTES)?,
+            Envelope::ResErr { id: 7, ref error }
+                if error.code == ErrorCode::Unavailable
+                    && error.data.as_ref().and_then(|d| d.get("reason")).and_then(Value::as_str)
+                        == Some("cold_start_failed")
+        ));
+
+        {
+            let mut guard = runtime.hub.lock().map_err(|_| "hub lock poisoned")?;
+            guard.pending_notifies.push(HubPendingNotify {
+                session_id: "ses-edge-caller".into(),
+                method: "rpc.cancel".into(),
+                params: Map::new(),
+            });
+            guard.pending_pings.push("ses-edge-caller".into());
+        }
+        runtime.disconnect_peer(caller_tok);
+        {
+            let guard = runtime.hub.lock().map_err(|_| "hub lock poisoned")?;
+            assert!(guard.dispatch_sessions.is_empty());
+            assert!(guard.forwarded_calls.is_empty());
+            assert!(guard.forwarded_by_target.is_empty());
+            assert!(guard.pending_notifies.is_empty());
+            assert!(guard.pending_pings.is_empty());
+            assert!(guard.pending_terminals.is_empty());
+            assert!(guard.pending_replays.is_empty());
+            assert!(guard
+                .cold_starts
+                .values()
+                .all(|g| g.waiters.is_empty()));
+        }
+
+        let p_ctx = make_test_session("ses-poison-caller", 2, PeerRole::Client, None)?;
+        let (p_tok, mut p_sock) = attach_pair_peer(&mut runtime, p_ctx, None)?;
+        let p2_ctx = make_test_session("ses-poison-caller-2", 3, PeerRole::Client, None)?;
+        let (p2_tok, mut p2_sock) = attach_pair_peer(&mut runtime, p2_ctx, None)?;
+        let poison_ref = Arc::clone(&runtime.hub);
+        let _ = thread::spawn(move || {
+            let _guard = poison_ref.lock();
+            std::panic::resume_unwind(Box::new("intentional test mutex poison"));
+        })
+        .join();
+        assert!(runtime.hub.lock().is_err(), "hub mutex must be poisoned");
+
+        let expected_poison_code = CtlError::LockPoisoned.error_code();
+        runtime.finish_peer_request_err(p_tok, 9, CtlError::LockPoisoned.to_error_object());
+        assert!(
+            matches!(
+                read_frame(&mut p_sock, MAX_FRAME_BYTES)?,
+                Envelope::ResErr { id: 9, error } if error.code == expected_poison_code
+            ),
+            "finish_peer_request_err under poisoned lock must emit ResErr instead of dropping"
+        );
+        assert!(
+            !runtime.peers.contains_key(&p_tok),
+            "peer must close after flushing poisoned-lock ResErr"
+        );
+
+        let _ = runtime.handle_live_envelope(
+            p2_tok,
+            RawEnvelope::Req {
+                id: 11,
+                method: "service.health".into(),
+                params: RawValue::from_string("{}".to_owned())?,
+            },
+        );
+        assert!(
+            matches!(
+                read_frame(&mut p2_sock, MAX_FRAME_BYTES)?,
+                Envelope::ResErr { id: 11, error } if error.code == expected_poison_code
+            ),
+            "handle_live_envelope under poisoned hub.lock() must emit ResErr instead of hanging"
+        );
+        assert!(
+            !runtime.peers.contains_key(&p2_tok),
+            "peer must close after flushing poisoned-lock ResErr"
         );
 
         runtime.shutdown();
