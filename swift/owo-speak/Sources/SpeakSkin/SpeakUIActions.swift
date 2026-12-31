@@ -31,12 +31,12 @@ public struct SpeakUIActions: Sendable {
         idempotencyKey: String? = nil
     ) throws -> [String: JSONValue] {
         let request = ServiceCallParams(
-            serviceId: OwoCtlConstants.speakServiceID, action: action, arguments: arguments,
+            serviceId: SpeakConstants.serviceID, action: action, arguments: arguments,
             timeoutMs: 30_000,
             idempotencyKey: idempotencyKey ?? UUID().uuidString.lowercased()
         )
         if dispatcher.isStandalone {
-            return try dispatcher.dispatchRequest(method: "service.call", params: JSONValue.fromEncodable(request))
+            return try dispatcher.dispatchRequest(method: "service.call", params: encodeToJSONObject(request))
         }
         return try send(request)
     }
@@ -61,7 +61,7 @@ public struct SpeakUIActions: Sendable {
             var items: [Item] = []
             while true {
                 let reply = try call(action, ["offset": .int(Int64(items.count))])
-                let page = try (reply[key] ?? .null).decode([Item].self)
+                let page = try JSONDecoder().decode([Item].self, from: try (reply[key] ?? .null).encodeUTF8())
                 items.append(contentsOf: page)
                 guard let next = reply["next_offset"] else { return items }
                 guard !page.isEmpty, next.intValue == Int64(items.count) else {
@@ -81,6 +81,6 @@ public struct SpeakUIActions: Sendable {
 
     func addSnippet(trigger: String, expansion: String) async throws -> SpeakSnippetRecord {
         let result = try call("snippet_upsert", ["trigger": .string(trigger), "expansion": .string(expansion)])
-        return try JSONValue.object(result).decode(SpeakSnippetRecord.self)
+        return try decodeFromJSONObject(SpeakSnippetRecord.self, from: result)
     }
 }

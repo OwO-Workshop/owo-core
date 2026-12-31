@@ -275,7 +275,7 @@ final class HardMuteAndVaultTests: XCTestCase {
             command: "speak.dictation_write",
             arguments: ["id": .string("wall-write-1"), "text": .string("manual entry")]
         )
-        let writtenTs = try XCTUnwrap(written["created_at_ms"]?.uint64Value)
+        let writtenTs = try XCTUnwrap(written["created_at_ms"]?.uintValue)
         XCTAssertGreaterThanOrEqual(writtenTs, 1_000_000_000_000)
 
         let mtg = try controller.startMeeting(title: "Sync")

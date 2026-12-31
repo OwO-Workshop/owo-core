@@ -55,8 +55,8 @@ public enum SpeakState: Sendable, Equatable {
 
     /// Clamps and normalizes RMS band slices to exactly 32 bands (`rms.f32x32.v1`) in `[0.0, 1.0]`.
     public static func normalizedBands32(_ input: [Float]) -> [Float] {
-        var out = [Float](repeating: 0.0, count: OwoCtlConstants.rmsShmBandCount)
-        for idx in 0..<min(OwoCtlConstants.rmsShmBandCount, input.count) {
+        var out = [Float](repeating: 0.0, count: RmsShmSlot.bandCount)
+        for idx in 0..<min(RmsShmSlot.bandCount, input.count) {
             let v = input[idx]
             out[idx] = v.isFinite ? min(max(v, 0.0), 1.0) : 0.0
         }
@@ -115,8 +115,8 @@ public enum SpeakState: Sendable, Equatable {
             break
         case .listening(_, let elapsedMs, let activeTarget):
             // Live 32-band RMS streams exclusively over the `rms.f32x32.v1` shm slot (never JSON StateTable).
-            payload["rms_stream_format"] = .string(OwoCtlConstants.rmsShmFormat)
-            payload["elapsed_ms"] = JSONValue.fromUInt64(elapsedMs)
+            payload["rms_stream_format"] = .string(RmsShmSlot.format)
+            payload["elapsed_ms"] = .uint(elapsedMs)
             if let activeTarget {
                 payload["active_target"] = .string(activeTarget)
             }

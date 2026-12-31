@@ -27,6 +27,30 @@ final class OwodProductLinkTests: XCTestCase {
         XCTAssertFalse(blob.contains("_configWriter"), "config writer closure bridge must be deleted")
         XCTAssertFalse(blob.contains("_globalConfigWriter"), "global config writer closure bridge must be deleted")
         XCTAssertFalse(blob.contains("_authPermReporter"), "auth perm reporter closure bridge must be deleted")
+        for removedShadow in [
+            "StreamFDTransfer",
+            "OwoSpeakCtlSession",
+            "SpeakPathPolicy",
+            "SpeakConfigEntry",
+            "SpeakInjectEvent",
+            "SpeakInjectBatchParams",
+            "SpeakDaemonBootstrap",
+            "SpeakDaemonStack",
+            "OwoCtlConstants",
+            "OwoCtlValidators",
+            "SpeakStreamFdKind",
+            "handleEnvelope",
+            "handleIncomingStreamOpenNotify",
+            "handleIncomingStreamOpen",
+            "autoConsumeStreamFDs = false",
+            "authPermLatch",
+        ] {
+            XCTAssertFalse(blob.contains(removedShadow), "\(removedShadow) shadow layer must stay deleted (#690)")
+        }
+        XCTAssertFalse(
+            blob.contains("method: \"config.set\""),
+            "Speak must use typed OwoDaemonHost.setConfig(ConfigSetParams) instead of hand-encoded config.set (#690)"
+        )
         let appMain = try String(
             contentsOf: sources.appendingPathComponent("OwoSpeakApp/main.swift"),
             encoding: .utf8
@@ -104,7 +128,7 @@ final class OwodProductLinkTests: XCTestCase {
             }
             return try dispatcher.dispatchRequest(
                 method: "service.call",
-                params: try JSONValue.fromEncodable(request)
+                params: try encodeToJSONObject(request)
             )
         }
         let first = try actions.call("snippet_upsert", [
@@ -856,6 +880,146 @@ final class OwodProductLinkTests: XCTestCase {
         XCTAssertTrue(clientWrites.items.contains("display.biome=minimal"))
         XCTAssertTrue(clientWrites.items.contains("display.color_scheme=graphite"))
         link.signalStop()
+    }
+
+    func testIncomingStreamOpenVerifiesFstatKindAndLeaksZeroKernelFDs() throws {
+        let tmp = try makeTempDir("owo-stream-open-fd")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let sockPath = tmp.appendingPathComponent("owod.sock").path
+        let server = try UnixSocketListener.bind(path: sockPath)
+        defer { server.close() }
+
+        let shmDir = tmp.appendingPathComponent("server-shm", isDirectory: true)
+        let (serverShmSlot, serverShmFD) = try RmsShmSlot.createUnlinked(in: shmDir)
+        defer { serverShmFD.close() }
+        _ = try serverShmSlot.writeBands([Float](repeating: 0.75, count: 32), flags: RmsShmSlot.speechDetectedFlag)
+
+        var badSock: [Int32] = [-1, -1]
+        XCTAssertEqual(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &badSock), 0)
+        let badSockFD = badSock[0]
+        let badSockPeerFD = badSock[1]
+        defer {
+            _ = Darwin.close(badSockFD)
+            _ = Darwin.close(badSockPeerFD)
+        }
+
+        let handshakeDone = expectation(description: "product connected")
+        let serverDone = expectation(description: "server sent valid shm + wrong-kind socket stream.open notifies")
+        let serverErr = LockedStringBox()
+
+        DispatchQueue.global().async {
+            defer { serverDone.fulfill() }
+            do {
+                let conn = try server.acceptVerified(timeoutMs: 5_000)
+                defer { conn.close() }
+                try Self.completeSpeakHandshake(on: conn)
+                handshakeDone.fulfill()
+
+                // 1. Valid unlinked 0600 shm FD attached via notify("stream.open") + SCM_RIGHTS
+                //    (interleaved with Speak's initial publishAppliedConfigRev outbound RPC).
+                try Self.writeEnvelope(.notify(
+                    method: "stream.open",
+                    seq: 1,
+                    tsMs: 1_000,
+                    params: [
+                        "stream_id": .uint(101),
+                        "transport": .string("shm"),
+                        "fd_kind": .string("shm"),
+                    ]
+                ), to: conn)
+                try StreamFdHandoff.send(sockFD: conn.fd, streamID: 101, fd: serverShmFD.fd)
+
+                // 2. Sentinel status RPC confirms framing stayed synchronized after interleaved shm handoff.
+                try Self.writeEnvelope(.req(
+                    id: 50,
+                    method: "service.call",
+                    params: [
+                        "service_id": .string("speak"),
+                        "action": .string("status"),
+                        "arguments": .object([:]),
+                    ]
+                ), to: conn)
+                var gotSentinel = false
+                while !gotSentinel {
+                    let env = try Self.readEnvelope(from: conn)
+                    switch env {
+                    case .resOk(let id, _) where id == 50:
+                        gotSentinel = true
+                    case .req(let id, _, _):
+                        try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: conn)
+                    case .ping(let ts):
+                        try Self.writeEnvelope(.pong(tsMs: ts), to: conn)
+                    default:
+                        break
+                    }
+                }
+
+                // 3. Wrong FD kind (socket sent for fd_kind="shm") must fail closed & poison without leaking FDs.
+                try Self.writeEnvelope(.notify(
+                    method: "stream.open",
+                    seq: 2,
+                    tsMs: 1_001,
+                    params: [
+                        "stream_id": .uint(102),
+                        "transport": .string("shm"),
+                        "fd_kind": .string("shm"),
+                    ]
+                ), to: conn)
+                try StreamFdHandoff.send(sockFD: conn.fd, streamID: 102, fd: badSockFD)
+            } catch {
+                serverErr.set("\(error)")
+            }
+        }
+
+        let fdsBefore = Self.countOpenFDs()
+        var attachedCount = 0
+        var secondServeErr: Error?
+
+        do {
+            let link = try OwodProductLink.assemble(
+                options: try SpeakCLIOptions.parse(["owo-speak", "--headless", "--fixture-audio"]),
+                socketPath: sockPath,
+                vaultRoot: tmp.appendingPathComponent("vault"),
+                lkgConfigURL: tmp.appendingPathComponent("lkg.json"),
+                keyStore: InMemoryKeyStore(),
+                environment: ["OWO_HOME": tmp.path]
+            )
+            defer { link.close() }
+
+            wait(for: [handshakeDone], timeout: 5.0)
+            // First serve: receives interleaved valid shm stream.open (even during publishAppliedConfigRev)
+            // and answers sentinel status RPC cleanly.
+            try link.serve(maxRequests: 1, pollIntervalMs: 250)
+            attachedCount = link.controller.attachedRmsStreamCount
+
+            // Second serve: receives wrong-kind socket for fd_kind="shm"; must fail closed & poison socket.
+            do {
+                try link.serve(maxRequests: 1, pollIntervalMs: 250)
+            } catch {
+                secondServeErr = error
+            }
+            XCTAssertEqual(link.controller.attachedRmsStreamCount, 1, "wrong-kind socket must not attach")
+        }
+
+        wait(for: [serverDone], timeout: 5.0)
+        let fdsAfter = Self.countOpenFDs()
+
+        XCTAssertNil(serverErr.get(), serverErr.get() ?? "")
+        XCTAssertEqual(attachedCount, 1, "valid shm stream.open must attach even when interleaved with outbound RPC")
+        if case OwoCtlError.invalidFrame? = secondServeErr {
+            XCTAssertNotNil(secondServeErr)
+        } else {
+            XCTFail("wrong-kind stream.open must fail closed with invalidFrame, got \(String(describing: secondServeErr))")
+        }
+        XCTAssertEqual(fdsAfter, fdsBefore, "incoming stream.open handoffs must leak zero kernel FDs")
+    }
+
+    private static func countOpenFDs() -> Int {
+        var count = 0
+        for fd in Int32(0)..<Int32(256) where Darwin.fcntl(fd, F_GETFD) >= 0 {
+            count += 1
+        }
+        return count
     }
 
     private func makeTempDir(_ prefix: String) throws -> URL {

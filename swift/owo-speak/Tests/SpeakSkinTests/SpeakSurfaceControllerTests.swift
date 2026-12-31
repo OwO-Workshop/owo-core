@@ -35,8 +35,8 @@ private final class LockedFlag: @unchecked Sendable {
 private final class ConnectedControlPlaneStub: SpeakControlPlanePort, @unchecked Sendable {
     let isStandalone: Bool = false
     func fetchRuntimeConfig() throws -> SpeakRuntimeConfig { .defaultConfig }
-    func writeSpeakConfig(_ entries: [SpeakConfigEntry]) throws {}
-    func writeGlobalConfig(_ entries: [SpeakConfigEntry]) throws {}
+    func writeSpeakConfig(_ entries: [ConfigSetEntry]) throws {}
+    func writeGlobalConfig(_ entries: [ConfigSetEntry]) throws {}
     func reportAuthPermissions(_ arguments: [String: JSONValue]) throws {}
 }
 
@@ -89,7 +89,7 @@ final class SpeakSurfaceControllerTests: XCTestCase {
             }
             return try dispatcher.dispatchRequest(
                 method: "service.call",
-                params: try JSONValue.fromEncodable(call),
+                params: try encodeToJSONObject(call),
                 deferQuitSideEffect: true
             )
         }
@@ -195,7 +195,7 @@ final class SpeakSurfaceControllerTests: XCTestCase {
 
     func testSpeakAbilityManifestIncludesLifecycleQuitAndValidates() throws {
         let manifest = SpeakController.buildAbilityManifest()
-        try manifest.validate(forServiceID: OwoCtlConstants.speakServiceID)
+        try manifest.validate(forServiceID: SpeakConstants.serviceID)
         XCTAssertTrue(manifest.commands.contains(where: { $0.name == "lifecycle.quit" }))
     }
 

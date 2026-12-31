@@ -29,7 +29,7 @@ public struct AudioFrame: Sendable, Equatable {
 
 /// Pure energy-based 32-band RMS spectrum (`rms.f32x32.v1`) & voice activity detector.
 public enum VoiceActivityDetector {
-    public static let defaultBandCount = OwoCtlConstants.rmsShmBandCount
+    public static let defaultBandCount = RmsShmSlot.bandCount
 
     public struct Analysis: Sendable, Equatable {
         public let rmsBands: [Float]
@@ -202,7 +202,7 @@ public enum WavFixtureLoader {
     public static let maxFixtureBytes = 32 * 1024 * 1024
 
     public static func load(fromPath path: String) throws -> AudioFrame {
-        try OwoCtlValidators.validateSafePath(path)
+        try validateSafeFilePath(path)
         let data = try SpeakVault.safeReadNoFollow(at: URL(fileURLWithPath: path), maxBytes: maxFixtureBytes)
         return try parse(data: data)
     }
@@ -1151,7 +1151,7 @@ public final class CoreMLANEASREngine: ASREngine, @unchecked Sendable {
             }
         }
 
-        let modelsDir = SpeakPathPolicy.resolveOWOHome(environment: environment)
+        let modelsDir = SafePathPolicy.resolveOWOHome(environment: environment)
             .appendingPathComponent("products", isDirectory: true)
             .appendingPathComponent("speak", isDirectory: true)
             .appendingPathComponent("models", isDirectory: true)
@@ -1340,15 +1340,15 @@ public final class CoreMLANEASREngine: ASREngine, @unchecked Sendable {
     }
 
     private static func loadCompiledModel(at url: URL, computeMode: ComputeMode) throws -> MLModel {
-        try OwoCtlValidators.validateSafePath(url.path)
-        try SpeakPathPolicy.refuseSymlinksOnAncestors(url.path)
+        try validateSafeFilePath(url.path)
+        try SafePathPolicy.refuseSymlinksOnAncestors(url.path)
         let config = MLModelConfiguration()
         config.computeUnits = computeMode.mlComputeUnits
         return try MLModel(contentsOf: url, configuration: config)
     }
 
     private static func findModel(in directory: URL, preferredNames: [String]) -> URL? {
-        guard (try? SpeakPathPolicy.refuseSymlinksOnAncestors(directory.path)) != nil else {
+        guard (try? SafePathPolicy.refuseSymlinksOnAncestors(directory.path)) != nil else {
             return nil
         }
         for name in preferredNames {
@@ -1371,8 +1371,8 @@ public final class CoreMLANEASREngine: ASREngine, @unchecked Sendable {
 
     private static func isVerifiedModelDirectory(_ url: URL) -> Bool {
         guard url.pathExtension == "mlmodelc" else { return false }
-        guard (try? OwoCtlValidators.validateSafePath(url.path)) != nil else { return false }
-        guard (try? SpeakPathPolicy.refuseSymlinksOnAncestors(url.path)) != nil else { return false }
+        guard (try? validateSafeFilePath(url.path)) != nil else { return false }
+        guard (try? SafePathPolicy.refuseSymlinksOnAncestors(url.path)) != nil else { return false }
         var st = Darwin.stat()
         guard Darwin.lstat(url.path, &st) == 0 else { return false }
         return (st.st_mode & S_IFMT) == S_IFDIR

@@ -8,36 +8,18 @@ import SpeakSkin
 import XCTest
 
 final class SpeakRuntimeConfigTests: XCTestCase {
-    private final class RecordingRPCTransport: OwoSpeakRPCTransport, @unchecked Sendable {
-        private let lock = NSLock()
-        private var _requests: [(method: String, params: [String: JSONValue])] = []
-
-        var requests: [(method: String, params: [String: JSONValue])] {
-            lock.withLock { _requests }
-        }
-
-        func sendRequest(method: String, params: [String: JSONValue]) throws -> [String: JSONValue] {
-            lock.withLock { _requests.append((method, params)) }
-            return ["ok": .bool(true)]
-        }
-    }
-
-    func testSetGlobalConfigEntriesAllowlistsDisplayBiomeAndRejectsDisplayModeAndPalette() throws {
-        let transport = RecordingRPCTransport()
-
-        let biomeRes = try transport.setGlobalConfigEntries([
-            SpeakConfigEntry(key: "display.biome", value: .string("nord-clean")),
-        ])
-        XCTAssertEqual(biomeRes["ok"]?.boolValue, true)
-
-        let speakRes = try transport.setGlobalConfigEntries([
-            SpeakConfigEntry(key: "speak.skin", value: .string("auto")),
-        ])
-        XCTAssertEqual(speakRes["ok"]?.boolValue, true)
+    func testValidateGlobalConfigEntriesAllowlistsDisplayBiomeAndRejectsDisplayModeAndPalette() throws {
+        XCTAssertNoThrow(try SpeakRuntimeConfig.validateGlobalConfigEntries([
+            ConfigSetEntry(key: "display.biome", value: .string("nord-clean")),
+        ]))
+        XCTAssertNoThrow(try SpeakRuntimeConfig.validateGlobalConfigEntries([
+            ConfigSetEntry(key: "speak.skin", value: .string("auto")),
+        ]))
+        XCTAssertThrowsError(try SpeakRuntimeConfig.validateGlobalConfigEntries([]))
 
         for forbiddenKey in ["display.mode", "display.palette", "mux.theme", "core.log_level"] {
-            XCTAssertThrowsError(try transport.setGlobalConfigEntries([
-                SpeakConfigEntry(key: forbiddenKey, value: .string("fun")),
+            XCTAssertThrowsError(try SpeakRuntimeConfig.validateGlobalConfigEntries([
+                ConfigSetEntry(key: forbiddenKey, value: .string("fun")),
             ])) { err in
                 guard case OwoCtlError.invalidParams(let msg) = err else {
                     XCTFail("expected OwoCtlError.invalidParams for '\(forbiddenKey)', got \(err)")
@@ -46,7 +28,6 @@ final class SpeakRuntimeConfigTests: XCTestCase {
                 XCTAssertTrue(msg.contains(forbiddenKey))
             }
         }
-        XCTAssertEqual(transport.requests.count, 2, "rejected keys must never hit the wire")
     }
 
     func testSpeakRuntimeConfigDisplaySyncEffectiveSkinAndBackwardCompatLKG() throws {
@@ -287,9 +268,9 @@ final class SpeakRuntimeConfigTests: XCTestCase {
         XCTAssertEqual(
             plan.entriesToSeed,
             [
-                SpeakConfigEntry(key: "speak.auto_paste", value: .bool(false)),
-                SpeakConfigEntry(key: "speak.camera_overlay", value: .bool(true)),
-                SpeakConfigEntry(key: "speak.language", value: .string("de-DE")),
+                ConfigSetEntry(key: "speak.auto_paste", value: .bool(false)),
+                ConfigSetEntry(key: "speak.camera_overlay", value: .bool(true)),
+                ConfigSetEntry(key: "speak.language", value: .string("de-DE")),
             ]
         )
         XCTAssertFalse(plan.mergedConfig.encrypt)
@@ -358,8 +339,8 @@ final class SpeakRuntimeConfigTests: XCTestCase {
         XCTAssertEqual(
             seedPlan.entriesToSeed,
             [
-                SpeakConfigEntry(key: "speak.filter_disfluencies", value: .bool(true)),
-                SpeakConfigEntry(key: "speak.normalize_contractions", value: .bool(true)),
+                ConfigSetEntry(key: "speak.filter_disfluencies", value: .bool(true)),
+                ConfigSetEntry(key: "speak.normalize_contractions", value: .bool(true)),
             ]
         )
 
@@ -399,5 +380,51 @@ final class SpeakRuntimeConfigTests: XCTestCase {
         XCTAssertEqual(appearance.displayBiome, "minimal")
         XCTAssertEqual(appearance.palette, "custom")
         XCTAssertTrue(appearance.isNativeMinimalOnlyEnforced)
+    }
+
+    func testSpeakAndGlobalConfigSetEntryValidationFailsClosed() throws {
+        try SpeakRuntimeConfig.validateSpeakConfigEntries([
+            ConfigSetEntry(key: "speak.language", value: .string("en-US")),
+            ConfigSetEntry(key: "speak.skin", value: .string("auto")),
+            ConfigSetEntry(key: "speak.native_minimal_only", value: .bool(true)),
+        ])
+        try SpeakRuntimeConfig.validateGlobalConfigEntries([
+            ConfigSetEntry(key: "display.biome", value: .string("cyber-arcade")),
+            ConfigSetEntry(key: "display.color_scheme", value: .string("slate-dark")),
+            ConfigSetEntry(key: "display.custom_palette", value: .null),
+            ConfigSetEntry(key: "speak.auto_paste", value: .bool(false)),
+        ])
+
+        XCTAssertThrowsError(try SpeakRuntimeConfig.validateSpeakConfigEntries([]))
+        XCTAssertThrowsError(try SpeakRuntimeConfig.validateGlobalConfigEntries([]))
+
+        for badSpeak: [ConfigSetEntry] in [
+            [ConfigSetEntry(key: "display.biome", value: .string("cyber-arcade"))],
+            [ConfigSetEntry(key: "speak.", value: .bool(true))],
+            [ConfigSetEntry(key: "speak..encrypt", value: .bool(true))],
+            [ConfigSetEntry(key: "speak.unknown_secret", value: .string("tok"))],
+            [ConfigSetEntry(key: "speak.skin", value: .string("cyber-arcade"))],
+            [ConfigSetEntry(key: "speak.overlay_ttl_ms", value: .string("bad"))],
+        ] {
+            XCTAssertThrowsError(
+                try SpeakRuntimeConfig.validateSpeakConfigEntries(badSpeak),
+                "expected validateSpeakConfigEntries to reject \(badSpeak)"
+            )
+        }
+
+        for badGlobal: [ConfigSetEntry] in [
+            [ConfigSetEntry(key: "mux.secret", value: .string("x"))],
+            [ConfigSetEntry(key: "speak.", value: .bool(true))],
+            [ConfigSetEntry(key: "speak.unknown_secret", value: .string("x"))],
+            [ConfigSetEntry(key: "speak.skin", value: .string("cyber-arcade"))],
+            [ConfigSetEntry(key: "display.biome", value: .int(1))],
+            [ConfigSetEntry(key: "display.color_scheme", value: .string(""))],
+            [ConfigSetEntry(key: "display.custom_palette", value: .string("not-an-object"))],
+        ] {
+            XCTAssertThrowsError(
+                try SpeakRuntimeConfig.validateGlobalConfigEntries(badGlobal),
+                "expected validateGlobalConfigEntries to reject \(badGlobal)"
+            )
+        }
     }
 }

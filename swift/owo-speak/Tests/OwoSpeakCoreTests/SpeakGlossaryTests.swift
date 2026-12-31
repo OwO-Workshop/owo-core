@@ -8,7 +8,7 @@ final class SpeakGlossaryTests: XCTestCase {
     private func makeSecureTempDir(_ prefix: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("\(prefix)-\(UUID().uuidString.lowercased())", isDirectory: true)
-        try SpeakPathPolicy.ensureSecureDirectory(dir.path)
+        try SafePathPolicy.ensureSecureDirectory(dir.path)
         return dir
     }
 
@@ -143,7 +143,7 @@ final class SpeakGlossaryTests: XCTestCase {
         let speakDir = owoHome
             .appendingPathComponent("products", isDirectory: true)
             .appendingPathComponent("speak", isDirectory: true)
-        try SpeakPathPolicy.ensureSecureDirectory(speakDir.path)
+        try SafePathPolicy.ensureSecureDirectory(speakDir.path)
         let glossaryURL = speakDir.appendingPathComponent(SpeakGlossary.glossaryFileName, isDirectory: false)
 
         // 1. Insecure 0644 file permissions -> rejected, falls back to defaults.
@@ -172,7 +172,7 @@ final class SpeakGlossaryTests: XCTestCase {
 
         // 4. Symlinked parent directory -> rejected, falls back to defaults.
         let realSpeakDir = outsideDir.appendingPathComponent("real-speak", isDirectory: true)
-        try SpeakPathPolicy.ensureSecureDirectory(realSpeakDir.path)
+        try SafePathPolicy.ensureSecureDirectory(realSpeakDir.path)
         let nestedGlossary = realSpeakDir.appendingPathComponent(SpeakGlossary.glossaryFileName, isDirectory: false)
         try SpeakVault.atomicWrite0600(data: Data("AncestorSymlinkTerm\n".utf8), to: nestedGlossary)
         let symlinkParent = owoHome.appendingPathComponent("linked-speak", isDirectory: true)

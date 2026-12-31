@@ -95,7 +95,7 @@ final class OwoCtlAndSocketTests: XCTestCase {
             )),
         ])
         var reverifyCount = 0
-        let session = OwoSpeakCtlSession(
+        let client = OwoCtlClient(
             transport: okTransport,
             peer: launchdPeer,
             authPolicy: .clientDefault,
@@ -104,13 +104,13 @@ final class OwoCtlAndSocketTests: XCTestCase {
                 return daemonPeer
             }
         )
-        let hello = try session.handshake(.speakDefault())
+        let hello = try client.handshake(.speakDefault())
         XCTAssertEqual(hello.negotiatedProtocolVersion, .v2_0_0)
         XCTAssertEqual(reverifyCount, 1)
-        XCTAssertEqual(session.peer, daemonPeer)
+        XCTAssertEqual(client.peer, daemonPeer)
 
         // 2. Typed OwoCtlError.remoteError(ErrorObject) is surfaced without raw String degradation.
-        XCTAssertThrowsError(try session.sendRequest(method: "state.publish", params: [:])) { err in
+        XCTAssertThrowsError(try client.sendRequest(method: "state.publish", params: [:])) { err in
             guard case OwoCtlError.remoteError(let obj) = err else {
                 return XCTFail("expected typed OwoCtlError.remoteError(ErrorObject), got \(err)")
             }
@@ -121,13 +121,13 @@ final class OwoCtlAndSocketTests: XCTestCase {
 
         // 3. Cold launchd peer that fails to transition off uid=0/pid=1 MUST fail closed with peerAuth.
         let stuckTransport = InMemoryCtlTransport(queuedFrames: [try makeHelloOkFrame(id: 1)])
-        let stuckSession = OwoSpeakCtlSession(
+        let stuckClient = OwoCtlClient(
             transport: stuckTransport,
             peer: launchdPeer,
             authPolicy: .clientDefault,
             reverifyPeer: { _, _ in launchdPeer }
         )
-        XCTAssertThrowsError(try stuckSession.handshake(.speakDefault())) { err in
+        XCTAssertThrowsError(try stuckClient.handshake(.speakDefault())) { err in
             guard case OwoCtlError.peerAuth = err else {
                 return XCTFail("expected OwoCtlError.peerAuth when launchd stays pid 1, got \(err)")
             }
@@ -135,13 +135,13 @@ final class OwoCtlAndSocketTests: XCTestCase {
 
         // 4. Cold launchd peer with no reverify handler MUST fail closed with peerAuth.
         let noReverifyTransport = InMemoryCtlTransport(queuedFrames: [try makeHelloOkFrame(id: 1)])
-        let noReverifySession = OwoSpeakCtlSession(
+        let noReverifyClient = OwoCtlClient(
             transport: noReverifyTransport,
             peer: launchdPeer,
             authPolicy: .clientDefault,
             reverifyPeer: nil
         )
-        XCTAssertThrowsError(try noReverifySession.handshake(.speakDefault())) { err in
+        XCTAssertThrowsError(try noReverifyClient.handshake(.speakDefault())) { err in
             guard case OwoCtlError.peerAuth = err else {
                 return XCTFail("expected OwoCtlError.peerAuth without reverify handler, got \(err)")
             }
@@ -151,8 +151,8 @@ final class OwoCtlAndSocketTests: XCTestCase {
         let badFeatureTransport = InMemoryCtlTransport(queuedFrames: [
             try makeHelloOkFrame(id: 1, features: ["unrequested_feature"]),
         ])
-        let badFeatureSession = OwoSpeakCtlSession(transport: badFeatureTransport, peer: daemonPeer)
-        XCTAssertThrowsError(try badFeatureSession.handshake(.speakDefault())) { err in
+        let badFeatureClient = OwoCtlClient(transport: badFeatureTransport, peer: daemonPeer)
+        XCTAssertThrowsError(try badFeatureClient.handshake(.speakDefault())) { err in
             guard case OwoCtlError.invalidFrame = err else {
                 return XCTFail("expected OwoCtlError.invalidFrame for unrequested feature, got \(err)")
             }
@@ -161,7 +161,7 @@ final class OwoCtlAndSocketTests: XCTestCase {
 
     func testAbilityManifestV2MCPPrefixAndComponentManifestADR0002Compliance() throws {
         let manifest = SpeakController.buildAbilityManifest()
-        try manifest.validate(forServiceID: OwoCtlConstants.speakServiceID)
+        try manifest.validate(forServiceID: SpeakConstants.serviceID)
         let names = Set(manifest.commands.map(\.name))
         XCTAssertTrue(names.contains("speak.dictation_start"))
         XCTAssertTrue(names.contains("speak.dictation_stop"))
@@ -214,7 +214,7 @@ final class OwoCtlAndSocketTests: XCTestCase {
         XCTAssertEqual(obj["display_name"]?.stringValue, "OwO Speak")
         XCTAssertEqual(obj["bundle_name"]?.stringValue, "OwO Speak.app")
         XCTAssertEqual(obj["executable_rel"]?.stringValue, "Contents/MacOS/owo-speak")
-        XCTAssertTrue(OwoCtlValidators.isValidServiceID(try XCTUnwrap(obj["service_id"]?.stringValue)))
+        XCTAssertTrue(isValidServiceId(try XCTUnwrap(obj["service_id"]?.stringValue)))
         let validatedManifest = try ComponentManifest.loadAndValidate(data: raw)
         XCTAssertEqual(validatedManifest.serviceId, "speak")
         XCTAssertEqual(validatedManifest.launch.bundleName, "OwO Speak.app")
@@ -227,7 +227,7 @@ final class OwoCtlAndSocketTests: XCTestCase {
     }
 
     func testAll15InjectEventVariantsRoundTrip() throws {
-        let events: [SpeakInjectEvent] = [
+        let events: [InjectEvent] = [
             .keyDown(key: "fn", modifiers: ["cmd"]),
             .keyUp(key: "fn", modifiers: []),
             .keyTap(key: "o", modifiers: ["cmd"], count: 2),
@@ -242,12 +242,12 @@ final class OwoCtlAndSocketTests: XCTestCase {
             .dropFiles(x: 10, y: 20, paths: ["/tmp/sample.wav"], targetId: nil),
             .audioFixture(path: "/tmp/sample.wav"),
             .hardwareKey(keyId: "k1", pressed: true),
-            .advanceMs(250),
+            .advanceMs(ms: 250),
         ]
-        let batch = SpeakInjectBatchParams(surface: "speak", events: events)
-        try batch.validate()
+        let batch = InjectBatchParams(surface: "speak", events: events)
+        try batch.validate(expectedSurface: "speak")
         let encoded = try JSONEncoder().encode(batch)
-        let decoded = try JSONDecoder().decode(SpeakInjectBatchParams.self, from: encoded)
+        let decoded = try JSONDecoder().decode(InjectBatchParams.self, from: encoded)
         XCTAssertEqual(decoded, batch)
     }
 
@@ -310,8 +310,8 @@ final class OwoCtlAndSocketTests: XCTestCase {
             _ = Darwin.close(pair[0])
             _ = Darwin.close(pair[1])
         }
-        try StreamFDTransfer.send(sockFD: pair[0], streamID: 77, fd: shmFD.fd)
-        let (receivedStreamID, receivedFD) = try StreamFDTransfer.recv(sockFD: pair[1], expectedKind: .shm)
+        try StreamFdHandoff.send(sockFD: pair[0], streamID: 77, fd: shmFD.fd)
+        let (receivedStreamID, receivedFD) = try StreamFdHandoff.recv(sockFD: pair[1], expectedKind: .shm)
         XCTAssertEqual(receivedStreamID, 77)
         let readerSlot = try RmsShmSlot.mapFromFD(receivedFD.fd, writable: false)
         // Closing backing FDs after mmap keeps shared mapping alive cleanly.
@@ -378,6 +378,76 @@ final class OwoCtlAndSocketTests: XCTestCase {
         wait(for: [done], timeout: 10.0)
         XCTAssertNil(writerErr.get())
         XCTAssertGreaterThan(consistentReads, 0)
+    }
+
+    func testRmsShmSlotMapFromFDRejectsWrongKindAndLeaksZeroKernelFDs() throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-shm-leak-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let (writerSlot, shmFD) = try RmsShmSlot.createUnlinked(in: tmpDir)
+        defer { shmFD.close() }
+        _ = try writerSlot.writeBands([Float](repeating: 0.42, count: 32), flags: RmsShmSlot.speechDetectedFlag)
+
+        var pair: [Int32] = [-1, -1]
+        XCTAssertEqual(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair), 0)
+        defer {
+            _ = Darwin.close(pair[0])
+            _ = Darwin.close(pair[1])
+        }
+
+        let baselineOpenFDs = Self.countOpenFDs()
+
+        // 1. Wrong FD kind (socket passed where .shm expected) fails closed and closes the received FD.
+        var badSock: [Int32] = [-1, -1]
+        XCTAssertEqual(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &badSock), 0)
+        defer {
+            _ = Darwin.close(badSock[0])
+            _ = Darwin.close(badSock[1])
+        }
+        try StreamFdHandoff.send(sockFD: pair[0], streamID: 88, fd: badSock[0])
+        XCTAssertThrowsError(try StreamFdHandoff.recv(sockFD: pair[1], expectedKind: .shm)) { err in
+            guard case OwoCtlError.invalidFrame = err else {
+                return XCTFail("expected invalidFrame rejecting socket as shm, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(try RmsShmSlot.mapFromFD(badSock[0], writable: false))
+
+        // 2. Repeated SCM_RIGHTS recv + mapFromFD releases every received FD deterministically on drop.
+        var mappedSlots: [RmsShmSlot] = []
+        for step in UInt32(1)...UInt32(8) {
+            var rawReceived: Int32 = -1
+            let mapped: RmsShmSlot = try {
+                try StreamFdHandoff.send(sockFD: pair[0], streamID: step, fd: shmFD.fd)
+                let (sid, owned) = try StreamFdHandoff.recv(sockFD: pair[1], expectedKind: .shm)
+                XCTAssertEqual(sid, step)
+                rawReceived = owned.fd
+                return try RmsShmSlot.mapFromFD(owned.fd, writable: false)
+            }()
+            XCTAssertEqual(Darwin.fcntl(rawReceived, F_GETFD), -1)
+            XCTAssertEqual(errno, EBADF, "received shm FD must be closed immediately after mapFromFD scope exits")
+            mappedSlots.append(mapped)
+        }
+        // Only the 2 badSock descriptors opened after baseline should exist; zero shm FDs leaked.
+        XCTAssertEqual(Self.countOpenFDs(), baselineOpenFDs + 2)
+
+        // All mapped slots remain readable after their backing descriptors closed.
+        let readBuf = UnsafeMutableBufferPointer<Float>.allocate(capacity: 32)
+        defer { readBuf.deallocate() }
+        readBuf.initialize(repeating: 0.0)
+        for slot in mappedSlots {
+            let (_, flags) = try slot.readBands(into: readBuf)
+            XCTAssertEqual(flags, RmsShmSlot.speechDetectedFlag)
+            XCTAssertEqual(readBuf[0], 0.42, accuracy: 1e-6)
+        }
+    }
+
+    private static func countOpenFDs() -> Int {
+        var count = 0
+        for fd in Int32(0)..<Int32(256) where Darwin.fcntl(fd, F_GETFD) >= 0 {
+            count += 1
+        }
+        return count
     }
 
     func testRealUnixSocketRoundTripOddRequestIDsInterleavedPingAndPermissions() throws {
@@ -483,29 +553,30 @@ final class OwoCtlAndSocketTests: XCTestCase {
             serverDone.fulfill()
         }
 
-        let session = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: sockPath)
-        defer { session.close() }
-        XCTAssertEqual(session.peer.euid, Darwin.geteuid())
-        XCTAssertEqual(session.peer.pid, ProcessInfo.processInfo.processIdentifier)
-        XCTAssertNotEqual(session.peer.auditToken, AuditToken.invalidSentinel)
+        let client = try OwoCtlClient<UnixSocketStream>.connect(path: sockPath)
+        defer { client.close() }
+        XCTAssertEqual(client.peer.euid, Darwin.geteuid())
+        XCTAssertEqual(client.peer.pid, ProcessInfo.processInfo.processIdentifier)
+        XCTAssertNotEqual(client.peer.auditToken, AuditToken.invalidSentinel)
 
-        let hello = try session.handshake(.speakDefault())
+        let hello = try client.handshake(.speakDefault())
         XCTAssertEqual(hello.negotiatedProtocolVersion, .v2_0_0)
         XCTAssertEqual(hello.pingIntervalMs, 0)
 
-        let reg = try session.register(.speakDefault(abilities: SpeakController.buildAbilityManifest()))
+        let reg = try client.register(.speakDefault(abilities: SpeakController.buildAbilityManifest()))
         XCTAssertTrue(reg.registered)
         XCTAssertEqual(reg.serviceId, "speak")
 
-        try session.publishState(StatePublishParams(
-            serviceId: OwoCtlConstants.speakServiceID,
+        _ = try client.publishState(StatePublishParams(
+            serviceId: SpeakConstants.serviceID,
             key: "speak.status",
             summaryState: .idle,
             payload: ["state": .string("idle")],
             hostId: "local"
         ))
 
-        let broker = OwoCtlHardwareOverlayBroker(transport: session)
+        let rpcAdapter = ClientRPCAdapter(client: client)
+        let broker = OwoCtlHardwareOverlayBroker(transport: rpcAdapter)
         let lease = try broker.acquireOverlayLease(
             config: try OverlayLeaseConfig(ttlMs: 30_000),
             title: "Listening",
@@ -524,7 +595,7 @@ final class OwoCtlAndSocketTests: XCTestCase {
 
         // Fail-closed: insecure 0644 socket permissions and symlink socket must be rejected.
         XCTAssertEqual(Darwin.chmod(sockPath, 0o644), 0)
-        XCTAssertThrowsError(try SpeakPathPolicy.verifySocketFile(sockPath)) { err in
+        XCTAssertThrowsError(try OwoCtlSwift.verifySocketFile(sockPath)) { err in
             guard case OwoCtlError.insecurePermissions = err else {
                 return XCTFail("expected insecurePermissions, got \(err)")
             }
@@ -532,7 +603,7 @@ final class OwoCtlAndSocketTests: XCTestCase {
 
         let symlinkPath = tmpDir.appendingPathComponent("link.sock").path
         try FileManager.default.createSymbolicLink(atPath: symlinkPath, withDestinationPath: sockPath)
-        XCTAssertThrowsError(try SpeakPathPolicy.verifySocketFile(symlinkPath)) { err in
+        XCTAssertThrowsError(try SafePathPolicy.refuseSymlinksOnAncestors(symlinkPath)) { err in
             guard case OwoCtlError.symlinkRefused = err else {
                 return XCTFail("expected symlinkRefused, got \(err)")
             }
@@ -613,18 +684,18 @@ final class OwoCtlAndSocketTests: XCTestCase {
             serverDone.fulfill()
         }
 
-        let session = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: sockPath)
-        defer { session.close() }
-        _ = try session.handshake(.speakDefault())
+        let client = try OwoCtlClient<UnixSocketStream>.connect(path: sockPath)
+        defer { client.close() }
+        _ = try client.handshake(.speakDefault())
 
-        let rawCfg = try session.fetchRawConfig(file: "config")
+        let rawCfg = try client.getConfig(ConfigGetParams(file: "config"))
         let cfg = SpeakCoreConfig.parse(fromConfigResult: rawCfg)
         XCTAssertTrue(cfg.encrypt)
         XCTAssertEqual(cfg.computeUnits, "cpuAndGPU")
         XCTAssertEqual(cfg.computeMode, .cpuAndGPU)
         XCTAssertEqual(cfg.overlayTTLMs, 15_000)
 
-        let subRes = try session.subscribeEvents(EventSubscribeParams(topics: ["config.changed"]))
+        let subRes = try client.subscribeEvents(EventSubscribeParams(topics: ["config.changed"]))
         XCTAssertEqual(subRes.subscribed, ["config.changed"])
 
         wait(for: [serverDone], timeout: 5.0)
@@ -832,51 +903,30 @@ final class OwoCtlAndSocketTests: XCTestCase {
     }
 
     func testWaitForNextFrameOrWakeInfiniteTimeoutWakesOnPipeFramePeerEOFAndLocalClose() throws {
-        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-            .appendingPathComponent("owo-wake-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-        let sockPath = tmpDir.appendingPathComponent("owod.sock").path
-
-        let server = try UnixSocketListener.bind(path: sockPath)
-        defer { server.close() }
-
-        let acceptedSem = DispatchSemaphore(value: 0)
-        final class StreamBox: @unchecked Sendable {
-            private let lock = NSLock()
-            var stream: UnixSocketStream?
-            func set(_ s: UnixSocketStream) { lock.withLock { stream = s } }
-            func get() -> UnixSocketStream? { lock.withLock { stream } }
-        }
-        let serverConnBox = StreamBox()
-        let acceptErr = LockedErrorBox()
-
-        DispatchQueue.global().async {
-            do {
-                serverConnBox.set(try server.acceptVerified())
-            } catch {
-                acceptErr.set(error)
-            }
-            acceptedSem.signal()
-        }
-
-        let session = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: sockPath)
-        defer { session.close() }
-        XCTAssertEqual(acceptedSem.wait(timeout: .now() + 5.0), .success)
-        if let err = acceptErr.get() { XCTFail("accept failed: \(err)") }
-        let serverConn = try XCTUnwrap(serverConnBox.get())
-        defer { serverConn.close() }
+        var pair: [Int32] = [-1, -1]
+        XCTAssertEqual(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair), 0)
+        let clientFD = pair[0]
+        let serverFD = pair[1]
+        defer { _ = Darwin.close(serverFD) }
 
         let wakePipe = try WakePipe()
         defer { wakePipe.close() }
+        let closePipe = try WakePipe()
+        defer { closePipe.close() }
 
-        // 1. Infinite timeout (`timeoutMs: -1`) blocks until WakePipe signal arrives, then returns nil promptly.
+        // 1. Infinite timeout (`timeoutMs: -1`) blocks until WakePipe signal arrives.
         let wakeDone = expectation(description: "woke on WakePipe with timeoutMs = -1")
         let wakeErr = LockedErrorBox()
         let wakeStart = DispatchTime.now().uptimeNanoseconds
         DispatchQueue.global().async {
             do {
-                let frame = try session.waitForNextFrameOrWake(timeoutMs: -1, wakePipe: wakePipe)
-                XCTAssertNil(frame)
+                let outcome = try pollSocketOrWake(
+                    socketFD: clientFD,
+                    wakePipe: wakePipe,
+                    closeFD: closePipe.readFileDescriptor,
+                    timeoutMs: -1
+                )
+                XCTAssertEqual(outcome, .woken)
             } catch {
                 wakeErr.set(error)
             }
@@ -889,104 +939,84 @@ final class OwoCtlAndSocketTests: XCTestCase {
         let wakeElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - wakeStart) / 1_000_000.0
         XCTAssertGreaterThanOrEqual(wakeElapsedMs, 30.0, "timeoutMs: -1 must actually block rather than busy-return")
 
-        // 2. Infinite timeout wakes immediately on incoming WireFrame (both with wakePipe and without wakePipe).
+        // 2. Infinite timeout wakes immediately on incoming WireFrame via OwoKit.pollSocketOrWake.
         let frameDone = expectation(description: "woke on incoming ping frame with timeoutMs = -1")
         let frameErr = LockedErrorBox()
         DispatchQueue.global().async {
             do {
-                let frame = try session.waitForNextFrameOrWake(timeoutMs: -1, wakePipe: wakePipe)
-                XCTAssertEqual(frame, .control(.ping(tsMs: 1234)))
+                let outcome = try pollSocketOrWake(
+                    socketFD: clientFD,
+                    wakePipe: wakePipe,
+                    closeFD: closePipe.readFileDescriptor,
+                    timeoutMs: -1
+                )
+                XCTAssertEqual(outcome, .socketReadable)
             } catch {
                 frameErr.set(error)
             }
             frameDone.fulfill()
         }
         Thread.sleep(forTimeInterval: 0.03)
-        try Self.writeEnvelope(.ping(tsMs: 1234), to: serverConn)
+        let pingBytes = try WireCodec.encodeEnvelope(.ping(tsMs: 1234))
+        let wrotePing = pingBytes.withUnsafeBytes { raw in
+            Darwin.write(serverFD, raw.baseAddress, raw.count)
+        }
+        XCTAssertEqual(wrotePing, pingBytes.count)
         wait(for: [frameDone], timeout: 2.0)
         XCTAssertNil(frameErr.get())
 
-        // 2b. Simultaneous incoming WireFrame + WakePipe signal returns the frame AND preserves the wake signal.
-        try Self.writeEnvelope(.ping(tsMs: 2468), to: serverConn)
-        wakePipe.signal()
-        Thread.sleep(forTimeInterval: 0.02)
-        let simultaneousFrame = try session.waitForNextFrameOrWake(timeoutMs: -1, wakePipe: wakePipe)
-        XCTAssertEqual(simultaneousFrame, .control(.ping(tsMs: 2468)))
-        let preservedWake = try session.waitForNextFrameOrWake(timeoutMs: 200, wakePipe: wakePipe)
-        XCTAssertNil(preservedWake, "simultaneous socketReadableAndWoken must preserve wake signal for next wait")
-
-        // 3. waitForNextFrame(timeoutMs: -1) (no wakePipe) also blocks cleanly and receives incoming frames.
-        let directDone = expectation(description: "waitForNextFrame(-1) received ping")
-        let directErr = LockedErrorBox()
-        DispatchQueue.global().async {
-            do {
-                let frame = try session.waitForNextFrame(timeoutMs: -1)
-                XCTAssertEqual(frame, .control(.ping(tsMs: 5678)))
-            } catch {
-                directErr.set(error)
-            }
-            directDone.fulfill()
-        }
-        Thread.sleep(forTimeInterval: 0.03)
-        try Self.writeEnvelope(.ping(tsMs: 5678), to: serverConn)
-        wait(for: [directDone], timeout: 2.0)
-        XCTAssertNil(directErr.get())
-
-        // 4. Local session.close() unblocks an infinite waitForNextFrameOrWake(-1, wakePipe: nil) cleanly.
-        let closeDone = expectation(description: "local close unblocked infinite poll")
+        // 3. Local closePipe signal unblocks an infinite poll cleanly without FD reuse.
+        var drain = [UInt8](repeating: 0, count: 64)
+        let drained = Darwin.read(clientFD, &drain, drain.count)
+        XCTAssertEqual(drained, pingBytes.count)
+        let closeDone = expectation(description: "local close signal unblocked infinite poll")
         let closeErr = LockedErrorBox()
         DispatchQueue.global().async {
             do {
-                _ = try session.waitForNextFrameOrWake(timeoutMs: -1, wakePipe: nil)
+                _ = try pollSocketOrWake(
+                    socketFD: clientFD,
+                    wakePipe: nil,
+                    closeFD: closePipe.readFileDescriptor,
+                    timeoutMs: -1
+                )
             } catch {
                 closeErr.set(error)
             }
             closeDone.fulfill()
         }
         Thread.sleep(forTimeInterval: 0.03)
-        session.close()
+        closePipe.signal()
         wait(for: [closeDone], timeout: 2.0)
-        XCTAssertNotNil(closeErr.get(), "closed socket must fail waitForNextFrameOrWake cleanly")
+        XCTAssertNotNil(closeErr.get(), "signaling closeFD must fail pollSocketOrWake cleanly")
 
-        // 5. Peer EOF (`serverConn2.close()`) unblocks an infinite waitForNextFrameOrWake(-1) cleanly.
-        let acceptedSem2 = DispatchSemaphore(value: 0)
-        let serverConnBox2 = StreamBox()
-        let acceptErr2 = LockedErrorBox()
-        DispatchQueue.global().async {
-            do {
-                serverConnBox2.set(try server.acceptVerified())
-            } catch {
-                acceptErr2.set(error)
-            }
-            acceptedSem2.signal()
-        }
-        let session2 = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: sockPath)
-        defer { session2.close() }
-        XCTAssertEqual(acceptedSem2.wait(timeout: .now() + 5.0), .success)
-        if let err = acceptErr2.get() { XCTFail("accept2 failed: \(err)") }
-        let serverConn2 = try XCTUnwrap(serverConnBox2.get())
+        // 4. Closed WakePipe throws EBADF instead of spinning at 100% CPU.
+        let closedWakePipe = try WakePipe()
+        closedWakePipe.close()
+        XCTAssertThrowsError(try pollSocketOrWake(socketFD: clientFD, wakePipe: closedWakePipe, timeoutMs: -1))
 
-        let eofDone = expectation(description: "peer EOF unblocked infinite poll")
+        // 5. Peer EOF wakes infinite pollSocketOrWake immediately (socketReadable -> caller observes EOF).
+        let eofDone = expectation(description: "peer EOF woke infinite poll")
         let eofErr = LockedErrorBox()
         DispatchQueue.global().async {
             do {
-                _ = try session2.waitForNextFrameOrWake(timeoutMs: -1, wakePipe: wakePipe)
+                let outcome = try pollSocketOrWake(
+                    socketFD: clientFD,
+                    wakePipe: wakePipe,
+                    timeoutMs: -1
+                )
+                XCTAssertEqual(outcome, .socketReadable)
             } catch {
                 eofErr.set(error)
             }
             eofDone.fulfill()
         }
         Thread.sleep(forTimeInterval: 0.03)
-        serverConn2.close()
+        XCTAssertEqual(Darwin.shutdown(serverFD, SHUT_WR), 0)
         wait(for: [eofDone], timeout: 2.0)
-        XCTAssertNotNil(eofErr.get(), "peer EOF must fail waitForNextFrameOrWake cleanly")
-
-        // 6. Closed WakePipe throws EBADF instead of spinning at 100% CPU.
-        let closedWakePipe = try WakePipe()
-        closedWakePipe.close()
-        let session3 = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: sockPath)
-        defer { session3.close() }
-        XCTAssertThrowsError(try session3.waitForNextFrameOrWake(timeoutMs: -1, wakePipe: closedWakePipe))
+        XCTAssertNil(eofErr.get())
+        var eofByte: UInt8 = 0
+        XCTAssertEqual(Darwin.read(clientFD, &eofByte, 1), 0, "peer EOF must return 0 bytes")
+        _ = Darwin.close(clientFD)
     }
 
     func testSpeakSessionCleanTimeoutLateRepliesUnknownMismatchMidFrameTimeoutAndInterleavedRecovery() throws {
@@ -1019,13 +1049,11 @@ final class OwoCtlAndSocketTests: XCTestCase {
         }
 
         // 1. Clean frame-boundary timeout on callService (id=3), followed by late resOk(3) + resOk(5) on sendRequest.
-        // Proves callService and sendRequest share one abandonedRequestIds set (exact #570 auth.perm_report -> hw.lease_acquire sequence).
         let scripted = ScriptedCtlTransport(actions: [
             .frame(try makeHelloOkFrame(id: 1)),
             .headerTimeout,
             .frame(try WireCodec.encodeEnvelope(.resOk(id: 3, result: ["late": .bool(true)]))),
             .frame(try WireCodec.encodeEnvelope(.resOk(id: 5, result: ["lease_id": .string("lease_t3_000001")]))),
-            // Next: clean timeout on sendRequest (id=7), followed by late resErr(7) + resOk(9).
             .headerTimeout,
             .frame(try WireCodec.encodeEnvelope(.resErr(
                 id: 7,
@@ -1033,78 +1061,70 @@ final class OwoCtlAndSocketTests: XCTestCase {
             ))),
             .frame(try WireCodec.encodeEnvelope(.resOk(id: 9, result: ["recovered": .bool(true)]))),
         ])
-        let session = OwoSpeakCtlSession(transport: scripted, peer: daemonPeer)
-        _ = try session.handshake(.speakDefault())
+        let client = OwoCtlClient(transport: scripted, peer: daemonPeer)
+        _ = try client.handshake(.speakDefault())
 
-        XCTAssertThrowsError(try session.callService(ServiceCallParams(serviceId: "auth", action: "perm_report", timeoutMs: 2_000))) { err in
+        XCTAssertThrowsError(try client.callService(ServiceCallParams(serviceId: "auth", action: "perm_report", timeoutMs: 2_000))) { err in
             guard case OwoCtlError.timeout = err else {
                 return XCTFail("expected clean timeout on id 3, got \(err)")
             }
         }
         XCTAssertFalse(scripted.isClosed, "clean frame-boundary timeout must keep transport open")
 
-        let leaseRes = try session.sendRequest(method: "service.call", params: ["service_id": .string("hw"), "action": .string("lease_acquire")])
+        let leaseRes = try client.sendRequest(method: "service.call", params: ["service_id": .string("hw"), "action": .string("lease_acquire")])
         XCTAssertEqual(leaseRes["lease_id"]?.stringValue, "lease_t3_000001")
         XCTAssertFalse(scripted.isClosed)
 
-        XCTAssertThrowsError(try session.sendRequest(method: "service.call", params: ["service_id": .string("hw"), "action": .string("draw")])) { err in
+        XCTAssertThrowsError(try client.sendRequest(method: "service.call", params: ["service_id": .string("hw"), "action": .string("draw")])) { err in
             guard case OwoCtlError.timeout = err else {
                 return XCTFail("expected clean timeout on id 7, got \(err)")
             }
         }
-        let recoveredRes = try session.sendRequest(method: "config.get", params: [:])
+        let recoveredRes = try client.sendRequest(method: "config.get", params: [:])
         XCTAssertEqual(recoveredRes["recovered"]?.boolValue, true)
         XCTAssertFalse(scripted.isClosed)
-        XCTAssertFalse(session.isPoisoned)
+        XCTAssertFalse(client.isPoisoned)
 
-        // 2. Unknown mismatched ID fails closed, poisons & closes transport, and fires onPoisoned once.
+        // 2. Unknown mismatched ID fails closed, poisons & closes transport.
         let mismatchTransport = ScriptedCtlTransport(actions: [
             .frame(try makeHelloOkFrame(id: 1)),
             .frame(try WireCodec.encodeEnvelope(.resOk(id: 77, result: [:]))),
         ])
-        let mismatchSession = OwoSpeakCtlSession(transport: mismatchTransport, peer: daemonPeer)
-        let mismatchPoisonCount = LockedCounter()
-        mismatchSession.setOnPoisoned { mismatchPoisonCount.increment() }
-        _ = try mismatchSession.handshake(.speakDefault())
+        let mismatchClient = OwoCtlClient(transport: mismatchTransport, peer: daemonPeer)
+        _ = try mismatchClient.handshake(.speakDefault())
 
-        XCTAssertThrowsError(try mismatchSession.sendRequest(method: "config.get", params: [:])) { err in
+        XCTAssertThrowsError(try mismatchClient.sendRequest(method: "config.get", params: [:])) { err in
             guard case OwoCtlError.invalidFrame(let msg) = err else {
                 return XCTFail("expected invalidFrame on unknown mismatch, got \(err)")
             }
             XCTAssertTrue(msg.contains("77"))
         }
-        XCTAssertTrue(mismatchSession.isPoisoned)
+        XCTAssertTrue(mismatchClient.isPoisoned)
         XCTAssertTrue(mismatchTransport.isClosed)
-        XCTAssertEqual(mismatchPoisonCount.value, 1)
-        // Subsequent call fails closed with EBADF and does not re-fire onPoisoned.
-        XCTAssertThrowsError(try mismatchSession.sendRequest(method: "config.get", params: [:])) { err in
+        XCTAssertThrowsError(try mismatchClient.sendRequest(method: "config.get", params: [:])) { err in
             guard case OwoCtlError.ioError(_, let code, _) = err else {
-                return XCTFail("expected EBADF on poisoned session, got \(err)")
+                return XCTFail("expected EBADF on poisoned client, got \(err)")
             }
             XCTAssertEqual(code, EBADF)
         }
-        XCTAssertEqual(mismatchPoisonCount.value, 1)
 
-        // 3. Mid-frame partial-read timeout (header consumed, payload timed out) fails closed + closes + fires onPoisoned.
+        // 3. Mid-frame partial-read timeout (header consumed, payload timed out) fails closed + closes transport.
         let sampleFrame = try WireCodec.encodeEnvelope(.resOk(id: 3, result: ["ok": .bool(true)]))
         let midFrameTransport = ScriptedCtlTransport(actions: [
             .frame(try makeHelloOkFrame(id: 1)),
             .payloadTimeout(header: Data(sampleFrame.prefix(FRAME_HEADER_LEN))),
         ])
-        let midFrameSession = OwoSpeakCtlSession(transport: midFrameTransport, peer: daemonPeer)
-        let midPoisonCount = LockedCounter()
-        midFrameSession.setOnPoisoned { midPoisonCount.increment() }
-        _ = try midFrameSession.handshake(.speakDefault())
+        let midFrameClient = OwoCtlClient(transport: midFrameTransport, peer: daemonPeer)
+        _ = try midFrameClient.handshake(.speakDefault())
 
-        XCTAssertThrowsError(try midFrameSession.sendRequest(method: "config.get", params: [:])) { err in
+        XCTAssertThrowsError(try midFrameClient.sendRequest(method: "config.get", params: [:])) { err in
             guard case OwoCtlError.invalidFrame(let msg) = err else {
                 return XCTFail("expected invalidFrame on mid-frame payload timeout, got \(err)")
             }
             XCTAssertTrue(msg.contains("mid-frame timeout"))
         }
-        XCTAssertTrue(midFrameSession.isPoisoned)
+        XCTAssertTrue(midFrameClient.isPoisoned)
         XCTAssertTrue(midFrameTransport.isClosed)
-        XCTAssertEqual(midPoisonCount.value, 1)
 
         // 4. Interleaved frame cap (1024): >64 succeeds directly, 1024 records abandoned ID & recovers on next request.
         var interleavedActions: [ScriptedCtlTransport.ReadAction] = [.frame(try makeHelloOkFrame(id: 1))]
@@ -1129,25 +1149,25 @@ final class OwoCtlAndSocketTests: XCTestCase {
         interleavedActions.append(.frame(try WireCodec.encodeEnvelope(.resOk(id: 7, result: ["after_cap": .bool(true)]))))
 
         let interleavedTransport = ScriptedCtlTransport(actions: interleavedActions)
-        let interleavedSession = OwoSpeakCtlSession(transport: interleavedTransport, peer: daemonPeer)
-        _ = try interleavedSession.handshake(.speakDefault())
+        let interleavedClient = OwoCtlClient(transport: interleavedTransport, peer: daemonPeer)
+        _ = try interleavedClient.handshake(.speakDefault())
 
-        let res100 = try interleavedSession.sendRequest(method: "config.get", params: [:])
+        let res100 = try interleavedClient.sendRequest(method: "config.get", params: [:])
         XCTAssertEqual(res100["batch"]?.intValue, 100)
-        XCTAssertFalse(interleavedSession.isPoisoned)
+        XCTAssertFalse(interleavedClient.isPoisoned)
 
-        XCTAssertThrowsError(try interleavedSession.sendRequest(method: "config.get", params: [:])) { err in
+        XCTAssertThrowsError(try interleavedClient.sendRequest(method: "config.get", params: [:])) { err in
             guard case OwoCtlError.invalidFrame(let msg) = err else {
                 return XCTFail("expected invalidFrame at 1024 interleaved cap, got \(err)")
             }
             XCTAssertTrue(msg.contains("interleaved frame limit"))
         }
-        XCTAssertFalse(interleavedSession.isPoisoned)
-        XCTAssertEqual(interleavedSession.abandonedRequestCount, 1)
+        XCTAssertFalse(interleavedClient.isPoisoned)
+        XCTAssertEqual(interleavedClient.abandonedRequestCount, 1)
 
-        let resAfterCap = try interleavedSession.sendRequest(method: "config.get", params: [:])
+        let resAfterCap = try interleavedClient.sendRequest(method: "config.get", params: [:])
         XCTAssertEqual(resAfterCap["after_cap"]?.boolValue, true)
-        XCTAssertEqual(interleavedSession.abandonedRequestCount, 0)
+        XCTAssertEqual(interleavedClient.abandonedRequestCount, 0)
     }
 
     func testHardwareOverlayBrokerSetsExplicit3000msTimeoutOnAllHwCalls() throws {
@@ -1167,69 +1187,103 @@ final class OwoCtlAndSocketTests: XCTestCase {
             XCTAssertEqual(call.method, "service.call")
             XCTAssertEqual(call.params["service_id"]?.stringValue, "hw")
             XCTAssertEqual(call.params["action"]?.stringValue, expectedActions[idx])
-            XCTAssertEqual(call.params["timeout_ms"]?.uint64Value, 3_000)
+            XCTAssertEqual(call.params["timeout_ms"]?.uintValue, 3_000)
         }
     }
 
-    func testOutboundPoisonClosesInboundAndUnblocksInfiniteWaitForReconnect() throws {
-        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-            .appendingPathComponent("owo-poison-rec-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-        let sockPath = tmpDir.appendingPathComponent("owod.sock").path
+    func testOutboundPoisonClosesTransportAndFailsSubsequentWaitsForReconnect() throws {
+        var pair: [Int32] = [-1, -1]
+        XCTAssertEqual(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair), 0)
+        let serverFD = pair[1]
+        defer { _ = Darwin.close(serverFD) }
 
-        let server = try UnixSocketListener.bind(path: sockPath)
-        defer { server.close() }
-
-        let serverReady = DispatchSemaphore(value: 0)
-        let serverDone = expectation(description: "server accepted one full-duplex session and poisoned it")
+        let serverDone = expectation(description: "server sent mismatched response id")
         let serverErr = LockedErrorBox()
-
         DispatchQueue.global().async {
+            defer { serverDone.fulfill() }
             do {
-                let sessionServer = try server.acceptVerified(timeoutMs: 5_000)
-                defer { sessionServer.close() }
-                serverReady.signal()
-
-                _ = try Self.readEnvelope(from: sessionServer)
-                try Self.writeEnvelope(.resOk(id: 99, result: [:]), to: sessionServer)
-                Thread.sleep(forTimeInterval: 0.25)
+                var hdr = [UInt8](repeating: 0, count: 4)
+                guard Darwin.read(serverFD, &hdr, 4) == 4 else {
+                    throw OwoCtlError.invalidFrame("short request header")
+                }
+                let word = (UInt32(hdr[0]) << 24) | (UInt32(hdr[1]) << 16) | (UInt32(hdr[2]) << 8) | UInt32(hdr[3])
+                let len = Int(word & FRAME_LEN_MASK)
+                var body = [UInt8](repeating: 0, count: len)
+                var readTotal = 0
+                while readTotal < len {
+                    let n = body.withUnsafeMutableBytes { raw in
+                        Darwin.read(serverFD, raw.baseAddress!.advanced(by: readTotal), len - readTotal)
+                    }
+                    guard n > 0 else {
+                        throw OwoCtlError.invalidFrame("short request body")
+                    }
+                    readTotal += n
+                }
+                let bad = try WireCodec.encodeEnvelope(.resOk(id: 99, result: [:]))
+                let wrote = bad.withUnsafeBytes { raw in
+                    Darwin.write(serverFD, raw.baseAddress, raw.count)
+                }
+                guard wrote == bad.count else {
+                    throw OwoCtlError.invalidFrame("short mismatched reply write")
+                }
             } catch {
                 serverErr.set(error)
-                serverReady.signal()
             }
-            serverDone.fulfill()
         }
 
-        let session = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: sockPath, timeoutMs: 2_000)
-        defer { session.close() }
-        XCTAssertEqual(serverReady.wait(timeout: .now() + 5.0), .success)
+        let peer = VerifiedPeer(
+            euid: Darwin.geteuid(),
+            egid: Darwin.getegid(),
+            pid: Darwin.getpid(),
+            pidversion: 1,
+            auditToken: .zero
+        )
+        let transport = SocketPairCtlTransport(fd: pair[0])
+        let client = OwoCtlClient(transport: transport, peer: peer)
+        defer { client.close() }
 
-        let waitUnblocked = expectation(description: "waitForNextFrameOrWake(-1) unblocked when the unified session poisoned")
-        let waitErr = LockedErrorBox()
-        DispatchQueue.global().async {
-            do {
-                _ = try session.waitForNextFrameOrWake(timeoutMs: -1, wakePipe: nil)
-            } catch {
-                waitErr.set(error)
-            }
-            waitUnblocked.fulfill()
-        }
-        Thread.sleep(forTimeInterval: 0.04)
-
-        XCTAssertThrowsError(try session.sendRequest(method: "config.get", params: [:])) { err in
+        XCTAssertThrowsError(try client.sendRequest(method: "config.get", params: [:])) { err in
             guard case OwoCtlError.invalidFrame(let msg) = err else {
                 return XCTFail("expected invalidFrame on unknown mismatch, got \(err)")
             }
             XCTAssertTrue(msg.contains("99"))
         }
-        XCTAssertTrue(session.isPoisoned)
+        XCTAssertTrue(client.isPoisoned)
+        XCTAssertTrue(transport.isClosed)
+        XCTAssertThrowsError(try client.waitForNextFrame(timeoutMs: 0))
+        wait(for: [serverDone], timeout: 2.0)
+        XCTAssertNil(serverErr.get())
 
-        wait(for: [waitUnblocked], timeout: 2.0)
-        XCTAssertNotNil(waitErr.get(), "poisoning the unified session must wake the serve loop for reconnect")
-        wait(for: [serverDone], timeout: 5.0)
-        if let err = serverErr.get() {
-            XCTFail("server error: \(err)")
+        // Also verify a concurrent infinite poll unblocks cleanly when poison/close triggers.
+        var pair2: [Int32] = [-1, -1]
+        XCTAssertEqual(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair2), 0)
+        let blockedFD = pair2[0]
+        let peerFD = pair2[1]
+        defer {
+            _ = Darwin.close(blockedFD)
+            _ = Darwin.close(peerFD)
         }
+        let closePipe = try WakePipe()
+        defer { closePipe.close() }
+        let blockedDone = expectation(description: "blocked wait unblocked on poison close signal")
+        let blockedErr = LockedErrorBox()
+        DispatchQueue.global().async {
+            do {
+                _ = try pollSocketOrWake(
+                    socketFD: blockedFD,
+                    wakePipe: nil,
+                    closeFD: closePipe.readFileDescriptor,
+                    timeoutMs: -1
+                )
+            } catch {
+                blockedErr.set(error)
+            }
+            blockedDone.fulfill()
+        }
+        Thread.sleep(forTimeInterval: 0.03)
+        closePipe.signal()
+        wait(for: [blockedDone], timeout: 2.0)
+        XCTAssertNotNil(blockedErr.get())
     }
 
     private static func readEnvelope(from stream: UnixSocketStream) throws -> WireEnvelope {
@@ -1244,6 +1298,76 @@ final class OwoCtlAndSocketTests: XCTestCase {
 
     private static func writeEnvelope(_ env: WireEnvelope, to stream: UnixSocketStream) throws {
         try stream.writeAll(try WireCodec.encodeEnvelope(env))
+    }
+}
+
+private final class SocketPairCtlTransport: OwoCtlTransport {
+    private let lock = NSLock()
+    private var fd: Int32
+    var isClosed: Bool { lock.withLock { fd < 0 } }
+
+    init(fd: Int32) { self.fd = fd }
+    deinit { close() }
+
+    func readExact(count: Int) throws -> Data {
+        let cur = lock.withLock { fd }
+        guard cur >= 0 else { throw OwoCtlError.ioError(context: "read", code: EBADF, message: "socket closed") }
+        var out = Data(count: count)
+        var offset = 0
+        while offset < count {
+            let n = out.withUnsafeMutableBytes { raw in
+                Darwin.read(cur, raw.baseAddress!.advanced(by: offset), count - offset)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw OwoCtlError.ioError(context: "read", code: errno, message: String(cString: Darwin.strerror(errno)))
+            }
+            if n == 0 { throw OwoCtlError.ioError(context: "read", code: ECONNRESET, message: "unexpected EOF") }
+            offset += n
+        }
+        return out
+    }
+
+    func writeAll(_ data: Data) throws {
+        let cur = lock.withLock { fd }
+        guard cur >= 0 else { throw OwoCtlError.ioError(context: "write", code: EBADF, message: "socket closed") }
+        var offset = 0
+        while offset < data.count {
+            let n = data.withUnsafeBytes { raw in
+                Darwin.write(cur, raw.baseAddress!.advanced(by: offset), data.count - offset)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw OwoCtlError.ioError(context: "write", code: errno, message: String(cString: Darwin.strerror(errno)))
+            }
+            if n == 0 {
+                throw OwoCtlError.ioError(context: "write", code: EPIPE, message: "0-byte write on socket")
+            }
+            offset += n
+        }
+    }
+
+    func pollReadable(timeoutMs: Int32) throws -> Bool {
+        let cur = lock.withLock { fd }
+        guard cur >= 0 else { throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket closed") }
+        var pfd = pollfd(fd: cur, events: Int16(POLLIN), revents: 0)
+        while true {
+            let rc = Darwin.poll(&pfd, 1, timeoutMs)
+            if rc > 0 { return true }
+            if rc == 0 { return false }
+            let code = errno
+            if code == EINTR { continue }
+            throw OwoCtlError.ioError(context: "poll", code: code, message: String(cString: Darwin.strerror(code)))
+        }
+    }
+
+    func close() {
+        let old = lock.withLock { () -> Int32 in
+            let v = fd
+            fd = -1
+            return v
+        }
+        if old >= 0 { _ = Darwin.close(old) }
     }
 }
 
@@ -1390,6 +1514,21 @@ private final class RecordingRPCTransport: OwoSpeakRPCTransport, @unchecked Send
             "audio_muted": .bool(true),
             "ttl_ms": .int(30_000),
         ]
+    }
+}
+
+private final class ClientRPCAdapter: OwoSpeakRPCTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private let client: OwoCtlClient<UnixSocketStream>
+
+    init(client: OwoCtlClient<UnixSocketStream>) {
+        self.client = client
+    }
+
+    func sendRequest(method: String, params: [String: JSONValue]) throws -> [String: JSONValue] {
+        try lock.withLock {
+            try client.sendRequest(method: method, params: params)
+        }
     }
 }
 

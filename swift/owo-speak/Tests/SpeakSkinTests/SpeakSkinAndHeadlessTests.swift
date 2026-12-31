@@ -73,7 +73,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         )
         XCTAssertEqual(minimalCap.skin, "native-minimal")
         XCTAssertEqual(minimalCap.displayMode, "boring")
-        XCTAssertTrue(OwoCtlValidators.isValidSHA256Hex(minimalCap.sha256))
+        XCTAssertTrue(isValidSHA256Hex(minimalCap.sha256))
         XCTAssertEqual(minimalCap.layoutRects?.count, 12)
 
         let pngBytes = try Data(contentsOf: URL(fileURLWithPath: minimalCap.pngPath))
@@ -171,12 +171,12 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             manualClock: clock
         )
 
-        let commandOReport = try injector.inject(batch: SpeakInjectBatchParams(events: [
+        let commandOReport = try injector.inject(batch: InjectBatchParams(surface: "speak", events: [
             .keyTap(key: "o", modifiers: ["cmd"], count: 2),
         ]))
         XCTAssertEqual(commandOReport.state, "idle")
 
-        let commandShiftDReport = try injector.inject(batch: SpeakInjectBatchParams(events: [
+        let commandShiftDReport = try injector.inject(batch: InjectBatchParams(surface: "speak", events: [
             .keyTap(key: "d", modifiers: ["cmd", "shift"], count: 1),
         ]))
         XCTAssertEqual(commandShiftDReport.state, "listening")
@@ -218,8 +218,8 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         )
 
         // Reject unknown target_id and foreign surface fail-closed.
-        XCTAssertThrowsError(try injector.inject(batch: SpeakInjectBatchParams(surface: "mux", events: [.advanceMs(10)])))
-        XCTAssertThrowsError(try injector.inject(batch: SpeakInjectBatchParams(events: [
+        XCTAssertThrowsError(try injector.inject(batch: InjectBatchParams(surface: "mux", events: [.advanceMs(ms: 10)])))
+        XCTAssertThrowsError(try injector.inject(batch: InjectBatchParams(surface: "speak", events: [
             .pointerClick(x: 0, y: 0, button: "left", count: 1, targetId: "nonexistent_target"),
         ])))
 
@@ -230,9 +230,9 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             capturesRoot: tmpDir.appendingPathComponent("caps", isDirectory: true)
         )
 
-        let listenReport = try injector.inject(batch: SpeakInjectBatchParams(events: [
+        let listenReport = try injector.inject(batch: InjectBatchParams(surface: "speak", events: [
             .audioFixture(path: wavURL.path),
-            .advanceMs(1_500),
+            .advanceMs(ms: 1_500),
         ]))
         XCTAssertEqual(listenReport.state, "listening")
         XCTAssertTrue(listenReport.hardMuted)
@@ -246,16 +246,16 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         )
         XCTAssertNotEqual(listeningCap.sha256, idleCap.sha256)
 
-        let cancelReport = try injector.inject(batch: SpeakInjectBatchParams(events: [
+        let cancelReport = try injector.inject(batch: InjectBatchParams(surface: "speak", events: [
             .pointerClick(x: 0, y: 0, button: "left", count: 1, targetId: "cancel_button"),
         ]))
         XCTAssertEqual(cancelReport.state, "idle")
         XCTAssertFalse(cancelReport.hardMuted)
 
-        let hwReport = try injector.inject(batch: SpeakInjectBatchParams(events: [
+        let hwReport = try injector.inject(batch: InjectBatchParams(surface: "speak", events: [
             .hardwareKey(keyId: "k1", pressed: true),
             .audioFixture(path: wavURL.path),
-            .advanceMs(600),
+            .advanceMs(ms: 600),
             .hardwareKey(keyId: "k1", pressed: false),
         ]))
         XCTAssertEqual(hwReport.state, "done")
@@ -274,35 +274,6 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         let server = try UnixSocketListener.bind(path: sockPath)
         defer { server.close() }
 
-        let clock = ManualSpeakClock(initialMs: 1_000)
-        let hardMute = HardMuteCoordinator(broker: NoopOverlayBroker(), clock: clock, config: try OverlayLeaseConfig())
-        let vault = try SpeakVault(
-            rootDirectory: tmpDir.appendingPathComponent("vault", isDirectory: true),
-            encrypt: false,
-            keyStore: InMemoryKeyStore()
-        )
-        let audio = FixtureAudioCaptureSource()
-        let controller = SpeakController(
-            vault: vault,
-            hardMute: hardMute,
-            audioSource: audio,
-            asrEngine: FixtureASREngine(),
-            clock: clock
-        )
-        let skinRegistry = SpeakSkinRegistry(initialSkin: "native-minimal")
-        let injector = SpeakInputInjector(
-            controller: controller,
-            skinRegistry: skinRegistry,
-            fixtureAudio: audio,
-            manualClock: clock
-        )
-        let dispatcher = SpeakServiceDispatcher(
-            controller: controller,
-            skinRegistry: skinRegistry,
-            injector: injector,
-            capturesRoot: tmpDir.appendingPathComponent("caps", isDirectory: true)
-        )
-
         let peerDone = expectation(description: "peer completed service.call + stream.open shm over real Unix socket")
         let peerCapturedPath = LockedStringBox()
         let peerErr = LockedStringBox()
@@ -312,18 +283,66 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 let conn = try server.acceptVerified()
                 defer { conn.close() }
 
+                func expectReq(_ method: String) throws -> UInt64 {
+                    guard case .req(let id, let got, _) = try Self.readEnvelope(from: conn), got == method else {
+                        throw OwoCtlError.invalidFrame("expected \(method)")
+                    }
+                    return id
+                }
+                func readResponse(for expectedID: UInt64) throws -> WireEnvelope {
+                    while true {
+                        let env = try Self.readEnvelope(from: conn)
+                        switch env {
+                        case .req(let id, _, _):
+                            try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: conn)
+                        case .resOk(let id, _) where id == expectedID:
+                            return env
+                        case .resErr(let id, _) where id == expectedID:
+                            return env
+                        default:
+                            continue
+                        }
+                    }
+                }
+
+                let hid = try expectReq("hello")
+                try Self.writeEnvelope(.resOk(id: hid, result: [
+                    "protocol": .string("owo-ctl"),
+                    "negotiated_protocol_version": .string("2.0.0"),
+                    "server_protocol_version": .string("2.0.0"),
+                    "server_min_protocol_version": .string("2.0.0"),
+                    "daemon_version": .string("2.0.0"),
+                    "session_id": .string("ses_0123456789abcdef"),
+                    "max_frame_bytes": .int(262_144),
+                    "ping_interval_ms": .int(0),
+                    "idle_timeout_ms": .int(45_000),
+                    "capabilities": .array([.string("commands"), .string("state")]),
+                    "snapshot": .object(["theme_preset": .string("owo_brass"), "config_rev": .int(1)]),
+                    "features": .array([.string(FEATURE_INBAND_STREAMS), .string(FEATURE_RPC_CANCEL)]),
+                    "hub_epoch": .int(1),
+                ]), to: conn)
+                let cid = try expectReq("config.get")
+                try Self.writeEnvelope(.resOk(id: cid, result: ["entries": .array([]), "config_rev": .int(1)]), to: conn)
+                let sidSub = try expectReq("events.subscribe")
+                try Self.writeEnvelope(.resOk(id: sidSub, result: ["subscribed": .array([.string("config.changed")])]), to: conn)
+                let rid = try expectReq("service.register")
+                try Self.writeEnvelope(.resOk(id: rid, result: [
+                    "registered": .bool(true),
+                    "service_id": .string("speak"),
+                    "registry_rev": .int(1),
+                ]), to: conn)
+
                 try Self.writeEnvelope(.req(
                     id: 10,
                     method: "service.call",
                     params: [
                         "service_id": .string("speak"),
-                        "action": .string("skin_set"),
-                        "arguments": .object(["skin": .string("pixel-biome")]),
+                        "action": .string("status"),
+                        "arguments": .object([:]),
                     ]
                 ), to: conn)
-                let res1 = try Self.readEnvelope(from: conn)
-                guard case .resOk(let id1, _) = res1, id1 == 10 else {
-                    throw OwoCtlError.invalidFrame("skin_set failed")
+                guard case .resOk(10, _) = try readResponse(for: 10) else {
+                    throw OwoCtlError.invalidFrame("status failed")
                 }
 
                 try Self.writeEnvelope(.req(
@@ -335,13 +354,25 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                         "arguments": .object(["include_layout_rects": .bool(true)]),
                     ]
                 ), to: conn)
-                let res2 = try Self.readEnvelope(from: conn)
-                guard case .resOk(let id2, let capObj) = res2, id2 == 12,
+                guard case .resOk(12, let capObj) = try readResponse(for: 12),
                       let pngPath = capObj["png_path"]?.stringValue
                 else {
                     throw OwoCtlError.invalidFrame("capture failed")
                 }
                 peerCapturedPath.set(pngPath)
+
+                // Verify ping/pong round-trip interleaved before stream.open.
+                try Self.writeEnvelope(.ping(tsMs: 999), to: conn)
+                while true {
+                    let env = try Self.readEnvelope(from: conn)
+                    if case .req(let id, _, _) = env {
+                        try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: conn)
+                    } else if case .pong(999) = env {
+                        break
+                    } else {
+                        throw OwoCtlError.invalidFrame("expected pong 999, got \(env)")
+                    }
+                }
 
                 // Open rms.f32x32.v1 shm slot via stream.open + SCM_RIGHTS!
                 try Self.writeEnvelope(.req(
@@ -353,17 +384,16 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                         "format": .string("rms.f32x32.v1"),
                     ]
                 ), to: conn)
-                let resStream = try Self.readEnvelope(from: conn)
-                guard case .resOk(let id3, let streamObj) = resStream,
-                      id3 == 14,
+                guard case .resOk(14, let streamObj) = try readResponse(for: 14),
                       streamObj["kind"]?.stringValue == "shm",
                       streamObj["format"]?.stringValue == "rms.f32x32.v1",
-                      streamObj["shm_bytes"]?.uint64Value == 4_096,
-                      let sid = streamObj["stream_id"]?.uint64Value
+                      streamObj["shm_bytes"]?.uintValue == 4_096,
+                      let sid = streamObj["stream_id"]?.uintValue
                 else {
-                    throw OwoCtlError.invalidFrame("stream.open failed: \(resStream)")
+                    throw OwoCtlError.invalidFrame("stream.open failed")
                 }
-                let (tagID, shmFD) = try StreamFDTransfer.recv(sockFD: conn.fd, expectedKind: .shm)
+                let (tagID, shmFD) = try StreamFdHandoff.recv(sockFD: conn.fd, expectedKind: .shm)
+                defer { shmFD.close() }
                 guard UInt64(tagID) == sid else {
                     throw OwoCtlError.invalidFrame("stream_id mismatch on SCM_RIGHTS tag")
                 }
@@ -371,27 +401,28 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 guard mappedReader.mappedBytes == 4_096 else {
                     throw OwoCtlError.invalidFrame("unexpected shm size \(mappedReader.mappedBytes)")
                 }
-
-                try Self.writeEnvelope(.ping(tsMs: 999), to: conn)
-                let res4 = try Self.readEnvelope(from: conn)
-                guard case .pong(let ts) = res4, ts == 999 else {
-                    throw OwoCtlError.invalidFrame("pong mismatch")
-                }
             } catch {
                 peerErr.set(String(describing: error))
             }
             peerDone.fulfill()
         }
 
-        let session = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: sockPath)
-        defer { session.close() }
-        try dispatcher.serve(on: session, maxRequests: 4)
+        let link = try OwodProductLink.assemble(
+            options: try SpeakCLIOptions.parse(["owo-speak", "--headless", "--fixture-audio"]),
+            socketPath: sockPath,
+            vaultRoot: tmpDir.appendingPathComponent("vault", isDirectory: true),
+            lkgConfigURL: tmpDir.appendingPathComponent("lkg.json"),
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmpDir.path]
+        )
+        defer { link.close() }
+        try link.serve(maxRequests: 3, pollIntervalMs: 250)
 
         wait(for: [peerDone], timeout: 5.0)
         XCTAssertNil(peerErr.get())
         let captured = try XCTUnwrap(peerCapturedPath.get())
         XCTAssertTrue(FileManager.default.fileExists(atPath: captured))
-        XCTAssertEqual(controller.attachedRmsStreamCount, 1)
+        XCTAssertEqual(link.controller.attachedRmsStreamCount, 1)
     }
 
     func testCLIOptionsParsesWindowAndFlags() throws {
@@ -1818,7 +1849,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             serverDone.fulfill()
         }
 
-        let stack = try SpeakDaemonBootstrap.build(
+        let stack = try OwodProductLink.assemble(
             options: SpeakCLIOptions(),
             socketPath: sockPath,
             vaultRoot: vaultRoot,
@@ -2028,7 +2059,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             serverDone.fulfill()
         }
 
-        let stack = try SpeakDaemonBootstrap.build(
+        let stack = try OwodProductLink.assemble(
             options: SpeakCLIOptions(),
             socketPath: sockPath,
             vaultRoot: vaultRoot,
@@ -2078,7 +2109,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         try SpeakRuntimeConfig.saveLKG(initialDirty, to: lkgURL)
 
         let warnings = LockedStringList()
-        let stack = try SpeakDaemonBootstrap.build(
+        let stack = try OwodProductLink.assemble(
             options: SpeakCLIOptions(),
             socketPath: sockPath,
             vaultRoot: vaultRoot,
@@ -2291,7 +2322,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         try SpeakRuntimeConfig.saveLKG(seeded, to: lkgURL)
 
         // 1. Missing owod.sock (ENOENT) -> standalone fallback loads verified 0600 LKG without failing!
-        let standalone = try SpeakDaemonBootstrap.build(
+        let standalone = try OwodProductLink.assemble(
             options: SpeakCLIOptions(),
             socketPath: missingSockPath,
             vaultRoot: vaultRoot,
@@ -2313,7 +2344,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(standalone.controller.hardMute.currentLeaseConfig.ttlMs, 18_000)
 
         // Explicit test injection via `asrEngineFactory` permits `.inProcess` for deterministic unit tests.
-        let injectedStack = try SpeakDaemonBootstrap.build(
+        let injectedStack = try OwodProductLink.assemble(
             options: SpeakCLIOptions(),
             socketPath: missingSockPath,
             vaultRoot: vaultRoot,
@@ -2342,7 +2373,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         try FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let symlinkSock = runDir.appendingPathComponent("owod.sock").path
         try FileManager.default.createSymbolicLink(atPath: symlinkSock, withDestinationPath: "/tmp/evil.sock")
-        XCTAssertThrowsError(try SpeakDaemonBootstrap.build(
+        XCTAssertThrowsError(try OwodProductLink.assemble(
             options: SpeakCLIOptions(),
             socketPath: symlinkSock,
             vaultRoot: vaultRoot,
@@ -2360,7 +2391,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         let badServer = try UnixSocketListener.bind(path: symlinkSock)
         defer { badServer.close() }
         XCTAssertEqual(Darwin.chmod(symlinkSock, 0o666), 0)
-        XCTAssertThrowsError(try SpeakDaemonBootstrap.build(
+        XCTAssertThrowsError(try OwodProductLink.assemble(
             options: SpeakCLIOptions(),
             socketPath: symlinkSock,
             vaultRoot: vaultRoot,
@@ -2386,7 +2417,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
 
         // 1. Bare `--window` defaults to AVAudioEngineCaptureSource + AppleOnDeviceASREngine.
         let windowOpts = try SpeakCLIOptions.parse(["owo-speak", "--window"])
-        let windowStack = try SpeakDaemonBootstrap.build(
+        let windowStack = try OwodProductLink.assemble(
             options: windowOpts,
             socketPath: sockPath,
             vaultRoot: vaultRoot,
@@ -2400,7 +2431,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
 
         // `--window --fixture-audio` switches back to deterministic FixtureAudioCaptureSource + SpeakXPCClient.
         let fixtureOpts = try SpeakCLIOptions.parse(["owo-speak", "--window", "--fixture-audio"])
-        let fixtureStack = try SpeakDaemonBootstrap.build(
+        let fixtureStack = try OwodProductLink.assemble(
             options: fixtureOpts,
             socketPath: sockPath,
             vaultRoot: vaultRoot,
@@ -2757,11 +2788,11 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertTrue(registry.currentSkin.isLightAppearance)
         XCTAssertFalse(registry.isReduceMotionEnabled)
 
-        // CLI --biome works cleanly across both minimal and pixel packs under SpeakDaemonBootstrap.build,
+        // CLI --biome works cleanly across both minimal and pixel packs under OwodProductLink.assemble,
         // and OWO_SPEAK_NATIVE_MINIMAL_ONLY / --native-minimal-only clamp pixel biomes while preserving minimal packs.
         let missingSock = tmpDir.appendingPathComponent("missing/owod.sock").path
         let minimalOpts = try SpeakCLIOptions.parse(["owo-speak", "--headless", "--biome", "paper-light"])
-        let minimalStack = try SpeakDaemonBootstrap.build(
+        let minimalStack = try OwodProductLink.assemble(
             options: minimalOpts,
             socketPath: missingSock,
             vaultRoot: tmpDir.appendingPathComponent("v-min", isDirectory: true),
@@ -2773,7 +2804,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(minimalStack.skinRegistry.currentPalette, .paperLight)
 
         let pixelCliOpts = try SpeakCLIOptions.parse(["owo-speak", "--headless", "--biome", "cyber-arcade", "--native-minimal-only"])
-        let cliGuardedStack = try SpeakDaemonBootstrap.build(
+        let cliGuardedStack = try OwodProductLink.assemble(
             options: pixelCliOpts,
             socketPath: missingSock,
             vaultRoot: tmpDir.appendingPathComponent("v-cli", isDirectory: true),
@@ -2785,7 +2816,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(cliGuardedStack.skinRegistry.currentSkin.id, .nativeMinimal)
 
         let envGuardedOpts = try SpeakCLIOptions.parse(["owo-speak", "--headless", "--biome", "cyber-arcade"])
-        let envGuardedStack = try SpeakDaemonBootstrap.build(
+        let envGuardedStack = try OwodProductLink.assemble(
             options: envGuardedOpts,
             socketPath: missingSock,
             vaultRoot: tmpDir.appendingPathComponent("v-env", isDirectory: true),
@@ -3039,7 +3070,8 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             appliedPos.set(cfg.panelPosition)
         }
 
-        _ = dispatcher.handleEnvelope(.notify(method: "config.changed", seq: nil, tsMs: nil, params: [:]))
+        XCTAssertTrue(SpeakServiceDispatcher.isConfigChangedNotification(method: "config.changed", params: [:]))
+        _ = try dispatcher.refreshRuntimeConfig()
         XCTAssertEqual(dispatcher.latestConfig.panelPosition, "top")
         XCTAssertEqual(appliedPos.get(), "top")
         XCTAssertEqual(try SpeakRuntimeConfig.loadLKG(from: lkgURL)?.panelPosition, "top")
@@ -3694,7 +3726,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         let lkgURL = vaultRoot.appendingPathComponent("lkg-config.json")
 
         // 1. Start standalone (no owod.sock yet) and mutate local speak.* settings.
-        let stack = try SpeakDaemonBootstrap.build(
+        let stack = try OwodProductLink.assemble(
             options: SpeakCLIOptions(),
             socketPath: sockPath,
             vaultRoot: vaultRoot,
@@ -3931,7 +3963,7 @@ private final class LockedConfigSnapshot: @unchecked Sendable {
                 "display.biome": .string(displayBiome),
                 "speak.encrypt": .bool(encrypt),
                 "speak.compute_units": .string(computeUnits),
-                "speak.overlay_ttl_ms": JSONValue.fromUInt64(overlayTTLMs),
+                "speak.overlay_ttl_ms": .uint(overlayTTLMs),
                 "speak.native_minimal_only": .bool(nativeMinimalOnly),
             ]
             if let staleSpeakSkin {

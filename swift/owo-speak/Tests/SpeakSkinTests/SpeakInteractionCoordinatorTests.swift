@@ -142,17 +142,17 @@ final class SpeakInteractionCoordinatorTests: XCTestCase {
         defer { liveMonitor.stop() }
 
         // (a) Triple-tap Fn within doubleTapWindowMs promotes speculative dictation to active meeting on BOTH paths.
-        let injectTriple = try injectEnv.injector.inject(batch: SpeakInjectBatchParams(events: [
+        let injectTriple = try injectEnv.injector.inject(batch: InjectBatchParams(surface: "speak", events: [
             .keyDown(key: "fn", modifiers: []),
-            .advanceMs(60),
+            .advanceMs(ms: 60),
             .keyUp(key: "fn", modifiers: []),
-            .advanceMs(100),
+            .advanceMs(ms: 100),
             .keyDown(key: "fn", modifiers: []),
-            .advanceMs(60),
+            .advanceMs(ms: 60),
             .keyUp(key: "fn", modifiers: []),
-            .advanceMs(100),
+            .advanceMs(ms: 100),
             .keyDown(key: "fn", modifiers: []),
-            .advanceMs(60),
+            .advanceMs(ms: 60),
             .keyUp(key: "fn", modifiers: []),
         ]))
 
@@ -180,7 +180,7 @@ final class SpeakInteractionCoordinatorTests: XCTestCase {
         injectEnv.audio.feed(frame: AudioFrame(samples: [0.3, -0.4, 0.2, -0.3], sampleRateHz: 16_000))
         liveEnv.audio.feed(frame: AudioFrame(samples: [0.3, -0.4, 0.2, -0.3], sampleRateHz: 16_000))
 
-        let injectStopMtg = try injectEnv.injector.inject(batch: SpeakInjectBatchParams(events: [
+        let injectStopMtg = try injectEnv.injector.inject(batch: InjectBatchParams(surface: "speak", events: [
             .keyTap(key: "fn", modifiers: [], count: 3),
         ]))
         for _ in 0..<3 {
@@ -205,15 +205,15 @@ final class SpeakInteractionCoordinatorTests: XCTestCase {
         _ = liveEnv.controller.resetDoneToIdleIfNeeded()
 
         // (b) Double-tap Fn locks hands-free + single Fn stops on BOTH paths.
-        let injectDouble = try injectEnv.injector.inject(batch: SpeakInjectBatchParams(events: [
+        let injectDouble = try injectEnv.injector.inject(batch: InjectBatchParams(surface: "speak", events: [
             .keyDown(key: "fn", modifiers: []),
-            .advanceMs(60),
+            .advanceMs(ms: 60),
             .keyUp(key: "fn", modifiers: []),
-            .advanceMs(100),
+            .advanceMs(ms: 100),
             .keyDown(key: "fn", modifiers: []),
-            .advanceMs(60),
+            .advanceMs(ms: 60),
             .keyUp(key: "fn", modifiers: []),
-            .advanceMs(500),
+            .advanceMs(ms: 500),
         ]))
         liveMonitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
         liveEnv.clock.advance(byMs: 60)
@@ -230,7 +230,7 @@ final class SpeakInteractionCoordinatorTests: XCTestCase {
         XCTAssertTrue(injectEnv.coordinator.isLockedHandsFree)
         XCTAssertTrue(liveEnv.coordinator.isLockedHandsFree)
 
-        let injectSingleStop = try injectEnv.injector.inject(batch: SpeakInjectBatchParams(events: [
+        let injectSingleStop = try injectEnv.injector.inject(batch: InjectBatchParams(surface: "speak", events: [
             .keyTap(key: "fn", modifiers: [], count: 1),
         ]))
         liveMonitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
@@ -246,11 +246,11 @@ final class SpeakInteractionCoordinatorTests: XCTestCase {
         _ = liveEnv.controller.resetDoneToIdleIfNeeded()
 
         // (c) Short Fn tap expiring past doubleTapWindowMs cancels cleanly to .idle with zero audio leak on BOTH paths.
-        let injectShortTap = try injectEnv.injector.inject(batch: SpeakInjectBatchParams(events: [
+        let injectShortTap = try injectEnv.injector.inject(batch: InjectBatchParams(surface: "speak", events: [
             .keyDown(key: "fn", modifiers: []),
-            .advanceMs(60),
+            .advanceMs(ms: 60),
             .keyUp(key: "fn", modifiers: []),
-            .advanceMs(400),
+            .advanceMs(ms: 400),
         ]))
         liveMonitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
         liveEnv.clock.advance(byMs: 60)
@@ -269,7 +269,7 @@ final class SpeakInteractionCoordinatorTests: XCTestCase {
         XCTAssertEqual(liveEnv.vault.countRecords(kind: .dictation), 1)
 
         // (d) Esc cancels active dictation on BOTH paths.
-        _ = try injectEnv.injector.inject(batch: SpeakInjectBatchParams(events: [
+        _ = try injectEnv.injector.inject(batch: InjectBatchParams(surface: "speak", events: [
             .keyTap(key: "d", modifiers: ["cmd", "shift"], count: 1),
             .keyTap(key: "escape", modifiers: [], count: 1),
         ]))
@@ -664,37 +664,37 @@ final class SpeakInteractionCoordinatorTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: env.tmpDir) }
 
         // 1. Short Fn tap -> expires -> .idle (0 timers).
-        _ = try env.injector.inject(batch: SpeakInjectBatchParams(events: [
+        _ = try env.injector.inject(batch: InjectBatchParams(surface: "speak", events: [
             .keyDown(key: "fn", modifiers: []),
-            .advanceMs(50),
+            .advanceMs(ms: 50),
             .keyUp(key: "fn", modifiers: []),
-            .advanceMs(350),
+            .advanceMs(ms: 350),
         ]))
         XCTAssertEqual(env.controller.currentState, .idle)
         XCTAssertEqual(scheduler.activeCount, 0)
 
         // 2. Fn hold -> text stop -> .done -> 1,800 ms advance -> .idle (0 timers).
-        let holdReport = try env.injector.inject(batch: SpeakInjectBatchParams(events: [
+        let holdReport = try env.injector.inject(batch: InjectBatchParams(surface: "speak", events: [
             .keyHold(key: "fn", modifiers: [], durationMs: 220),
             .keyUp(key: "fn", modifiers: []),
         ]))
         XCTAssertEqual(holdReport.state, "done")
         XCTAssertEqual(scheduler.activeOneShotCount, 1)
 
-        let afterReset = try env.injector.inject(batch: SpeakInjectBatchParams(events: [
-            .advanceMs(1_800),
+        let afterReset = try env.injector.inject(batch: InjectBatchParams(surface: "speak", events: [
+            .advanceMs(ms: 1_800),
         ]))
         XCTAssertEqual(afterReset.state, "idle")
         XCTAssertEqual(scheduler.activeCount, 0)
 
         // 3. Triple-Fn -> meeting active -> CLI stops meeting -> stale UI stop is no-op -> .idle.
-        _ = try env.injector.inject(batch: SpeakInjectBatchParams(events: [
+        _ = try env.injector.inject(batch: InjectBatchParams(surface: "speak", events: [
             .keyTap(key: "fn", modifiers: [], count: 3),
-            .advanceMs(250),
+            .advanceMs(ms: 250),
         ]))
         XCTAssertNotNil(env.controller.currentMeeting)
         _ = try env.controller.stopMeeting(overrideText: "cli stop")
-        _ = try env.injector.inject(batch: SpeakInjectBatchParams(events: [.advanceMs(1_800)]))
+        _ = try env.injector.inject(batch: InjectBatchParams(surface: "speak", events: [.advanceMs(ms: 1_800)]))
         XCTAssertEqual(env.controller.currentState, .idle)
 
         env.coordinator.handle(.uiStopMeeting)
@@ -726,7 +726,7 @@ final class SpeakInteractionCoordinatorTests: XCTestCase {
         SpeakTestPlanes.bind(connectedDispatcher, SpeakFakeControlPlane(standalone: false))
         let uiActions = SpeakUIActions(dispatcher: connectedDispatcher) { req in
             dispatchedCalls.append(req)
-            return try dispatcher.dispatchRequest(method: "service.call", params: JSONValue.fromEncodable(req))
+            return try dispatcher.dispatchRequest(method: "service.call", params: encodeToJSONObject(req))
         }
         env.coordinator.configureUIActions(uiActions) { cmd, _ in
             reportedErrors.append(cmd)
@@ -792,7 +792,7 @@ final class SpeakInteractionCoordinatorTests: XCTestCase {
             fixtureAudio: env.audio,
             manualClock: nil
         )
-        XCTAssertThrowsError(try noClockInjector.inject(batch: SpeakInjectBatchParams(events: [
+        XCTAssertThrowsError(try noClockInjector.inject(batch: InjectBatchParams(surface: "speak", events: [
             .keyHold(key: "fn", modifiers: [], durationMs: 250),
         ])))
         XCTAssertEqual(env.controller.currentState, .idle)

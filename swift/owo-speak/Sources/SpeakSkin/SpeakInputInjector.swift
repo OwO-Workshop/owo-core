@@ -71,7 +71,7 @@ public final class SpeakInputInjector: @unchecked Sendable {
     }
 
     public func inject(
-        batch: SpeakInjectBatchParams,
+        batch: InjectBatchParams,
         context: CallContext? = nil,
         preflightAudio: (@Sendable () throws -> Void)? = nil
     ) throws -> SpeakInjectReport {
@@ -157,7 +157,7 @@ public final class SpeakInputInjector: @unchecked Sendable {
                     dispatched.append("text:ignored_not_listening")
                 }
 
-            case .pointerClick(let x, let y, let button, let count, let targetId):
+            case .pointerClick(let x, let y, let button, let count, let targetId, _):
                 let pt = try resolvePoint(x: x, y: y, targetId: targetId)
                 let isPrimary = (button == nil || button == "left")
                 for _ in 0..<count {

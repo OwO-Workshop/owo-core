@@ -65,8 +65,8 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         }
         let actions = SpeakUIActions(dispatcher: stack.dispatcher) { request in
             if request.action == "meeting_list" { throw TestRoute.Failure.rejected }
-            let reply = try stack.dispatcher.dispatchRequest(method: "service.call", params: JSONValue.fromEncodable(request))
-            XCTAssertLessThan(try JSONValue.object(reply).encodeUTF8().count, OwoCtlConstants.maxFrameBytes)
+            let reply = try stack.dispatcher.dispatchRequest(method: "service.call", params: encodeToJSONObject(request))
+            XCTAssertLessThan(try JSONValue.object(reply).encodeUTF8().count, MAX_FRAME_BYTES)
             return reply
         }
         let model = SpeakStudioViewModel(
@@ -152,7 +152,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
             XCTAssertEqual(request.serviceId, "speak")
             lock.withLock { history.append(request.action) }
             if failure == .rejected { throw Failure.rejected }
-            let result = try owner.dispatchRequest(method: "service.call", params: JSONValue.fromEncodable(request))
+            let result = try owner.dispatchRequest(method: "service.call", params: encodeToJSONObject(request))
             if failure == .afterCommit {
                 offline = true
                 throw Failure.afterCommit
@@ -774,7 +774,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertEqual(boringCap.height, 462)
         XCTAssertEqual(boringCap.skin, "native-minimal")
         XCTAssertEqual(boringCap.displayMode, "boring")
-        XCTAssertTrue(OwoCtlValidators.isValidSHA256Hex(boringCap.sha256))
+        XCTAssertTrue(isValidSHA256Hex(boringCap.sha256))
 
         let pngBytes = try Data(contentsOf: URL(fileURLWithPath: boringCap.pngPath))
         XCTAssertEqual(pngBytes.prefix(8), Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]))
@@ -809,9 +809,9 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
                 "include_layout_rects": .bool(true),
             ]
         )
-        XCTAssertEqual(rpcCapture["width"]?.uint64Value, 660)
-        XCTAssertEqual(rpcCapture["height"]?.uint64Value, 462)
-        XCTAssertTrue(OwoCtlValidators.isValidSHA256Hex(rpcCapture["sha256"]?.stringValue ?? ""))
+        XCTAssertEqual(rpcCapture["width"]?.uintValue, 660)
+        XCTAssertEqual(rpcCapture["height"]?.uintValue, 462)
+        XCTAssertTrue(isValidSHA256Hex(rpcCapture["sha256"]?.stringValue ?? ""))
 
         // Manifest advertises `speak-panel` capture surface
         let manifest = SpeakController.buildAbilityManifest()

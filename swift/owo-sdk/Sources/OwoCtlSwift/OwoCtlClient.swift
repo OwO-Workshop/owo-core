@@ -32,9 +32,20 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
     /// Interleaved server pushes received while waiting for a correlated `res` frame.
     private var pendingIncoming: [WireFrame] = []
 
-    /// When `true`, a `stream.open` notify immediately consumes the trailing `SCM_RIGHTS` FD
-    /// so subsequent `u32 BE` JSON framing stays aligned. Speak keeps this `false` and recvs the FD itself.
+    /// When `true`, a `stream.open` notify validates params and consumes the trailing `SCM_RIGHTS`
+    /// FD inline inside `readWireFrameFromTransport()` so subsequent `u32 BE` JSON framing stays
+    /// aligned even when interleaved with outbound RPCs.
     public var autoConsumeStreamFDs: Bool = false
+
+    /// Optional callback invoked synchronously inside `readWireFrameFromTransport()` after
+    /// `stream.open` params and the trailing `SCM_RIGHTS` FD pass fail-closed validation.
+    /// `OwoCtlClient` closes `fd` via `defer` as soon as the callback returns or throws.
+    public var onStreamOpenFD: ((
+        _ params: [String: JSONValue],
+        _ streamID: UInt32,
+        _ kind: StreamFdKind,
+        _ fd: OwnedFileDescriptor
+    ) throws -> Void)?
 
     /// Request IDs whose awaits stopped cleanly at a frame boundary (0-byte header timeout or interleaved cap).
     private var abandonedRequestIds: Set<UInt64> = []
@@ -316,7 +327,7 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
         }
     }
 
-    private func poisonAndClose() {
+    internal func poisonAndClose() {
         isPoisoned = true
         abandonedRequestIds.removeAll(keepingCapacity: false)
         transport.close()
@@ -343,11 +354,68 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
         guard case .control(.notify(let method, _, _, let params)) = frame, method == "stream.open" else {
             return
         }
-        guard let unix = transport as? UnixSocketStream else { return }
-        let (tag, fd) = try StreamFdHandoff.recv(sockFD: unix.fd)
-        defer { _ = Darwin.close(fd) }
-        if let expected = params["stream_id"]?.uintValue, UInt32(exactly: expected) != tag {
-            throw OwoCtlError.invalidFrame("stream.open SCM_RIGHTS tag mismatch")
+        guard let rawStreamID = params["stream_id"]?.uintValue,
+              rawStreamID >= 1,
+              let expectedStreamID = UInt32(exactly: rawStreamID)
+        else {
+            throw OwoCtlError.invalidFrame("stream.open notify requires stream_id in 1..=\(UInt32.max)")
+        }
+
+        let transportName: String?
+        if let rawTransport = params["transport"] {
+            guard case .string(let name) = rawTransport,
+                  name == "fd" || name == "shm" || name == "inband"
+            else {
+                throw OwoCtlError.invalidFrame("unsupported stream.open transport")
+            }
+            transportName = name
+        } else {
+            transportName = nil
+        }
+
+        let declaredKind: StreamFdKind?
+        if let rawKindValue = params["fd_kind"] {
+            guard case .string(let rawKind) = rawKindValue,
+                  let parsed = StreamFdKind(rawValue: rawKind)
+            else {
+                throw OwoCtlError.invalidFrame("unsupported stream.open fd_kind")
+            }
+            declaredKind = parsed
+        } else {
+            declaredKind = nil
+        }
+
+        guard transportName != nil || declaredKind != nil else {
+            throw OwoCtlError.invalidFrame("stream.open notify requires transport or fd_kind")
+        }
+
+        if transportName == "inband" {
+            if declaredKind != nil {
+                throw OwoCtlError.invalidFrame("inband stream.open notify must not declare fd_kind")
+            }
+            return
+        }
+
+        let expectedKind: StreamFdKind
+        if transportName == "shm" {
+            if let declaredKind, declaredKind != .shm {
+                throw OwoCtlError.invalidFrame("shm stream.open notify fd_kind must be 'shm'")
+            }
+            expectedKind = .shm
+        } else {
+            expectedKind = declaredKind ?? .socket
+        }
+
+        guard let fdTransport = transport as? any StreamFDSocketTransport else { return }
+        let (tag, ownedFD) = try StreamFdHandoff.recv(sockFD: fdTransport.fd, expectedKind: expectedKind)
+        defer { ownedFD.close() }
+        guard tag == expectedStreamID else {
+            throw OwoCtlError.invalidFrame(
+                "stream.open SCM_RIGHTS tag mismatch: expected \(expectedStreamID), got \(tag)"
+            )
+        }
+        if let handler = onStreamOpenFD {
+            try handler(params, tag, expectedKind, ownedFD)
         }
     }
 
@@ -509,6 +577,14 @@ public final class OwoCtlClient<Transport: OwoCtlTransport> {
         )
     }
 }
+
+/// Transport exposing an underlying `AF_UNIX` descriptor capable of `SCM_RIGHTS` FD handoff.
+public protocol StreamFDSocketTransport: OwoCtlTransport {
+    /// Active Unix socket file descriptor (`-1` once closed).
+    var fd: Int32 { get }
+}
+
+extension UnixSocketStream: StreamFDSocketTransport {}
 
 extension OwoCtlClient where Transport == UnixSocketStream {
     /// Underlying Unix socket file descriptor for external `poll(2)` multiplexing (`-1` when closed).

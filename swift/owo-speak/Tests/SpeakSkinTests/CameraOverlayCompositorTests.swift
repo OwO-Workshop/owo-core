@@ -554,7 +554,7 @@ final class CameraOverlayCompositorTests: XCTestCase {
             clock: clock
         )
         let client = SpeakUIActions(dispatcher: connected) { call in
-            _ = try connected.dispatchRequest(method: "service.call", params: JSONValue.fromEncodable(call))
+            _ = try connected.dispatchRequest(method: "service.call", params: encodeToJSONObject(call))
             throw OwoCtlError.timeout("simulated lost setup response")
         }
         XCTAssertThrowsError(try client.call("setup_request", request)) { error in

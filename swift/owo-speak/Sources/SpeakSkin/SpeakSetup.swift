@@ -215,7 +215,7 @@ public struct SpeakSetupStatus: Sendable {
             )
         }
         return PermissionsSnapshotV1(
-            serviceId: OwoCtlConstants.speakServiceID,
+            serviceId: SpeakConstants.serviceID,
             guiCapable: guiCapable,
             items: items
         )
