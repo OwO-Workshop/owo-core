@@ -286,15 +286,15 @@ pub struct ContextBriefing {
 }
 
 impl ContextBriefing {
-    /// Builds a bounded briefing after stripping NUL/bidi controls, redacting secrets, and stripping ANSI.
+    /// Builds a bounded briefing after stripping ANSI, control/bidi/zero-width chars, and redacting secrets.
     #[must_use]
     pub fn new(context_key: impl Into<String>, raw: impl AsRef<str>) -> Self {
-        let mut sanitized: String = raw
-            .as_ref()
+        let ansi_clean = crate::logging::strip_ansi(raw.as_ref());
+        let sanitized: String = ansi_clean
             .chars()
-            .filter(|&ch| ch != '\0' && !is_bidi_control(ch))
+            .filter(|&ch| !is_disallowed_briefing_char(ch))
             .collect();
-        sanitized = scrub_sensitive_briefing_keys(&redact_text(&sanitized));
+        let mut sanitized = redact_text(&scrub_sensitive_briefing_keys(&sanitized));
         if sanitized.len() > MAX_CONTEXT_BRIEFING_BYTES {
             sanitized.truncate(MAX_CONTEXT_BRIEFING_BYTES);
             while !sanitized.is_char_boundary(sanitized.len()) {
@@ -311,18 +311,53 @@ impl ContextBriefing {
     #[must_use]
     pub fn contains_raw_secret(&self) -> bool {
         crate::logging::contains_raw_secret(&self.text)
+            || contains_extra_secret_token(&self.text)
     }
 }
 
-fn is_bidi_control(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-    )
+fn is_disallowed_briefing_char(ch: char) -> bool {
+    (ch.is_control() && ch != '\n' && ch != '\t')
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+fn is_briefing_delimiter(b: u8) -> bool {
+    matches!(b, b',' | b';' | b'&' | b'{' | b'}' | b'[' | b']')
+}
+
+fn is_extra_secret_token(raw: &str) -> bool {
+    let trimmed = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["xai-", "ghu_", "ghs_", "ghr_"] {
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                .count()
+                >= 4
+        {
+            return true;
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("ASIA")
+        && rest.len() >= 12
+        && rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+fn contains_extra_secret_token(text: &str) -> bool {
+    text.split(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | ';' | '&' | '{' | '}' | '[' | ']' | '"' | '\'' | '=' | ':'))
+        .any(is_extra_secret_token)
 }
 
 fn briefing_key_is_sensitive(key: &str) -> bool {
@@ -351,27 +386,61 @@ fn scrub_sensitive_briefing_keys(input: &str) -> String {
     let mut pending_sep = false;
     let mut redact_next = false;
     while i < bytes.len() {
-        let start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+        if bytes[i].is_ascii_whitespace() {
+            let ch = bytes[i] as char;
+            if ch == '\n' || ch == '\r' {
+                pending_sep = false;
+                redact_next = false;
+            }
+            out.push(ch);
             i += 1;
+            continue;
+        }
+        if is_briefing_delimiter(bytes[i]) {
+            out.push(bytes[i] as char);
+            pending_sep = false;
+            redact_next = false;
+            i += 1;
+            continue;
+        }
+
+        let start = i;
+        let mut in_quotes = false;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\n' || b == b'\r' {
+                break;
+            }
+            if in_quotes {
+                i += 1;
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_quotes = false;
+                }
+            } else if b.is_ascii_whitespace() || is_briefing_delimiter(b) {
+                break;
+            } else {
+                if b == b'"' {
+                    in_quotes = true;
+                }
+                i += 1;
+            }
         }
         let token = &input[start..i];
         if redact_next {
-            let suffix = token
-                .chars()
-                .rev()
-                .take_while(|c| matches!(c, ',' | '}' | ']' | ';'))
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect::<String>();
             if token.starts_with('"') {
                 out.push_str("\"[REDACTED]\"");
+                redact_next = false;
             } else {
                 out.push_str("[REDACTED]");
+                // Redact the credential following `Authorization: Basic <b64>` / `Bearer <tok>`.
+                redact_next = token.eq_ignore_ascii_case("basic")
+                    || token.eq_ignore_ascii_case("bearer");
             }
-            out.push_str(&suffix);
-            redact_next = false;
             pending_sep = false;
         } else if pending_sep && matches!(token, "=" | ":") {
             out.push_str(token);
@@ -383,17 +452,16 @@ fn scrub_sensitive_briefing_keys(input: &str) -> String {
             redact_next = expect_val;
             pending_sep = expect_sep;
         }
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            let ch = bytes[i] as char;
-            if ch == '\n' || ch == '\r' {
-                pending_sep = false;
-                redact_next = false;
-            }
-            out.push(ch);
-            i += 1;
-        }
     }
     out
+}
+
+fn format_redacted_rhs(rhs: &str) -> &'static str {
+    if rhs.starts_with('"') {
+        "\"[REDACTED]\""
+    } else {
+        "[REDACTED]"
+    }
 }
 
 fn scrub_sensitive_token(token: &str) -> (String, bool, bool) {
@@ -403,7 +471,7 @@ fn scrub_sensitive_token(token: &str) -> (String, bool, bool) {
         if rhs.is_empty() {
             return (token.to_owned(), true, false);
         }
-        return (format!("{lhs}=[REDACTED]"), false, false);
+        return (format!("{lhs}={}", format_redacted_rhs(rhs)), false, false);
     }
     if let Some((lhs, rhs)) = token.split_once(':') {
         let key = lhs.trim_matches('"');
@@ -411,8 +479,11 @@ fn scrub_sensitive_token(token: &str) -> (String, bool, bool) {
             if rhs.is_empty() {
                 return (token.to_owned(), true, false);
             }
-            return (format!("{lhs}:[REDACTED]"), false, false);
+            return (format!("{lhs}:{}", format_redacted_rhs(rhs)), false, false);
         }
+    }
+    if is_extra_secret_token(token) {
+        return (format_redacted_rhs(token).to_owned(), false, false);
     }
     if briefing_key_is_sensitive(token) {
         return (token.to_owned(), false, true);
@@ -451,12 +522,14 @@ pub fn resolve_context_agent_preference(
 /// Builds interactive PTY `(program, argv)` for a contextual coding-agent session.
 ///
 /// Missing effort flags never fail closed: custom manifests without `effort_args` launch
-/// with their declared `args` only. The briefing is not placed on argv; ptyd injects it
-/// once on the PTY after spawn so agents that only accept interactive input still receive it.
+/// with their declared `args` only. When `briefing` is present, non-empty, bounded, and
+/// secret-free, agents with an explicit system-prompt flag (`claude`) receive it via argv;
+/// all other agents receive only `OWO_CONTEXT_BRIEFING` in env with zero raw stdin echo.
 #[must_use]
 pub fn build_contextual_agent_argv(
     manifest: &AgentManifest,
     effort: EffortLevel,
+    briefing: Option<&ContextBriefing>,
 ) -> (String, Vec<String>) {
     let program = manifest
         .command
@@ -468,6 +541,20 @@ pub fn build_contextual_agent_argv(
         args.extend(extra.iter().cloned());
     } else {
         args.extend(builtin_effort_args(&manifest.id, effort));
+    }
+    if let Some(briefing) = briefing
+        && !args
+            .iter()
+            .any(|a| a == "--append-system-prompt" || a.starts_with("--append-system-prompt="))
+    {
+        let briefing_args = builtin_briefing_args(&manifest.id, &program, briefing);
+        if !briefing_args.is_empty() {
+            let insert_at = args
+                .iter()
+                .position(|a| a == "--")
+                .unwrap_or(args.len());
+            args.splice(insert_at..insert_at, briefing_args);
+        }
     }
     (program, args)
 }
@@ -481,6 +568,41 @@ fn builtin_effort_args(agent_id: &str, effort: EffortLevel) -> Vec<String> {
         ],
         _ => Vec::new(),
     }
+}
+
+fn builtin_briefing_args(
+    agent_id: &str,
+    program: &str,
+    briefing: &ContextBriefing,
+) -> Vec<String> {
+    if briefing.text.trim().is_empty()
+        || briefing.text.len() > MAX_CONTEXT_BRIEFING_BYTES
+        || briefing.text.chars().any(is_disallowed_briefing_char)
+        || briefing.contains_raw_secret()
+    {
+        return Vec::new();
+    }
+    let effective_base = Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program);
+    if agent_id != "claude" || !effective_base.eq_ignore_ascii_case("claude") {
+        return Vec::new();
+    }
+    // Neutralize leading `-` so CLI option parsers cannot misread briefing text as a flag.
+    let prompt_value = if briefing.text.trim_start().starts_with('-') {
+        let mut prefixed = format!("[OwO Context]\n{}", briefing.text);
+        if prefixed.len() > MAX_CONTEXT_BRIEFING_BYTES {
+            prefixed.truncate(MAX_CONTEXT_BRIEFING_BYTES);
+            while !prefixed.is_char_boundary(prefixed.len()) {
+                prefixed.pop();
+            }
+        }
+        prefixed
+    } else {
+        briefing.text.clone()
+    };
+    vec!["--append-system-prompt".to_owned(), prompt_value]
 }
 
 /// Builds a print-surface briefing from already-redacted live fields.
@@ -655,7 +777,7 @@ mod tests {
             effort_args: BTreeMap::new(),
             initial_prompt_mode: None,
         };
-        let (prog, argv) = build_contextual_agent_argv(&claude, EffortLevel::Low);
+        let (prog, argv) = build_contextual_agent_argv(&claude, EffortLevel::Low, None);
         assert_eq!(prog, "claude");
         assert_eq!(argv, vec!["--effort", "low"]);
 
@@ -666,10 +788,202 @@ mod tests {
             "high".into(),
             vec!["--think".into(), "hard".into()],
         );
-        let (_, high) = build_contextual_agent_argv(&custom, EffortLevel::High);
+        let (_, high) = build_contextual_agent_argv(&custom, EffortLevel::High, None);
         assert_eq!(high, vec!["--think", "hard"]);
-        let (_, low) = build_contextual_agent_argv(&custom, EffortLevel::Low);
+        let (_, low) = build_contextual_agent_argv(&custom, EffortLevel::Low, None);
         assert!(low.is_empty(), "custom agents without a matching effort flag still launch");
+    }
+
+    #[test]
+    fn contextual_argv_appends_redacted_system_prompt_only_for_claude_and_blocks_secrets(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // Isolated compact-JSON secret counterexamples WITHOUT any `sk-` prefix: every sensitive
+        // key must redact while non-secret fields (`"stage":"failed"`) survive intact.
+        for (key, secret) in [
+            ("access_code", "12345678"),
+            ("password", "hunter2-secret"),
+            ("api_key", "opaque-key-9988"),
+            ("token", "plain-tok-7766"),
+            ("authorization", "Basic dXNlcjpwYXNz"),
+        ] {
+            let status = format!(r#"{{"stage":"failed","{key}":"{secret}"}}"#);
+            let isolated = build_print_context_briefing("h2c", "Bambu H2C", &status);
+            assert!(
+                !isolated.text.contains(secret) && !isolated.text.contains("dXNlcjpwYXNz"),
+                "compact JSON {key} must be redacted without sk- prefix: {}",
+                isolated.text
+            );
+            assert!(
+                isolated.text.contains(r#""stage":"failed""#),
+                "non-secret JSON fields must survive {key} redaction: {}",
+                isolated.text
+            );
+        }
+
+        // Query-string, comma-delimited, space-separated Basic auth, C0/zero-width smuggling,
+        // and extra credential prefixes (`xai-`, `ghu_`, `ASIA...`) must all be scrubbed.
+        let smuggled = ContextBriefing::new(
+            "print:h2c",
+            "foo=bar&access_\x07code=12345678&ok=1 a=1,password=hunter2 Authorization: Basic dXNlcjpwYXNz sk-\u{200b}ant-abcdefghijklmnop xai-secret987654",
+        );
+        for leaked in [
+            "12345678",
+            "hunter2",
+            "dXNlcjpwYXNz",
+            "abcdefghijklmnop",
+            "xai-secret987654",
+            "\x07",
+            "\u{200b}",
+        ] {
+            assert!(
+                !smuggled.text.contains(leaked),
+                "briefing must strip/redact {leaked:?}: {}",
+                smuggled.text
+            );
+        }
+        assert!(smuggled.text.contains("foo=bar") && smuggled.text.contains("ok=1"));
+
+        let briefing = build_print_context_briefing(
+            "h2c",
+            "Bambu H2C",
+            r#"{"stage":"failed","access_code":"12345678","token":"sk-abcdefghijklmnopqrstuvwxyz"}"#,
+        );
+        let builtins = crate::agent_registry::builtin_agent_manifests();
+        let claude = builtins
+            .iter()
+            .find(|m| m.id == "claude")
+            .cloned()
+            .ok_or("builtin claude manifest")?;
+
+        let (prog, argv) = build_contextual_agent_argv(&claude, EffortLevel::Low, Some(&briefing));
+        assert_eq!(prog, "claude");
+        assert_eq!(
+            argv,
+            vec![
+                "--effort".to_owned(),
+                "low".to_owned(),
+                "--append-system-prompt".to_owned(),
+                briefing.text.clone(),
+            ]
+        );
+        assert!(argv[3].contains(r#""stage":"failed""#));
+        assert!(!argv[3].contains("12345678"));
+        assert!(!argv[3].contains("sk-abcdefghijklmnopqrstuvwxyz"));
+
+        // Exact max-size nearest valid neighbor must be accepted on argv.
+        let exact_max = ContextBriefing {
+            context_key: "print:h2c".into(),
+            text: "a".repeat(MAX_CONTEXT_BRIEFING_BYTES),
+        };
+        let (_, max_argv) = build_contextual_agent_argv(&claude, EffortLevel::Low, Some(&exact_max));
+        assert_eq!(max_argv.len(), 4);
+        assert_eq!(max_argv[2], "--append-system-prompt");
+
+        // Leading-dash briefing must be neutralized so option parsers cannot misread it as a flag.
+        let dash = ContextBriefing::new("print:h2c", "--dangerously-skip-permissions");
+        let (_, dash_argv) = build_contextual_agent_argv(&claude, EffortLevel::Low, Some(&dash));
+        assert_eq!(dash_argv[2], "--append-system-prompt");
+        assert!(
+            !dash_argv[3].trim_start().starts_with('-'),
+            "leading-dash briefing must not start with '-': {:?}",
+            dash_argv[3]
+        );
+        assert!(dash_argv[3].contains("--dangerously-skip-permissions"));
+
+        // Blank, raw-secret, C0/zero-width, NUL, and oversize briefings must fail closed on argv.
+        let blank = ContextBriefing::new("print:h2c", "   \n\t  ");
+        let raw_secret = ContextBriefing {
+            context_key: "print:h2c".into(),
+            text: "token=sk-abcdefghijklmnopqrstuvwxyz".into(),
+        };
+        let extra_secret = ContextBriefing {
+            context_key: "print:h2c".into(),
+            text: "xai-secret12345678".into(),
+        };
+        let with_nul = ContextBriefing {
+            context_key: "print:h2c".into(),
+            text: "printer=H2C\0bad".into(),
+        };
+        let with_c0 = ContextBriefing {
+            context_key: "print:h2c".into(),
+            text: "printer=H2C\x07bell".into(),
+        };
+        let oversized = ContextBriefing {
+            context_key: "print:h2c".into(),
+            text: "a".repeat(MAX_CONTEXT_BRIEFING_BYTES + 1),
+        };
+        for blocked in [
+            &blank,
+            &raw_secret,
+            &extra_secret,
+            &with_nul,
+            &with_c0,
+            &oversized,
+        ] {
+            let (_, blocked_argv) =
+                build_contextual_agent_argv(&claude, EffortLevel::Low, Some(blocked));
+            assert_eq!(blocked_argv, vec!["--effort", "low"]);
+        }
+
+        // Manifest already declaring `--append-system-prompt` (split or `=`) must not duplicate it.
+        for existing in [
+            vec!["--append-system-prompt".into(), "existing".into()],
+            vec!["--append-system-prompt=existing".into()],
+        ] {
+            let mut custom_claude = claude.clone();
+            custom_claude.args = existing;
+            let (_, dedup_argv) =
+                build_contextual_agent_argv(&custom_claude, EffortLevel::Low, Some(&briefing));
+            assert_eq!(
+                dedup_argv
+                    .iter()
+                    .filter(|a| a.starts_with("--append-system-prompt"))
+                    .count(),
+                1
+            );
+            assert!(dedup_argv.iter().any(|a| a.contains("existing")));
+        }
+
+        // `--` terminator in manifest args: insert `--append-system-prompt` BEFORE `--`.
+        let mut term_claude = claude.clone();
+        term_claude.args = vec!["--".into(), "user-arg".into()];
+        let (_, term_argv) =
+            build_contextual_agent_argv(&term_claude, EffortLevel::Low, Some(&briefing));
+        let flag_pos = term_argv
+            .iter()
+            .position(|a| a == "--append-system-prompt")
+            .ok_or("missing --append-system-prompt before --")?;
+        let sep_pos = term_argv
+            .iter()
+            .position(|a| a == "--")
+            .ok_or("missing --")?;
+        assert!(flag_pos < sep_pos, "flag must precede -- terminator: {term_argv:?}");
+
+        // Custom override of id="claude" pointing to a non-claude binary must not get claude flags.
+        let mut non_claude_cmd = claude.clone();
+        non_claude_cmd.command = Some("/usr/local/bin/other-agent".into());
+        let (_, other_argv) =
+            build_contextual_agent_argv(&non_claude_cmd, EffortLevel::Low, Some(&briefing));
+        assert!(!other_argv.iter().any(|a| a.contains("append-system-prompt")));
+
+        // Non-claude builtins, `pi`, and unknown/custom agents never receive unsupported flags.
+        for manifest in builtins.iter().filter(|m| m.id != "claude") {
+            let (_, args) = build_contextual_agent_argv(manifest, EffortLevel::Low, Some(&briefing));
+            assert!(
+                !args.iter().any(|a| a.contains("append-system-prompt")),
+                "agent '{}' must not receive claude-only --append-system-prompt: {args:?}",
+                manifest.id
+            );
+        }
+        for id in ["pi", "my-custom-agent"] {
+            let mut custom = claude.clone();
+            custom.id = id.into();
+            custom.command = Some(id.into());
+            let (_, custom_args) =
+                build_contextual_agent_argv(&custom, EffortLevel::Low, Some(&briefing));
+            assert!(custom_args.is_empty());
+        }
+        Ok(())
     }
 
     #[test]

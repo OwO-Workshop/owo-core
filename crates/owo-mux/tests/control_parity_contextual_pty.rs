@@ -760,3 +760,194 @@ fn ticket_683_print_contextual_pty_real_click_typing_live_render_and_no_eviction
     shutdown_res?;
     outcome
 }
+
+#[test]
+fn ticket_701_control_parity_claude_argv_zero_stdin_and_context_cwd() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root_guard = FixtureTempDir::new("owo-701-t5")?;
+    let root = root_guard.path().to_path_buf();
+    let hub_dir = root.join("hub");
+    let ptyd_dir = root.join("ptyd");
+    let owo_home = root.join("owo-home");
+    let fake_bin = root.join("bin");
+    let project_dir = root.join("project-repo");
+    fs::create_dir_all(&hub_dir)?;
+    fs::create_dir_all(&ptyd_dir)?;
+    fs::create_dir_all(&owo_home)?;
+    fs::create_dir_all(&fake_bin)?;
+    fs::create_dir_all(&project_dir)?;
+    fs::set_permissions(&owo_home, fs::Permissions::from_mode(0o700))?;
+
+    let fake_claude = fake_bin.join("claude");
+    fs::write(
+        &fake_claude,
+        concat!(
+            "#!/bin/sh\n",
+            "stty -echo 2>/dev/null || true\n",
+            "printf 'PWD:%s\\n' \"$(pwd -P)\"\n",
+            "i=0\n",
+            "for a in \"$@\"; do printf 'ARG%d:%s\\n' \"$i\" \"$a\"; i=$((i + 1)); done\n",
+            "printf 'ENV_BRIEF:%s\\n' \"$OWO_CONTEXT_BRIEFING\"\n",
+            "python3 -c 'import select,sys\n",
+            "r,_,_=select.select([sys.stdin],[],[],0.25)\n",
+            "print(\"UNEXPECTED_STDIN:\" + repr(sys.stdin.buffer.read1(4096)) if r else \"STDIN_CLEAN\", flush=True)\n",
+            "'\n",
+            "exec cat\n",
+        ),
+    )?;
+    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755))?;
+
+    let hub = IsolatedHub::start_in_dir(&hub_dir)?;
+    let socket = hub.socket().to_path_buf();
+    let mut ptyd_cfg = PtydConfig::in_dir(&ptyd_dir);
+    ptyd_cfg.artifact_home = owo_home.clone();
+    let mut svc = PtydService::open(ptyd_cfg)?;
+    svc.set_helper_search_path(fake_bin.into_os_string());
+    let mut ptyd = PtydDaemon::start(socket.clone(), svc)?;
+    until("ptyd connected", || Ok(ptyd.is_connected()))?;
+
+    let fixture = MuxControlFixture::builder("owo-701-mux")
+        .attach_to_hub(&hub)
+        .use_live_host_probe()
+        .initial_cwd(project_dir.clone())
+        .spawn()?;
+    let mux_rt = Arc::clone(fixture.controller());
+
+    let outcome = (|| -> TestResult {
+        until("mux connected to isolated owod", || {
+            Ok(mux_rt
+                .lock()
+                .map_err(|_| "lock")?
+                .runtime()
+                .is_session_control_connected())
+        })?;
+        let _ = hub.config_set("context_agent.agent", json!("claude"))?;
+        let _ = hub.config_set("context_agent.effort", json!("low"))?;
+
+        let expected_ctx_dir = owo_home.join("context");
+        let expected_ctx_str = expected_ctx_dir.to_string_lossy().into_owned();
+
+        // 1. CLI + MCP parity: print:* contextual create isolates cwd to 0700 artifact_home/context,
+        //    passes redacted --append-system-prompt on argv + OWO_CONTEXT_BRIEFING env, and writes 0 stdin.
+        let cli_print = call_cli(
+            &socket,
+            "ptyd",
+            "session_create",
+            json!({
+                "title": "CLI Print H2C",
+                "session_role": "contextual",
+                "context_key": "print:h2c-cli",
+                "context_agent": "claude",
+                "context_effort": "low",
+                "briefing": "[OwO Print Context]\nstatus={\"stage\":\"failed\",\"access_code\":\"12345678\"}\n",
+                "cwd": project_dir.to_string_lossy(),
+                "spawn_pty": true
+            }),
+        )?;
+        let cli_sid = session_id_of(&cli_print)
+            .ok_or("missing cli print sid")?
+            .to_owned();
+        assert_eq!(
+            cli_print["session"]["cwd"].as_str(),
+            Some(expected_ctx_str.as_str())
+        );
+        let ctx_mode = fs::symlink_metadata(&expected_ctx_dir)?.permissions().mode() & 0o7777;
+        assert_eq!(ctx_mode, 0o700);
+        let expected_pwd = fs::canonicalize(&expected_ctx_dir)?;
+        until("CLI print claude reports clean stdin, argv system prompt, and context pwd", || {
+            let scroll = call_mcp(
+                &socket,
+                "owo_ptyd_session_scrollback",
+                json!({ "session_id": cli_sid, "strip_ansi": true }),
+            )?;
+            let text = scroll.to_string();
+            Ok(text.contains("STDIN_CLEAN")
+                && !text.contains("UNEXPECTED_STDIN:")
+                && text.contains("ARG2:--append-system-prompt")
+                && text.contains(&format!("PWD:{}", expected_pwd.display()))
+                && text.contains("ENV_BRIEF:[OwO Print Context]")
+                && !text.contains("12345678"))
+        })?;
+
+        // 2. MCP parity: buddy:workspace preserves real non-$HOME project cwd.
+        let mcp_buddy = call_mcp(
+            &socket,
+            "owo_ptyd_session_create",
+            json!({
+                "title": "MCP Buddy Repo",
+                "session_role": "contextual",
+                "context_key": "buddy:workspace",
+                "context_agent": "claude",
+                "context_effort": "low",
+                "briefing": "[OwO Buddy Context]\nrepo=project-repo\n",
+                "cwd": project_dir.to_string_lossy(),
+                "spawn_pty": true
+            }),
+        )?;
+        let buddy_sid = session_id_of(&mcp_buddy)
+            .ok_or("missing mcp buddy sid")?
+            .to_owned();
+        assert_eq!(
+            mcp_buddy["session"]["cwd"].as_str(),
+            Some(project_dir.to_string_lossy().as_ref())
+        );
+
+        // 3. Mux UI parity: opening Print tile spawns contextual claude in 0700 artifact_home/context
+        //    with zero raw stdin echo.
+        {
+            let mut g = mux_rt.lock().map_err(|_| "lock")?;
+            let g = g.runtime_mut();
+            let payload = json!({
+                "device_id": "h2c-ui",
+                "device_name": "Bambu H2C UI",
+                "state": "failed",
+                "stage": "failed",
+                "progress_pct": 0
+            });
+            let pv = PrintViewState::from_state_payload(payload.as_object().ok_or("pv obj")?)
+                .ok_or("print view")?;
+            g.shell_mut().surfaces_mut().insert_print_view(pv);
+            g.shell_mut().left_rail_mut().upsert_surface_tile(
+                owo_mux::surface_registry::print_tile_from_rail_args(
+                    "print:h2c-ui",
+                    "Bambu H2C UI",
+                    "failed",
+                ),
+            );
+        }
+        let _ = fixture.click_target("session_tile_print:h2c-ui")?;
+        let mut ui_sid = String::new();
+        until("mux creates contextual PTY for print:h2c-ui", || {
+            let g = mux_rt.lock().map_err(|_| "lock")?;
+            if let Some(sid) = g.runtime().shell().contextual_session_id_for_key("print:h2c-ui") {
+                ui_sid = sid.to_owned();
+                return Ok(true);
+            }
+            Ok(false)
+        })?;
+        until("Mux UI print claude runs in context dir with zero stdin echo", || {
+            let scroll = call_cli(
+                &socket,
+                "ptyd",
+                "session_scrollback",
+                json!({ "session_id": ui_sid, "strip_ansi": true }),
+            )?;
+            let text = scroll.to_string();
+            Ok(text.contains("STDIN_CLEAN")
+                && !text.contains("UNEXPECTED_STDIN:")
+                && text.contains("ARG2:--append-system-prompt")
+                && text.contains(&format!("PWD:{}", expected_pwd.display())))
+        })?;
+
+        for sid in [&cli_sid, &buddy_sid, &ui_sid] {
+            let _ = call_cli(&socket, "ptyd", "session_close", json!({ "session_id": sid }));
+        }
+        Ok(())
+    })();
+
+    let shutdown_res = fixture.shutdown();
+    ptyd.stop();
+    shutdown_res?;
+    outcome
+}
