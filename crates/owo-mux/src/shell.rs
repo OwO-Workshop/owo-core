@@ -73,7 +73,7 @@ use crate::render_target::{
     Z_CHROME_ORNAMENT, Z_MODAL, Z_MODAL_SCRIM, Z_PANEL, Z_POPOVER,
 };
 use crate::right_panel::{
-    contrast_on_accent, is_light_theme, modal_scrim_color, push_px_icon_themed, AgentLogKind,
+    contrast_on_accent, is_light_theme, modal_scrim_color, push_px_icon_themed,
     ContextualAgentState, RightPanelState, RightPanelTab, TicketListRow,
 };
 use crate::session_ledger::{
@@ -86,18 +86,17 @@ use crate::session_presets::{
 };
 pub use crate::session_presets::{CustomSessionPreset, SessionPresetError, SessionWorkspaceMode};
 use crate::settings_view::SettingsViewState;
-use crate::terminal_input::{
-    encode_focus_event, encode_key_event, is_appkit_function_pua, TerminalKey,
-    TerminalKeyEventKind, TerminalModifiers,
-};
-use crate::terminal_surface::{main_frame_rect, SurfaceScrollAction};
+use crate::terminal_input::{TerminalKey, TerminalKeyEventKind, TerminalModifiers};
+use crate::terminal_surface::main_frame_rect;
 use crate::terminal_vt::{
     sanitize_terminal_title, PromptJumpDirection, PromptJumpResult, TermModes,
 };
 use crate::terminal_workspace::{
-    terminal_grid_for_pane_with_metrics, ReplayFrameDecoder, ResizeRequest, TelemetryStripData,
+    terminal_grid_for_pane_with_metrics, AttachStreamSpec, ContextualOp, ContextualOpResult,
+    EmbeddedSlotRender, ReplayFrameDecoder, ResizeRequest, SlotViewSpec, TelemetryStripData,
     TerminalError, TerminalMouseAction, TerminalMouseButton, TerminalRenderOptions,
-    TerminalSession, TerminalWorkspace,
+    TerminalSearchOp, TerminalSession, TerminalSlotId, TerminalSlotInput,
+    TerminalSlotInputOutcome, TerminalWorkspace, WorkspaceConfig, WorkspaceTransientReset,
 };
 use crate::text_editor::{
     append_text_editor_visuals, format_dropped_payload, text_editor_point_to_visual,
@@ -935,14 +934,6 @@ pub enum BuddyPickerTab {
 }
 
 /// Severity/role of one log line inside the Master OwO Helper modal (`18-modal-helper-hallway.png`).
-/// Disjoint request ID base for Right Panel Contextual Agent turns (`>= 1 << 48`) so
-/// `⌘K` Master Helper `/clear` watermarks and late/cancelled replies can never cross-bleed.
-const CTX_AGENT_REQUEST_ID_BASE: u64 = 1u64 << 48;
-
-const fn is_ctx_agent_request_id(request_id: u64) -> bool {
-    request_id >= CTX_AGENT_REQUEST_ID_BASE
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelperLogKind {
     Sys,
@@ -990,6 +981,9 @@ pub struct ShellInjectOutcome {
     pub auth_popover_open: bool,
     pub right_panel_open: bool,
     pub hold_delete_triggered: bool,
+    /// True when the batch dispatched at least one pure PTY key/text event (primary or
+    /// contextual slot) and every dispatched event was either a pure PTY forward or `key_down:escape`.
+    pub pure_pty_key_batch: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1762,16 +1756,6 @@ pub struct BoringShell {
     live_ptyd_folders: Option<Vec<LivePtyFolderMeta>>,
     terminal_status: TerminalBootstrapStatus,
     surfaces: crate::surface_registry::SurfaceRegistry,
-    print_ctx_agents: BTreeMap<String, ContextualAgentState>,
-    ctx_agent_selecting: bool,
-    ctx_agent_request_ids: HashMap<u64, String>,
-    buddy_ctx_agent: ContextualAgentState,
-    context_agent_pref: String,
-    context_agent_effort: String,
-    contextual_ensure_keys: HashSet<String>,
-    contextual_pty_by_key: BTreeMap<String, String>,
-    contextual_pill_by_key: BTreeMap<String, String>,
-    contextual_ensure_backoff_until: HashMap<String, u64>,
 }
 
 impl Default for BoringShell {
@@ -1999,16 +1983,6 @@ impl BoringShell {
             live_ptyd_folders: None,
             terminal_status: TerminalBootstrapStatus::default(),
             surfaces: crate::surface_registry::SurfaceRegistry::new(),
-            print_ctx_agents: BTreeMap::new(),
-            ctx_agent_selecting: false,
-            ctx_agent_request_ids: HashMap::new(),
-            buddy_ctx_agent: ContextualAgentState::for_buddy("Workspace"),
-            context_agent_pref: "auto".to_owned(),
-            context_agent_effort: "low".to_owned(),
-            contextual_ensure_keys: HashSet::new(),
-            contextual_pty_by_key: BTreeMap::new(),
-            contextual_pill_by_key: BTreeMap::new(),
-            contextual_ensure_backoff_until: HashMap::new(),
         }
     }
 
@@ -2152,16 +2126,6 @@ impl BoringShell {
             live_ptyd_folders: None,
             terminal_status: TerminalBootstrapStatus::default(),
             surfaces: crate::surface_registry::SurfaceRegistry::new(),
-            print_ctx_agents: BTreeMap::new(),
-            ctx_agent_selecting: false,
-            ctx_agent_request_ids: HashMap::new(),
-            buddy_ctx_agent: ContextualAgentState::for_buddy("Workspace"),
-            context_agent_pref: "auto".to_owned(),
-            context_agent_effort: "low".to_owned(),
-            contextual_ensure_keys: HashSet::new(),
-            contextual_pty_by_key: BTreeMap::new(),
-            contextual_pill_by_key: BTreeMap::new(),
-            contextual_ensure_backoff_until: HashMap::new(),
         }
     }
 
@@ -2191,8 +2155,6 @@ impl BoringShell {
         self.synced_pty_dims.remove(sid);
         self.session_ledger.remove(sid);
         if let Some(dev_id) = sid.strip_prefix(crate::print_view::PRINT_SESSION_ID_PREFIX) {
-            self.print_ctx_agents.remove(dev_id);
-            self.ctx_agent_request_ids.retain(|_, dev| dev != dev_id);
             if self
                 .right_panel
                 .ctx_agent
@@ -2634,7 +2596,7 @@ impl BoringShell {
     /// reply with the exact active theme foreground/background colors.
     pub fn sync_terminal_theme_colors(&mut self) {
         let theme = self.resolved_theme();
-        self.workspace.set_theme_colors(&theme);
+        self.workspace.apply_config(WorkspaceConfig::Theme(&theme));
     }
 
     fn record_biome_in_settings(&mut self, ts_ms: u64) {
@@ -2838,6 +2800,7 @@ impl BoringShell {
                 }
             }
         }
+        let _ = self.sync_workspace_slots(false, false);
     }
 
     fn open_buddy_picker_for_active(&mut self, tab: BuddyPickerTab) {
@@ -2977,19 +2940,25 @@ impl BoringShell {
         self.terminal_mouse_button_down
     }
 
-    /// Returns `true` when the latest `PointerDown` was captured by the center terminal viewport
-    /// (PTY mouse reporting, text selection, or link press) or an embedded contextual terminal
-    /// (text selection).
+    /// Returns `true` when the latest `PointerDown` was captured by any terminal slot
+    /// (primary PTY mouse reporting, text selection, or link press; or embedded contextual
+    /// terminal selection).
     #[must_use]
     pub fn terminal_pointer_captured(&self) -> bool {
-        let ctx_selecting = self.ctx_agent_selecting
-            || self
-                .focused_contextual_pty_session_id()
-                .and_then(|sid| self.terminal_for_session(&sid))
-                .is_some_and(|t| t.surface().is_selecting());
+        let any_slot_selecting = [
+            TerminalSlotId::Primary,
+            TerminalSlotId::RightPanelContext,
+            TerminalSlotId::BuddyModalContext,
+        ]
+        .into_iter()
+        .any(|slot| {
+            self.workspace
+                .slot(slot)
+                .session
+                .is_some_and(|t| t.surface().is_selecting())
+        });
         self.terminal_mouse_button_down.is_some()
-            || self.terminal().surface().is_selecting()
-            || ctx_selecting
+            || any_slot_selecting
             || self.link_press.is_some()
             || self.output_select_press
     }
@@ -2998,15 +2967,12 @@ impl BoringShell {
     /// for IME candidate placement.
     #[must_use]
     pub fn cursor_viewport_rect(&self) -> Option<Rect> {
-        if self.contextual_terminal_input_active() {
-            if let Some((sid, pane)) = self.visible_contextual_terminal_pane_rect(self.last_viewport)
-            {
-                if let Some(term) = self.terminal_for_session(&sid) {
-                    return term
-                        .surface()
-                        .cursor_viewport_rect_in_rect(embedded_terminal_content_rect(pane));
-                }
-            }
+        let slot = self
+            .focused_terminal_slot()
+            .unwrap_or(TerminalSlotId::Primary);
+        let snap = self.workspace.slot(slot);
+        if let Some(rect) = snap.cursor_viewport_rect() {
+            return Some(rect);
         }
         let pane = self.terminal_pane_rect(self.last_viewport);
         self.terminal()
@@ -3017,30 +2983,17 @@ impl BoringShell {
     /// Sets or clears inline IME composition preedit text rendered at the live terminal cursor cell.
     pub fn set_ime_preedit(&mut self, preedit: Option<String>) {
         if preedit.is_none() {
-            self.terminal_mut().surface_mut().set_ime_preedit(None);
-            let ctx_sids: Vec<String> = self.contextual_pty_by_key.values().cloned().collect();
-            for sid in ctx_sids {
-                if let Some(term) = self.workspace.session_mut(&sid) {
-                    term.surface_mut().set_ime_preedit(None);
-                }
-            }
+            self.workspace.apply_config(WorkspaceConfig::ResetTransient(
+                WorkspaceTransientReset::ClearImePreedit,
+            ));
             return;
         }
-        if self.contextual_terminal_input_active() {
-            if let Some(sid) = self.focused_contextual_pty_session_id() {
-                if let Some(term) = self.terminal_for_session_mut(&sid) {
-                    term.surface_mut().set_ime_preedit(preedit);
-                    self.terminal_mut().surface_mut().set_ime_preedit(None);
-                    return;
-                }
-            }
-        }
-        if let Some(sid) = self.visible_contextual_pty_session_id().map(str::to_owned) {
-            if let Some(term) = self.workspace.session_mut(&sid) {
-                term.surface_mut().set_ime_preedit(None);
-            }
-        }
-        self.terminal_mut().surface_mut().set_ime_preedit(preedit);
+        let slot = self
+            .focused_terminal_slot()
+            .unwrap_or(TerminalSlotId::Primary);
+        let _ = self
+            .workspace
+            .dispatch_slot_input(slot, TerminalSlotInput::SetImePreedit(preedit));
     }
 
     /// Returns the active inline IME composition preedit text, if any.
@@ -3070,31 +3023,13 @@ impl BoringShell {
             .match_summary()
     }
 
-    /// Lightweight fingerprint of interactive terminal surface overlays (center selection, hover
-    /// link, search highlights, IME preedit, empty-buffer status, plus `ctx_agent_focused` and the
-    /// visible contextual terminal's overlay fingerprint, VT generation, and scroll offset).
+    /// Lightweight fingerprint of interactive terminal surface overlays across primary and every
+    /// visible contextual slot.
     #[must_use]
     pub fn terminal_overlay_fingerprint(&self) -> u64 {
-        let mut h = self.terminal().surface().overlay_fingerprint();
-        if let Some(placeholder) = self.empty_terminal_placeholder() {
-            for &b in placeholder.as_bytes() {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
-        }
-        h ^= u64::from(self.right_panel.ctx_agent_focused);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-        if let Some(sid) = self.visible_contextual_pty_session_id() {
-            if let Some(term) = self.terminal_for_session(sid) {
-                h ^= term.surface().overlay_fingerprint();
-                h = h.wrapping_mul(0x0100_0000_01b3);
-                h ^= term.with_vt(|vt| vt.generation());
-                h = h.wrapping_mul(0x0100_0000_01b3);
-                h ^= term.with_vt(|vt| vt.scroll_offset()) as u64;
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
-        }
-        h
+        let placeholder = self.empty_terminal_placeholder();
+        self.workspace
+            .overlay_fingerprint(placeholder.as_deref(), self.right_panel.ctx_agent_focused)
     }
 
     /// Returns whether `mux.left_option_as_alt` is enabled in Settings.
@@ -3195,7 +3130,8 @@ impl BoringShell {
         self.terminal_font_family_cache = family;
         self.terminal_font_size_cache = size;
         if cur_metrics != metrics {
-            self.workspace.set_cell_metrics(metrics);
+            self.workspace
+                .apply_config(WorkspaceConfig::CellMetrics(metrics));
             let (w, h) = self.last_viewport;
             let (cols, rows) = self.terminal_grid_for_current_state(w, h);
             let _ = self.resize_active_terminal(cols, rows);
@@ -3239,19 +3175,22 @@ impl BoringShell {
     /// Resolves the desired native macOS cursor at logical pointer coordinate `pt`.
     #[must_use]
     pub fn cursor_kind_at(&self, pt: (f64, f64), viewport: (u32, u32)) -> MuxCursorKind {
-        if self.any_overlay_open() && !(self.is_helper_modal_open() && self.helper_pty_input_active())
+        if self.any_overlay_open()
+            && !(self.is_helper_modal_open() && self.helper_pty_input_active())
         {
             return MuxCursorKind::Arrow;
         }
-        if let Some((sid, pane)) = self.visible_contextual_terminal_pane_rect(viewport) {
-            let grid = embedded_terminal_content_rect(pane);
-            if pt.0 >= grid.x
-                && pt.0 < grid.x + grid.width
-                && pt.1 >= grid.y
-                && pt.1 < grid.y + grid.height
-            {
-                if self
-                    .terminal_for_session(&sid)
+        if let Some(snap) = self.workspace.slot_at_point(pt, true) {
+            let slot_allowed = match snap.slot {
+                TerminalSlotId::BuddyModalContext => self.helper_pty_input_active(),
+                TerminalSlotId::RightPanelContext => !self.any_overlay_open(),
+                TerminalSlotId::Primary => {
+                    !self.any_overlay_open() && self.active_accepts_pty_input()
+                }
+            };
+            if slot_allowed {
+                if snap
+                    .session
                     .is_some_and(|t| t.surface().hovered_link().is_some())
                 {
                     return MuxCursorKind::PointingHand;
@@ -3300,10 +3239,15 @@ impl BoringShell {
 
     fn sync_terminal_surface_rect(&mut self, viewport: (u32, u32)) {
         let pane = self.terminal_pane_rect(viewport);
-        let grid_rect = self.terminal().grid_content_rect(pane);
-        self.terminal_mut()
-            .surface_mut()
-            .set_grid_content_rect(grid_rect);
+        let _ = self.workspace.sync_slots(
+            &[SlotViewSpec {
+                slot: TerminalSlotId::Primary,
+                context_key: None,
+                outer_rect: Some(pane),
+                sync_grid: false,
+            }],
+            false,
+        );
     }
 
     /// Whether a native file drag-and-drop operation is currently hovering over the window.
@@ -3353,11 +3297,12 @@ impl BoringShell {
                 .selected_text()
                 .map(str::to_owned);
         }
-        if self.helper_pty_input_active() || self.ctx_agent_input_active() {
-            return self.focused_contextual_pty_session_id().and_then(|sid| {
-                self.terminal_for_session(&sid)
-                    .and_then(|term| term.surface().selected_text())
-            });
+        if let Some(slot) = self.focused_contextual_slot() {
+            return self
+                .workspace
+                .slot(slot)
+                .session
+                .and_then(|term| term.surface().selected_text());
         }
         if self.is_helper_modal_open() {
             return self
@@ -3385,7 +3330,9 @@ impl BoringShell {
             active_session_id: self.left_rail.active_session_id().to_owned(),
             focused_id: self.focused_id.clone(),
             terminal_viewport_focused: self.terminal_viewport_focused(),
-            contextual_session_id: self.focused_contextual_pty_session_id(),
+            contextual_session_id: self
+                .focused_contextual_slot()
+                .and_then(|slot| self.workspace.slot(slot).session_id.map(str::to_owned)),
             search_open: self.is_terminal_search_open(),
             helper_modal_open: self.is_helper_modal_open(),
             helper_approval_pending: self.helper_pending_approval.is_some(),
@@ -3400,10 +3347,60 @@ impl BoringShell {
         if text.is_empty() {
             return Ok("paste:empty".to_owned());
         }
-        self.route_text_input(text, true)
+        let mut pure_pty = false;
+        self.route_text_input(text, true, &mut pure_pty)
     }
 
-    fn route_text_input(&mut self, text: &str, is_paste: bool) -> Result<String, RenderError> {
+    fn route_slot_text_or_search(
+        &mut self,
+        slot: TerminalSlotId,
+        text: &str,
+        is_paste: bool,
+        pure_pty: &mut bool,
+    ) -> Result<String, RenderError> {
+        let prefix = if is_paste { "paste" } else { "text" };
+        if self.slot_search_open(slot) {
+            let clean = sanitize_single_line_text(text);
+            let _ = self.dispatch_terminal_slot(
+                slot,
+                TerminalSlotInput::Search(TerminalSearchOp::Append(&clean)),
+            );
+            return Ok(format!("{prefix}:{}", slot_search_target(slot)));
+        }
+        if slot == TerminalSlotId::Primary {
+            if self.focused_panel.is_some() {
+                self.set_focused_panel(None);
+            }
+            self.focused_id = Some("terminal_viewport".to_owned());
+            if !self.terminal().is_attached() {
+                return Ok(format!("{prefix}:detached"));
+            }
+        }
+        let outcome = self.dispatch_terminal_slot(
+            slot,
+            TerminalSlotInput::Text {
+                text,
+                is_paste,
+                shift_held: self.shift_held,
+                key_event_kind: self.current_key_event_kind(),
+            },
+        );
+        match outcome {
+            TerminalSlotInputOutcome::PtyWritten { .. } => {
+                *pure_pty = !is_paste;
+                Ok(format!("{prefix}:{}", slot_text_target(slot)))
+            }
+            TerminalSlotInputOutcome::WriteError(err) => Err(RenderError::CommandExecution(err)),
+            _ => Ok(format!("{prefix}:{}", slot_text_target(slot))),
+        }
+    }
+
+    fn route_text_input(
+        &mut self,
+        text: &str,
+        is_paste: bool,
+        pure_pty: &mut bool,
+    ) -> Result<String, RenderError> {
         let prefix = if is_paste { "paste" } else { "text" };
         if self.left_rail.inline_edit().is_some() {
             self.left_rail.append_edit_text(text);
@@ -3427,21 +3424,13 @@ impl BoringShell {
             if self.helper_approval_uses_text_input() {
                 self.helper_approval_input.insert_str(text);
                 Ok(format!("{prefix}:helper_approval_input"))
-            } else if self.helper_pty_input_active() && self.is_terminal_search_open() {
-                let clean = sanitize_single_line_text(text);
-                if let Some(sid) = self.focused_contextual_pty_session_id() {
-                    if let Some(term) = self.terminal_for_session_mut(&sid) {
-                        let mut next = term.surface().search_state().query.clone();
-                        next.push_str(&clean);
-                        term.surface_mut().set_search_query(next);
-                    }
-                }
-                Ok(format!("{prefix}:helper_terminal_search"))
             } else if self.helper_pty_input_active() {
-                if let Some(sid) = self.focused_contextual_pty_session_id() {
-                    self.send_text_or_paste_to_contextual_pty(&sid, text, is_paste)?;
-                }
-                Ok(format!("{prefix}:helper_terminal"))
+                self.route_slot_text_or_search(
+                    TerminalSlotId::BuddyModalContext,
+                    text,
+                    is_paste,
+                    pure_pty,
+                )
             } else {
                 self.helper_focused_chip = None;
                 self.helper_editor.insert_str(text);
@@ -3460,21 +3449,13 @@ impl BoringShell {
             next.push_str(text);
             self.monitor_wire.set_wire_filter(next);
             Ok(format!("{prefix}:wire_filter"))
-        } else if self.ctx_agent_input_active() && self.is_terminal_search_open() {
-            let clean = sanitize_single_line_text(text);
-            if let Some(sid) = self.focused_contextual_pty_session_id() {
-                if let Some(term) = self.terminal_for_session_mut(&sid) {
-                    let mut next = term.surface().search_state().query.clone();
-                    next.push_str(&clean);
-                    term.surface_mut().set_search_query(next);
-                }
-            }
-            Ok(format!("{prefix}:ctx_agent_terminal_search"))
         } else if self.ctx_agent_input_active() {
-            if let Some(sid) = self.focused_contextual_pty_session_id() {
-                self.send_text_or_paste_to_contextual_pty(&sid, text, is_paste)?;
-            }
-            Ok(format!("{prefix}:ctx_agent_terminal"))
+            self.route_slot_text_or_search(
+                TerminalSlotId::RightPanelContext,
+                text,
+                is_paste,
+                pure_pty,
+            )
         } else if self.left_rail.is_multi_select_active()
             && !self.any_overlay_open()
             && self.left_rail.inline_edit().is_none()
@@ -3483,11 +3464,7 @@ impl BoringShell {
             self.broadcast_input.push_str(&clean);
             Ok(format!("{prefix}:broadcast_input"))
         } else if self.is_terminal_search_open() && !self.any_overlay_open() {
-            let clean = sanitize_single_line_text(text);
-            let mut next = self.terminal().surface().search_state().query.clone();
-            next.push_str(&clean);
-            self.terminal_mut().surface_mut().set_search_query(next);
-            Ok(format!("{prefix}:terminal_search"))
+            self.route_slot_text_or_search(TerminalSlotId::Primary, text, is_paste, pure_pty)
         } else if !is_paste
             && text == " "
             && self.focused_panel == Some(PanelFocus::RightPanel)
@@ -3513,107 +3490,10 @@ impl BoringShell {
             if !self.active_accepts_pty_input() {
                 return Ok(format!("{prefix}:external_app_readonly"));
             }
-            if self.focused_panel.is_some() {
-                self.set_focused_panel(None);
-            }
-            self.focused_id = Some("terminal_viewport".to_owned());
-            if self.terminal().is_attached() {
-                let shift_held = self.shift_held;
-                let key_event_kind = self.current_key_event_kind();
-                Self::send_text_or_paste_to_session(
-                    self.terminal_mut(),
-                    text,
-                    is_paste,
-                    shift_held,
-                    key_event_kind,
-                )
-                .map_err(|err| RenderError::CommandExecution(err.to_string()))?;
-                self.record_cursor_activity(self.last_shell_now_ms);
-                Ok(format!("{prefix}:pty_stream"))
-            } else {
-                Ok(format!("{prefix}:detached"))
-            }
+            self.route_slot_text_or_search(TerminalSlotId::Primary, text, is_paste, pure_pty)
         } else {
             Ok(format!("{prefix}:ignored"))
         }
-    }
-
-    fn send_text_or_paste_to_session(
-        term: &mut TerminalSession,
-        text: &str,
-        is_paste: bool,
-        shift_held: bool,
-        key_event_kind: TerminalKeyEventKind,
-    ) -> Result<usize, TerminalError> {
-        term.surface_mut().clear_selection();
-        term.with_vt_mut(|vt| vt.scroll_to_bottom());
-        if is_paste {
-            return term.send_paste(text);
-        }
-        let filtered: String = text
-            .chars()
-            .filter(|&c| !is_appkit_function_pua(c))
-            .collect();
-        if filtered.is_empty() {
-            return Ok(0);
-        }
-        let mode = term.with_vt(|vt| vt.modes());
-        let mut chars = filtered.chars();
-        let kitty_text_key = mode.contains(TermModes::REPORT_ALL_KEYS_AS_ESC)
-            || (key_event_kind == TerminalKeyEventKind::Repeat
-                && mode.contains(TermModes::REPORT_EVENT_TYPES));
-        if kitty_text_key {
-            if let (Some(ch), None) = (chars.next(), chars.next()) {
-                let base = if ch.is_ascii_uppercase() {
-                    ch.to_ascii_lowercase()
-                } else {
-                    ch
-                };
-                let shifted = if ch != base { Some(ch) } else { None };
-                let mods = TerminalModifiers {
-                    shift: shift_held || ch.is_ascii_uppercase(),
-                    ..Default::default()
-                };
-                if let Some(seq) = encode_key_event(
-                    TerminalKey::Char {
-                        base,
-                        shifted,
-                        text: Some(ch),
-                    },
-                    mods,
-                    key_event_kind,
-                    mode,
-                ) {
-                    return term.send_input(&seq);
-                }
-            }
-        }
-        term.send_input(filtered.as_bytes())
-    }
-
-    fn send_text_or_paste_to_contextual_pty(
-        &mut self,
-        session_id: &str,
-        text: &str,
-        is_paste: bool,
-    ) -> Result<(), RenderError> {
-        let shift_held = self.shift_held;
-        let key_event_kind = self.current_key_event_kind();
-        let sent = if let Some(term) = self.terminal_for_session_mut(session_id) {
-            if term.is_attached() {
-                Self::send_text_or_paste_to_session(term, text, is_paste, shift_held, key_event_kind)
-                    .map_err(|err| RenderError::CommandExecution(err.to_string()))?;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if sent {
-            self.record_cursor_activity(self.last_shell_now_ms);
-        }
-        Ok(())
     }
 
     /// Cuts and returns the active text selection for clipboard cut (`Cmd+X`) across
@@ -3628,7 +3508,7 @@ impl BoringShell {
             }
             return self.session_picker_name_editor.cut_selection();
         }
-        if self.helper_pty_input_active() || self.ctx_agent_input_active() {
+        if self.focused_contextual_slot().is_some() {
             return None;
         }
         if self.is_helper_modal_open() {
@@ -3693,14 +3573,115 @@ impl BoringShell {
         self.is_helper_modal_open()
             && self.helper_pending_approval.is_none()
             && self
-                .buddy_ctx_agent
-                .pty_session_id
-                .as_deref()
-                .is_some_and(|sid| self.terminal_for_session(sid).is_some())
+                .workspace
+                .contextual_binding("buddy:workspace")
+                .0
+                .and_then(|sid| self.workspace.session(sid))
+                .is_some()
     }
 
-    fn contextual_terminal_input_active(&self) -> bool {
-        self.ctx_agent_input_active() || self.helper_pty_input_active()
+    fn focused_contextual_slot(&self) -> Option<TerminalSlotId> {
+        if self.helper_pty_input_active() {
+            Some(TerminalSlotId::BuddyModalContext)
+        } else if self.ctx_agent_input_active() {
+            Some(TerminalSlotId::RightPanelContext)
+        } else {
+            None
+        }
+    }
+
+    fn focused_terminal_slot(&self) -> Option<TerminalSlotId> {
+        if let Some(ctx) = self.focused_contextual_slot() {
+            return Some(ctx);
+        }
+        if !self.any_overlay_open()
+            && self.left_rail.inline_edit().is_none()
+            && matches!(self.focused_panel, None | Some(PanelFocus::Center))
+            && self.active_accepts_pty_input()
+        {
+            Some(TerminalSlotId::Primary)
+        } else {
+            None
+        }
+    }
+
+    /// Resolves the terminal slot targeted by viewport-level shortcuts (`Cmd+F`, `Cmd+G`,
+    /// `Cmd+Alt+K`, `Cmd+A`, open search controls) even when a side panel currently has focus.
+    fn terminal_shortcut_slot(&self) -> Option<TerminalSlotId> {
+        if let Some(ctx) = self.focused_contextual_slot() {
+            return Some(ctx);
+        }
+        (!self.any_overlay_open()
+            && self.left_rail.inline_edit().is_none()
+            && self.active_accepts_pty_input())
+        .then_some(TerminalSlotId::Primary)
+    }
+
+    fn slot_search_open(&self, slot: TerminalSlotId) -> bool {
+        self.workspace
+            .slot(slot)
+            .session
+            .is_some_and(|t| t.surface().search_state().open)
+    }
+
+    fn focused_pty_input_slot(&self) -> Option<TerminalSlotId> {
+        let slot = self.focused_terminal_slot()?;
+        (!self.slot_search_open(slot)).then_some(slot)
+    }
+
+    /// Resolves which terminal slot should consume direct PTY keys (excluding open search).
+    /// Primary requires an attached PTY so detached demo shells still allow `Tab` cycling;
+    /// focused contextual slots consume keys even while awaiting initial stream attach.
+    fn active_pty_key_slot(&self) -> Option<TerminalSlotId> {
+        let slot = self.focused_pty_input_slot()?;
+        match slot {
+            TerminalSlotId::Primary => self.terminal().is_attached().then_some(slot),
+            TerminalSlotId::RightPanelContext | TerminalSlotId::BuddyModalContext => Some(slot),
+        }
+    }
+
+    fn send_slot_key(
+        &mut self,
+        slot: TerminalSlotId,
+        key: TerminalKey,
+        mods: TerminalModifiers,
+        pure_pty: &mut bool,
+    ) -> bool {
+        let kind = self.current_key_event_kind();
+        let outcome = self.dispatch_terminal_slot(slot, TerminalSlotInput::Key { key, mods, kind });
+        if matches!(outcome, TerminalSlotInputOutcome::PtyWritten { .. }) {
+            *pure_pty = true;
+        }
+        !matches!(outcome, TerminalSlotInputOutcome::NoOp)
+    }
+
+    fn send_slot_raw(&mut self, slot: TerminalSlotId, bytes: &[u8], pure_pty: &mut bool) -> bool {
+        let outcome = self.dispatch_terminal_slot(slot, TerminalSlotInput::RawBytes(bytes));
+        if matches!(outcome, TerminalSlotInputOutcome::PtyWritten { .. }) {
+            *pure_pty = true;
+        }
+        !matches!(outcome, TerminalSlotInputOutcome::NoOp)
+    }
+
+    fn dispatch_terminal_slot(
+        &mut self,
+        slot: TerminalSlotId,
+        input: TerminalSlotInput<'_>,
+    ) -> TerminalSlotInputOutcome {
+        let outcome = self.workspace.dispatch_slot_input(slot, input);
+        match &outcome {
+            TerminalSlotInputOutcome::PtyWritten { .. } => {
+                self.record_cursor_activity(self.last_shell_now_ms);
+            }
+            TerminalSlotInputOutcome::WriteError(err) => {
+                eprintln!("owo-mux pty write error: {err}");
+                if slot == TerminalSlotId::Primary {
+                    self.mark_active_session_offline_if_needed();
+                }
+            }
+            _ => {}
+        }
+        outcome
     }
 
     fn right_panel_rect(&self, viewport: (u32, u32)) -> Option<Rect> {
@@ -3713,112 +3694,41 @@ impl BoringShell {
         &self,
         target_id: Option<&str>,
         pt: (f64, f64),
-        viewport: (u32, u32),
     ) -> bool {
         let Some(tid) = target_id else {
             return false;
         };
         matches!(
             tid,
-            "ctx_agent_input" | "ctx_agent_terminal" | "ctx_agent_pop_out" | "ctx_agent_reset"
+            "ctx_agent_terminal" | "ctx_agent_pop_out" | "ctx_agent_reset"
         ) || (matches!(
             tid,
             "term_search_bar" | "term_search_prev" | "term_search_next" | "term_search_close"
         ) && self.ctx_agent_input_active())
             || (tid.starts_with("term_link_")
                 && self
-                    .point_in_visible_contextual_terminal(pt, viewport)
-                    .is_some_and(|(_, is_buddy)| !is_buddy))
+                    .workspace
+                    .slot_at_point(pt, false)
+                    .is_some_and(|s| s.slot == TerminalSlotId::RightPanelContext))
     }
 
     fn clear_ctx_agent_focus(&mut self) {
         self.right_panel.ctx_agent_focused = false;
-        self.ctx_agent_selecting = false;
-        if let Some(sid) = self.visible_contextual_pty_session_id().map(str::to_owned) {
-            if let Some(term) = self.workspace.session_mut(&sid) {
-                term.surface_mut().set_ime_preedit(None);
-            }
-        }
-        if matches!(
-            self.focused_id.as_deref(),
-            Some("ctx_agent_input" | "ctx_agent_terminal")
-        ) {
+        let _ = self.workspace.dispatch_slot_input(
+            TerminalSlotId::RightPanelContext,
+            TerminalSlotInput::SetImePreedit(None),
+        );
+        if self.focused_id.as_deref() == Some("ctx_agent_terminal") {
             self.focused_id = None;
         }
     }
 
-    fn focused_contextual_pty_target(&self) -> Option<(String, &'static str)> {
-        if self.is_terminal_search_open() {
-            return None;
-        }
-        if self.helper_pty_input_active() {
-            return self
-                .buddy_ctx_agent
-                .pty_session_id
-                .clone()
-                .map(|sid| (sid, "helper_terminal"));
-        }
-        if self.ctx_agent_input_active() {
-            return self
-                .right_panel
-                .ctx_agent
-                .as_ref()
-                .and_then(|agent| agent.pty_session_id.clone())
-                .map(|sid| (sid, "ctx_agent_terminal"));
-        }
-        None
-    }
-
-    fn clear_panel_focus_preserving_ctx(
-        &mut self,
-        hit: Option<&str>,
-        pt: (f64, f64),
-        viewport: (u32, u32),
-        preserve_selecting: bool,
-    ) {
-        let keep_ctx_focus = self.preserves_ctx_agent_focus(hit, pt, viewport);
-        let keep_ctx_sel = preserve_selecting
-            && (keep_ctx_focus
-                || (self.helper_pty_input_active()
-                    && hit.is_some_and(|t| t == "helper_terminal" || t.starts_with("term_link_"))));
+    fn clear_panel_focus_preserving_ctx(&mut self, hit: Option<&str>, pt: (f64, f64)) {
+        let keep_ctx_focus = self.preserves_ctx_agent_focus(hit, pt);
         let prev_focused = self.right_panel.ctx_agent_focused;
-        let prev_selecting = self.ctx_agent_selecting;
         self.set_focused_panel(None);
         if keep_ctx_focus && prev_focused {
             self.right_panel.ctx_agent_focused = true;
-        }
-        if keep_ctx_sel && prev_selecting {
-            self.ctx_agent_selecting = true;
-        }
-    }
-
-    fn begin_contextual_pointer_select(
-        &mut self,
-        focus_id: &str,
-        pt: (f64, f64),
-        viewport: (u32, u32),
-    ) {
-        self.focused_id = Some(focus_id.to_owned());
-        self.ctx_agent_selecting = true;
-        self.sync_contextual_terminal_surface_rect(viewport);
-        let mods = self.current_terminal_modifiers();
-        let shift_held = self.shift_held;
-        if let Some(sid) = self.focused_contextual_pty_session_id() {
-            if let Some(term) = self.terminal_for_session_mut(&sid) {
-                if !(shift_held && term.surface().selection().is_some()) {
-                    term.surface_mut().clear_selection();
-                }
-                let _ = term.surface_mut().handle_click_count(pt, 1, mods);
-            }
-        }
-    }
-
-    fn clear_contextual_pointer_captures(&mut self) {
-        let ctx_ids: Vec<String> = self.contextual_pty_by_key.values().cloned().collect();
-        for sid in ctx_ids {
-            if let Some(term) = self.workspace.session_mut(&sid) {
-                term.surface_mut().handle_pointer_up();
-            }
         }
     }
 
@@ -3829,52 +3739,34 @@ impl BoringShell {
             && self.terminal_viewport_focused()
     }
 
-    fn terminal_pty_input_active(&self) -> bool {
-        self.terminal().is_attached() && self.terminal_viewport_focused()
-    }
-
     fn focused_terminal(&self) -> &TerminalSession {
-        if self.contextual_terminal_input_active() {
-            if let Some(sid) = self.focused_contextual_pty_session_id() {
-                if let Some(term) = self.terminal_for_session(&sid) {
-                    return term;
-                }
-            }
-        }
-        self.terminal()
+        self.focused_terminal_slot()
+            .and_then(|slot| self.workspace.slot(slot).session)
+            .unwrap_or_else(|| self.terminal())
     }
 
-    fn focused_terminal_mut(&mut self) -> &mut TerminalSession {
-        let ctx_sid = self
-            .contextual_terminal_input_active()
-            .then(|| self.focused_contextual_pty_session_id())
-            .flatten()
-            .filter(|sid| self.workspace.session(sid).is_some());
-        if let Some(sid) = ctx_sid {
-            self.workspace.ensure_session(&sid)
-        } else {
-            self.workspace.active_session_mut()
-        }
+    /// Returns `(scroll_offset, vt_generation)` for the currently focused terminal slot.
+    pub(crate) fn focused_terminal_vt_snapshot(&self) -> (usize, u64) {
+        self.focused_terminal()
+            .with_vt(|vt| (vt.scroll_offset(), vt.generation()))
+    }
+
+    /// Syncs pooled [`crate::pty_pool::SessionSlot`] state for every visible terminal slot.
+    pub(crate) fn sync_visible_terminals_from_slots(&mut self) {
+        self.workspace
+            .apply_config(WorkspaceConfig::SyncVisibleFromSlots);
     }
 
     /// Returns the session id of whichever attached PTY currently owns direct keyboard input
     /// (focused contextual terminal or center terminal viewport), excluding search bars.
     #[must_use]
     pub fn focused_attached_pty_session_id(&self) -> Option<String> {
-        if self.contextual_terminal_input_active() {
-            if let Some(sid) = self.focused_contextual_pty_session_id() {
-                if let Some(term) = self.terminal_for_session(&sid) {
-                    if term.is_attached() && !term.surface().search_state().open {
-                        return Some(sid);
-                    }
-                }
-            }
-            return None;
-        }
-        if self.terminal_pty_input_active() {
-            return Some(self.terminal().session_id().to_owned());
-        }
-        None
+        let slot = self.focused_pty_input_slot()?;
+        let snap = self.workspace.slot(slot);
+        let term = snap.session?;
+        term.is_attached()
+            .then(|| snap.session_id.map(str::to_owned))
+            .flatten()
     }
 
     /// Returns `true` when either the center terminal or a focused contextual terminal
@@ -4046,14 +3938,21 @@ impl BoringShell {
         };
         let was_ctx_agent_active = self.ctx_agent_input_active();
         let over_ctx_pt = self
-            .point_in_visible_contextual_terminal(pt, self.last_viewport)
-            .is_some_and(|(_, is_buddy)| !is_buddy);
+            .workspace
+            .slot_at_point(pt, false)
+            .is_some_and(|s| s.slot == TerminalSlotId::RightPanelContext);
         self.set_focused_panel(None);
         let _ = self.left_rail.cancel_inline_edit();
         if self.helper_pty_input_active() {
-            if let Some(sid) = self.focused_contextual_pty_session_id() {
-                let _ = self.send_text_or_paste_to_contextual_pty(&sid, &formatted.text, true);
-            }
+            let _ = self.dispatch_terminal_slot(
+                TerminalSlotId::BuddyModalContext,
+                TerminalSlotInput::Text {
+                    text: &formatted.text,
+                    is_paste: true,
+                    shift_held: false,
+                    key_event_kind: TerminalKeyEventKind::Press,
+                },
+            );
             self.focused_id = Some("helper_terminal".to_owned());
             return (
                 hit,
@@ -4069,23 +3968,21 @@ impl BoringShell {
                 format!("{prefix}:helper_input:{}", formatted.item_count),
             );
         }
-        let over_ctx_agent = over_ctx_pt
-            || matches!(
-                hit.as_deref(),
-                Some("ctx_agent_input" | "ctx_agent_terminal")
-            );
+        let over_ctx_agent = over_ctx_pt || hit.as_deref() == Some("ctx_agent_terminal");
         if self.right_panel.is_open
+            && !self.any_overlay_open()
             && self.right_panel.ctx_agent.is_some()
             && (over_ctx_agent || was_ctx_agent_active)
         {
-            if let Some(sid) = self
-                .right_panel
-                .ctx_agent
-                .as_ref()
-                .and_then(|agent| agent.pty_session_id.clone())
-            {
-                let _ = self.send_text_or_paste_to_contextual_pty(&sid, &formatted.text, true);
-            }
+            let _ = self.dispatch_terminal_slot(
+                TerminalSlotId::RightPanelContext,
+                TerminalSlotInput::Text {
+                    text: &formatted.text,
+                    is_paste: true,
+                    shift_held: false,
+                    key_event_kind: TerminalKeyEventKind::Press,
+                },
+            );
             self.right_panel.ctx_agent_focused = true;
             self.focused_id = Some("ctx_agent_terminal".to_owned());
             return (
@@ -4119,9 +4016,17 @@ impl BoringShell {
         }
         self.focused_id = Some("terminal_viewport".to_owned());
         if self.terminal().is_attached() {
-            self.terminal_mut().surface_mut().clear_selection();
-            self.terminal_mut().with_vt_mut(|vt| vt.scroll_to_bottom());
-            self.paste_pty_or_mark_offline(&formatted.text);
+            if self.active_accepts_pty_input() {
+                let _ = self.dispatch_terminal_slot(
+                    TerminalSlotId::Primary,
+                    TerminalSlotInput::Text {
+                        text: &formatted.text,
+                        is_paste: true,
+                        shift_held: false,
+                        key_event_kind: TerminalKeyEventKind::Press,
+                    },
+                );
+            }
             (hit, format!("{prefix}:pty:{}", formatted.item_count))
         } else {
             (hit, format!("{prefix}:detached:{}", formatted.item_count))
@@ -4202,10 +4107,16 @@ impl BoringShell {
         };
         self.set_focused_panel(None);
         self.focused_id = Some("terminal_viewport".to_owned());
-        if self.terminal().is_attached() {
-            self.terminal_mut().surface_mut().clear_selection();
-            self.terminal_mut().with_vt_mut(|vt| vt.scroll_to_bottom());
-            self.paste_pty_or_mark_offline(&formatted.text);
+        if self.active_accepts_pty_input() && self.terminal().is_attached() {
+            let _ = self.dispatch_terminal_slot(
+                TerminalSlotId::Primary,
+                TerminalSlotInput::Text {
+                    text: &formatted.text,
+                    is_paste: true,
+                    shift_held: false,
+                    key_event_kind: TerminalKeyEventKind::Press,
+                },
+            );
         }
     }
 
@@ -4241,27 +4152,33 @@ impl BoringShell {
         self.hovered_id.as_deref()
     }
 
-    /// Clears pointer hover state across shell panels, center terminal links, and contextual
-    /// terminal links; returns `true` if hover or close-hold changed.
+    /// Clears pointer hover state across shell panels and every terminal slot; returns `true`
+    /// if hover or close-hold changed.
     pub fn clear_hover(&mut self) -> bool {
         let changed = self.hovered_id.take().is_some();
-        let term_hover = self.terminal().surface().hovered_link().is_some();
-        self.terminal_mut().surface_mut().clear_hover();
-        let mut ctx_hover = false;
-        let ctx_ids: Vec<String> = self.contextual_pty_by_key.values().cloned().collect();
-        for sid in ctx_ids {
-            if let Some(term) = self.workspace.session_mut(&sid) {
-                ctx_hover |= term.surface().hovered_link().is_some();
-                term.surface_mut().clear_hover();
-            }
-        }
+        let any_term_hover = [
+            TerminalSlotId::Primary,
+            TerminalSlotId::RightPanelContext,
+            TerminalSlotId::BuddyModalContext,
+        ]
+        .into_iter()
+        .any(|slot| {
+            self.workspace
+                .slot(slot)
+                .session
+                .is_some_and(|t| t.surface().hovered_link().is_some())
+        });
+        self.workspace
+            .apply_config(WorkspaceConfig::ResetTransient(
+                WorkspaceTransientReset::ClearHover,
+            ));
         self.right_panel.hovered_id = None;
         let cancelled = self
             .active_hold_delete
             .as_ref()
             .is_some_and(|h| h.trigger == HoldDeleteTrigger::CloseButton)
             && self.cancel_hold_delete();
-        changed || term_hover || ctx_hover || cancelled
+        changed || any_term_hover || cancelled
     }
 
     #[must_use]
@@ -4312,21 +4229,10 @@ impl BoringShell {
     pub fn on_window_focus(&mut self) -> bool {
         let changed = self.set_window_active(true);
         if changed {
-            if let Some(sid) = self.focused_contextual_pty_session_id() {
-                if let Some(seq) = self.terminal_for_session(&sid).and_then(|t| {
-                    t.is_attached()
-                        .then(|| encode_focus_event(true, t.with_vt(|vt| vt.modes())))
-                        .flatten()
-                }) {
-                    self.write_contextual_pty_or_mark_offline(&sid, seq);
-                }
-            } else if self.terminal().is_attached() {
-                if let Some(seq) =
-                    encode_focus_event(true, self.terminal().with_vt(|vt| vt.modes()))
-                {
-                    self.write_pty_or_mark_offline(seq);
-                }
-            }
+            let slot = self
+                .focused_contextual_slot()
+                .unwrap_or(TerminalSlotId::Primary);
+            let _ = self.dispatch_terminal_slot(slot, TerminalSlotInput::WindowFocus(true));
         }
         changed
     }
@@ -4336,21 +4242,10 @@ impl BoringShell {
     pub fn on_window_blur(&mut self) -> bool {
         let mut changed = self.set_window_active(false);
         if changed {
-            if let Some(sid) = self.focused_contextual_pty_session_id() {
-                if let Some(seq) = self.terminal_for_session(&sid).and_then(|t| {
-                    t.is_attached()
-                        .then(|| encode_focus_event(false, t.with_vt(|vt| vt.modes())))
-                        .flatten()
-                }) {
-                    self.write_contextual_pty_or_mark_offline(&sid, seq);
-                }
-            } else if self.terminal().is_attached() {
-                if let Some(seq) =
-                    encode_focus_event(false, self.terminal().with_vt(|vt| vt.modes()))
-                {
-                    self.write_pty_or_mark_offline(seq);
-                }
-            }
+            let slot = self
+                .focused_contextual_slot()
+                .unwrap_or(TerminalSlotId::Primary);
+            let _ = self.dispatch_terminal_slot(slot, TerminalSlotInput::WindowFocus(false));
         }
         self.last_tap = None;
         changed |= self.lock_outbox().cmd_n_deadline.take().is_some();
@@ -4395,14 +4290,10 @@ impl BoringShell {
         self.link_press = None;
         self.lock_outbox().hyperlink_open = None;
         self.output_select_press = false;
-        self.ctx_agent_selecting = false;
-        self.terminal_mut().surface_mut().reset_transient_gestures();
-        let ctx_ids: Vec<String> = self.contextual_pty_by_key.values().cloned().collect();
-        for sid in ctx_ids {
-            if let Some(term) = self.workspace.session_mut(&sid) {
-                term.surface_mut().reset_transient_gestures();
-            }
-        }
+        self.workspace
+            .apply_config(WorkspaceConfig::ResetTransient(
+                WorkspaceTransientReset::WindowBlur,
+            ));
         if self.file_drag_hover {
             self.file_drag_hover = false;
             changed = true;
@@ -4649,7 +4540,6 @@ impl BoringShell {
 
     pub(crate) fn helper_thinking_request_id(&self) -> Option<u64> {
         self.helper_thinking_request_id
-            .or_else(|| self.ctx_agent_request_ids.keys().max().copied())
     }
 
     /// Returns the single authoritative `owo-buddyd` buddy bubble store.
@@ -4832,7 +4722,13 @@ impl BoringShell {
                 self.helper_approval_input.insert_str(prefill);
             }
         }
+        if sanitized.is_some() {
+            self.workspace.apply_config(WorkspaceConfig::ResetTransient(
+                WorkspaceTransientReset::PointerUp,
+            ));
+        }
         self.helper_pending_approval = sanitized;
+        let _ = self.sync_workspace_slots(false, false);
         self.anim_dirty = true;
     }
 
@@ -4886,6 +4782,7 @@ impl BoringShell {
                 );
             }
         }
+        let _ = self.sync_workspace_slots(false, false);
         self.anim_dirty = true;
     }
 
@@ -4977,39 +4874,6 @@ impl BoringShell {
         result: Result<BuddyAskPayload, String>,
         now_ms: u64,
     ) -> bool {
-        if is_ctx_agent_request_id(request_id) {
-            let Some(device_id) = self.ctx_agent_request_ids.remove(&request_id) else {
-                return false;
-            };
-            match result {
-                Ok(payload) => {
-                    let trimmed_reply = payload.reply.trim();
-                    let reply = if trimmed_reply.is_empty() {
-                        Err("buddy returned an empty reply".to_owned())
-                    } else {
-                        Ok(format!(
-                            "{trimmed_reply}{}",
-                            format_buddy_brain_tag(&payload.brain_used, payload.latency_ms)
-                        ))
-                    };
-                    if !self.apply_ctx_agent_reply(&device_id, Some(request_id), reply) {
-                        return false;
-                    }
-                    if let Some(action) = payload.action {
-                        self.execute_helper_workspace_action(action, now_ms);
-                    }
-                    self.left_rail
-                        .apply_buddy_ask_bubble(&payload.pose, &payload.quip);
-                }
-                Err(err) => {
-                    if !self.apply_ctx_agent_reply(&device_id, Some(request_id), Err(err)) {
-                        return false;
-                    }
-                }
-            }
-            self.anim_dirty = true;
-            return true;
-        }
         if request_id <= self.helper_cleared_through_request_id {
             return false;
         }
@@ -5387,28 +5251,6 @@ impl BoringShell {
     /// Applies an async Helper agent response onto the transcript and restores idle state.
     /// Returns `true` if the transcript or thinking state changed and needs repaint.
     pub fn apply_helper_agent_response(&mut self, response: HelperAgentResponse) -> bool {
-        if is_ctx_agent_request_id(response.request_id) {
-            let Some(device_id) = self.ctx_agent_request_ids.remove(&response.request_id) else {
-                return false;
-            };
-            let reply = match response.reply {
-                Ok(text) => {
-                    let trimmed = text.trim();
-                    if trimmed.is_empty() {
-                        let who = response.agent_label.as_deref().unwrap_or("agent");
-                        Err(format!("{who} returned an empty reply"))
-                    } else {
-                        Ok(trimmed.to_owned())
-                    }
-                }
-                Err(err) => Err(err),
-            };
-            if !self.apply_ctx_agent_reply(&device_id, Some(response.request_id), reply) {
-                return false;
-            }
-            self.anim_dirty = true;
-            return true;
-        }
         if response.request_id <= self.helper_cleared_through_request_id {
             return false;
         }
@@ -5518,17 +5360,10 @@ impl BoringShell {
         if !self.window_active || self.reduce_motion() {
             return false;
         }
-        let screen = if self.contextual_terminal_input_active() && !self.is_terminal_search_open() {
-            let Some(sid) = self.focused_contextual_pty_session_id() else {
-                return false;
-            };
-            let Some(term) = self.terminal_for_session(&sid) else {
-                return false;
-            };
-            term
-        } else if self.terminal_viewport_focused() {
-            self.terminal()
-        } else {
+        let Some(slot) = self.focused_pty_input_slot() else {
+            return false;
+        };
+        let Some(screen) = self.workspace.slot(slot).session else {
             return false;
         };
         let cur = screen.with_vt(|vt| vt.cursor());
@@ -5567,6 +5402,7 @@ impl BoringShell {
             self.right_panel.focused_item_idx = None;
             self.clear_ctx_agent_focus();
         }
+        let _ = self.sync_workspace_slots(false, false);
     }
 
     /// Advances habitat patrol, helper hallway walking, keycap flash, hold-to-delete, click-bounce,
@@ -5696,7 +5532,8 @@ impl BoringShell {
     /// sessions' host metrics.
     pub fn set_telemetry(&mut self, snapshot: TelemetryStripData) {
         let was_offline = Self::session_offline_banner_visible(self.terminal());
-        self.workspace.set_host_telemetry(snapshot);
+        self.workspace
+            .apply_config(WorkspaceConfig::HostTelemetry(snapshot));
         self.terminal_mut().set_telemetry(snapshot);
         if Self::session_offline_banner_visible(self.terminal()) != was_offline {
             let _ = self.sync_terminal_grid_for_current_viewport();
@@ -5760,7 +5597,7 @@ impl BoringShell {
 
     /// Detaches all live PTY streams (preserving scrollback) when `owo-ptyd` restarts or drops offline.
     pub fn detach_all_pty_streams(&mut self) {
-        self.workspace.detach_all();
+        self.workspace.apply_config(WorkspaceConfig::DetachAll);
     }
 
     /// Queues a rate-limited, secret-redacted workspace event for `owod` `events.emit` (`mux.*`).
@@ -7097,8 +6934,6 @@ impl BoringShell {
 
     pub(crate) fn remove_print_device(&mut self, device_id: &str) -> bool {
         self.surfaces.print_views_mut().remove(device_id);
-        self.print_ctx_agents.remove(device_id);
-        self.ctx_agent_request_ids.retain(|_, dev| dev != device_id);
         if self
             .right_panel
             .ctx_agent
@@ -7123,8 +6958,6 @@ impl BoringShell {
     #[cfg(test)]
     pub(crate) fn clear_print_devices(&mut self) -> bool {
         self.surfaces.print_views_mut().clear();
-        self.print_ctx_agents.clear();
-        self.ctx_agent_request_ids.clear();
         self.right_panel.ctx_agent = None;
         self.clear_ctx_agent_focus();
         let print_ids: Vec<String> = self
@@ -7148,46 +6981,105 @@ impl BoringShell {
         false
     }
 
-    fn print_device_exists(&self, device_id: &str) -> bool {
-        self.surfaces.print_views().contains_key(device_id)
-            || self.left_rail.sessions().iter().any(|s| {
-                s.kind == SessionKind::Print
-                    && s.id
-                        .strip_prefix(crate::print_view::PRINT_SESSION_ID_PREFIX)
-                        == Some(device_id)
-            })
+    fn clear_active_ctx_agent(&mut self) {
+        self.right_panel.ctx_agent = None;
+        self.clear_ctx_agent_focus();
     }
 
-    fn stash_active_ctx_agent(&mut self) {
-        if let Some(prev) = self.right_panel.ctx_agent.take() {
-            if self.print_device_exists(&prev.device_id) {
-                self.print_ctx_agents.insert(prev.device_id.clone(), prev);
-            } else {
-                self.ctx_agent_request_ids
-                    .retain(|_, dev| dev != &prev.device_id);
+    fn sync_right_panel_context_projection(&mut self) {
+        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
+            let (sid, pill) = self.workspace.contextual_binding(&agent.context_key);
+            agent.pty_session_id = sid.map(str::to_owned);
+            agent.agent_pill = pill;
+        }
+    }
+
+    fn sync_workspace_slots_inner(
+        &mut self,
+        sync_grid: bool,
+        emit_resize_rpc: bool,
+        force_resize: bool,
+    ) -> bool {
+        let viewport = self.last_viewport;
+        let primary_rect = (viewport.0 > 0 && viewport.1 > 0)
+            .then(|| self.terminal_pane_rect(viewport));
+        let right_ctx_key = self
+            .right_panel
+            .is_open
+            .then(|| {
+                self.right_panel
+                    .ctx_agent
+                    .as_ref()
+                    .map(|a| a.context_key.as_str())
+            })
+            .flatten();
+        let right_ctx_rect = right_ctx_key.and_then(|_| {
+            let panel_rect = self.right_panel_rect(viewport)?;
+            self.right_panel.ctx_agent_terminal_rect(panel_rect)
+        });
+        let buddy_ctx_key = (self.is_helper_modal_open() && self.helper_pending_approval.is_none())
+            .then_some("buddy:workspace");
+        let buddy_ctx_rect =
+            buddy_ctx_key.and_then(|_| self.buddy_contextual_terminal_rect(viewport));
+
+        let specs = [
+            SlotViewSpec {
+                slot: TerminalSlotId::Primary,
+                context_key: None,
+                outer_rect: primary_rect,
+                sync_grid: false,
+            },
+            SlotViewSpec {
+                slot: TerminalSlotId::RightPanelContext,
+                context_key: right_ctx_key,
+                outer_rect: right_ctx_rect,
+                sync_grid,
+            },
+            SlotViewSpec {
+                slot: TerminalSlotId::BuddyModalContext,
+                context_key: buddy_ctx_key,
+                outer_rect: buddy_ctx_rect,
+                sync_grid,
+            },
+        ];
+        let outcome = self.workspace.sync_slots(&specs, force_resize);
+        let mut resized = outcome.any_local_resize;
+        if emit_resize_rpc {
+            for req in outcome.resized {
+                if force_resize
+                    || self.synced_pty_dims.get(&req.session_id).copied()
+                        != Some((req.cols, req.rows))
+                {
+                    self.push_resize_session_action(req.session_id, req.cols, req.rows);
+                    resized = true;
+                }
             }
         }
-        self.clear_ctx_agent_focus();
+        self.sync_right_panel_context_projection();
+        resized
+    }
+
+    fn sync_workspace_slots(&mut self, sync_grid: bool, force_resize: bool) -> bool {
+        self.sync_workspace_slots_inner(sync_grid, true, force_resize)
     }
 
     /// Synchronizes [`RightPanelState::ctx_agent`] with the active session:
     /// - Active `print:<device_id>` (`SessionKind::Print`) shows the tab-less Contextual Agent
     ///   grounded in the active [`crate::print_view::PrintViewState`], preserving the per-printer
-    ///   PTY binding across session switches.
+    ///   PTY binding in [`TerminalWorkspace`] across session switches.
     /// - Non-print sessions clear `right_panel.ctx_agent` so `Tickets | Speak | Artifacts` render
     ///   unchanged.
     fn sync_print_context_agent(&mut self) {
         let Some(descriptor) = self.active_context_descriptor() else {
             if self.right_panel.ctx_agent.is_some() || self.right_panel.ctx_agent_focused {
-                self.stash_active_ctx_agent();
+                self.clear_active_ctx_agent();
             }
-            self.sync_contextual_pool_activity();
+            let _ = self.sync_workspace_slots(false, false);
             return;
         };
         if !self.active_is_print_surface() {
             self.sync_registered_context_agent(&descriptor);
-            self.sync_contextual_pool_activity();
-            let _ = self.sync_visible_contextual_terminal_grid();
+            let _ = self.sync_workspace_slots(true, false);
             return;
         }
 
@@ -7242,17 +7134,13 @@ impl BoringShell {
             .as_ref()
             .is_some_and(|existing| existing.device_id != device_id)
         {
-            self.stash_active_ctx_agent();
+            self.clear_active_ctx_agent();
         }
 
-        let agent = if let Some(active) = self.right_panel.ctx_agent.as_mut() {
-            active
-        } else {
-            let restored = self.print_ctx_agents.remove(&device_id).unwrap_or_else(|| {
-                ContextualAgentState::for_print(device_id.clone(), session_name.clone())
-            });
-            self.right_panel.ctx_agent.insert(restored)
-        };
+        let agent = self
+            .right_panel
+            .ctx_agent
+            .get_or_insert_with(|| ContextualAgentState::for_print(device_id.clone(), session_name.clone()));
         agent.session_name = session_name;
         agent.status_badge = if status_badge.is_empty() {
             "CONTEXT".to_owned()
@@ -7263,17 +7151,10 @@ impl BoringShell {
         agent.context_temps_line = context_temps_line;
         agent.ams_slots = ams_slots;
         let ctx_key = format!("print:{device_id}");
-        if let Some(sid) = self.contextual_pty_by_key.get(&ctx_key).cloned() {
-            let pill = self.effective_contextual_pill(&ctx_key);
-            if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                agent.pty_session_id = Some(sid);
-                agent.agent_pill = pill;
-            }
-        }
+        let _ = self.sync_workspace_slots(true, false);
         let briefing = self.build_print_contextual_briefing(&device_id);
-        self.queue_contextual_ensure(&ctx_key, &format!("{device_id} Agent"), briefing);
-        self.sync_contextual_pool_activity();
-        let _ = self.sync_visible_contextual_terminal_grid();
+        let pane_rect = self.workspace.slot(TerminalSlotId::RightPanelContext).outer_rect;
+        self.queue_contextual_ensure(&ctx_key, &format!("{device_id} Agent"), briefing, pane_rect);
     }
 
     fn sync_registered_context_agent(
@@ -7286,22 +7167,11 @@ impl BoringShell {
             .as_ref()
             .is_some_and(|existing| existing.device_id != descriptor.device_id)
         {
-            self.stash_active_ctx_agent();
+            self.clear_active_ctx_agent();
         }
-        let agent = if let Some(active) = self.right_panel.ctx_agent.as_mut() {
-            active
-        } else {
-            let restored = self
-                .print_ctx_agents
-                .remove(&descriptor.device_id)
-                .unwrap_or_else(|| {
-                    ContextualAgentState::for_print(
-                        descriptor.device_id.clone(),
-                        descriptor.title.clone(),
-                    )
-                });
-            self.right_panel.ctx_agent.insert(restored)
-        };
+        let agent = self.right_panel.ctx_agent.get_or_insert_with(|| {
+            ContextualAgentState::for_print(descriptor.device_id.clone(), descriptor.title.clone())
+        });
         agent.session_name = descriptor.title.clone();
         agent.status_badge = if descriptor.badge.is_empty() {
             "CONTEXT".to_owned()
@@ -7312,17 +7182,14 @@ impl BoringShell {
         agent.context_temps_line = descriptor.temps_line.clone();
         agent.ams_slots = descriptor.ams_slots.clone();
         agent.context_key = descriptor.key.clone();
-        if let Some(sid) = self.contextual_pty_by_key.get(&descriptor.key).cloned() {
-            let pill = self.effective_contextual_pill(&descriptor.key);
-            if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                agent.pty_session_id = Some(sid);
-                agent.agent_pill = pill;
-            }
-        }
+        let pane_rect = self
+            .right_panel_rect(self.last_viewport)
+            .and_then(|r| self.right_panel.ctx_agent_terminal_rect(r));
         self.queue_contextual_ensure(
             &descriptor.key,
             &format!("{} Agent", descriptor.title),
             descriptor.status_summary.clone(),
+            pane_rect,
         );
     }
 
@@ -7332,21 +7199,13 @@ impl BoringShell {
         agent: impl Into<String>,
         effort: impl Into<String>,
     ) {
-        self.context_agent_pref = agent.into();
-        self.context_agent_effort = effort.into();
-        let pill = self.context_agent_pill();
-        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-            agent.agent_pill = pill.clone();
-        }
-        self.buddy_ctx_agent.agent_pill = pill;
-    }
-
-    fn context_agent_pill(&self) -> String {
-        format!(
-            "{} · {}",
-            self.context_agent_pref.to_ascii_uppercase(),
-            self.context_agent_effort.to_ascii_uppercase()
-        )
+        let agent = agent.into();
+        let effort = effort.into();
+        self.workspace.apply_config(WorkspaceConfig::ContextAgent {
+            agent: &agent,
+            effort: &effort,
+        });
+        self.sync_right_panel_context_projection();
     }
 
     fn build_print_contextual_briefing(&self, device_id: &str) -> String {
@@ -7358,39 +7217,34 @@ impl BoringShell {
         owo_ctl::helper::build_print_context_briefing(device_id, &name, &status_json).text
     }
 
-    fn effective_contextual_pill(&self, context_key: &str) -> String {
-        self.contextual_pill_by_key
-            .get(context_key)
-            .cloned()
-            .unwrap_or_else(|| self.context_agent_pill())
-    }
-
-    fn queue_contextual_ensure(&mut self, context_key: &str, title: &str, briefing: String) {
-        if self.context_agent_pref.eq_ignore_ascii_case("off") {
+    fn queue_contextual_ensure(
+        &mut self,
+        context_key: &str,
+        title: &str,
+        briefing: String,
+        pane_rect: Option<Rect>,
+    ) {
+        let ContextualOpResult::EnsureAllowed {
+            cols,
+            rows,
+            agent,
+            effort,
+        } = self.workspace.mutate_contextual(ContextualOp::TryBeginEnsure {
+            context_key,
+            now_ms: self.last_shell_now_ms,
+            pane_rect,
+        })
+        else {
             return;
-        }
-        if self.contextual_pty_by_key.contains_key(context_key) {
-            return;
-        }
-        if self
-            .contextual_ensure_backoff_until
-            .get(context_key)
-            .is_some_and(|&until| self.last_shell_now_ms < until)
-        {
-            return;
-        }
-        if !self.contextual_ensure_keys.insert(context_key.to_owned()) {
-            return;
-        }
-        let (cols, rows) = self.contextual_grid_for_key(context_key);
+        };
         self.lock_outbox()
             .pty_actions
             .push(PtyShellAction::EnsureContextual {
                 context_key: context_key.to_owned(),
                 title: title.to_owned(),
                 briefing,
-                agent: Some(self.context_agent_pref.clone()),
-                effort: Some(self.context_agent_effort.clone()),
+                agent: Some(agent),
+                effort: Some(effort),
                 cols,
                 rows,
                 cwd: Some(self.active_session_cwd().display().to_string()),
@@ -7401,25 +7255,15 @@ impl BoringShell {
         let briefing =
             owo_ctl::helper::build_buddy_context_briefing(&self.build_helper_workspace_summary())
                 .text;
-        if let Some(sid) = self.contextual_pty_by_key.get("buddy:workspace").cloned() {
-            let pill = self.effective_contextual_pill("buddy:workspace");
-            self.buddy_ctx_agent.pty_session_id = Some(sid);
-            self.buddy_ctx_agent.agent_pill = pill;
-        }
-        self.queue_contextual_ensure("buddy:workspace", "Buddy Agent", briefing);
+        let pane_rect = self.buddy_contextual_terminal_rect(self.last_viewport);
+        self.queue_contextual_ensure("buddy:workspace", "Buddy Agent", briefing, pane_rect);
     }
 
     fn open_helper_modal(&mut self) {
         self.active_overlay = ActiveOverlay::HelperModal;
         // Defer first-time `buddy:workspace` ensure to `build_scene()` so headless `Cmd+K x2`
         // composer flows (`ptyd.helper`, `buddy.ask`) are not intercepted before a frame renders.
-        if let Some(sid) = self.contextual_pty_by_key.get("buddy:workspace").cloned() {
-            let pill = self.effective_contextual_pill("buddy:workspace");
-            self.buddy_ctx_agent.pty_session_id = Some(sid);
-            self.buddy_ctx_agent.agent_pill = pill;
-        }
-        self.sync_contextual_pool_activity();
-        let _ = self.sync_visible_contextual_terminal_grid();
+        let _ = self.sync_workspace_slots(true, false);
         if self.helper_pty_input_active() {
             self.focused_id = Some("helper_terminal".to_owned());
         }
@@ -7432,126 +7276,81 @@ impl BoringShell {
         session_id: &str,
         agent_pill: Option<&str>,
     ) {
-        self.contextual_ensure_keys.remove(context_key);
-        self.contextual_ensure_backoff_until.remove(context_key);
-        self.contextual_pty_by_key
-            .insert(context_key.to_owned(), session_id.to_owned());
-        if let Some(explicit) = agent_pill.map(str::trim).filter(|s| !s.is_empty()) {
-            self.contextual_pill_by_key
-                .insert(context_key.to_owned(), explicit.to_owned());
-        }
-        let pill = self.effective_contextual_pill(context_key);
-        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-            if agent.context_key == context_key {
-                agent.pty_session_id = Some(session_id.to_owned());
-                agent.agent_pill = pill.clone();
-            }
-        }
-        for agent in self.print_ctx_agents.values_mut() {
-            if agent.context_key == context_key {
-                agent.pty_session_id = Some(session_id.to_owned());
-                agent.agent_pill = pill.clone();
-            }
-        }
-        if self.buddy_ctx_agent.context_key == context_key {
-            self.buddy_ctx_agent.pty_session_id = Some(session_id.to_owned());
-            self.buddy_ctx_agent.agent_pill = pill;
-        }
-        self.sync_contextual_pool_activity();
+        let _ = self.workspace.mutate_contextual(ContextualOp::Bind {
+            context_key,
+            session_id,
+            agent_pill,
+        });
+        self.sync_right_panel_context_projection();
         self.anim_dirty = true;
     }
 
     /// Clears a contextual binding after reset/close and reconciles pool activity.
     pub fn clear_contextual_pty_session(&mut self, context_key: &str) {
-        if let Some(sid) = self.contextual_pty_by_key.remove(context_key) {
-            let _ = self.workspace.remove_session(&sid);
+        if let ContextualOpResult::ClearedSession(Some(sid)) = self
+            .workspace
+            .mutate_contextual(ContextualOp::ClearKey(context_key))
+        {
             self.synced_pty_dims.remove(&sid);
         }
-        self.contextual_ensure_keys.remove(context_key);
-        self.contextual_ensure_backoff_until.remove(context_key);
-        self.contextual_pill_by_key.remove(context_key);
-        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-            if agent.context_key == context_key {
-                agent.pty_session_id = None;
-                self.ctx_agent_selecting = false;
-            }
-        }
-        for agent in self.print_ctx_agents.values_mut() {
-            if agent.context_key == context_key {
-                agent.pty_session_id = None;
-            }
-        }
-        if self.buddy_ctx_agent.context_key == context_key {
-            self.buddy_ctx_agent.pty_session_id = None;
-            self.ctx_agent_selecting = false;
-        }
-        self.sync_contextual_pool_activity();
+        self.sync_right_panel_context_projection();
     }
 
     pub(crate) fn clear_contextual_pty_by_session_id(&mut self, session_id: &str) {
-        let key = self
-            .contextual_pty_by_key
-            .iter()
-            .find_map(|(k, v)| (v == session_id).then(|| k.clone()));
-        if let Some(k) = key {
-            self.clear_contextual_pty_session(&k);
+        if let ContextualOpResult::ClearedSession(Some(sid)) = self
+            .workspace
+            .mutate_contextual(ContextualOp::ClearSession(session_id))
+        {
+            self.synced_pty_dims.remove(&sid);
         }
+        self.sync_right_panel_context_projection();
     }
 
     pub(crate) fn fail_contextual_ensure(&mut self, context_key: &str, retry_after_ms: u64) {
-        self.clear_contextual_pty_session(context_key);
-        self.contextual_ensure_backoff_until
-            .insert(context_key.to_owned(), retry_after_ms);
+        if let ContextualOpResult::ClearedSession(Some(sid)) = self
+            .workspace
+            .mutate_contextual(ContextualOp::FailEnsure {
+                context_key,
+                retry_after_ms,
+            })
+        {
+            self.synced_pty_dims.remove(&sid);
+        }
+        self.sync_right_panel_context_projection();
     }
 
     pub(crate) fn live_contextual_pty_session_ids(&self) -> Vec<String> {
-        self.contextual_pty_by_key.values().cloned().collect()
+        self.workspace
+            .contextual_bindings()
+            .map(|(_, sid)| sid.to_owned())
+            .collect()
     }
 
     /// Bound contextual PTY session id for `context_key`, if one is live.
     #[must_use]
     pub fn contextual_session_id_for_key(&self, context_key: &str) -> Option<&str> {
-        self.contextual_pty_by_key
-            .get(context_key)
-            .map(String::as_str)
+        self.workspace.contextual_binding(context_key).0
     }
 
     /// Returns `true` when `session_id` is a live contextual PTY owned by this shell.
     #[must_use]
     pub fn is_contextual_pty_session(&self, session_id: &str) -> bool {
-        self.contextual_pty_by_key
-            .values()
-            .any(|sid| sid == session_id)
+        self.workspace
+            .contextual_bindings()
+            .any(|(_, sid)| sid == session_id)
     }
 
     /// Visible contextual PTY session id, if the right panel or helper modal is showing one.
     #[must_use]
     pub fn visible_contextual_pty_session_id(&self) -> Option<&str> {
-        if self.is_helper_modal_open() {
-            return self.buddy_ctx_agent.pty_session_id.as_deref();
-        }
-        if self.right_panel.is_open {
-            return self
-                .right_panel
-                .ctx_agent
-                .as_ref()
-                .and_then(|agent| agent.pty_session_id.as_deref());
-        }
-        None
-    }
-
-    fn focused_contextual_pty_session_id(&self) -> Option<String> {
-        if self.helper_pty_input_active() {
-            return self.buddy_ctx_agent.pty_session_id.clone();
-        }
-        if self.ctx_agent_input_active() {
-            return self
-                .right_panel
-                .ctx_agent
-                .as_ref()
-                .and_then(|agent| agent.pty_session_id.clone());
-        }
-        None
+        self.workspace
+            .slot(TerminalSlotId::BuddyModalContext)
+            .session_id
+            .or_else(|| {
+                self.workspace
+                    .slot(TerminalSlotId::RightPanelContext)
+                    .session_id
+            })
     }
 
     fn buddy_contextual_terminal_rect(&self, viewport: (u32, u32)) -> Option<Rect> {
@@ -7572,221 +7371,51 @@ impl BoringShell {
         Some(Rect::new(mx + 2.0, cursor_y, modal_w - 4.0, log_h))
     }
 
-    fn visible_contextual_terminal_pane_rect(&self, viewport: (u32, u32)) -> Option<(String, Rect)> {
-        if self.is_helper_modal_open() {
-            let sid = self.buddy_ctx_agent.pty_session_id.clone()?;
-            let pane = self.buddy_contextual_terminal_rect(viewport)?;
-            return Some((sid, pane));
-        }
-        if self.right_panel.is_open {
-            let sid = self
-                .right_panel
-                .ctx_agent
-                .as_ref()
-                .and_then(|agent| agent.pty_session_id.clone())?;
-            let panel_rect = self.right_panel_rect(viewport)?;
-            let pane = self.right_panel.ctx_agent_terminal_rect(panel_rect)?;
-            return Some((sid, pane));
-        }
-        None
-    }
-
-    fn point_in_visible_contextual_terminal(
-        &self,
-        pt: (f64, f64),
-        viewport: (u32, u32),
-    ) -> Option<(String, bool)> {
-        let (sid, pane) = self.visible_contextual_terminal_pane_rect(viewport)?;
-        if pt.0 >= pane.x
-            && pt.0 <= pane.x + pane.width
-            && pt.1 >= pane.y
-            && pt.1 <= pane.y + pane.height
-        {
-            Some((sid, self.is_helper_modal_open()))
-        } else {
-            None
-        }
-    }
-
-    fn contextual_grid_for_rect(&self, outer: Rect) -> (u16, u16) {
-        let (cols, rows) = crate::terminal_surface::grid_dims_for_content_rect(
-            embedded_terminal_content_rect(outer),
-            self.terminal_cell_metrics(),
-        );
-        (cols.max(8), rows.max(4))
-    }
-
-    fn contextual_pane_for_key(&self, context_key: &str) -> Option<Rect> {
-        if context_key == "buddy:workspace" {
-            return self.buddy_contextual_terminal_rect(self.last_viewport);
-        }
-        if self
-            .right_panel
-            .ctx_agent
-            .as_ref()
-            .is_some_and(|agent| agent.context_key == context_key)
-        {
-            let panel_rect = self.right_panel_rect(self.last_viewport)?;
-            return self.right_panel.ctx_agent_terminal_rect(panel_rect);
-        }
-        None
-    }
-
-    fn contextual_grid_for_key(&self, context_key: &str) -> (u16, u16) {
-        self.contextual_pane_for_key(context_key)
-            .map_or((40, 16), |pane| self.contextual_grid_for_rect(pane))
-    }
-
-    fn contextual_pane_for_session(&self, session_id: &str) -> Option<Rect> {
-        let key = self
-            .contextual_pty_by_key
-            .iter()
-            .find_map(|(k, v)| (v == session_id).then_some(k.as_str()))?;
-        self.contextual_pane_for_key(key)
-    }
-
-    /// Resizes the currently visible contextual terminal to its embedded viewport rectangle and
-    /// queues `PtyShellAction::ResizeSession` when attached and dimensions changed.
-    pub(crate) fn sync_visible_contextual_terminal_grid(&mut self) -> bool {
-        self.sync_visible_contextual_terminal_grid_inner(false)
-    }
-
-    fn sync_visible_contextual_terminal_grid_inner(&mut self, force_resize_action: bool) -> bool {
-        let Some((sid, pane)) = self.visible_contextual_terminal_pane_rect(self.last_viewport)
-        else {
-            return false;
-        };
-        let (cols, rows) = self.contextual_grid_for_rect(pane);
-        let grid = embedded_terminal_content_rect(pane);
-        let metrics = self.terminal_cell_metrics();
-        let (resized, attached) = if let Some(term) = self.workspace.session_mut(&sid) {
-            term.surface_mut().set_cell_metrics(metrics);
-            term.surface_mut().set_grid_content_rect(grid);
-            let cur = term.with_vt(|vt| (vt.cols(), vt.rows()));
-            let ok = cur != (cols, rows) && term.resize(cols, rows).is_ok();
-            (ok, term.is_attached())
-        } else {
-            return false;
-        };
-        if attached
-            && (force_resize_action || self.synced_pty_dims.get(&sid).copied() != Some((cols, rows)))
-        {
-            self.push_resize_session_action(sid, cols, rows);
-            return true;
-        }
-        resized
-    }
-
-    fn resize_visible_contextual_local_grid(&mut self) {
-        let Some((sid, pane)) = self.visible_contextual_terminal_pane_rect(self.last_viewport)
-        else {
-            return;
-        };
-        let (cols, rows) = self.contextual_grid_for_rect(pane);
-        let grid = embedded_terminal_content_rect(pane);
-        if let Some(term) = self.workspace.session_mut(&sid) {
-            term.surface_mut().set_grid_content_rect(grid);
-            if term.with_vt(|vt| (vt.cols(), vt.rows())) != (cols, rows) {
-                let _ = term.resize(cols, rows);
-            }
-        }
-    }
-
-    fn scroll_contextual_terminal(
+    fn scroll_terminal_slot(
         &mut self,
-        sid: &str,
+        slot: TerminalSlotId,
         pt: (f64, f64),
         delta: (f64, f64),
-        viewport: (u32, u32),
-        prefix: &str,
     ) -> Option<String> {
-        self.sync_contextual_terminal_surface_rect(viewport);
         let mods = self.current_terminal_modifiers();
-        let scroll_action = self.terminal_for_session_mut(sid).map(|term| {
-            let attached = term.is_attached();
-            term.surface_mut()
-                .handle_scroll_precise(pt, delta.0, delta.1, mods, attached)
-        });
-        match scroll_action {
-            Some(SurfaceScrollAction::None) | None => None,
-            Some(SurfaceScrollAction::Accumulated) => Some(format!("scroll:{prefix}_accum")),
-            Some(SurfaceScrollAction::Scrollback { offset }) => {
-                Some(format!("scroll:{prefix}={offset}"))
-            }
-            Some(SurfaceScrollAction::PtyBytes(bytes)) => {
-                self.write_contextual_pty_or_mark_offline(sid, &bytes);
-                Some(format!("scroll:{prefix}_pty"))
-            }
-        }
-    }
-
-    fn sync_contextual_terminal_surface_rect(&mut self, viewport: (u32, u32)) {
-        let Some((sid, pane)) = self.visible_contextual_terminal_pane_rect(viewport) else {
-            return;
-        };
-        if let Some(term) = self.terminal_for_session_mut(&sid) {
-            let grid = embedded_terminal_content_rect(pane);
-            term.surface_mut().set_grid_content_rect(grid);
-        }
-    }
-
-    /// Updates `PtyWorkerPool` activity flags across all contextual sessions so only the
-    /// currently visible contextual PTY wakes the UI thread while hidden ones stay parked.
-    pub(crate) fn sync_contextual_pool_activity(&mut self) {
-        let visible = self.visible_contextual_pty_session_id().map(str::to_owned);
-        let contextual_ids: Vec<String> = self.contextual_pty_by_key.values().cloned().collect();
-        for sid in contextual_ids {
-            let active = visible.as_deref() == Some(sid.as_str());
-            if let Some(term) = self.workspace.session_mut(&sid) {
-                term.set_pool_active(active);
-            }
-        }
-    }
-
-    fn send_key_to_contextual_pty(
-        &mut self,
-        session_id: &str,
-        key: TerminalKey,
-        mods: TerminalModifiers,
-    ) {
-        let kind = self.current_key_event_kind();
-        let sent = if let Some(term) = self.terminal_for_session_mut(session_id) {
-            if term.is_attached() {
-                term.surface_mut().clear_selection();
-                term.with_vt_mut(|vt| vt.scroll_to_bottom());
-                let mode = term.with_vt(|vt| vt.modes());
-                if let Some(seq) = encode_key_event(key, mods, kind, mode) {
-                    if let Err(err) = term.send_input(&seq) {
-                        eprintln!("owo-mux contextual pty write error: {err}");
-                        false
-                    } else {
-                        true
-                    }
+        let is_primary_mouse = slot == TerminalSlotId::Primary
+            && self.terminal().is_attached()
+            && !mods.shift
+            && self
+                .terminal()
+                .with_vt(|vt| vt.modes())
+                .intersects(TermModes::MOUSE_MODE);
+        let prefix = slot_scroll_prefix(slot);
+        match self.dispatch_terminal_slot(
+            slot,
+            TerminalSlotInput::Scroll {
+                pt,
+                dx: delta.0,
+                dy: delta.1,
+                mods,
+            },
+        ) {
+            TerminalSlotInputOutcome::Scrolled {
+                offset: Some(offset),
+                ..
+            } => Some(format!("scroll:{prefix}={offset}")),
+            TerminalSlotInputOutcome::Scrolled {
+                offset: None,
+                pty_bytes: true,
+            } => Some(if slot == TerminalSlotId::Primary {
+                if is_primary_mouse {
+                    "scroll:pty_mouse".to_owned()
                 } else {
-                    false
+                    "scroll:alt_screen_arrows".to_owned()
                 }
             } else {
-                false
-            }
-        } else {
-            false
-        };
-        if sent {
-            self.record_cursor_activity(self.last_shell_now_ms);
-        }
-    }
-
-    fn write_contextual_pty_or_mark_offline(&mut self, session_id: &str, bytes: &[u8]) {
-        if let Some(term) = self.terminal_for_session_mut(session_id) {
-            if term.is_attached() {
-                term.surface_mut().clear_selection();
-                term.with_vt_mut(|vt| vt.scroll_to_bottom());
-                if let Err(err) = term.send_input(bytes) {
-                    eprintln!("owo-mux contextual pty write error: {err}");
-                } else {
-                    self.record_cursor_activity(self.last_shell_now_ms);
-                }
-            }
+                format!("scroll:{prefix}_pty")
+            }),
+            TerminalSlotInputOutcome::Scrolled {
+                offset: None,
+                pty_bytes: false,
+            } => Some(format!("scroll:{prefix}_accum")),
+            _ => None,
         }
     }
 
@@ -7794,7 +7423,12 @@ impl BoringShell {
         let Some(agent) = self.right_panel.ctx_agent.as_ref() else {
             return;
         };
-        let Some(session_id) = agent.pty_session_id.clone() else {
+        let Some(session_id) = self
+            .workspace
+            .contextual_binding(&agent.context_key)
+            .0
+            .map(str::to_owned)
+        else {
             return;
         };
         let title = format!("{} Agent", agent.session_name);
@@ -7808,7 +7442,12 @@ impl BoringShell {
             return;
         };
         let context_key = agent.context_key.clone();
-        let Some(session_id) = agent.pty_session_id.clone() else {
+        let Some(session_id) = self
+            .workspace
+            .contextual_binding(&context_key)
+            .0
+            .map(str::to_owned)
+        else {
             let briefing = if context_key.starts_with("print:") {
                 let device_id = context_key.trim_start_matches("print:");
                 self.build_print_contextual_briefing(device_id)
@@ -7818,8 +7457,11 @@ impl BoringShell {
                 )
                 .text
             };
-            self.contextual_ensure_keys.remove(&context_key);
-            self.queue_contextual_ensure(&context_key, "Context Agent", briefing);
+            let _ = self
+                .workspace
+                .mutate_contextual(ContextualOp::AllowReensure(&context_key));
+            let pane_rect = self.workspace.slot(TerminalSlotId::RightPanelContext).outer_rect;
+            self.queue_contextual_ensure(&context_key, "Context Agent", briefing, pane_rect);
             return;
         };
         self.lock_outbox()
@@ -7828,44 +7470,6 @@ impl BoringShell {
                 context_key,
                 session_id,
             });
-    }
-
-    fn apply_ctx_agent_reply(
-        &mut self,
-        device_id: &str,
-        request_id: Option<u64>,
-        reply: Result<String, String>,
-    ) -> bool {
-        let target = if self
-            .right_panel
-            .ctx_agent
-            .as_ref()
-            .is_some_and(|a| a.device_id == device_id)
-        {
-            self.right_panel.ctx_agent.as_mut()
-        } else {
-            self.print_ctx_agents.get_mut(device_id)
-        };
-        let Some(agent) = target else {
-            return false;
-        };
-        if let Some(req_id) = request_id {
-            if agent
-                .latest_request_id
-                .is_some_and(|active_id| active_id > req_id)
-            {
-                return false;
-            }
-            if agent.latest_request_id == Some(req_id) {
-                agent.latest_request_id = None;
-            }
-        }
-        agent.strip_trailing_thinking(HELPER_THINKING_LINE);
-        match reply {
-            Ok(text) => agent.push_log(AgentLogKind::Agent, text, HELPER_LOG_CAPACITY),
-            Err(err) => agent.push_log(AgentLogKind::Err, err, HELPER_LOG_CAPACITY),
-        }
-        true
     }
 
     fn live_print_picker_entries(&self) -> Vec<(&str, &str, &str)> {
@@ -8237,22 +7841,14 @@ impl BoringShell {
     /// updating [`SessionLedger`] and queuing `ptyd.session_set_cwd` for changed local sessions.
     pub(crate) fn sync_terminal_cwds(&mut self) -> bool {
         let mut changed = false;
-        if let Some((path, host)) = self.terminal_mut().take_pending_cwd_change() {
-            let sid = self.left_rail.active_session_id().to_owned();
-            changed |= self.apply_osc7_cwd_change(&sid, &path, &host);
-        }
-        let mut bg_cwds: Vec<(String, String, String)> = Vec::new();
-        let active_sid = self.workspace.active_session_id().to_owned();
-        for (sid, term) in self.workspace.sessions_mut() {
-            if sid == &active_sid {
-                continue;
-            }
-            if let Some((path, host)) = term.take_pending_cwd_change() {
-                bg_cwds.push((sid.clone(), path, host));
-            }
-        }
-        for (sid, path, host) in bg_cwds {
-            changed |= self.apply_osc7_cwd_change(&sid, &path, &host);
+        let pending = self.workspace.drain_pending_cwds();
+        for (sid, path, host) in pending {
+            let target_sid = if sid.is_empty() {
+                self.left_rail.active_session_id().to_owned()
+            } else {
+                sid
+            };
+            changed |= self.apply_osc7_cwd_change(&target_sid, &path, &host);
         }
         changed
     }
@@ -8260,13 +7856,15 @@ impl BoringShell {
     fn filtered_vt_activity_title(&self, term: &TerminalSession) -> Option<String> {
         let home_dir = self.home_dir.as_deref();
         let env_user = self.env_username.as_deref();
-        for candidate in [
-            term.active_program_title(),
-            term.surface().title(),
-            term.active_command(),
-        ]
-        .into_iter()
-        .flatten()
+        let prog_title = term
+            .surface()
+            .last_program_status()
+            .filter(|ps| ps.state != crate::terminal_workspace::ProgramStatusState::Clear)
+            .map(|ps| ps.title.trim())
+            .filter(|t| !t.is_empty());
+        for candidate in [prog_title, term.surface().title(), term.active_command()]
+            .into_iter()
+            .flatten()
         {
             if let Some(filtered) = filter_dynamic_activity_title(candidate, home_dir, env_user) {
                 return Some(filtered);
@@ -8280,50 +7878,39 @@ impl BoringShell {
     /// Zero allocations on steady-state idle ticks when no terminal signaled a title change.
     pub(crate) fn sync_terminal_titles(&mut self) -> bool {
         let mut changed = false;
-        if self.terminal_mut().take_pending_title_signal_dirty() {
-            let sid = self.left_rail.active_session_id().to_owned();
-            if !sid.is_empty() {
-                let filtered = self.filtered_vt_activity_title(self.terminal());
-                if self
-                    .left_rail
-                    .set_session_dynamic_title(&sid, filtered.as_deref())
-                {
-                    if let Some(eff) = self
-                        .left_rail
-                        .effective_title_for_id(&sid)
-                        .map(str::to_owned)
-                    {
-                        self.terminal_mut().set_session_name(eff);
-                    }
-                    changed = true;
-                }
-            }
+        let dirty = self.workspace.drain_dirty_title_candidates();
+        if dirty.is_empty() {
+            return false;
         }
         let home_dir = self.home_dir.as_deref();
         let env_user = self.env_username.as_deref();
-        let mut bg_titles: Vec<(String, Option<String>)> = Vec::new();
-        let active_sid = self.workspace.active_session_id().to_owned();
-        for (sid, term) in self.workspace.sessions_mut() {
-            if sid == &active_sid {
+        let active_rail_sid = self.left_rail.active_session_id().to_owned();
+        for (sid, candidates) in dirty {
+            let target_sid = if sid.is_empty() {
+                active_rail_sid.as_str()
+            } else {
+                sid.as_str()
+            };
+            if target_sid.is_empty() {
                 continue;
             }
-            if term.take_pending_title_signal_dirty() {
-                let filtered = [
-                    term.active_program_title(),
-                    term.surface().title(),
-                    term.active_command(),
-                ]
-                .into_iter()
-                .flatten()
+            let filtered = candidates
+                .iter()
+                .filter_map(Option::as_deref)
                 .find_map(|raw| filter_dynamic_activity_title(raw, home_dir, env_user));
-                bg_titles.push((sid.clone(), filtered));
-            }
-        }
-        for (sid, filtered) in bg_titles {
             if self
                 .left_rail
-                .set_session_dynamic_title(&sid, filtered.as_deref())
+                .set_session_dynamic_title(target_sid, filtered.as_deref())
             {
+                if target_sid == active_rail_sid {
+                    if let Some(eff) = self
+                        .left_rail
+                        .effective_title_for_id(target_sid)
+                        .map(str::to_owned)
+                    {
+                        self.workspace.active_session_mut().set_session_name(eff);
+                    }
+                }
                 changed = true;
             }
         }
@@ -8666,7 +8253,7 @@ impl BoringShell {
             .unwrap_or_default();
 
         let surface_ids = self.live_surface_session_ids();
-        let contextual_ids: Vec<String> = self.contextual_pty_by_key.values().cloned().collect();
+        let contextual_ids = self.live_contextual_pty_session_ids();
         let _ = self.session_ledger.retain_live(
             sessions
                 .iter()
@@ -8920,13 +8507,12 @@ impl BoringShell {
 
         let live_ids: std::collections::HashSet<&str> =
             items.iter().map(|s| s.id.as_str()).collect();
-        let ctx_ids: std::collections::HashSet<&str> = self
-            .contextual_pty_by_key
-            .values()
-            .map(String::as_str)
+        self.workspace.retain_sessions(|id| live_ids.contains(id));
+        let ctx_ids: std::collections::HashSet<String> = self
+            .workspace
+            .contextual_bindings()
+            .map(|(_, sid)| sid.to_owned())
             .collect();
-        self.workspace
-            .retain_sessions(|id| live_ids.contains(id) || ctx_ids.contains(id));
         self.synced_pty_dims
             .retain(|id, _| live_ids.contains(id.as_str()) || ctx_ids.contains(id.as_str()));
         self.session_selection_initialized |= !items.is_empty() || restored_active.is_some();
@@ -8938,7 +8524,7 @@ impl BoringShell {
     /// Installs a sharded P-core [`PtyWorkerPool`] so newly attached PTY streams drain and
     /// VT-parse in parallel across `QOS_CLASS_USER_INTERACTIVE` shards instead of Thread 1 (`#463`).
     pub fn set_pty_worker_pool(&mut self, pool: Arc<PtyWorkerPool>) {
-        self.workspace.set_pty_pool(pool);
+        self.workspace.apply_config(WorkspaceConfig::PtyPool(pool));
     }
 
     /// Returns the installed [`PtyWorkerPool`], if any.
@@ -8957,38 +8543,6 @@ impl BoringShell {
         decoder: ReplayFrameDecoder,
     ) -> Result<(), TerminalError> {
         self.attach_active_pty_stream_with_decoder_and_initial(stream, decoder, &[])
-    }
-
-    fn attach_stream_to_terminal(
-        pool: Option<&Arc<PtyWorkerPool>>,
-        term: &mut TerminalSession,
-        stream: UnixStream,
-        decoder: ReplayFrameDecoder,
-        initial_bytes: &[u8],
-        initial_is_raw_replay: bool,
-        is_active: bool,
-    ) -> Result<(), TerminalError> {
-        if let Some(pool) = pool {
-            term.attach_stream_pooled_with_initial(
-                pool,
-                stream,
-                decoder,
-                initial_bytes,
-                initial_is_raw_replay,
-                is_active,
-            )
-        } else {
-            term.attach_stream_with_decoder(stream, decoder)?;
-            if !initial_bytes.is_empty() {
-                if initial_is_raw_replay {
-                    term.feed_replay_bytes(initial_bytes);
-                } else if let Err(err) = term.feed_framed_bytes(initial_bytes) {
-                    term.detach_stream();
-                    return Err(err);
-                }
-            }
-            Ok(())
-        }
     }
 
     /// Attaches a live `owo-ptyd` stream to the active session, atomically feeding any
@@ -9012,23 +8566,20 @@ impl BoringShell {
     ) -> Result<(), TerminalError> {
         self.live_pty_enabled = true;
         let was_offline = Self::session_offline_banner_visible(self.terminal());
-        let pool = self.workspace.pty_pool().cloned();
-        Self::attach_stream_to_terminal(
-            pool.as_ref(),
-            self.terminal_mut(),
-            stream,
-            decoder,
-            initial_bytes,
-            initial_is_raw_replay,
-            true,
-        )?;
         let theme = self.resolved_theme();
-        Self::apply_session_theme(self.terminal_mut(), &theme);
+        self.workspace.apply_config(WorkspaceConfig::Theme(&theme));
+        self.workspace.attach_stream(
+            stream,
+            AttachStreamSpec {
+                session_id: "",
+                session_name: "",
+                decoder,
+                initial_bytes,
+                initial_is_raw_replay,
+            },
+        )?;
         let sid = self.terminal().session_id().to_owned();
         self.synced_pty_dims.remove(&sid);
-        let mut tele = *self.terminal().telemetry();
-        tele.link_offline = false;
-        self.terminal_mut().set_telemetry(tele);
         if Self::session_offline_banner_visible(self.terminal()) != was_offline {
             let _ = self.sync_terminal_grid_for_current_viewport();
         }
@@ -9099,22 +8650,6 @@ impl BoringShell {
                 initial_is_raw_replay,
             );
         }
-        let is_contextual = self.is_contextual_pty_session(session_id);
-        let contextual_pane = is_contextual
-            .then(|| self.contextual_pane_for_session(session_id))
-            .flatten();
-        let (cols, rows) = if let Some(pane) = contextual_pane {
-            self.contextual_grid_for_rect(pane)
-        } else if is_contextual {
-            (40, 16)
-        } else {
-            (
-                self.terminal().with_vt(|vt| vt.cols()),
-                self.terminal().with_vt(|vt| vt.rows()),
-            )
-        };
-        let is_active = self.visible_contextual_pty_session_id() == Some(session_id);
-        let host_tele = *self.terminal().telemetry();
         let sess_name = self
             .left_rail
             .sessions()
@@ -9122,50 +8657,21 @@ impl BoringShell {
             .find(|s| s.id == session_id)
             .map(|s| self.left_rail.effective_session_title(s).to_owned())
             .unwrap_or_else(|| session_id.to_owned());
-        let active_metrics = self.terminal().surface().cell_metrics();
         let theme = self.resolved_theme();
-        let pool_opt = self.workspace.pty_pool().cloned();
-        let existed = self.workspace.session(session_id).is_some();
-        let entry = self.workspace.ensure_session(session_id);
-        if !existed {
-            entry.set_session_name(sess_name);
-            entry.set_telemetry(TelemetryStripData {
-                ctx_pct: None,
-                five_h_pct: None,
-                seven_d_pct: None,
-                pace_delta_pct: None,
-                cpu_pct: host_tele.cpu_pct,
-                ram_pct: host_tele.ram_pct,
-                ssd_pct: host_tele.ssd_pct,
-                link_offline: false,
-            });
-        }
-        if !existed || is_contextual {
-            let _ = entry.resize(cols, rows);
-            entry.surface_mut().set_cell_metrics(active_metrics);
-            if let Some(pane) = contextual_pane {
-                entry
-                    .surface_mut()
-                    .set_grid_content_rect(embedded_terminal_content_rect(pane));
-            }
-        }
-        Self::attach_stream_to_terminal(
-            pool_opt.as_ref(),
-            entry,
+        self.workspace.apply_config(WorkspaceConfig::Theme(&theme));
+        self.workspace.attach_stream(
             stream,
-            decoder,
-            initial_bytes,
-            initial_is_raw_replay,
-            is_active,
+            AttachStreamSpec {
+                session_id,
+                session_name: &sess_name,
+                decoder,
+                initial_bytes,
+                initial_is_raw_replay,
+            },
         )?;
-        Self::apply_session_theme(entry, &theme);
         self.synced_pty_dims.remove(session_id);
-        let mut tele = *entry.telemetry();
-        tele.link_offline = false;
-        entry.set_telemetry(tele);
-        if is_contextual {
-            self.sync_contextual_pool_activity();
-            let _ = self.sync_visible_contextual_terminal_grid();
+        if self.is_contextual_pty_session(session_id) {
+            let _ = self.sync_workspace_slots(true, true);
         }
         Ok(())
     }
@@ -9178,101 +8684,38 @@ impl BoringShell {
         }
     }
 
-    /// Drains active, visible contextual, and hidden-tab terminal state, routing active center
-    /// and visible contextual PTY bytes into `active_bytes`, forwarding focused OSC 52 stores into
-    /// `clipboard_copy`, and isolating hidden-tab bytes into `bg_bytes` so background output never
-    /// wakes 120 Hz `CVDisplayLink` (`#463`).
+    /// Drains active, visible contextual, and hidden-tab terminal state via [`TerminalWorkspace::poll`],
+    /// routing visible primary and contextual bytes into `active_bytes`, forwarding focused OSC 52
+    /// stores into `clipboard_copy`, and isolating hidden sessions into `bg_bytes` (`#463`).
     pub fn poll_terminal_result(&mut self) -> Result<PollTerminalResult, TerminalError> {
-        let active_res = if self.terminal().is_pooled() {
-            self.terminal_mut().sync_pooled_output()
-        } else {
-            self.terminal_mut()
-                .poll_output()
-                .map(|n| (n, 0usize, false))
-        };
-        if let Some(clip) = self.terminal_mut().take_pending_clipboard_store() {
-            self.lock_outbox().clipboard_copy = Some(clip);
-        }
-        let mut ctx_active_bytes = 0usize;
-        let mut bg_total = 0usize;
-        let mut bg_status_changed = false;
-        let active_sid = self.workspace.active_session_id().to_owned();
-        let visible_ctx_sid = self.visible_contextual_pty_session_id().map(str::to_owned);
-        let focused_ctx_sid = self.focused_contextual_pty_session_id();
-        let mut ctx_clipboard: Option<String> = None;
-        for (sid, term) in self.workspace.sessions_mut() {
-            if sid == &active_sid {
-                continue;
-            }
-            let is_visible_ctx = visible_ctx_sid.as_deref() == Some(sid.as_str());
-            let drained = if term.is_pooled() {
-                match term.sync_pooled_output() {
-                    Ok((a, b, sc)) => {
-                        bg_status_changed |= sc;
-                        Some(a.saturating_add(b))
-                    }
-                    Err(_) => {
-                        bg_status_changed = true;
-                        None
-                    }
-                }
-            } else if term.is_attached() {
-                term.poll_output().ok()
-            } else {
-                continue;
-            };
-            if let Some(n) = drained {
-                if is_visible_ctx {
-                    ctx_active_bytes = ctx_active_bytes.saturating_add(n);
-                } else {
-                    bg_total = bg_total.saturating_add(n);
-                }
-            }
-            let clip = term.take_pending_clipboard_store();
-            if focused_ctx_sid.as_deref() == Some(sid.as_str()) && clip.is_some() {
-                ctx_clipboard = clip;
-            }
-        }
-        if let Some(clip) = ctx_clipboard {
+        let focused = self.focused_terminal_slot();
+        let polled = self.workspace.poll(false, focused)?;
+        if let Some(clip) = polled.clipboard_copy {
             self.lock_outbox().clipboard_copy = Some(clip);
         }
         let cwds_changed = self.sync_terminal_cwds();
         let titles_changed = self.sync_terminal_titles();
-        active_res.map(|(active_bytes, extra_bg, active_sc)| PollTerminalResult {
-            active_bytes: active_bytes.saturating_add(ctx_active_bytes),
-            bg_bytes: bg_total.saturating_add(extra_bg),
-            status_changed: active_sc || bg_status_changed || cwds_changed || titles_changed,
+        Ok(PollTerminalResult {
+            active_bytes: polled.active_bytes,
+            bg_bytes: polled.bg_bytes,
+            status_changed: polled.status_changed || cwds_changed || titles_changed,
         })
     }
 
-    /// Syncs ONLY hidden pooled sessions (without touching the active or visible contextual
-    /// terminal's dirty state) so `run_owod_mux_loop`'s 500ms parked check propagates hidden-tab
-    /// OSC 0/2/7/133/7501/7577 metadata onto `left_rail` while the active tab is idle (`#463`).
+    /// Syncs ONLY hidden pooled sessions (without touching any visible primary or contextual
+    /// slot) so `run_owod_mux_loop`'s 500ms parked check propagates hidden-tab OSC metadata (`#463`).
     pub(crate) fn sync_background_pooled_sessions(&mut self) -> (usize, bool) {
-        let mut bg_bytes = 0usize;
-        let mut status_changed = false;
-        let active_sid = self.workspace.active_session_id().to_owned();
-        let visible_ctx_sid = self.visible_contextual_pty_session_id().map(str::to_owned);
-        for (sid, term) in self.workspace.sessions_mut() {
-            if sid == &active_sid || visible_ctx_sid.as_deref() == Some(sid.as_str()) {
-                continue;
+        let (bg_bytes, mut status_changed) = match self.workspace.poll(true, None) {
+            Ok(polled) => (polled.bg_bytes, polled.status_changed),
+            Err(err) => {
+                eprintln!("owo-mux background pooled poll error: {err}");
+                (0, true)
             }
-            if term.is_pooled() {
-                match term.sync_pooled_output() {
-                    Ok((a, b, sc)) => {
-                        bg_bytes = bg_bytes.saturating_add(a).saturating_add(b);
-                        status_changed |= sc;
-                    }
-                    Err(_) => {
-                        status_changed = true;
-                    }
-                }
-                let _ = term.take_pending_clipboard_store();
-            }
-        }
+        };
         let cwds_changed = self.sync_terminal_cwds();
         let titles_changed = self.sync_terminal_titles();
-        (bg_bytes, status_changed || cwds_changed || titles_changed)
+        status_changed |= cwds_changed || titles_changed;
+        (bg_bytes, status_changed)
     }
 
     pub fn poll_active_terminal(&mut self) -> Result<usize, TerminalError> {
@@ -9373,7 +8816,7 @@ impl BoringShell {
         logical_height: u32,
     ) -> bool {
         self.last_viewport = (logical_width, logical_height);
-        let ctx_resized = self.sync_visible_contextual_terminal_grid();
+        let ctx_resized = self.sync_workspace_slots(true, false);
         let (cols, rows) = self.terminal_grid_for_current_state(logical_width, logical_height);
         let cur = self.terminal();
         if cur.with_vt(|vt| vt.cols()) == cols && cur.with_vt(|vt| vt.rows()) == rows {
@@ -9420,8 +8863,8 @@ impl BoringShell {
         cols: u16,
         rows: u16,
     ) -> Result<ResizeRequest, TerminalError> {
-        self.resize_visible_contextual_local_grid();
-        self.terminal_mut().resize(cols, rows)
+        let _ = self.sync_workspace_slots_inner(true, false, false);
+        self.workspace.resize_primary(cols, rows, false)
     }
 
     /// Resizes primary (non-contextual) center terminal sessions to `(cols, rows)`, queues
@@ -9432,15 +8875,11 @@ impl BoringShell {
         cols: u16,
         rows: u16,
     ) -> Result<ResizeRequest, TerminalError> {
-        let req = self.terminal_mut().resize(cols, rows)?;
-        let ctx_ids: std::collections::HashSet<String> =
-            self.contextual_pty_by_key.values().cloned().collect();
-        self.workspace
-            .resize_sessions_where(cols, rows, |id| !ctx_ids.contains(id));
+        let req = self.workspace.resize_primary(cols, rows, true)?;
         if self.active_accepts_pty_input() {
             self.push_resize_session_action(req.session_id.clone(), req.cols, req.rows);
         }
-        let _ = self.sync_visible_contextual_terminal_grid();
+        let _ = self.sync_workspace_slots(true, false);
         Ok(req)
     }
 
@@ -9658,20 +9097,15 @@ impl BoringShell {
                     .helper_cleared_through_request_id
                     .max(self.next_helper_request_id.saturating_sub(1));
                 self.helper_thinking_request_id = None;
-                self.lock_outbox()
-                    .helper_agent_requests
-                    .retain(|r| is_ctx_agent_request_id(r.request_id));
+                self.lock_outbox().helper_agent_requests.clear();
                 self.helper_pending_approval = None;
                 self.helper_approval_submitting_id = None;
                 self.helper_approval_input.clear();
                 self.lock_outbox().helper_approval_actions.clear();
-                self.lock_outbox().buddy_actions.retain(|a| {
-                    !matches!(
-                        a,
-                        BuddyShellAction::Ask { request_id, .. }
-                            if !is_ctx_agent_request_id(*request_id)
-                    )
-                });
+                let _ = self.sync_workspace_slots(false, false);
+                self.lock_outbox()
+                    .buddy_actions
+                    .retain(|a| !matches!(a, BuddyShellAction::Ask { .. }));
                 self.push_helper_line(HelperLogKind::Sys, "OwO Helper v2 | cleared | type /help");
             }
             HelperIntent::Help => {
@@ -10461,14 +9895,21 @@ impl BoringShell {
         }
         self.helper_thinking_request_id = Some(request_id);
         self.push_helper_line(HelperLogKind::Sys, HELPER_THINKING_LINE);
-        if self.live_workspace {
-            if let Some(sid) = self.buddy_ctx_agent.pty_session_id.clone() {
-                let mut bytes = prompt.as_bytes().to_vec();
-                bytes.push(b'\r');
-                self.write_contextual_pty_or_mark_offline(&sid, &bytes);
-                self.anim_dirty = true;
-                return;
-            }
+        if self.live_workspace
+            && self
+                .workspace
+                .slot(TerminalSlotId::BuddyModalContext)
+                .session_id
+                .is_some()
+        {
+            let mut bytes = prompt.as_bytes().to_vec();
+            bytes.push(b'\r');
+            let _ = self.dispatch_terminal_slot(
+                TerminalSlotId::BuddyModalContext,
+                TerminalSlotInput::RawBytes(&bytes),
+            );
+            self.anim_dirty = true;
+            return;
         }
         if self.is_helper_brain_buddy_active() {
             let workspace_context = self.build_helper_buddy_workspace_context();
@@ -10942,12 +10383,7 @@ impl BoringShell {
                 scene,
                 hit_rects,
             );
-            self.append_contextual_terminal_overlay(
-                Rect::new(rx, ry, rw, rh),
-                theme,
-                scene,
-                hit_rects,
-            );
+            self.append_contextual_terminal_overlay(theme, scene, hit_rects);
         }
 
         // 5. Keyboard Panel Focus Ring (`.v16-panel-focused`, 2px accent inset outline)
@@ -10967,52 +10403,36 @@ impl BoringShell {
 
     fn append_contextual_terminal_overlay(
         &self,
-        panel_rect: Rect,
         theme: &ResolvedTheme,
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
-        let Some(term_rect) = self.right_panel.ctx_agent_terminal_rect(panel_rect) else {
-            return;
-        };
-        let Some(sid) = self
-            .right_panel
-            .ctx_agent
-            .as_ref()
-            .and_then(|agent| agent.pty_session_id.as_deref())
-        else {
-            return;
-        };
-        let Some(term) = self.terminal_for_session(sid) else {
-            return;
-        };
-        if term.is_attached() {
+        let attached = self.workspace.append_embedded_slot_scene(
+            EmbeddedSlotRender {
+                slot: TerminalSlotId::RightPanelContext,
+                bg_id: "ctx_agent_terminal_bg",
+                base_z: Z_PANEL,
+                opts: TerminalRenderOptions {
+                    viewport_focused: self.ctx_agent_input_active()
+                        && !self.is_terminal_search_open(),
+                    cursor_blink_visible: self
+                        .is_terminal_cursor_blink_visible(self.last_shell_now_ms),
+                    empty_placeholder: None,
+                },
+            },
+            theme,
+            scene,
+            hit_rects,
+        );
+        if attached {
             scene
                 .texts
                 .retain(|t| t.id != "ctx_agent_terminal_placeholder");
         }
-        append_embedded_terminal_surface(
-            term,
-            EmbeddedSurfaceSlot {
-                rect: term_rect,
-                bg_id: "ctx_agent_terminal_bg",
-                base_z: Z_PANEL,
-            },
-            theme,
-            TerminalRenderOptions {
-                viewport_focused: self.ctx_agent_input_active() && !self.is_terminal_search_open(),
-                cursor_blink_visible: self.is_terminal_cursor_blink_visible(self.last_shell_now_ms),
-                empty_placeholder: None,
-            },
-            scene,
-            hit_rects,
-        );
     }
 
     fn append_buddy_contextual_terminal_overlay(
         &self,
-        logical_width: f64,
-        logical_height: f64,
         theme: &ResolvedTheme,
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
@@ -11020,14 +10440,7 @@ impl BoringShell {
         if !self.helper_pty_input_active() {
             return;
         }
-        let Some(sid) = self.buddy_ctx_agent.pty_session_id.as_deref() else {
-            return;
-        };
-        let Some(term) = self.terminal_for_session(sid) else {
-            return;
-        };
-        let Some(term_rect) =
-            self.buddy_contextual_terminal_rect((logical_width as u32, logical_height as u32))
+        let Some(term_rect) = self.workspace.slot(TerminalSlotId::BuddyModalContext).outer_rect
         else {
             return;
         };
@@ -11039,19 +10452,20 @@ impl BoringShell {
             term_rect.width,
             term_rect.height,
         ));
-        append_embedded_terminal_surface(
-            term,
-            EmbeddedSurfaceSlot {
-                rect: term_rect,
+        let _ = self.workspace.append_embedded_slot_scene(
+            EmbeddedSlotRender {
+                slot: TerminalSlotId::BuddyModalContext,
                 bg_id: "helper_terminal_bg",
                 base_z: Z_MODAL + 1,
+                opts: TerminalRenderOptions {
+                    viewport_focused: self.helper_pty_input_active()
+                        && !self.is_terminal_search_open(),
+                    cursor_blink_visible: self
+                        .is_terminal_cursor_blink_visible(self.last_shell_now_ms),
+                    empty_placeholder: None,
+                },
             },
             theme,
-            TerminalRenderOptions {
-                viewport_focused: self.helper_pty_input_active() && !self.is_terminal_search_open(),
-                cursor_blink_visible: self.is_terminal_cursor_blink_visible(self.last_shell_now_ms),
-                empty_placeholder: None,
-            },
             scene,
             hit_rects,
         );
@@ -11211,7 +10625,7 @@ impl BoringShell {
         // 2. Overgrown Master OwO Helper Hallway (Cmd+K x2, 18-modal-helper-hallway.png)
         if self.is_helper_modal_open() {
             self.append_helper_modal(w, h, theme, now_ms, scene, hit_rects);
-            self.append_buddy_contextual_terminal_overlay(w, h, theme, scene, hit_rects);
+            self.append_buddy_contextual_terminal_overlay(theme, scene, hit_rects);
         }
 
         // 3. Overgrown New OwO Session Picker (Cmd+N x2 / Cmd+P, 19-modal-session-picker.png core v2)
@@ -15327,7 +14741,7 @@ impl BoringShell {
         if self.is_helper_modal_open() {
             self.queue_buddy_contextual_ensure();
         }
-        self.sync_contextual_pool_activity();
+        let _ = self.sync_workspace_slots(false, false);
 
         // Keep System Monitor agent context & pace gauges synced with live session telemetry
         // (explicit detail fields are already projected by `sync_active_agent_telemetry`).
@@ -15385,7 +14799,8 @@ impl BoringShell {
                     self.terminal_font_size_cache,
                     eff_scale,
                 );
-                self.workspace.set_cell_metrics(metrics);
+                self.workspace
+                    .apply_config(WorkspaceConfig::CellMetrics(metrics));
             }
         }
         let resolved = self.pack_store.resolve_display();
@@ -15713,12 +15128,13 @@ impl BoringShell {
             }
         }
         h.u64(self.right_panel.scroll_offset_px().to_bits());
-        if let Some(agent) = self.right_panel.ctx_agent.as_ref() {
+        if self.right_panel.ctx_agent.is_some() {
             h.u64(1);
             h.u64(u64::from(self.right_panel.ctx_agent_focused));
-            if let Some(ref sid) = agent.pty_session_id {
+            let ctx_snap = self.workspace.slot(TerminalSlotId::RightPanelContext);
+            if let Some(sid) = ctx_snap.session_id {
                 h.bytes(sid.as_bytes());
-                if let Some(term) = self.terminal_for_session(sid) {
+                if let Some(term) = ctx_snap.session {
                     h.u64(u64::from(term.is_attached()));
                     h.u64(u64::from(term.surface().search_state().open));
                     h.u64(term.with_vt(|vt| vt.generation()));
@@ -15729,9 +15145,10 @@ impl BoringShell {
             h.u64(0);
         }
         if self.is_helper_modal_open() {
-            if let Some(ref sid) = self.buddy_ctx_agent.pty_session_id {
+            let buddy_snap = self.workspace.slot(TerminalSlotId::BuddyModalContext);
+            if let Some(sid) = buddy_snap.session_id {
                 h.bytes(sid.as_bytes());
-                if let Some(term) = self.terminal_for_session(sid) {
+                if let Some(term) = buddy_snap.session {
                     h.u64(u64::from(term.is_attached()));
                     h.u64(u64::from(term.surface().search_state().open));
                     h.u64(term.with_vt(|vt| vt.generation()));
@@ -15903,10 +15320,13 @@ impl BoringShell {
             .set_constellation_clock_ms(self.last_shell_now_ms);
 
         let mut dispatched = Vec::with_capacity(batch.events.len());
+        let mut any_pure_pty_key = false;
+        let mut all_pure_pty_or_esc_down = true;
         for event in &batch.events {
             self.sync_print_context_agent();
             self.monitor_wire.set_constellation_clock_ms(clock.now_ms());
             let grid_before = self.terminal_grid_for_current_state(logical_width, logical_height);
+            let mut event_pure_pty = false;
             let outcome = if event_needs_hit_rects(event) {
                 let fp = self.hit_rects_fingerprint(logical_width, logical_height);
                 let rects = if self.last_hit_rects_fingerprint == Some(fp)
@@ -15917,18 +15337,38 @@ impl BoringShell {
                     self.hit_rect_rebuilds = self.hit_rect_rebuilds.saturating_add(1);
                     self.build_hit_rects(logical_width, logical_height)
                 };
-                let res = self.dispatch_event(event, &rects, clock, logical_width, logical_height);
+                let res = self.dispatch_event(
+                    event,
+                    &rects,
+                    clock,
+                    logical_width,
+                    logical_height,
+                    &mut event_pure_pty,
+                );
                 self.last_hit_rects = rects;
                 self.last_hit_rects_fingerprint = Some(fp);
                 res?
             } else {
-                self.dispatch_event(event, &[], clock, logical_width, logical_height)?
+                self.dispatch_event(
+                    event,
+                    &[],
+                    clock,
+                    logical_width,
+                    logical_height,
+                    &mut event_pure_pty,
+                )?
             };
+            if event_pure_pty {
+                any_pure_pty_key = true;
+            } else if outcome.action != "key_down:escape" {
+                all_pure_pty_or_esc_down = false;
+            }
             dispatched.push(outcome);
             let grid_after = self.terminal_grid_for_current_state(logical_width, logical_height);
             if grid_after != grid_before {
                 let _ = self.sync_terminal_grid_for_viewport(logical_width, logical_height);
             }
+            let _ = self.sync_workspace_slots(false, false);
         }
 
         Ok(ShellInjectOutcome {
@@ -15945,6 +15385,7 @@ impl BoringShell {
             auth_popover_open: self.top_bar.auth_popover_open,
             right_panel_open: self.right_panel.is_open,
             hold_delete_triggered: self.hold_delete_triggered,
+            pure_pty_key_batch: any_pure_pty_key && all_pure_pty_or_esc_down,
         })
     }
 
@@ -15955,6 +15396,7 @@ impl BoringShell {
         clock: &impl Clock,
         logical_width: u32,
         logical_height: u32,
+        pure_pty: &mut bool,
     ) -> Result<DispatchedInput, RenderError> {
         event.validate()?;
         match event {
@@ -16018,31 +15460,31 @@ impl BoringShell {
                     self.ctrl_held = false;
                 }
                 if !norm.iter().any(|m| m == "cmd") {
-                    if let Some(sid) = self.focused_attached_pty_session_id() {
-                        let mode = self
-                            .terminal_for_session(&sid)
-                            .map(|term| term.with_vt(|vt| vt.modes()));
-                        if let Some(mode) = mode.filter(|m| m.contains(TermModes::REPORT_EVENT_TYPES))
-                        {
+                    if let Some(slot) = self.focused_pty_input_slot() {
+                        let report_events = self
+                            .workspace
+                            .slot(slot)
+                            .session
+                            .is_some_and(|term| {
+                                term.is_attached()
+                                    && term
+                                        .with_vt(|vt| vt.modes())
+                                        .contains(TermModes::REPORT_EVENT_TYPES)
+                            });
+                        if report_events {
                             let mut mods = TerminalModifiers::from_names(&norm);
                             mods.shift |= self.shift_held;
                             mods.alt |= self.alt_held;
                             mods.ctrl |= self.ctrl_held;
                             if let Some(tkey) = TerminalKey::from_name(&key_lower, mods.shift) {
-                                if let Some(seq) = encode_key_event(
-                                    tkey,
-                                    mods,
-                                    TerminalKeyEventKind::Release,
-                                    mode,
-                                ) {
-                                    if sid == self.terminal().session_id()
-                                        && self.terminal_pty_input_active()
-                                    {
-                                        self.write_pty_or_mark_offline(&seq);
-                                    } else {
-                                        self.write_contextual_pty_or_mark_offline(&sid, &seq);
-                                    }
-                                }
+                                let _ = self.dispatch_terminal_slot(
+                                    slot,
+                                    TerminalSlotInput::Key {
+                                        key: tkey,
+                                        mods,
+                                        kind: TerminalKeyEventKind::Release,
+                                    },
+                                );
                             }
                         }
                     }
@@ -16083,9 +15525,10 @@ impl BoringShell {
                 let action = if *count >= 2 && is_double_chord_key {
                     self.last_tap = None;
                     self.lock_outbox().cmd_n_deadline = None;
-                    self.apply_key_tap(&key_lower, &norm, true, now)
+                    self.apply_key_tap(&key_lower, &norm, true, now, pure_pty)
                 } else {
                     let mut last_action = String::new();
+                    let mut all_taps_pure = *count > 0;
                     for _ in 0..*count {
                         let is_double = self.last_tap.as_ref().is_some_and(|(lk, lm, lts)| {
                             *lk == key_lower
@@ -16099,8 +15542,14 @@ impl BoringShell {
                         } else {
                             self.last_tap = Some((key_lower.clone(), norm.clone(), now));
                         }
-                        last_action = self.apply_key_tap(&key_lower, &norm, is_double, now);
+                        let mut tap_pure = false;
+                        last_action =
+                            self.apply_key_tap(&key_lower, &norm, is_double, now, &mut tap_pure);
+                        if !tap_pure {
+                            all_taps_pure = false;
+                        }
                     }
+                    *pure_pty = all_taps_pure;
                     last_action
                 };
                 Ok(DispatchedInput {
@@ -16133,7 +15582,7 @@ impl BoringShell {
                 })
             }
             InjectEvent::Text { text } => {
-                let action = self.route_text_input(text, false)?;
+                let action = self.route_text_input(text, false, pure_pty)?;
                 Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
                     action,
@@ -16174,12 +15623,7 @@ impl BoringShell {
                 let _ = self.poll_pending_chords(now);
                 let mut action = format!("pointer_click:x{count}");
                 if is_secondary {
-                    self.clear_panel_focus_preserving_ctx(
-                        hit.as_deref(),
-                        pt,
-                        (logical_width, logical_height),
-                        false,
-                    );
+                    self.clear_panel_focus_preserving_ctx(hit.as_deref(), pt);
                     if let Some(ctx_target) = self.resolve_left_rail_context_target(hit.as_deref())
                     {
                         let _ = self.left_rail.cancel_inline_edit();
@@ -16198,12 +15642,7 @@ impl BoringShell {
                     }
                 } else if is_primary {
                     // Mouse click clears keyboard panel focus ring per Variant #16 spec.
-                    self.clear_panel_focus_preserving_ctx(
-                        hit.as_deref(),
-                        pt,
-                        (logical_width, logical_height),
-                        true,
-                    );
+                    self.clear_panel_focus_preserving_ctx(hit.as_deref(), pt);
                     self.focused_id.clone_from(&hit);
                     if let Some(menu) = self.left_rail_context_menu().cloned() {
                         if let Some(ref target) = hit {
@@ -16332,25 +15771,25 @@ impl BoringShell {
                 let is_primary = matches!(button.as_deref(), None | Some("left"));
                 let now = clock.now_ms();
                 let mut action = "pointer_down".to_owned();
-                self.clear_panel_focus_preserving_ctx(
-                    hit.as_deref(),
-                    pt,
-                    (logical_width, logical_height),
-                    false,
-                );
+                self.clear_panel_focus_preserving_ctx(hit.as_deref(), pt);
                 self.focused_id.clone_from(&hit);
                 self.helper_selecting = false;
-                self.ctx_agent_selecting = false;
-                self.clear_contextual_pointer_captures();
+                self.workspace
+                    .apply_config(WorkspaceConfig::ResetTransient(
+                        WorkspaceTransientReset::PointerUp,
+                    ));
                 self.terminal_mouse_button_down = None;
                 self.output_select_press = false;
 
-                let ctx_hit_at_pt = self
-                    .point_in_visible_contextual_terminal(pt, (logical_width, logical_height));
+                let hit_slot_at_pt = self
+                    .workspace
+                    .slot_at_point(pt, false)
+                    .map(|s| s.slot)
+                    .filter(|&s| s != TerminalSlotId::Primary);
                 let hit_is_ctx_link = hit
                     .as_deref()
                     .is_some_and(|tid| tid.starts_with("term_link_"))
-                    && ctx_hit_at_pt.is_some();
+                    && hit_slot_at_pt.is_some();
                 let over_term_vp = !hit_is_ctx_link
                     && hit.as_deref().is_some_and(|tid| {
                         matches!(tid, "terminal_viewport" | "terminal_pane")
@@ -16492,38 +15931,56 @@ impl BoringShell {
                                 .click_at(vrow, vcol, max_cols, self.shift_held);
                             self.helper_selecting = true;
                             self.focused_id = Some("helper_input".to_owned());
-                        } else if (tid == "ctx_agent_input"
-                            || tid == "ctx_agent_terminal"
-                            || (hit_is_ctx_link && !self.is_helper_modal_open()))
+                        } else if (tid == "ctx_agent_terminal"
+                            || (hit_is_ctx_link
+                                && hit_slot_at_pt == Some(TerminalSlotId::RightPanelContext)))
                             && self.right_panel.is_open
                             && self.right_panel.ctx_agent.is_some()
                             && !self.any_overlay_open()
                         {
                             let _ = self.left_rail.cancel_inline_edit();
                             self.right_panel.ctx_agent_focused = true;
-                            self.begin_contextual_pointer_select(
-                                "ctx_agent_terminal",
-                                pt,
-                                (logical_width, logical_height),
+                            self.focused_id = Some("ctx_agent_terminal".to_owned());
+                            let mods = self.current_terminal_modifiers();
+                            let shift_held = self.shift_held;
+                            let _ = self.dispatch_terminal_slot(
+                                TerminalSlotId::RightPanelContext,
+                                TerminalSlotInput::PointerDown {
+                                    pt,
+                                    mods,
+                                    shift_held,
+                                },
                             );
                         } else if (tid == "helper_terminal"
-                            || (hit_is_ctx_link && self.is_helper_modal_open()))
+                            || (hit_is_ctx_link
+                                && hit_slot_at_pt == Some(TerminalSlotId::BuddyModalContext)))
                             && self.helper_pty_input_active()
                         {
-                            self.begin_contextual_pointer_select(
-                                "helper_terminal",
-                                pt,
-                                (logical_width, logical_height),
+                            self.focused_id = Some("helper_terminal".to_owned());
+                            let mods = self.current_terminal_modifiers();
+                            let shift_held = self.shift_held;
+                            let _ = self.dispatch_terminal_slot(
+                                TerminalSlotId::BuddyModalContext,
+                                TerminalSlotInput::PointerDown {
+                                    pt,
+                                    mods,
+                                    shift_held,
+                                },
                             );
                         } else if over_term_vp && !self.any_overlay_open() {
                             let _ = self.left_rail.cancel_inline_edit();
                             if self.link_press.is_none() {
                                 self.sync_terminal_surface_rect((logical_width, logical_height));
                                 let mods = self.current_terminal_modifiers();
-                                let _ = self
-                                    .terminal_mut()
-                                    .surface_mut()
-                                    .handle_click_count(pt, 1, mods);
+                                let shift_held = self.shift_held;
+                                let _ = self.dispatch_terminal_slot(
+                                    TerminalSlotId::Primary,
+                                    TerminalSlotInput::PointerDown {
+                                        pt,
+                                        mods,
+                                        shift_held,
+                                    },
+                                );
                             }
                             self.focused_id = Some("terminal_viewport".to_owned());
                         }
@@ -16584,56 +16041,65 @@ impl BoringShell {
                     );
                     self.helper_editor.drag_to(vrow, vcol, max_cols);
                 }
-                let ctx_hover_at_pt = self.point_in_visible_contextual_terminal(
-                    (*x, *y),
-                    (logical_width, logical_height),
-                );
-                if self.ctx_agent_selecting && self.contextual_terminal_input_active() {
-                    self.sync_contextual_terminal_surface_rect((logical_width, logical_height));
+                let selecting_slot = [
+                    TerminalSlotId::BuddyModalContext,
+                    TerminalSlotId::RightPanelContext,
+                    TerminalSlotId::Primary,
+                ]
+                .into_iter()
+                .find(|&slot| {
+                    self.workspace
+                        .slot(slot)
+                        .session
+                        .is_some_and(|t| t.surface().is_selecting())
+                });
+                let ctx_hover_slot = self
+                    .workspace
+                    .slot_at_point((*x, *y), false)
+                    .map(|s| s.slot)
+                    .filter(|&s| s != TerminalSlotId::Primary);
+                if let Some(slot) = selecting_slot {
+                    if slot == TerminalSlotId::Primary {
+                        self.sync_terminal_surface_rect((logical_width, logical_height));
+                    }
                     let mods = self.current_terminal_modifiers();
-                    if let Some(sid) = self.focused_contextual_pty_session_id() {
-                        if let Some(term) = self.terminal_for_session_mut(&sid) {
-                            let _ = term.surface_mut().handle_drag((*x, *y), mods);
-                        }
+                    let _ = self.dispatch_terminal_slot(
+                        slot,
+                        TerminalSlotInput::PointerDrag { pt: (*x, *y), mods },
+                    );
+                } else if let Some(slot) = ctx_hover_slot {
+                    let hover_allowed = match slot {
+                        TerminalSlotId::BuddyModalContext => self.helper_pty_input_active(),
+                        TerminalSlotId::RightPanelContext => !self.any_overlay_open(),
+                        TerminalSlotId::Primary => false,
+                    };
+                    if hover_allowed {
+                        let _ = self.dispatch_terminal_slot(
+                            slot,
+                            TerminalSlotInput::PointerHover { pt: (*x, *y) },
+                        );
+                    } else {
+                        self.workspace
+                            .apply_config(WorkspaceConfig::ResetTransient(
+                                WorkspaceTransientReset::ClearHover,
+                            ));
                     }
-                } else if let Some((ref sid, is_buddy)) = ctx_hover_at_pt {
-                    if !is_buddy || self.helper_pty_input_active() {
-                        self.sync_contextual_terminal_surface_rect((logical_width, logical_height));
-                        if let Some(term) = self.terminal_for_session_mut(sid) {
-                            let _ = term.surface_mut().handle_hover((*x, *y));
-                        }
-                    }
-                } else {
-                    let ctx_ids: Vec<String> =
-                        self.contextual_pty_by_key.values().cloned().collect();
-                    for sid in ctx_ids {
-                        if let Some(term) = self.workspace.session_mut(&sid) {
-                            term.surface_mut().clear_hover();
-                        }
-                    }
-                }
-                if self.terminal().surface().is_selecting() {
-                    self.sync_terminal_surface_rect((logical_width, logical_height));
-                    let mods = self.current_terminal_modifiers();
-                    let _ = self
-                        .terminal_mut()
-                        .surface_mut()
-                        .handle_drag((*x, *y), mods);
                 } else if !self.any_overlay_open() {
-                    let hit_is_ctx_link = hit
-                        .as_deref()
-                        .is_some_and(|tid| tid.starts_with("term_link_"))
-                        && ctx_hover_at_pt.is_some();
-                    let over_term_vp = !hit_is_ctx_link
-                        && hit.as_deref().is_some_and(|tid| {
-                            matches!(tid, "terminal_viewport" | "terminal_pane")
-                                || tid.starts_with("term_link_")
-                        });
+                    let over_term_vp = hit.as_deref().is_some_and(|tid| {
+                        matches!(tid, "terminal_viewport" | "terminal_pane")
+                            || tid.starts_with("term_link_")
+                    });
                     if over_term_vp {
                         self.sync_terminal_surface_rect((logical_width, logical_height));
-                        let _ = self.terminal_mut().surface_mut().handle_hover((*x, *y));
+                        let _ = self.dispatch_terminal_slot(
+                            TerminalSlotId::Primary,
+                            TerminalSlotInput::PointerHover { pt: (*x, *y) },
+                        );
                     } else {
-                        self.terminal_mut().surface_mut().clear_hover();
+                        self.workspace
+                            .apply_config(WorkspaceConfig::ResetTransient(
+                                WorkspaceTransientReset::ClearHover,
+                            ));
                     }
                     if self.terminal().is_attached() {
                         let mode = self.terminal().with_vt(|vt| vt.modes());
@@ -16671,7 +16137,10 @@ impl BoringShell {
                         }
                     }
                 } else {
-                    self.terminal_mut().surface_mut().clear_hover();
+                    self.workspace
+                        .apply_config(WorkspaceConfig::ResetTransient(
+                            WorkspaceTransientReset::ClearHover,
+                        ));
                 }
                 if self.is_command_palette_open() {
                     if let Some(action_id) = hit
@@ -16709,8 +16178,6 @@ impl BoringShell {
                 let mut action = "pointer_up".to_owned();
                 self.wire_scrub_dragging = false;
                 self.helper_selecting = false;
-                self.clear_contextual_pointer_captures();
-                self.ctx_agent_selecting = false;
                 self.session_picker_name_selecting = false;
                 self.lock_outbox().hyperlink_open = None;
                 self.output_select_press = false;
@@ -16736,7 +16203,10 @@ impl BoringShell {
                         action = "pointer_up:term_link".into();
                     }
                 }
-                self.terminal_mut().surface_mut().handle_pointer_up();
+                self.workspace
+                    .apply_config(WorkspaceConfig::ResetTransient(
+                        WorkspaceTransientReset::PointerUp,
+                    ));
                 self.drag_origin = None;
                 self.drag_cursor = None;
                 // A local Shift-drag must never send an unmatched release, even if
@@ -16909,23 +16379,16 @@ impl BoringShell {
                             let offset = self.monitor_wire.scroll_wire_frames_by(-lines);
                             action = format!("scroll:wire_inspector={offset}");
                         }
-                    } else if let Some((sid, _)) = self
-                        .helper_pty_input_active()
-                        .then(|| {
-                            self.point_in_visible_contextual_terminal(
-                                (*x, *y),
-                                (logical_width, logical_height),
-                            )
-                        })
-                        .flatten()
-                        .filter(|(_, is_buddy)| *is_buddy)
+                    } else if self.helper_pty_input_active()
+                        && self
+                            .workspace
+                            .slot_at_point((*x, *y), false)
+                            .is_some_and(|s| s.slot == TerminalSlotId::BuddyModalContext)
                     {
-                        if let Some(scrolled) = self.scroll_contextual_terminal(
-                            &sid,
+                        if let Some(scrolled) = self.scroll_terminal_slot(
+                            TerminalSlotId::BuddyModalContext,
                             (*x, *y),
                             (*dx, *dy),
-                            (logical_width, logical_height),
-                            "helper_terminal",
                         ) {
                             action = scrolled;
                         }
@@ -16944,19 +16407,15 @@ impl BoringShell {
                                 LeftRailState::v16_list_rect(Rect::new(lr[0], lr[1], lr[2], lr[3]));
                             let offset = self.left_rail.scroll_by_px(delta_px, list_rect.height);
                             action = format!("scroll:left_rail={offset:.1}");
-                        } else if let Some((sid, _)) = self
-                            .point_in_visible_contextual_terminal(
-                                (*x, *y),
-                                (logical_width, logical_height),
-                            )
-                            .filter(|(_, is_buddy)| !is_buddy)
+                        } else if self
+                            .workspace
+                            .slot_at_point((*x, *y), false)
+                            .is_some_and(|s| s.slot == TerminalSlotId::RightPanelContext)
                         {
-                            if let Some(scrolled) = self.scroll_contextual_terminal(
-                                &sid,
+                            if let Some(scrolled) = self.scroll_terminal_slot(
+                                TerminalSlotId::RightPanelContext,
                                 (*x, *y),
                                 (*dx, *dy),
-                                (logical_width, logical_height),
-                                "ctx_agent",
                             ) {
                                 action = scrolled;
                             }
@@ -16969,46 +16428,13 @@ impl BoringShell {
                                 .scroll_by_px(delta_px, Rect::new(rp[0], rp[1], rp[2], rp[3]));
                             action = format!("scroll:right_panel={offset:.1}");
                         } else if point_in_v16_rect(layout.terminal, *x, *y) {
-                            let pane = Rect::new(
-                                layout.terminal[0],
-                                layout.terminal[1],
-                                layout.terminal[2],
-                                layout.terminal[3],
-                            );
-                            let grid_rect = self.terminal().grid_content_rect(pane);
-                            self.terminal_mut()
-                                .surface_mut()
-                                .set_grid_content_rect(grid_rect);
-                            let mods = self.current_terminal_modifiers();
-                            let attached = self.terminal().is_attached();
-                            let is_mouse_mode = attached
-                                && !mods.shift
-                                && self
-                                    .terminal()
-                                    .with_vt(|vt| vt.modes())
-                                    .intersects(crate::terminal_vt::TermModes::MOUSE_MODE);
-                            match self.terminal_mut().surface_mut().handle_scroll_precise(
+                            self.sync_terminal_surface_rect((logical_width, logical_height));
+                            if let Some(scrolled) = self.scroll_terminal_slot(
+                                TerminalSlotId::Primary,
                                 (*x, *y),
-                                *dx,
-                                *dy,
-                                mods,
-                                attached,
+                                (*dx, *dy),
                             ) {
-                                SurfaceScrollAction::None => {}
-                                SurfaceScrollAction::Accumulated => {
-                                    action = "scroll:terminal_accum".to_owned();
-                                }
-                                SurfaceScrollAction::Scrollback { offset } => {
-                                    action = format!("scroll:terminal={offset}");
-                                }
-                                SurfaceScrollAction::PtyBytes(bytes) => {
-                                    self.write_pty_or_mark_offline(&bytes);
-                                    action = if is_mouse_mode {
-                                        "scroll:pty_mouse".to_owned()
-                                    } else {
-                                        "scroll:alt_screen_arrows".to_owned()
-                                    };
-                                }
+                                action = scrolled;
                             }
                         }
                     }
@@ -17074,18 +16500,6 @@ impl BoringShell {
         }
         if let Err(err) = self.terminal_mut().send_input(bytes) {
             eprintln!("owo-mux pty write error: {err}");
-            self.mark_active_session_offline_if_needed();
-        } else {
-            self.record_cursor_activity(self.last_shell_now_ms);
-        }
-    }
-
-    fn paste_pty_or_mark_offline(&mut self, text: &str) {
-        if !self.active_accepts_pty_input() {
-            return;
-        }
-        if let Err(err) = self.terminal_mut().send_paste(text) {
-            eprintln!("owo-mux pty paste error: {err}");
             self.mark_active_session_offline_if_needed();
         } else {
             self.record_cursor_activity(self.last_shell_now_ms);
@@ -17253,19 +16667,19 @@ impl BoringShell {
         self.active_overlay = ActiveOverlay::None;
         self.top_bar.close_popovers();
         self.settings.close();
-        self.terminal_mut().surface_mut().close_search();
-        if let Some(sid) = self.buddy_ctx_agent.pty_session_id.clone() {
-            if let Some(term) = self.workspace.session_mut(&sid) {
-                term.surface_mut().close_search();
-            }
-        }
+        self.workspace
+            .apply_config(WorkspaceConfig::ResetTransient(
+                WorkspaceTransientReset::CloseAllSearches,
+            ));
+        self.workspace
+            .apply_config(WorkspaceConfig::ResetTransient(
+                WorkspaceTransientReset::PointerUp,
+            ));
         self.command_palette_query.clear();
         self.command_palette_selected_idx = 0;
         self.command_palette_scroll = 0;
         self.helper_focused_chip = None;
         self.helper_selecting = false;
-        self.ctx_agent_selecting = false;
-        self.clear_contextual_pointer_captures();
         self.session_picker_name_editor.clear();
         self.session_picker_name_selecting = false;
         self.session_picker_preset_creator = None;
@@ -17276,7 +16690,7 @@ impl BoringShell {
         self.monitor_wire.close();
         self.wire_scrub_dragging = false;
         self.clear_keycap_flash();
-        self.sync_contextual_pool_activity();
+        let _ = self.sync_workspace_slots(false, false);
     }
 
     fn open_session_picker(&mut self) {
@@ -17472,7 +16886,7 @@ impl BoringShell {
             let rows = self.terminal().with_vt(|vt| vt.rows());
             let active_metrics = self.terminal().surface().cell_metrics();
             let host_tele = *self.terminal().telemetry();
-            let empty_term = self.workspace.ensure_session("");
+            let empty_term = self.workspace.select_active("");
             let _ = empty_term.resize(cols, rows);
             empty_term.surface_mut().set_cell_metrics(active_metrics);
             empty_term.set_session_name(String::new());
@@ -17486,8 +16900,6 @@ impl BoringShell {
                 ssd_pct: host_tele.ssd_pct,
                 link_offline: false,
             });
-            let _ = self.workspace.select_active("");
-            self.sync_contextual_pool_activity();
             if self.live_workspace {
                 self.monitor_wire.set_live_pty_info(None, None);
             }
@@ -17518,19 +16930,23 @@ impl BoringShell {
         let prev_id = self.terminal().session_id().to_owned();
         self.terminal_mut().surface_mut().reset_transient_gestures();
 
-        if self.workspace.session(&active).is_some() {
-            let cached = self.workspace.ensure_session(&active);
-            cached.surface_mut().set_cell_metrics(active_metrics);
-            let _ = cached.resize(cols, rows);
-            let mut t = *cached.telemetry();
+        let existed = self.workspace.session(&active).is_some();
+        let was_pooled = self
+            .workspace
+            .session(&active)
+            .is_some_and(TerminalSession::is_pooled);
+        let target = self.workspace.select_active(&active);
+        target.surface_mut().set_cell_metrics(active_metrics);
+        if let Err(err) = target.resize(cols, rows) {
+            eprintln!("owo-mux active terminal resize error ({active}): {err}");
+        }
+        if existed {
+            let mut t = *target.telemetry();
             t.cpu_pct = host_tele.cpu_pct;
             t.ram_pct = host_tele.ram_pct;
             t.ssd_pct = host_tele.ssd_pct;
-            cached.set_telemetry(t);
+            target.set_telemetry(t);
         } else {
-            let fresh = self.workspace.ensure_session(&active);
-            let _ = fresh.resize(cols, rows);
-            fresh.surface_mut().set_cell_metrics(active_metrics);
             let (five_h_pct, seven_d_pct, pace_delta_pct) = if self.live_workspace {
                 (None, None, None)
             } else {
@@ -17546,7 +16962,7 @@ impl BoringShell {
                     None,
                 )
             };
-            fresh.set_telemetry(TelemetryStripData {
+            target.set_telemetry(TelemetryStripData {
                 ctx_pct: active_meta.as_ref().and_then(|s| s.ctx_pct),
                 five_h_pct,
                 seven_d_pct,
@@ -17558,14 +16974,7 @@ impl BoringShell {
             });
         }
 
-        let _ = self.workspace.select_active(&active);
-        self.sync_contextual_pool_activity();
-        let pooled_disconnected = if self.terminal().is_pooled() {
-            let _ = self.terminal_mut().sync_pooled_output();
-            !self.terminal().is_attached()
-        } else {
-            false
-        };
+        let pooled_disconnected = was_pooled && !self.terminal().is_attached();
         if !prev_id.is_empty() && !self.left_rail.sessions().iter().any(|s| s.id == prev_id) {
             let _ = self.workspace.remove_session(&prev_id);
         }
@@ -18193,7 +17602,9 @@ impl BoringShell {
                 let id = self.spawn_quick_session(now_ms);
                 format!("cmd_palette:new_session:{id}")
             }
-            "new_folder" => self.apply_key_tap("n", &["cmd".into(), "shift".into()], false, now_ms),
+            "new_folder" => {
+                self.apply_key_tap("n", &["cmd".into(), "shift".into()], false, now_ms, &mut false)
+            }
             "rename_session" => {
                 let sid = self.left_rail.active_session_id().to_owned();
                 let _ = self.left_rail.start_rename_session(&sid);
@@ -18211,7 +17622,9 @@ impl BoringShell {
                 }
                 "cmd_palette:rename_folder:none".to_owned()
             }
-            "toggle_right_panel" => self.apply_key_tap("b", &["cmd".into()], false, now_ms),
+            "toggle_right_panel" => {
+                self.apply_key_tap("b", &["cmd".into()], false, now_ms, &mut false)
+            }
             "right_tab_speak" => {
                 self.right_panel.is_open = true;
                 self.right_panel.set_tab(RightPanelTab::Speak);
@@ -18230,15 +17643,17 @@ impl BoringShell {
                 self.terminal_mut().surface_mut().open_search();
                 "cmd_palette:find_in_terminal".to_owned()
             }
-            "open_monitor" => self.apply_key_tap("m", &["cmd".into()], false, now_ms),
-            "open_wire" => self.apply_key_tap("m", &["cmd".into()], true, now_ms),
+            "open_monitor" => self.apply_key_tap("m", &["cmd".into()], false, now_ms, &mut false),
+            "open_wire" => self.apply_key_tap("m", &["cmd".into()], true, now_ms, &mut false),
             "open_auth" => {
                 self.close_all_overlays();
                 self.top_bar.auth_popover_open = true;
                 "cmd_palette:open_auth".to_owned()
             }
-            "open_settings" => self.apply_key_tap("/", &["cmd".into()], false, now_ms),
-            "open_session_picker" => self.apply_key_tap("p", &["cmd".into()], false, now_ms),
+            "open_settings" => self.apply_key_tap("/", &["cmd".into()], false, now_ms, &mut false),
+            "open_session_picker" => {
+                self.apply_key_tap("p", &["cmd".into()], false, now_ms, &mut false)
+            }
             "open_helper" => {
                 self.close_all_overlays();
                 self.open_helper_modal();
@@ -18275,6 +17690,7 @@ impl BoringShell {
         mods: &[String],
         is_double: bool,
         now_ms: u64,
+        pure_pty: &mut bool,
     ) -> String {
         let has_cmd = mods.iter().any(|m| m == "cmd");
         let has_shift = mods.iter().any(|m| m == "shift");
@@ -18340,10 +17756,11 @@ impl BoringShell {
                     return "chord:cmd+n->pending_300ms".to_owned();
                 }
                 "k" if has_alt => {
-                    if self.contextual_terminal_input_active()
-                        || (!self.any_overlay_open() && self.left_rail.inline_edit().is_none())
-                    {
-                        self.focused_terminal_mut().surface_mut().clear_scrollback();
+                    if let Some(slot) = self.terminal_shortcut_slot() {
+                        let _ = self.dispatch_terminal_slot(
+                            slot,
+                            TerminalSlotInput::ClearScrollback,
+                        );
                         return "chord:cmd+alt+k->clear_scrollback".to_owned();
                     }
                 }
@@ -18462,8 +17879,7 @@ impl BoringShell {
                             self.set_focused_panel(Some(PanelFocus::Center));
                         }
                     }
-                    self.sync_contextual_pool_activity();
-                    let _ = self.sync_visible_contextual_terminal_grid();
+                    let _ = self.sync_workspace_slots(true, false);
                     return format!("chord:cmd+b->right_panel:{}", self.right_panel.is_open);
                 }
                 "f" if has_shift => {
@@ -18473,35 +17889,42 @@ impl BoringShell {
                     return format!("chord:cmd+shift+f->biome:{next}");
                 }
                 "f" => {
-                    if self.contextual_terminal_input_active() {
-                        if let Some(sid) = self.focused_contextual_pty_session_id() {
-                            if let Some(term) = self.terminal_for_session_mut(&sid) {
-                                term.surface_mut().open_search();
-                            }
+                    if let Some(slot) = self.terminal_shortcut_slot() {
+                        if slot == TerminalSlotId::Primary {
+                            self.top_bar.close_popovers();
                         }
-                        return "chord:cmd+f->ctx_agent_search:true".to_owned();
-                    }
-                    if !self.any_overlay_open()
-                        && self.left_rail.inline_edit().is_none()
-                        && self.active_accepts_pty_input()
-                    {
-                        self.top_bar.close_popovers();
-                        self.terminal_mut().surface_mut().open_search();
-                        return "chord:cmd+f->terminal_search:true".to_owned();
+                        let _ = self.dispatch_terminal_slot(
+                            slot,
+                            TerminalSlotInput::Search(TerminalSearchOp::Open),
+                        );
+                        let tag = if slot == TerminalSlotId::Primary {
+                            "terminal_search"
+                        } else {
+                            "ctx_agent_search"
+                        };
+                        return format!("chord:cmd+f->{tag}:true");
                     }
                 }
                 "g" => {
-                    if (self.contextual_terminal_input_active()
-                        || (!self.any_overlay_open() && self.left_rail.inline_edit().is_none()))
-                        && (self.is_terminal_search_open()
-                            || !self.terminal_search_query().is_empty())
-                    {
-                        if has_shift {
-                            let _ = self.focused_terminal_mut().surface_mut().search_prev();
-                            return "chord:cmd+shift+g->terminal_search_prev".to_owned();
+                    if let Some(slot) = self.terminal_shortcut_slot() {
+                        if self.is_terminal_search_open()
+                            || !self.terminal_search_query().is_empty()
+                        {
+                            let op = if has_shift {
+                                TerminalSearchOp::Prev
+                            } else {
+                                TerminalSearchOp::Next
+                            };
+                            let _ = self.dispatch_terminal_slot(
+                                slot,
+                                TerminalSlotInput::Search(op),
+                            );
+                            return if has_shift {
+                                "chord:cmd+shift+g->terminal_search_prev".to_owned()
+                            } else {
+                                "chord:cmd+g->terminal_search_next".to_owned()
+                            };
                         }
-                        let _ = self.focused_terminal_mut().surface_mut().search_next();
-                        return "chord:cmd+g->terminal_search_next".to_owned();
                     }
                 }
                 "r" if has_shift => {
@@ -18527,7 +17950,7 @@ impl BoringShell {
                     let cols = self.terminal().with_vt(|vt| vt.cols());
                     let rows = self.terminal().with_vt(|vt| vt.rows());
                     let _ = self.resize_active_terminal(cols, rows);
-                    let _ = self.sync_visible_contextual_terminal_grid_inner(true);
+                    let _ = self.sync_workspace_slots(true, true);
                     if !self.terminal().is_attached()
                         && self.active_accepts_pty_input()
                         && (self.live_workspace || self.live_pty_enabled)
@@ -18605,26 +18028,6 @@ impl BoringShell {
                         .delete_to_line_start(max_cols);
                     return "chord:cmd+backspace->session_picker_delete_line_start".to_owned();
                 }
-                "a" if self.helper_pty_input_active() && !self.is_terminal_search_open() => {
-                    if let Some(sid) = self.focused_contextual_pty_session_id() {
-                        if let Some(term) = self.terminal_for_session_mut(&sid) {
-                            let _ = term.surface_mut().select_all();
-                        }
-                    }
-                    return "chord:cmd+a->helper_terminal_select_all".to_owned();
-                }
-                "a" if self.is_helper_modal_open() && !self.helper_pty_input_active() => {
-                    self.active_helper_editor_mut().select_all();
-                    return "chord:cmd+a->helper_select_all".to_owned();
-                }
-                "a" if self.ctx_agent_input_active() && !self.is_terminal_search_open() => {
-                    if let Some(sid) = self.focused_contextual_pty_session_id() {
-                        if let Some(term) = self.terminal_for_session_mut(&sid) {
-                            let _ = term.surface_mut().select_all();
-                        }
-                    }
-                    return "chord:cmd+a->ctx_agent_select_all".to_owned();
-                }
                 "a" if has_shift && self.terminal_viewport_focused() => {
                     let session = self.active_session_opt();
                     let _ =
@@ -18632,60 +18035,81 @@ impl BoringShell {
                     return "chord:cmd+shift+a->select_output".to_owned();
                 }
                 "a" if !has_shift
-                    && !self.any_overlay_open()
-                    && self.left_rail.inline_edit().is_none()
-                    && !self.is_terminal_search_open()
-                    && self.active_accepts_pty_input() =>
+                    && self
+                        .terminal_shortcut_slot()
+                        .is_some_and(|s| !self.slot_search_open(s)) =>
                 {
-                    let _ = self.terminal_mut().surface_mut().select_all();
-                    return "chord:cmd+a->terminal_select_all".to_owned();
-                }
-                "c" if self.helper_pty_input_active() => {
-                    if let Some(sid) = self.focused_contextual_pty_session_id() {
-                        if let Some(term) = self.terminal_for_session(&sid) {
-                            if let Some(text) = term.surface().selected_text() {
-                                self.lock_outbox().clipboard_copy = Some(text.to_owned());
-                            }
-                        }
+                    if let Some(slot) = self.terminal_shortcut_slot() {
+                        let _ = self.dispatch_terminal_slot(slot, TerminalSlotInput::SelectAll);
+                        let tag = match slot {
+                            TerminalSlotId::Primary => "terminal_select_all",
+                            TerminalSlotId::RightPanelContext => "ctx_agent_select_all",
+                            TerminalSlotId::BuddyModalContext => "helper_terminal_select_all",
+                        };
+                        return format!("chord:cmd+a->{tag}");
                     }
-                    return "chord:cmd+c->helper_terminal_copy".to_owned();
+                }
+                "a" if self.is_helper_modal_open() && !self.helper_pty_input_active() => {
+                    self.active_helper_editor_mut().select_all();
+                    return "chord:cmd+a->helper_select_all".to_owned();
+                }
+                "c" if self.focused_contextual_slot().is_some() => {
+                    if let Some(slot) = self.focused_contextual_slot() {
+                        if let Some(text) = self
+                            .workspace
+                            .slot(slot)
+                            .session
+                            .and_then(|t| t.surface().selected_text())
+                        {
+                            self.lock_outbox().clipboard_copy = Some(text);
+                        }
+                        let tag = if slot == TerminalSlotId::BuddyModalContext {
+                            "helper_terminal_copy"
+                        } else {
+                            "ctx_agent_copy"
+                        };
+                        return format!("chord:cmd+c->{tag}");
+                    }
                 }
                 "c" if self.is_helper_modal_open() => {
                     return "chord:cmd+c->helper_copy".to_owned();
                 }
-                "c" if self.ctx_agent_input_active() => {
-                    if let Some(sid) = self.focused_contextual_pty_session_id() {
-                        if let Some(term) = self.terminal_for_session(&sid) {
-                            if let Some(text) = term.surface().selected_text() {
-                                self.lock_outbox().clipboard_copy = Some(text.to_owned());
-                            }
-                        }
+                "x" if self.focused_contextual_slot().is_some() => {
+                    if let Some(slot) = self.focused_contextual_slot() {
+                        let tag = if slot == TerminalSlotId::BuddyModalContext {
+                            "helper_terminal_cut"
+                        } else {
+                            "ctx_agent_cut"
+                        };
+                        return format!("chord:cmd+x->{tag}");
                     }
-                    return "chord:cmd+c->ctx_agent_copy".to_owned();
-                }
-                "x" if self.helper_pty_input_active() => {
-                    return "chord:cmd+x->helper_terminal_cut".to_owned();
                 }
                 "x" if self.is_helper_modal_open() => {
                     let _ = self.active_helper_editor_mut().cut_selection();
                     return "chord:cmd+x->helper_cut".to_owned();
                 }
-                "x" if self.ctx_agent_input_active() => {
-                    return "chord:cmd+x->ctx_agent_cut".to_owned();
-                }
-                "backspace" if self.is_terminal_search_open()
-                    && (self.contextual_terminal_input_active()
-                        || (!self.any_overlay_open() && self.left_rail.inline_edit().is_none())) =>
+                "backspace"
+                    if self
+                        .terminal_shortcut_slot()
+                        .is_some_and(|s| self.slot_search_open(s)) =>
                 {
-                    self.focused_terminal_mut()
-                        .surface_mut()
-                        .set_search_query(String::new());
-                    return "chord:cmd+backspace->terminal_search_clear".to_owned();
+                    if let Some(slot) = self.terminal_shortcut_slot() {
+                        let _ = self.dispatch_terminal_slot(
+                            slot,
+                            TerminalSlotInput::Search(TerminalSearchOp::Clear),
+                        );
+                        return "chord:cmd+backspace->terminal_search_clear".to_owned();
+                    }
                 }
-                "backspace" if self.focused_contextual_pty_target().is_some() => {
-                    if let Some((sid, target)) = self.focused_contextual_pty_target() {
-                        self.write_contextual_pty_or_mark_offline(&sid, b"\x15");
-                        return format!("chord:cmd+backspace->{target}");
+                "backspace" if self.active_pty_key_slot().is_some() => {
+                    if let Some(slot) = self.active_pty_key_slot() {
+                        let _ = self.send_slot_raw(slot, b"\x15", pure_pty);
+                        let tag = if slot == TerminalSlotId::Primary {
+                            "pty_kill_line"
+                        } else {
+                            slot_key_target(slot)
+                        };
+                        return format!("chord:cmd+backspace->{tag}");
                     }
                 }
                 "backspace" if self.is_helper_modal_open() && !self.helper_pty_input_active() => {
@@ -18693,11 +18117,6 @@ impl BoringShell {
                     self.active_helper_editor_mut()
                         .delete_to_line_start(max_cols);
                     return "chord:cmd+backspace->helper_delete_line_start".to_owned();
-                }
-                "backspace" if self.terminal_pty_input_active() => {
-                    self.terminal_mut().with_vt_mut(|vt| vt.scroll_to_bottom());
-                    self.write_pty_or_mark_offline(b"\x15");
-                    return "chord:cmd+backspace->pty_kill_line".to_owned();
                 }
                 "arrowleft" | "left" | "arrowright" | "right" | "arrowup" | "up" | "arrowdown"
                 | "down" => {
@@ -18734,7 +18153,10 @@ impl BoringShell {
                     if self.is_terminal_search_open() {
                         return format!("chord:cmd+{dir}->terminal_search");
                     }
-                    if let Some((sid, target)) = self.focused_contextual_pty_target() {
+                    if let Some(slot) = self
+                        .focused_pty_input_slot()
+                        .filter(|&s| s != TerminalSlotId::Primary)
+                    {
                         if let Some(tkey) = arrow_dir_to_terminal_key(dir) {
                             let mods = TerminalModifiers {
                                 shift: has_shift,
@@ -18742,9 +18164,9 @@ impl BoringShell {
                                 ctrl: false,
                                 super_key: false,
                             };
-                            self.send_key_to_contextual_pty(&sid, tkey, mods);
+                            let _ = self.send_slot_key(slot, tkey, mods, pure_pty);
                         }
-                        return format!("chord:cmd+{dir}->{target}");
+                        return format!("chord:cmd+{dir}->{}", slot_key_target(slot));
                     }
                     if self.is_helper_modal_open()
                         && !self.helper_pty_input_active()
@@ -18824,12 +18246,9 @@ impl BoringShell {
                             return self.edit_session_preset(&id);
                         }
                     }
-                    if let Some(action) = self.handle_menu_enter(true, has_shift, now_ms) {
+                    if let Some(action) = self.handle_menu_enter(true, has_shift, now_ms, pure_pty)
+                    {
                         return action;
-                    }
-                    if let Some((sid, target)) = self.focused_contextual_pty_target() {
-                        self.write_contextual_pty_or_mark_offline(&sid, b"\n");
-                        return format!("chord:cmd+enter->{target}");
                     }
                     return "chord:cmd+enter".to_owned();
                 }
@@ -18860,23 +18279,11 @@ impl BoringShell {
                 ctrl: true,
                 super_key: false,
             };
-            if let Some((sid, target)) = self.focused_contextual_pty_target() {
+            if let Some(slot) = self.active_pty_key_slot() {
                 if let Some(tkey) = TerminalKey::from_name(key, has_shift) {
-                    self.send_key_to_contextual_pty(&sid, tkey, term_mods);
-                    return format!("ctrl:{key}->{target}");
-                }
-            }
-            if self.terminal_pty_input_active() {
-                if let Some(tkey) = TerminalKey::from_name(key, has_shift) {
-                    if let Some(seq) = encode_key_event(
-                        tkey,
-                        term_mods,
-                        self.current_key_event_kind(),
-                        self.terminal().with_vt(|vt| vt.modes()),
-                    ) {
-                        self.terminal_mut().with_vt_mut(|vt| vt.scroll_to_bottom());
-                        self.write_pty_or_mark_offline(&seq);
-                        return format!("ctrl:{key}->pty");
+                    let sent = self.send_slot_key(slot, tkey, term_mods, pure_pty);
+                    if sent || slot != TerminalSlotId::Primary {
+                        return format!("ctrl:{key}->{}", slot_key_target(slot));
                     }
                 }
             }
@@ -18896,19 +18303,22 @@ impl BoringShell {
                         self.submit_helper_approval_deny();
                         return "key_tap:escape->helper_approval_deny".to_owned();
                     }
-                    if self.helper_pty_input_active() && self.is_terminal_search_open() {
-                        self.focused_terminal_mut().surface_mut().close_search();
-                        return "key_tap:escape->terminal_search_close".to_owned();
-                    }
-                    if self.helper_pty_input_active() {
-                        if let Some(sid) = self.focused_contextual_pty_session_id() {
-                            if let Some(term) = self.terminal_for_session_mut(&sid) {
-                                if term.surface().selected_text().is_some() {
-                                    term.surface_mut().clear_selection();
-                                    return "key_tap:escape->helper_terminal_clear_selection"
-                                        .to_owned();
-                                }
-                            }
+                    if self.focused_contextual_slot() == Some(TerminalSlotId::BuddyModalContext) {
+                        if self.slot_search_open(TerminalSlotId::BuddyModalContext) {
+                            let _ = self.dispatch_terminal_slot(
+                                TerminalSlotId::BuddyModalContext,
+                                TerminalSlotInput::Search(TerminalSearchOp::Close),
+                            );
+                            return "key_tap:escape->terminal_search_close".to_owned();
+                        }
+                        if matches!(
+                            self.dispatch_terminal_slot(
+                                TerminalSlotId::BuddyModalContext,
+                                TerminalSlotInput::ClearSelection,
+                            ),
+                            TerminalSlotInputOutcome::SelectionCleared
+                        ) {
+                            return "key_tap:escape->helper_terminal_clear_selection".to_owned();
                         }
                     }
                     if self.is_helper_modal_open() && self.helper_editor.clear_selection() {
@@ -18932,29 +18342,35 @@ impl BoringShell {
                         self.broadcast_input.clear();
                         return "key_tap:escape->multi_select_clear".to_owned();
                     }
-                    if self.is_terminal_search_open() {
-                        self.focused_terminal_mut().surface_mut().close_search();
+                    if let Some(slot) = self
+                        .terminal_shortcut_slot()
+                        .filter(|&s| self.slot_search_open(s))
+                    {
+                        let _ = self.dispatch_terminal_slot(
+                            slot,
+                            TerminalSlotInput::Search(TerminalSearchOp::Close),
+                        );
                         return "key_tap:escape->terminal_search_close".to_owned();
                     }
-                    if self.ctx_agent_input_active() {
-                        if let Some(sid) = self.focused_contextual_pty_session_id() {
-                            if let Some(term) = self.terminal_for_session_mut(&sid) {
-                                if term.surface().selected_text().is_some() {
-                                    term.surface_mut().clear_selection();
-                                    return "key_tap:escape->ctx_agent_clear_selection".to_owned();
-                                }
-                                if term.is_attached() {
-                                    self.send_key_to_contextual_pty(
-                                        &sid,
-                                        TerminalKey::Escape,
-                                        term_mods,
-                                    );
-                                    return "key_tap:escape->ctx_agent_terminal".to_owned();
-                                }
-                            }
+                    if self.focused_contextual_slot() == Some(TerminalSlotId::RightPanelContext) {
+                        if matches!(
+                            self.dispatch_terminal_slot(
+                                TerminalSlotId::RightPanelContext,
+                                TerminalSlotInput::ClearSelection,
+                            ),
+                            TerminalSlotInputOutcome::SelectionCleared
+                        ) {
+                            return "key_tap:escape->ctx_agent_clear_selection".to_owned();
                         }
-                        self.right_panel.ctx_agent_focused = false;
-                        self.focused_id = None;
+                        if self.send_slot_key(
+                            TerminalSlotId::RightPanelContext,
+                            TerminalKey::Escape,
+                            term_mods,
+                            pure_pty,
+                        ) {
+                            return "key_tap:escape->ctx_agent_terminal".to_owned();
+                        }
+                        self.clear_ctx_agent_focus();
                         if self.focused_panel == Some(PanelFocus::RightPanel) {
                             self.set_focused_panel(None);
                         }
@@ -18969,15 +18385,13 @@ impl BoringShell {
                         self.set_focused_panel(None);
                         return "key_tap:escape->clear_focus".to_owned();
                     }
-                    if self.terminal_pty_input_active() {
-                        if let Some(seq) = encode_key_event(
+                    if self.active_pty_key_slot() == Some(TerminalSlotId::Primary) {
+                        let _ = self.send_slot_key(
+                            TerminalSlotId::Primary,
                             TerminalKey::Escape,
                             term_mods,
-                            self.current_key_event_kind(),
-                            self.terminal().with_vt(|vt| vt.modes()),
-                        ) {
-                            self.write_pty_or_mark_offline(&seq);
-                        }
+                            pure_pty,
+                        );
                         return "key_tap:escape->pty".to_owned();
                     }
                     if self.focused_panel == Some(PanelFocus::Center) {
@@ -18987,18 +18401,24 @@ impl BoringShell {
                     return "key_tap:escape->close_overlays".to_owned();
                 }
                 "enter" | "return" => {
-                    if self.is_terminal_search_open()
-                        && (self.contextual_terminal_input_active()
-                            || (!self.any_overlay_open() && self.left_rail.inline_edit().is_none()))
+                    if let Some(slot) = self
+                        .terminal_shortcut_slot()
+                        .filter(|&s| self.slot_search_open(s))
                     {
-                        if has_shift {
-                            let _ = self.focused_terminal_mut().surface_mut().search_prev();
-                            return "key_tap:shift+enter->terminal_search_prev".to_owned();
-                        }
-                        let _ = self.focused_terminal_mut().surface_mut().search_next();
-                        return "key_tap:enter->terminal_search_next".to_owned();
+                        let op = if has_shift {
+                            TerminalSearchOp::Prev
+                        } else {
+                            TerminalSearchOp::Next
+                        };
+                        let _ = self.dispatch_terminal_slot(slot, TerminalSlotInput::Search(op));
+                        return if has_shift {
+                            "key_tap:shift+enter->terminal_search_prev".to_owned()
+                        } else {
+                            "key_tap:enter->terminal_search_next".to_owned()
+                        };
                     }
-                    if let Some(action) = self.handle_menu_enter(false, has_shift, now_ms) {
+                    if let Some(action) = self.handle_menu_enter(false, has_shift, now_ms, pure_pty)
+                    {
                         return action;
                     }
                     if self.left_rail.is_multi_select_active()
@@ -19008,17 +18428,9 @@ impl BoringShell {
                         let sent = self.submit_broadcast_input();
                         return format!("key_tap:enter->broadcast_send:{sent}");
                     }
-                    if self.terminal_pty_input_active() {
-                        self.terminal_mut().with_vt_mut(|vt| vt.scroll_to_bottom());
-                        if let Some(seq) = encode_key_event(
-                            TerminalKey::Enter,
-                            term_mods,
-                            self.current_key_event_kind(),
-                            self.terminal().with_vt(|vt| vt.modes()),
-                        ) {
-                            self.write_pty_or_mark_offline(&seq);
-                        }
-                        if !term_mods.any() {
+                    if let Some(slot) = self.active_pty_key_slot() {
+                        let _ = self.send_slot_key(slot, TerminalKey::Enter, term_mods, pure_pty);
+                        if slot == TerminalSlotId::Primary && !term_mods.any() {
                             let active_sid = self.left_rail.active_session_id().to_owned();
                             self.queue_mux_buddy_event(
                                 "mux.prompt_submitted",
@@ -19028,7 +18440,7 @@ impl BoringShell {
                                 now_ms,
                             );
                         }
-                        return "key_tap:enter->pty".to_owned();
+                        return format!("key_tap:enter->{}", slot_key_target(slot));
                     }
                 }
                 "backspace" => {
@@ -19063,29 +18475,7 @@ impl BoringShell {
                         self.command_palette_scroll = 0;
                         return "key_tap:backspace->command_palette".to_owned();
                     }
-                    if self.contextual_terminal_input_active() && self.is_terminal_search_open() {
-                        let mut next = self
-                            .focused_terminal()
-                            .surface()
-                            .search_state()
-                            .query
-                            .clone();
-                        next.pop();
-                        self.focused_terminal_mut()
-                            .surface_mut()
-                            .set_search_query(next);
-                        let target = if self.helper_pty_input_active() {
-                            "helper_terminal_search"
-                        } else {
-                            "ctx_agent_terminal_search"
-                        };
-                        return format!("key_tap:backspace->{target}");
-                    }
-                    if let Some((sid, target)) = self.focused_contextual_pty_target() {
-                        self.send_key_to_contextual_pty(&sid, TerminalKey::Backspace, term_mods);
-                        return format!("key_tap:backspace->{target}");
-                    }
-                    if self.is_helper_modal_open() {
+                    if self.is_helper_modal_open() && !self.helper_pty_input_active() {
                         if self.helper_approval_uses_text_input() {
                             if has_alt {
                                 self.helper_approval_input.delete_word_backward();
@@ -19116,31 +18506,26 @@ impl BoringShell {
                     }
                     if self.left_rail.is_multi_select_active()
                         && !self.any_overlay_open()
+                        && self.focused_contextual_slot().is_none()
                         && self.left_rail.inline_edit().is_none()
                     {
                         self.broadcast_input.pop();
                         return "key_tap:backspace->broadcast_input".to_owned();
                     }
-                    if self.is_terminal_search_open()
-                        && !self.any_overlay_open()
-                        && self.left_rail.inline_edit().is_none()
+                    if let Some(slot) = self
+                        .terminal_shortcut_slot()
+                        .filter(|&s| self.slot_search_open(s))
                     {
-                        let mut next = self.terminal().surface().search_state().query.clone();
-                        next.pop();
-                        self.terminal_mut().surface_mut().set_search_query(next);
-                        return "key_tap:backspace->terminal_search".to_owned();
+                        let _ = self.dispatch_terminal_slot(
+                            slot,
+                            TerminalSlotInput::Search(TerminalSearchOp::PopChar),
+                        );
+                        return format!("key_tap:backspace->{}", slot_search_target(slot));
                     }
-                    if self.terminal_pty_input_active() {
-                        self.terminal_mut().with_vt_mut(|vt| vt.scroll_to_bottom());
-                        if let Some(seq) = encode_key_event(
-                            TerminalKey::Backspace,
-                            term_mods,
-                            self.current_key_event_kind(),
-                            self.terminal().with_vt(|vt| vt.modes()),
-                        ) {
-                            self.write_pty_or_mark_offline(&seq);
-                        }
-                        return "key_tap:backspace->pty".to_owned();
+                    if let Some(slot) = self.active_pty_key_slot() {
+                        let _ =
+                            self.send_slot_key(slot, TerminalKey::Backspace, term_mods, pure_pty);
+                        return format!("key_tap:backspace->{}", slot_key_target(slot));
                     }
                 }
                 "delete" | "forwarddelete" => {
@@ -19157,10 +18542,6 @@ impl BoringShell {
                         let _ = self.session_picker_name_editor.delete_forward();
                         return "key_tap:delete->session_picker_name".to_owned();
                     }
-                    if let Some((sid, target)) = self.focused_contextual_pty_target() {
-                        self.send_key_to_contextual_pty(&sid, TerminalKey::Delete, term_mods);
-                        return format!("key_tap:delete->{target}");
-                    }
                     if self.is_helper_modal_open() && !self.helper_pty_input_active() {
                         if self.helper_approval_uses_text_input() {
                             self.helper_approval_input.delete_forward();
@@ -19170,35 +18551,15 @@ impl BoringShell {
                         self.helper_editor.delete_forward();
                         return "key_tap:delete->helper_input".to_owned();
                     }
-                    if self.terminal_pty_input_active() {
-                        self.terminal_mut().with_vt_mut(|vt| vt.scroll_to_bottom());
-                        if let Some(seq) = encode_key_event(
-                            TerminalKey::Delete,
-                            term_mods,
-                            self.current_key_event_kind(),
-                            self.terminal().with_vt(|vt| vt.modes()),
-                        ) {
-                            self.write_pty_or_mark_offline(&seq);
-                        }
-                        return "key_tap:delete->pty".to_owned();
+                    if let Some(slot) = self.active_pty_key_slot() {
+                        let _ = self.send_slot_key(slot, TerminalKey::Delete, term_mods, pure_pty);
+                        return format!("key_tap:delete->{}", slot_key_target(slot));
                     }
                 }
                 "insert" | "help" => {
-                    if let Some((sid, target)) = self.focused_contextual_pty_target() {
-                        self.send_key_to_contextual_pty(&sid, TerminalKey::Insert, term_mods);
-                        return format!("key_tap:insert->{target}");
-                    }
-                    if self.terminal_pty_input_active() {
-                        self.terminal_mut().with_vt_mut(|vt| vt.scroll_to_bottom());
-                        if let Some(seq) = encode_key_event(
-                            TerminalKey::Insert,
-                            term_mods,
-                            self.current_key_event_kind(),
-                            self.terminal().with_vt(|vt| vt.modes()),
-                        ) {
-                            self.write_pty_or_mark_offline(&seq);
-                        }
-                        return "key_tap:insert->pty".to_owned();
+                    if let Some(slot) = self.active_pty_key_slot() {
+                        let _ = self.send_slot_key(slot, TerminalKey::Insert, term_mods, pure_pty);
+                        return format!("key_tap:insert->{}", slot_key_target(slot));
                     }
                 }
                 "home" => {
@@ -19214,10 +18575,6 @@ impl BoringShell {
                         self.session_picker_name_editor.move_doc_start(has_shift);
                         return "key_tap:home->session_picker_name".to_owned();
                     }
-                    if let Some((sid, target)) = self.focused_contextual_pty_target() {
-                        self.send_key_to_contextual_pty(&sid, TerminalKey::Home, term_mods);
-                        return format!("key_tap:home->{target}");
-                    }
                     if self.is_helper_modal_open() && !self.helper_pty_input_active() {
                         let max_cols = self.helper_input_geometry(self.last_viewport).3;
                         let tag = if self.helper_approval_uses_text_input() {
@@ -19229,17 +18586,9 @@ impl BoringShell {
                             .move_line_start(max_cols, has_shift);
                         return tag.to_owned();
                     }
-                    if self.terminal_pty_input_active() {
-                        self.terminal_mut().with_vt_mut(|vt| vt.scroll_to_bottom());
-                        if let Some(seq) = encode_key_event(
-                            TerminalKey::Home,
-                            term_mods,
-                            self.current_key_event_kind(),
-                            self.terminal().with_vt(|vt| vt.modes()),
-                        ) {
-                            self.write_pty_or_mark_offline(&seq);
-                        }
-                        return "key_tap:home->pty".to_owned();
+                    if let Some(slot) = self.active_pty_key_slot() {
+                        let _ = self.send_slot_key(slot, TerminalKey::Home, term_mods, pure_pty);
+                        return format!("key_tap:home->{}", slot_key_target(slot));
                     }
                 }
                 "end" => {
@@ -19255,10 +18604,6 @@ impl BoringShell {
                         self.session_picker_name_editor.move_doc_end(has_shift);
                         return "key_tap:end->session_picker_name".to_owned();
                     }
-                    if let Some((sid, target)) = self.focused_contextual_pty_target() {
-                        self.send_key_to_contextual_pty(&sid, TerminalKey::End, term_mods);
-                        return format!("key_tap:end->{target}");
-                    }
                     if self.is_helper_modal_open() && !self.helper_pty_input_active() {
                         let max_cols = self.helper_input_geometry(self.last_viewport).3;
                         let tag = if self.helper_approval_uses_text_input() {
@@ -19270,17 +18615,9 @@ impl BoringShell {
                             .move_line_end(max_cols, has_shift);
                         return tag.to_owned();
                     }
-                    if self.terminal_pty_input_active() {
-                        self.terminal_mut().with_vt_mut(|vt| vt.scroll_to_bottom());
-                        if let Some(seq) = encode_key_event(
-                            TerminalKey::End,
-                            term_mods,
-                            self.current_key_event_kind(),
-                            self.terminal().with_vt(|vt| vt.modes()),
-                        ) {
-                            self.write_pty_or_mark_offline(&seq);
-                        }
-                        return "key_tap:end->pty".to_owned();
+                    if let Some(slot) = self.active_pty_key_slot() {
+                        let _ = self.send_slot_key(slot, TerminalKey::End, term_mods, pure_pty);
+                        return format!("key_tap:end->{}", slot_key_target(slot));
                     }
                 }
                 "space" | " "
@@ -19327,28 +18664,13 @@ impl BoringShell {
                         self.cycle_buddy_picker_tab(if has_shift { -1 } else { 1 });
                         return format!("key_tap:tab->buddy_tab:{:?}", self.buddy_picker_tab);
                     }
-                    if let Some((sid, target)) = self.focused_contextual_pty_target() {
-                        self.send_key_to_contextual_pty(&sid, TerminalKey::Tab, term_mods);
+                    if let Some(slot) = self.active_pty_key_slot() {
+                        let _ = self.send_slot_key(slot, TerminalKey::Tab, term_mods, pure_pty);
+                        let target = slot_key_target(slot);
                         return if has_shift {
                             format!("key_tap:shift+tab->{target}")
                         } else {
                             format!("key_tap:tab->{target}")
-                        };
-                    }
-                    if self.terminal_pty_input_active() {
-                        self.terminal_mut().with_vt_mut(|vt| vt.scroll_to_bottom());
-                        if let Some(seq) = encode_key_event(
-                            TerminalKey::Tab,
-                            term_mods,
-                            self.current_key_event_kind(),
-                            self.terminal().with_vt(|vt| vt.modes()),
-                        ) {
-                            self.write_pty_or_mark_offline(&seq);
-                        }
-                        return if has_shift {
-                            "key_tap:shift+tab->pty".to_owned()
-                        } else {
-                            "key_tap:tab->pty".to_owned()
                         };
                     }
                     if !self.any_overlay_open()
@@ -19399,12 +18721,6 @@ impl BoringShell {
                             "session_picker_name",
                         );
                     }
-                    if let Some((sid, target)) = self.focused_contextual_pty_target() {
-                        if let Some(tkey) = arrow_dir_to_terminal_key(dir) {
-                            self.send_key_to_contextual_pty(&sid, tkey, term_mods);
-                        }
-                        return format!("key_tap:{dir}->{target}");
-                    }
                     if self.is_helper_modal_open() && !self.helper_pty_input_active() {
                         let is_select_nav =
                             self.helper_pending_approval.as_ref().is_some_and(|c| {
@@ -19431,112 +18747,72 @@ impl BoringShell {
                             );
                         }
                     }
-                    let is_dbl = self.record_arrow_double_tap(dir, false, now_ms);
-                    if let Some(action) = self.handle_menu_arrow(dir, false, is_dbl, now_ms) {
-                        return action;
+                    if self.focused_contextual_slot().is_none() {
+                        let is_dbl = self.record_arrow_double_tap(dir, false, now_ms);
+                        if let Some(action) = self.handle_menu_arrow(dir, false, is_dbl, now_ms) {
+                            return action;
+                        }
                     }
-                    if self.terminal_pty_input_active() {
+                    if let Some(slot) = self.active_pty_key_slot() {
                         if let Some(tkey) = arrow_dir_to_terminal_key(dir) {
-                            if let Some(bytes) = encode_key_event(
-                                tkey,
-                                term_mods,
-                                self.current_key_event_kind(),
-                                self.terminal().with_vt(|vt| vt.modes()),
-                            ) {
-                                self.terminal_mut().with_vt_mut(|vt| vt.scroll_to_bottom());
-                                self.write_pty_or_mark_offline(&bytes);
-                                return format!("key_tap:{dir}->pty");
+                            let sent = self.send_slot_key(slot, tkey, term_mods, pure_pty);
+                            if sent || slot != TerminalSlotId::Primary {
+                                return format!("key_tap:{dir}->{}", slot_key_target(slot));
                             }
                         }
                     }
                 }
                 "pageup" | "pagedown" => {
                     let is_up = key == "pageup";
-                    let tkey = if is_up {
-                        TerminalKey::PageUp
-                    } else {
-                        TerminalKey::PageDown
-                    };
                     let delta = if is_up { 12 } else { -12 };
-                    if let Some((sid, target)) = self.focused_contextual_pty_target() {
-                        let in_alt = self.terminal_for_session(&sid).is_some_and(|t| {
-                            t.is_attached()
-                                && t.with_vt(|vt| vt.modes()).contains(TermModes::ALT_SCREEN)
-                        });
-                        if in_alt || term_mods.any() {
-                            self.send_key_to_contextual_pty(&sid, tkey, term_mods);
-                            return format!("key_tap:{key}->{target}");
-                        }
-                        if let Some(term) = self.terminal_for_session_mut(&sid) {
-                            term.with_vt_mut(|vt| vt.scroll_lines(delta));
-                        }
-                        return format!("key_tap:{key}->{target}_scroll");
-                    }
-                    if self.terminal_pty_input_active()
-                        && (self
-                            .terminal()
-                            .with_vt(|vt| vt.modes())
-                            .contains(crate::terminal_vt::TermModes::ALT_SCREEN)
-                            || term_mods.any())
-                    {
-                        if let Some(bytes) = encode_key_event(
-                            tkey,
-                            term_mods,
-                            self.current_key_event_kind(),
-                            self.terminal().with_vt(|vt| vt.modes()),
+                    if let Some(slot) = self.focused_pty_input_slot() {
+                        let kind = self.current_key_event_kind();
+                        match self.dispatch_terminal_slot(
+                            slot,
+                            TerminalSlotInput::PageScroll {
+                                is_up,
+                                mods: term_mods,
+                                kind,
+                                lines: delta,
+                            },
                         ) {
-                            self.write_pty_or_mark_offline(&bytes);
-                            return format!("key_tap:{key}->pty");
+                            TerminalSlotInputOutcome::PtyWritten { .. } => {
+                                *pure_pty = true;
+                                return format!("key_tap:{key}->{}", slot_key_target(slot));
+                            }
+                            TerminalSlotInputOutcome::WriteError(_) => {
+                                return format!("key_tap:{key}->{}", slot_key_target(slot));
+                            }
+                            TerminalSlotInputOutcome::LocalChanged => {
+                                return if slot == TerminalSlotId::Primary {
+                                    format!("key_tap:{key}->scroll")
+                                } else {
+                                    format!("key_tap:{key}->{}_scroll", slot_key_target(slot))
+                                };
+                            }
+                            _ => {}
                         }
-                    }
-                    if self.terminal_viewport_focused() {
-                        self.scroll_terminal(delta);
-                        return format!("key_tap:{key}->scroll");
                     }
                 }
                 "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11"
                 | "f12" => {
-                    if let Some((sid, target)) = self.focused_contextual_pty_target() {
+                    if let Some(slot) = self.active_pty_key_slot() {
                         if let Some(tkey) = TerminalKey::from_name(key, has_shift) {
-                            self.send_key_to_contextual_pty(&sid, tkey, term_mods);
-                            return format!("key_tap:{key}->{target}");
-                        }
-                    }
-                    if self.terminal_pty_input_active() {
-                        if let Some(tkey) = TerminalKey::from_name(key, has_shift) {
-                            if let Some(bytes) = encode_key_event(
-                                tkey,
-                                term_mods,
-                                self.current_key_event_kind(),
-                                self.terminal().with_vt(|vt| vt.modes()),
-                            ) {
-                                self.terminal_mut().with_vt_mut(|vt| vt.scroll_to_bottom());
-                                self.write_pty_or_mark_offline(&bytes);
-                                return format!("key_tap:{key}->pty");
+                            let sent = self.send_slot_key(slot, tkey, term_mods, pure_pty);
+                            if sent || slot != TerminalSlotId::Primary {
+                                return format!("key_tap:{key}->{}", slot_key_target(slot));
                             }
                         }
                     }
                 }
                 _ => {
                     if has_alt {
-                        if let Some((sid, target)) = self.focused_contextual_pty_target() {
+                        if let Some(slot) = self.active_pty_key_slot() {
                             if let Some(tkey) = TerminalKey::from_name(key, has_shift) {
-                                self.send_key_to_contextual_pty(&sid, tkey, term_mods);
-                                return format!("alt:{key}->{target}");
-                            }
-                        }
-                    }
-                    if has_alt && self.terminal_pty_input_active() {
-                        if let Some(tkey) = TerminalKey::from_name(key, has_shift) {
-                            if let Some(bytes) = encode_key_event(
-                                tkey,
-                                term_mods,
-                                self.current_key_event_kind(),
-                                self.terminal().with_vt(|vt| vt.modes()),
-                            ) {
-                                self.terminal_mut().with_vt_mut(|vt| vt.scroll_to_bottom());
-                                self.write_pty_or_mark_offline(&bytes);
-                                return format!("alt:{key}->pty");
+                                let sent = self.send_slot_key(slot, tkey, term_mods, pure_pty);
+                                if sent || slot != TerminalSlotId::Primary {
+                                    return format!("alt:{key}->{}", slot_key_target(slot));
+                                }
                             }
                         }
                     }
@@ -19599,10 +18875,16 @@ impl BoringShell {
         let text = self.right_panel.dictations.get(idx)?.text.clone();
         self.set_focused_panel(None);
         self.focused_id = Some("terminal_viewport".to_owned());
-        if self.terminal().is_attached() {
-            self.terminal_mut().surface_mut().clear_selection();
-            self.terminal_mut().with_vt_mut(|vt| vt.scroll_to_bottom());
-            self.paste_pty_or_mark_offline(&text);
+        if self.active_accepts_pty_input() && self.terminal().is_attached() {
+            let _ = self.dispatch_terminal_slot(
+                TerminalSlotId::Primary,
+                TerminalSlotInput::Text {
+                    text: &text,
+                    is_paste: true,
+                    shift_held: false,
+                    key_event_kind: TerminalKeyEventKind::Press,
+                },
+            );
         }
         Some(text)
     }
@@ -19850,7 +19132,7 @@ impl BoringShell {
         }
 
         // 9. Master OwO Helper (`Cmd+K x2` / `Cmd+Shift+K`)
-        if self.is_helper_modal_open() {
+        if self.is_helper_modal_open() && !self.helper_pty_input_active() {
             if let Some(ref card) = self.helper_pending_approval {
                 if card.method == HelperApprovalMethod::Select && !card.options.is_empty() {
                     let len = card.options.len();
@@ -19914,8 +19196,7 @@ impl BoringShell {
                         let next = if dir == "right" {
                             if !self.right_panel.is_open {
                                 self.right_panel.is_open = true;
-                                self.sync_contextual_pool_activity();
-                                let _ = self.sync_visible_contextual_terminal_grid();
+                                let _ = self.sync_workspace_slots(true, false);
                             }
                             PanelFocus::RightPanel
                         } else {
@@ -20223,7 +19504,13 @@ impl BoringShell {
         None
     }
 
-    fn handle_menu_enter(&mut self, has_cmd: bool, has_shift: bool, now_ms: u64) -> Option<String> {
+    fn handle_menu_enter(
+        &mut self,
+        has_cmd: bool,
+        has_shift: bool,
+        now_ms: u64,
+        pure_pty: &mut bool,
+    ) -> Option<String> {
         if self.left_rail.inline_edit().is_some() {
             if let Some(outcome) = self.left_rail.commit_inline_edit() {
                 let action = match &outcome {
@@ -20320,9 +19607,13 @@ impl BoringShell {
             self.top_bar.close_popovers();
             return Some("key_tap:enter->palette_close".to_owned());
         }
-        if let Some((sid, target)) = self.focused_contextual_pty_target() {
+        if let Some(slot) = self
+            .focused_pty_input_slot()
+            .filter(|&s| s != TerminalSlotId::Primary)
+        {
+            let target = slot_key_target(slot);
             if has_cmd {
-                self.write_contextual_pty_or_mark_offline(&sid, b"\n");
+                let _ = self.send_slot_raw(slot, b"\n", pure_pty);
                 return Some(format!("chord:cmd+enter->{target}"));
             }
             let mods = TerminalModifiers {
@@ -20331,10 +19622,10 @@ impl BoringShell {
                 ctrl: false,
                 super_key: false,
             };
-            self.send_key_to_contextual_pty(&sid, TerminalKey::Enter, mods);
+            let _ = self.send_slot_key(slot, TerminalKey::Enter, mods, pure_pty);
             return Some(format!("key_tap:enter->{target}"));
         }
-        if self.is_helper_modal_open() {
+        if self.is_helper_modal_open() && !self.helper_pty_input_active() {
             if let Some(ref card) = self.helper_pending_approval {
                 if card.method == HelperApprovalMethod::Editor && (has_cmd || has_shift) {
                     self.helper_approval_input.insert_char('\n');
@@ -20768,10 +20059,12 @@ impl BoringShell {
         now_ms: u64,
     ) -> String {
         let (logical_width, logical_height) = viewport;
-        let click_in_ctx_term = self
-            .point_in_visible_contextual_terminal(pt, viewport)
-            .is_some();
-        if !self.preserves_ctx_agent_focus(Some(target_id), pt, viewport) {
+        let click_ctx_slot = self
+            .workspace
+            .slot_at_point(pt, false)
+            .map(|s| s.slot)
+            .filter(|&s| s != TerminalSlotId::Primary);
+        if !self.preserves_ctx_agent_focus(Some(target_id), pt) {
             self.right_panel.ctx_agent_focused = false;
         }
         match target_id {
@@ -21089,12 +20382,12 @@ impl BoringShell {
                 self.right_panel.close_ticket();
                 "click:ticket_modal_open_github".to_owned()
             }
-            "keycap_k" => self.apply_key_tap("k", &["cmd".into()], count >= 2, now_ms),
-            "keycap_n" => self.apply_key_tap("n", &["cmd".into()], count >= 2, now_ms),
+            "keycap_k" => self.apply_key_tap("k", &["cmd".into()], count >= 2, now_ms, &mut false),
+            "keycap_n" => self.apply_key_tap("n", &["cmd".into()], count >= 2, now_ms, &mut false),
             "keycap_m" | "telemetry_bar" => {
-                self.apply_key_tap("m", &["cmd".into()], count >= 2, now_ms)
+                self.apply_key_tap("m", &["cmd".into()], count >= 2, now_ms, &mut false)
             }
-            "keycap_u" => self.apply_key_tap("u", &["cmd".into()], false, now_ms),
+            "keycap_u" => self.apply_key_tap("u", &["cmd".into()], false, now_ms, &mut false),
             "keycap_nav" => {
                 self.flash_keycap_tap(
                     KeybarKeyId::CmdNav,
@@ -21105,15 +20398,21 @@ impl BoringShell {
                 self.request_cycle(1);
                 "click:keycap_nav->cycle".to_owned()
             }
-            "keycap_b" => self.apply_key_tap("b", &["cmd".into()], false, now_ms),
+            "keycap_b" => self.apply_key_tap("b", &["cmd".into()], false, now_ms, &mut false),
             "keycap_r" => {
                 if self.shift_held {
-                    self.apply_key_tap("r", &["cmd".into(), "shift".into()], false, now_ms)
+                    self.apply_key_tap(
+                        "r",
+                        &["cmd".into(), "shift".into()],
+                        false,
+                        now_ms,
+                        &mut false,
+                    )
                 } else {
-                    self.apply_key_tap("r", &["cmd".into()], false, now_ms)
+                    self.apply_key_tap("r", &["cmd".into()], false, now_ms, &mut false)
                 }
             }
-            "keycap_slash" => self.apply_key_tap("/", &["cmd".into()], false, now_ms),
+            "keycap_slash" => self.apply_key_tap("/", &["cmd".into()], false, now_ms, &mut false),
             "terminal_reconnect" => {
                 if !self.active_accepts_pty_input() {
                     return "click:terminal_reconnect:ignored_non_pty".to_owned();
@@ -21186,17 +20485,20 @@ impl BoringShell {
                 }
                 "click:helper_input".to_owned()
             }
-            "ctx_agent_input" | "ctx_agent_terminal" => {
-                if self.right_panel.is_open && self.right_panel.ctx_agent.is_some() {
+            "ctx_agent_terminal" => {
+                if self.right_panel.is_open
+                    && !self.any_overlay_open()
+                    && self.right_panel.ctx_agent.is_some()
+                {
                     let _ = self.left_rail.cancel_inline_edit();
                     self.right_panel.ctx_agent_focused = true;
                     self.focused_id = Some("ctx_agent_terminal".to_owned());
-                    self.sync_contextual_pool_activity();
-                    return self.handle_contextual_terminal_click(
+                    let _ = self.sync_workspace_slots(false, false);
+                    return self.handle_slot_click(
+                        TerminalSlotId::RightPanelContext,
                         "ctx_agent_terminal",
                         count,
                         pt,
-                        viewport,
                     );
                 }
                 "click:ctx_agent_terminal".to_owned()
@@ -21204,12 +20506,12 @@ impl BoringShell {
             "helper_terminal" => {
                 if self.helper_pty_input_active() {
                     self.focused_id = Some("helper_terminal".to_owned());
-                    self.sync_contextual_pool_activity();
-                    return self.handle_contextual_terminal_click(
+                    let _ = self.sync_workspace_slots(false, false);
+                    return self.handle_slot_click(
+                        TerminalSlotId::BuddyModalContext,
                         "helper_terminal",
                         count,
                         pt,
-                        viewport,
                     );
                 }
                 "click:helper_terminal".to_owned()
@@ -21230,15 +20532,33 @@ impl BoringShell {
             ),
             "term_search_bar" => "click:term_search_bar".to_owned(),
             "term_search_prev" => {
-                let _ = self.focused_terminal_mut().surface_mut().search_prev();
+                let slot = self
+                    .terminal_shortcut_slot()
+                    .unwrap_or(TerminalSlotId::Primary);
+                let _ = self.dispatch_terminal_slot(
+                    slot,
+                    TerminalSlotInput::Search(TerminalSearchOp::Prev),
+                );
                 "click:term_search_prev".to_owned()
             }
             "term_search_next" => {
-                let _ = self.focused_terminal_mut().surface_mut().search_next();
+                let slot = self
+                    .terminal_shortcut_slot()
+                    .unwrap_or(TerminalSlotId::Primary);
+                let _ = self.dispatch_terminal_slot(
+                    slot,
+                    TerminalSlotInput::Search(TerminalSearchOp::Next),
+                );
                 "click:term_search_next".to_owned()
             }
             "term_search_close" => {
-                self.focused_terminal_mut().surface_mut().close_search();
+                let slot = self
+                    .terminal_shortcut_slot()
+                    .unwrap_or(TerminalSlotId::Primary);
+                let _ = self.dispatch_terminal_slot(
+                    slot,
+                    TerminalSlotInput::Search(TerminalSearchOp::Close),
+                );
                 "click:term_search_close".to_owned()
             }
             "right_tab_tickets" => {
@@ -21376,6 +20696,7 @@ impl BoringShell {
             "helper_modal_close" => {
                 self.active_overlay = ActiveOverlay::None;
                 self.clear_keycap_flash();
+                let _ = self.sync_workspace_slots(false, false);
                 "click:helper_modal_close".to_owned()
             }
             "session_picker_close" => {
@@ -21459,7 +20780,7 @@ impl BoringShell {
                 self.session_picker_name_editor.clear();
                 self.session_picker_name_selecting = false;
                 self.session_picker_preset_creator = None;
-                self.apply_key_tap("n", &["cmd".into(), "shift".into()], false, now_ms)
+                self.apply_key_tap("n", &["cmd".into(), "shift".into()], false, now_ms, &mut false)
             }
             "session_picker_new" => {
                 self.active_overlay = ActiveOverlay::None;
@@ -21468,18 +20789,27 @@ impl BoringShell {
                 let id = self.spawn_quick_session(now_ms);
                 format!("click:session_picker_new:{id}")
             }
-            other if other.starts_with("term_link_") && click_in_ctx_term => {
-                let target = if self.is_helper_modal_open() {
-                    self.focused_id = Some("helper_terminal".to_owned());
-                    "helper_terminal"
+            other if other.starts_with("term_link_")
+                && click_ctx_slot.is_some_and(|slot| match slot {
+                    TerminalSlotId::RightPanelContext => {
+                        self.right_panel.is_open && !self.any_overlay_open()
+                    }
+                    TerminalSlotId::BuddyModalContext => self.helper_pty_input_active(),
+                    TerminalSlotId::Primary => false,
+                }) =>
+            {
+                if let Some(slot) = click_ctx_slot {
+                    let target = slot_key_target(slot);
+                    if slot == TerminalSlotId::RightPanelContext {
+                        let _ = self.left_rail.cancel_inline_edit();
+                        self.right_panel.ctx_agent_focused = true;
+                    }
+                    self.focused_id = Some(target.to_owned());
+                    let _ = self.sync_workspace_slots(false, false);
+                    self.handle_slot_click(slot, target, count, pt)
                 } else {
-                    let _ = self.left_rail.cancel_inline_edit();
-                    self.right_panel.ctx_agent_focused = true;
-                    self.focused_id = Some("ctx_agent_terminal".to_owned());
-                    "ctx_agent_terminal"
-                };
-                self.sync_contextual_pool_activity();
-                self.handle_contextual_terminal_click(target, count, pt, viewport)
+                    format!("click:{other}")
+                }
             }
             other
                 if other.starts_with("term_link_")
@@ -21520,40 +20850,34 @@ impl BoringShell {
         }
     }
 
-    fn handle_contextual_terminal_click(
+    fn handle_slot_click(
         &mut self,
+        slot: TerminalSlotId,
         target_id: &str,
         count: u8,
         pt: (f64, f64),
-        viewport: (u32, u32),
     ) -> String {
-        self.sync_contextual_terminal_surface_rect(viewport);
         let mods = self.current_terminal_modifiers();
         let shift_held = self.shift_held;
-        let ctx_agent_selecting = self.ctx_agent_selecting;
-        if let Some(sid) = self.focused_contextual_pty_session_id() {
-            if let Some(term) = self.terminal_for_session_mut(&sid) {
-                let was_selecting = term.surface().is_selecting();
-                if count >= 2 {
-                    let _ = term.surface_mut().handle_click_count(pt, u32::from(count), mods);
-                    if !was_selecting {
-                        term.surface_mut().handle_pointer_up();
-                    }
-                    return format!("click:{target_id}:x{count}");
-                }
-                if shift_held && term.surface().selection().is_some() {
-                    let _ = term.surface_mut().handle_click_count(pt, 1, mods);
-                    if !was_selecting {
-                        term.surface_mut().handle_pointer_up();
-                    }
-                    return format!("click:{target_id}:shift_extend");
-                }
-                if !was_selecting && !ctx_agent_selecting {
-                    term.surface_mut().clear_selection();
-                }
-            }
+        match self.dispatch_terminal_slot(
+            slot,
+            TerminalSlotInput::PointerClick {
+                pt,
+                count,
+                mods,
+                shift_held,
+            },
+        ) {
+            TerminalSlotInputOutcome::Clicked {
+                multi_count: Some(c),
+                ..
+            } => format!("click:{target_id}:x{c}"),
+            TerminalSlotInputOutcome::Clicked {
+                shift_extended: true,
+                ..
+            } => format!("click:{target_id}:shift_extend"),
+            _ => format!("click:{target_id}"),
         }
-        format!("click:{target_id}")
     }
 
     fn handle_terminal_viewport_click(
@@ -21593,32 +20917,15 @@ impl BoringShell {
                 .intersects(crate::terminal_vt::TermModes::MOUSE_MODE);
         if !self.any_overlay_open() && !self.cmd_held() && !pty_mouse_active {
             self.sync_terminal_surface_rect(viewport);
-            let mods = self.current_terminal_modifiers();
-            let was_selecting = self.terminal().surface().is_selecting();
             if count >= 2 {
                 self.link_press = None;
-                let _ = self.terminal_mut().surface_mut().handle_click_count(
-                    pt,
-                    u32::from(count),
-                    mods,
-                );
-                if !was_selecting {
-                    self.terminal_mut().surface_mut().handle_pointer_up();
-                }
-                return format!("click:{target_id}:x{count}");
             }
-            if self.shift_held && self.terminal().surface().selection().is_some() {
-                let _ = self
-                    .terminal_mut()
-                    .surface_mut()
-                    .handle_click_count(pt, 1, mods);
-                if !was_selecting {
-                    self.terminal_mut().surface_mut().handle_pointer_up();
-                }
-                return format!("click:{target_id}:shift_extend");
-            }
+            return self.handle_slot_click(TerminalSlotId::Primary, target_id, count, pt);
         }
-        self.terminal_mut().surface_mut().clear_selection();
+        let _ = self.dispatch_terminal_slot(
+            TerminalSlotId::Primary,
+            TerminalSlotInput::ClearSelection,
+        );
         format!("click:{target_id}")
     }
 
@@ -22125,67 +21432,35 @@ fn arrow_dir_to_terminal_key(dir: &str) -> Option<TerminalKey> {
     }
 }
 
-fn embedded_terminal_content_rect(outer: Rect) -> Rect {
-    let p = crate::terminal_surface::sanitize_pane(outer);
-    const INSET: f64 = 2.0;
-    Rect::new(
-        p.x + INSET,
-        p.y + INSET,
-        (p.width - INSET * 2.0).max(0.0),
-        (p.height - INSET * 2.0).max(0.0),
-    )
-}
-
-struct EmbeddedSurfaceSlot {
-    rect: Rect,
-    bg_id: &'static str,
-    base_z: u8,
-}
-
-fn append_embedded_terminal_surface(
-    term: &TerminalSession,
-    slot: EmbeddedSurfaceSlot,
-    theme: &ResolvedTheme,
-    opts: TerminalRenderOptions<'_>,
-    scene: &mut RenderScene,
-    hit_rects: &mut Vec<LayoutRect>,
-) {
-    let content = embedded_terminal_content_rect(slot.rect);
-    if content.width <= 0.0 || content.height <= 0.0 {
-        return;
+const fn slot_key_target(slot: TerminalSlotId) -> &'static str {
+    match slot {
+        TerminalSlotId::Primary => "pty",
+        TerminalSlotId::RightPanelContext => "ctx_agent_terminal",
+        TerminalSlotId::BuddyModalContext => "helper_terminal",
     }
-    let glow_start = scene.glows.len();
-    let quad_start = scene.quads.len();
-    let sprite_start = scene.sprites.len();
-    let text_start = scene.texts.len();
-    scene.push_quad(
-        SceneQuad::new(
-            slot.bg_id,
-            "terminal_surface_bg",
-            content.x,
-            content.y,
-            content.width,
-            content.height,
-            theme.tokens.term_bg,
-        )
-        .with_z_layer(Z_PANEL),
-    );
-    term.surface()
-        .append_surface_scene_in_rect_with_options(content, opts, theme, scene, hit_rects);
-    if slot.base_z != Z_PANEL {
-        let delta = slot.base_z.saturating_sub(Z_PANEL);
-        for g in &mut scene.glows[glow_start..] {
-            g.z_layer = g.z_layer.saturating_add(delta);
-        }
-        for q in &mut scene.quads[quad_start..] {
-            q.z_layer = q.z_layer.saturating_add(delta);
-        }
-        for s in &mut scene.sprites[sprite_start..] {
-            s.z_layer = s.z_layer.saturating_add(delta);
-        }
-        for t in &mut scene.texts[text_start..] {
-            t.z_layer = t.z_layer.saturating_add(delta);
-        }
+}
+
+const fn slot_text_target(slot: TerminalSlotId) -> &'static str {
+    match slot {
+        TerminalSlotId::Primary => "pty_stream",
+        TerminalSlotId::RightPanelContext => "ctx_agent_terminal",
+        TerminalSlotId::BuddyModalContext => "helper_terminal",
+    }
+}
+
+const fn slot_search_target(slot: TerminalSlotId) -> &'static str {
+    match slot {
+        TerminalSlotId::Primary => "terminal_search",
+        TerminalSlotId::RightPanelContext => "ctx_agent_terminal_search",
+        TerminalSlotId::BuddyModalContext => "helper_terminal_search",
+    }
+}
+
+const fn slot_scroll_prefix(slot: TerminalSlotId) -> &'static str {
+    match slot {
+        TerminalSlotId::Primary => "terminal",
+        TerminalSlotId::RightPanelContext => "ctx_agent",
+        TerminalSlotId::BuddyModalContext => "helper_terminal",
     }
 }
 
@@ -25029,7 +24304,7 @@ mod helper_intent_tests {
         assert_eq!(shell.left_rail().active_session_id(), "print:x1c-lab");
 
         // 3. Cmd+R while a print tile is focused must NOT queue ReconnectActive.
-        let _ = shell.apply_key_tap("r", &["cmd".to_owned()], false, 100);
+        let _ = shell.apply_key_tap("r", &["cmd".to_owned()], false, 100, &mut false);
         let cmd_r_actions = shell.take_pty_actions();
         assert!(
             !cmd_r_actions
@@ -25552,7 +24827,7 @@ mod helper_intent_tests {
         // 2. Manual inline rename pins the session; subsequent passive OSC 2 cannot clobber it.
         assert!(shell.left_rail_mut().start_rename_session(&s1));
         shell.left_rail_mut().set_edit_draft("Payments On-Call");
-        let _ = shell.handle_menu_enter(false, false, 1_000);
+        let _ = shell.handle_menu_enter(false, false, 1_000, &mut false);
         assert!(shell.left_rail().is_session_title_pinned(&s1));
         assert_eq!(
             shell.left_rail().effective_title_for_id(&s1),
@@ -26119,6 +25394,181 @@ mod helper_intent_tests {
         shell.right_panel_mut().tickets[0].sessions[0].is_active = false;
         shell.right_panel_mut().tickets[0].sessions[1].is_active = true;
         assert_ne!(fp_before_active, shell.hit_rects_fingerprint(1440, 900));
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_691_review_regressions_overlay_visibility_helper_close_search_and_ime_scope()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::AtomicUsize;
+
+        let mut shell = BoringShell::with_v16_demo_workspace();
+        let clock = crate::clock::ManualClock::new(10_000);
+        let pool = crate::pty_pool::PtyWorkerPool::new(
+            1,
+            std::sync::Arc::new({
+                let n = std::sync::Arc::new(AtomicUsize::new(0));
+                move || {
+                    let _ = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }),
+        )?;
+        shell.set_pty_worker_pool(pool);
+
+        // 1. Live RightPanelContext stays rendered behind non-blocking popovers/modals
+        //    (does not flash back to ctx_agent_terminal_placeholder).
+        let pv_payload = serde_json::json!({
+            "device_id": "h2c",
+            "device_name": "Bambu H2C",
+            "state": "printing",
+            "stage": "Printing",
+            "progress_pct": 50
+        });
+        let pv = crate::print_view::PrintViewState::from_state_payload(
+            pv_payload.as_object().ok_or("pv obj")?,
+        )
+        .ok_or("valid pv")?;
+        shell.surfaces_mut().insert_print_view(pv);
+        shell.left_rail_mut().upsert_surface_tile(
+            crate::surface_registry::print_tile_from_rail_args(
+                "print:h2c",
+                "Bambu H2C",
+                "printing",
+            ),
+        );
+        assert!(shell.select_session("print:h2c"));
+        shell.right_panel_mut().is_open = true;
+        shell.bind_contextual_pty_session("print:h2c", "ctx-h2c", Some("CLAUDE · LOW"));
+        let (c_client, _c_peer) = UnixStream::pair()?;
+        shell.attach_pty_stream_for_session("ctx-h2c", c_client)?;
+        let (scene_base, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+        assert!(
+            !scene_base
+                .texts
+                .iter()
+                .any(|t| t.id == "ctx_agent_terminal_placeholder"),
+            "attached contextual terminal must replace placeholder"
+        );
+        // Open Auth popover (`Cmd+U`): right-panel contextual terminal must stay rendered.
+        let _ = shell.inject_batch(
+            &InjectBatchParams {
+                surface: Some("mux".into()),
+                events: vec![InjectEvent::KeyTap {
+                    key: "u".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                }],
+                ..InjectBatchParams::default()
+            },
+            &clock,
+        )?;
+        assert!(shell.top_bar().auth_popover_open);
+        let (scene_pop, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+        assert!(
+            !scene_pop
+                .texts
+                .iter()
+                .any(|t| t.id == "ctx_agent_terminal_placeholder"),
+            "opening Auth popover must not blank RightPanelContext back to placeholder"
+        );
+
+        // 2. BuddyModalContext: Cmd+A and Cmd+Enter with open search must NOT mutate hidden
+        //    helper_editor, and clicking helper_modal_close must deactivate ctx-buddy in the pool.
+        shell.close_all_overlays();
+        shell.open_helper_modal();
+        shell.bind_contextual_pty_session("buddy:workspace", "ctx-buddy", Some("CODEX · LOW"));
+        let (b_client, _b_peer) = UnixStream::pair()?;
+        shell.attach_pty_stream_for_session("ctx-buddy", b_client)?;
+        let _ = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+        assert!(
+            shell
+                .workspace
+                .session("ctx-buddy")
+                .is_some_and(|s| s.is_attached())
+        );
+        assert_eq!(
+            shell
+                .workspace
+                .slot(TerminalSlotId::BuddyModalContext)
+                .session_id,
+            Some("ctx-buddy")
+        );
+        // Open search inside BuddyModalContext and send Cmd+A + Cmd+Enter.
+        let search_batch = InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: "f".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "a".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "Enter".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+            ],
+            ..InjectBatchParams::default()
+        };
+        let search_out = shell.inject_batch(&search_batch, &clock)?;
+        assert_ne!(
+            search_out.dispatched[1].action, "chord:cmd+a->helper_select_all",
+            "Cmd+A in BuddyModalContext search must not fall through to hidden helper_editor"
+        );
+        assert_ne!(
+            search_out.dispatched[2].action, "chord:cmd+enter->helper_newline",
+            "Cmd+Enter in BuddyModalContext search must not insert newline into hidden helper_editor"
+        );
+        assert!(shell.helper_editor.is_empty());
+
+        // Clicking helper_modal_close must unmount BuddyModalContext and deactivate pool slot immediately.
+        let close_out = shell.inject_batch(
+            &InjectBatchParams {
+                surface: Some("mux".into()),
+                events: vec![InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("helper_modal_close".into()),
+                    meta: false,
+                }],
+                ..InjectBatchParams::default()
+            },
+            &clock,
+        )?;
+        assert_eq!(close_out.dispatched[0].action, "click:helper_modal_close");
+        assert_eq!(
+            shell
+                .workspace
+                .slot(TerminalSlotId::BuddyModalContext)
+                .session_id,
+            None
+        );
+
+        // 3. Clearing right-panel contextual focus must NOT wipe live Primary IME preedit.
+        let primary_id = shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.kind != SessionKind::Print)
+            .map(|s| s.id.clone())
+            .ok_or("missing primary session")?;
+        assert!(shell.select_session(&primary_id));
+        shell.set_ime_preedit(Some("東京".into()));
+        assert_eq!(shell.terminal().surface().ime_preedit(), Some("東京"));
+        shell.clear_ctx_agent_focus();
+        assert_eq!(
+            shell.terminal().surface().ime_preedit(),
+            Some("東京"),
+            "clear_ctx_agent_focus must only clear RightPanelContext IME, never Primary"
+        );
         Ok(())
     }
 }

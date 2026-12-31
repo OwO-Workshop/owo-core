@@ -1527,10 +1527,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if !initial_bytes.is_empty() {
             if framed || is_pooled {
                 self.replay_bytes.remove(&key);
-            } else if self.shell.terminal().session_id() == key || key.is_empty() {
-                self.shell.terminal_mut().feed_replay_bytes(&initial_bytes);
-                self.replay_bytes.remove(&key);
-            } else if is_contextual {
+            } else if self.shell.terminal().session_id() == key || key.is_empty() || is_contextual {
                 if let Some(term) = self.shell.terminal_for_session_mut(&key) {
                     term.feed_replay_bytes(&initial_bytes);
                 }
@@ -6395,9 +6392,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     ) -> Result<(RenderScene, Vec<LayoutRect>), RenderError> {
         let _metric = owo_ctl::metrics::span("mux", "mux.build_scene");
         let _ = self.poll_print_shm();
-        if self.shell.terminal().is_pooled() {
-            self.shell.terminal_mut().sync_from_slot();
-        }
+        self.shell.sync_visible_terminals_from_slots();
         let _ = self.sync_active_session_scope();
         let _ = self.sync_live_session_statuses(0);
         self.session_status_dirty = false;
