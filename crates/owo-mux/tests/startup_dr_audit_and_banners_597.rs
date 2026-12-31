@@ -505,13 +505,14 @@ fn fresh_db_startup_auto_audits_dr_and_right_panel_cta_unlocks_documents_tickets
             Ok(())
         })
         .spawn()?;
-    let shared = Arc::clone(fixture.runtime());
+    let shared = Arc::clone(fixture.controller());
 
     let res = (|| -> TestResult {
         // 1. Fresh DB auto-audit publishes stable DR -> Mux transitions from DrUnaudited to
         //    PermissionUnapproved with structured Right Panel card and 0 probe/helper calls.
         until(Duration::from_secs(5), || {
             shared.lock().ok().is_some_and(|g| {
+                let g = g.runtime();
                 g.tcc_gate().dr_state() == TccDrState::Stable
                     && g.shell().right_panel().tcc_card.as_ref().is_some_and(|c| {
                         c.folder == TccProtectedFolder::Documents
@@ -529,7 +530,7 @@ fn fresh_db_startup_auto_audits_dr_and_right_panel_cta_unlocks_documents_tickets
         //    with EXACTLY ONE workspace_refresh helper invocation!
         {
             let mut g = shared.lock().map_err(|_| "lock")?;
-            let (_, rects) = g.build_scene(1440, 900, 1.0)?;
+            let (_, rects) = g.runtime_mut().build_scene(1440, 900, 1.0)?;
             assert!(
                 rects.iter().any(|r| r.id == "right_tickets_empty_cta"),
                 "expected clickable right_tickets_empty_cta in Right Panel"
@@ -538,6 +539,7 @@ fn fresh_db_startup_auto_audits_dr_and_right_panel_cta_unlocks_documents_tickets
         let _ = fixture.click_target("right_tickets_empty_cta")?;
         until(Duration::from_secs(5), || {
             shared.lock().ok().is_some_and(|g| {
+                let g = g.runtime();
                 g.shell().right_panel().tcc_card.is_none()
                     && g.shell()
                         .right_panel()
@@ -612,14 +614,14 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
                 Ok(())
             })
             .spawn()?;
-        let shared = Arc::clone(fixture.runtime());
+        let shared = Arc::clone(fixture.controller());
 
         let res = (|| -> TestResult {
             until_msg(Duration::from_secs(5), "Part A1: Mux fallback -> Stable", || {
                 shared
                     .lock()
                     .ok()
-                    .is_some_and(|g| g.tcc_gate().dr_state() == TccDrState::Stable)
+                    .is_some_and(|g| g.runtime().tcc_gate().dr_state() == TccDrState::Stable)
             })?;
             thread::sleep(Duration::from_millis(150));
             assert_eq!(
@@ -698,11 +700,12 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
                 Ok(())
             })
             .spawn()?;
-        let shared = Arc::clone(fixture.runtime());
+        let shared = Arc::clone(fixture.controller());
 
         let res = (|| -> TestResult {
             until_msg(Duration::from_secs(5), "Part A2: initial DrUnaudited card", || {
                 shared.lock().ok().is_some_and(|g| {
+                    let g = g.runtime();
                     g.tcc_gate().dr_state() == TccDrState::Unaudited
                         && g.shell().right_panel().tcc_card.as_ref().is_some_and(|c| {
                             c.folder == TccProtectedFolder::Documents
@@ -717,6 +720,7 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
             let _ = fixture.press_key("r", true, false)?;
             until_msg(Duration::from_secs(5), "Part A2: Cmd+R audit+unlock -> #597 ticket", || {
                 shared.lock().ok().is_some_and(|g| {
+                    let g = g.runtime();
                     g.tcc_gate().dr_state() == TccDrState::Stable
                         && g.shell().right_panel().tcc_card.is_none()
                         && g.shell()
@@ -800,11 +804,12 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
                 Ok(())
             })
             .spawn()?;
-        let shared = Arc::clone(fixture.runtime());
+        let shared = Arc::clone(fixture.controller());
 
         let res = (|| -> TestResult {
             until_msg(Duration::from_secs(5), "Part B: adhoc -> DrUnstable card", || {
                 shared.lock().ok().is_some_and(|g| {
+                    let g = g.runtime();
                     g.tcc_gate().dr_state() == TccDrState::Unstable
                         && g.shell().right_panel().tcc_card.as_ref().is_some_and(|c| {
                             c.reason == TccGateBlockReason::DrUnstable
@@ -816,7 +821,7 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
             // Explicit Cmd+R while DrUnstable MUST NOT bypass, probe, or spawn helpers.
             {
                 let mut g = shared.lock().map_err(|_| "lock")?;
-                let (_, rects) = g.build_scene(1440, 900, 1.0)?;
+                let (_, rects) = g.runtime_mut().build_scene(1440, 900, 1.0)?;
                 assert!(
                     !rects.iter().any(|r| r.id == "right_tickets_empty_cta"),
                     "DrUnstable card must NOT render an Unlock bypass CTA"
@@ -829,7 +834,7 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
             {
                 let g = shared.lock().map_err(|_| "lock")?;
                 assert_eq!(
-                    g.shell().monitor_wire().mode(),
+                    g.runtime().shell().monitor_wire().mode(),
                     MonitorOverlay::Monitor,
                     "clicking Open ⌘M Health CTA must open ⌘M Monitor"
                 );

@@ -105,11 +105,14 @@ fn wait_for_service(
 }
 
 fn visible_screen_text(
-    rt: &Arc<Mutex<MuxRuntime<SceneRasterTarget, UptimeClock, MockAudioBackend>>>,
+    ctrl: &Arc<
+        Mutex<owo_mux::mux_controller::MuxController<SceneRasterTarget, UptimeClock, MockAudioBackend>>,
+    >,
 ) -> String {
-    rt.lock().map_or_else(
+    ctrl.lock().map_or_else(
         |_| String::new(),
-        |mut g| {
+        |mut c| {
+            let g = c.runtime_mut();
             let _ = g.poll_active_terminal();
             g.shell()
                 .terminal()
@@ -148,7 +151,9 @@ fn ticket_308_mux_starts_offline_and_recovers_after_owod_restart_within_10s() ->
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/packs/biomes/ancient-temple"),
         rt_val.shell_mut().palette_registry_mut(),
     )?;
-    let rt = Arc::new(Mutex::new(rt_val));
+    let rt = Arc::new(Mutex::new(owo_mux::mux_controller::MuxController::new(
+        rt_val,
+    )));
     let mux_stop = Arc::new(AtomicBool::new(false));
     let mux_thread = {
         let sock = sock_path.clone();
@@ -162,14 +167,15 @@ fn ticket_308_mux_starts_offline_and_recovers_after_owod_restart_within_10s() ->
     while Instant::now() < offline_deadline {
         if rt
             .lock()
-            .is_ok_and(|g| g.hub_connection_state() == HubConnectionState::Reconnecting)
+            .is_ok_and(|c| c.runtime().hub_connection_state() == HubConnectionState::Reconnecting)
         {
             break;
         }
         thread::sleep(Duration::from_millis(20));
     }
     {
-        let mut g = rt.lock().map_err(|_| "rt lock")?;
+        let mut c = rt.lock().map_err(|_| "rt lock")?;
+        let g = c.runtime_mut();
         assert_eq!(g.hub_connection_state(), HubConnectionState::Reconnecting);
         assert!(!g.is_session_control_connected());
         assert!(g.request_session_switch("sess-a").is_err());
@@ -200,13 +206,14 @@ fn ticket_308_mux_starts_offline_and_recovers_after_owod_restart_within_10s() ->
         "session_create",
         json!({ "session_id": "sess-b", "title": "beta", "program": "/bin/sh", "cols": 80, "rows": 24 }),
     )?;
-    if let Ok(mut g) = rt.lock() {
-        g.trigger_live_refresh();
+    if let Ok(mut c) = rt.lock() {
+        c.runtime_mut().trigger_live_refresh();
     }
 
     let hydrate_deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < hydrate_deadline {
-        let ready = rt.lock().is_ok_and(|g| {
+        let ready = rt.lock().is_ok_and(|c| {
+            let g = c.runtime();
             g.hub_connection_state() == HubConnectionState::Connected
                 && g.is_session_control_connected()
                 && g.shell()
@@ -233,7 +240,8 @@ fn ticket_308_mux_starts_offline_and_recovers_after_owod_restart_within_10s() ->
     )?;
     let attach_deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < attach_deadline {
-        if rt.lock().is_ok_and(|g| {
+        if rt.lock().is_ok_and(|c| {
+            let g = c.runtime();
             g.shell().left_rail().active_session_id() == "sess-a"
                 && g.shell().terminal().is_attached()
         }) {
@@ -242,8 +250,10 @@ fn ticket_308_mux_starts_offline_and_recovers_after_owod_restart_within_10s() ->
         thread::sleep(Duration::from_millis(20));
     }
     {
-        let mut g = rt.lock().map_err(|_| "rt lock")?;
-        let _ = g.write_active_terminal(b"echo BEFORE_OWOD_RESTART_MARKER\n")?;
+        let mut c = rt.lock().map_err(|_| "rt lock")?;
+        let _ = c
+            .runtime_mut()
+            .write_active_terminal(b"echo BEFORE_OWOD_RESTART_MARKER\n")?;
     }
     let before_deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < before_deadline
@@ -263,7 +273,8 @@ fn ticket_308_mux_starts_offline_and_recovers_after_owod_restart_within_10s() ->
 
     let disconn_deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < disconn_deadline {
-        if rt.lock().is_ok_and(|g| {
+        if rt.lock().is_ok_and(|c| {
+            let g = c.runtime();
             !g.is_session_control_connected()
                 && g.hub_connection_state() == HubConnectionState::Reconnecting
         }) {
@@ -272,7 +283,8 @@ fn ticket_308_mux_starts_offline_and_recovers_after_owod_restart_within_10s() ->
         thread::sleep(Duration::from_millis(25));
     }
     {
-        let mut g = rt.lock().map_err(|_| "rt lock")?;
+        let mut c = rt.lock().map_err(|_| "rt lock")?;
+        let g = c.runtime_mut();
         assert!(!g.is_session_control_connected());
         assert_eq!(g.hub_connection_state(), HubConnectionState::Reconnecting);
         assert!(g.request_session_switch("sess-b").is_err());
@@ -292,19 +304,24 @@ fn ticket_308_mux_starts_offline_and_recovers_after_owod_restart_within_10s() ->
     // the rebuilt `SessionControl` client worker -> `owod` -> `mux.session_select`.
     let sc_deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < sc_deadline {
-        if rt.lock().is_ok_and(|g| g.is_session_control_connected()) {
+        if rt
+            .lock()
+            .is_ok_and(|c| c.runtime().is_session_control_connected())
+        {
             break;
         }
         thread::sleep(Duration::from_millis(20));
     }
     {
-        let mut g = rt.lock().map_err(|_| "rt lock")?;
-        g.request_session_switch("sess-b")
+        let mut c = rt.lock().map_err(|_| "rt lock")?;
+        c.runtime_mut()
+            .request_session_switch("sess-b")
             .map_err(|e| format!("expected rebuilt SessionControl switch to succeed: {e}"))?;
     }
     let attach_b_deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < attach_b_deadline {
-        if rt.lock().is_ok_and(|g| {
+        if rt.lock().is_ok_and(|c| {
+            let g = c.runtime();
             g.shell().left_rail().active_session_id() == "sess-b"
                 && g.shell().terminal().is_attached()
         }) {
@@ -315,6 +332,7 @@ fn ticket_308_mux_starts_offline_and_recovers_after_owod_restart_within_10s() ->
     assert_eq!(
         rt.lock()
             .map_err(|_| "rt lock")?
+            .runtime()
             .shell()
             .left_rail()
             .active_session_id(),
@@ -322,7 +340,8 @@ fn ticket_308_mux_starts_offline_and_recovers_after_owod_restart_within_10s() ->
         "rebuilt SessionControl must switch active session to sess-b via owod"
     );
     {
-        let mut g = rt.lock().map_err(|_| "rt lock")?;
+        let mut c = rt.lock().map_err(|_| "rt lock")?;
+        let g = c.runtime_mut();
         assert!(g.is_session_control_connected());
         assert_eq!(g.hub_connection_state(), HubConnectionState::Connected);
         let _ = g.write_active_terminal(b"echo AFTER_OWOD_RESTART_OK\n")?;
@@ -426,7 +445,9 @@ fn ticket_318_buddy_shm_attaches_in_fun_respects_buddy_enabled_and_surfaces_forc
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/packs/biomes/ancient-temple"),
         rt_val.shell_mut().palette_registry_mut(),
     )?;
-    let rt = Arc::new(Mutex::new(rt_val));
+    let rt = Arc::new(Mutex::new(owo_mux::mux_controller::MuxController::new(
+        rt_val,
+    )));
     let mux_thread = {
         let sock = sock_path.clone();
         let rt_c = Arc::clone(&rt);
@@ -756,7 +777,7 @@ fn ticket_318_stream_close_frees_owod_quota_beyond_32_streams_and_session_list_e
         .attach_to_hub(&hub)
         .staged_packs(true)
         .spawn()?;
-    let rt = Arc::clone(fixture.runtime());
+    let rt = Arc::clone(fixture.controller());
 
     // 1. Wait for retry after first session_list failure -> hydrates "live-existing" with ZERO orphan session_create!
     until_with(Duration::from_secs(6), || {
@@ -770,7 +791,7 @@ fn ticket_318_stream_close_frees_owod_quota_beyond_32_streams_and_session_list_e
 
     // 2. Trigger macOS wake -> ptyd.box_wake RPC.
     if let Ok(mut g) = rt.lock() {
-        g.request_box_wake();
+        g.runtime_mut().request_box_wake();
     }
     until_with(Duration::from_secs(3), || {
         Ok(box_wake_calls.load(Ordering::SeqCst) >= 1)
@@ -781,10 +802,12 @@ fn ticket_318_stream_close_frees_owod_quota_beyond_32_streams_and_session_list_e
     for target_open in 2..=37usize {
         // Wait until attached before detaching so each cycle opens and closes a real owod stream slot.
         until_with(Duration::from_secs(3), || {
-            Ok(rt.lock().is_ok_and(|g| g.shell().terminal().is_attached()))
+            Ok(rt
+                .lock()
+                .is_ok_and(|g| g.runtime().shell().terminal().is_attached()))
         })?;
         if let Ok(mut g) = rt.lock() {
-            g.shell_mut().terminal_mut().detach_stream();
+            g.runtime_mut().shell_mut().terminal_mut().detach_stream();
         }
         until_with(Duration::from_secs(3), || {
             Ok(stream_opens.load(Ordering::SeqCst) >= target_open)
@@ -843,12 +866,13 @@ fn ticket_370_cold_boot_detached_local_1_recovers_and_close_all_stays_zero() -> 
         .staged_packs(true)
         .use_live_host_probe()
         .spawn()?;
-    let rt = Arc::clone(fixture.runtime());
+    let rt = Arc::clone(fixture.controller());
 
     // 1. Cold boot MUST auto-create a fresh non-conflicting session and attach a live PTY.
     let mut active_sid = String::new();
     until_with(Duration::from_secs(6), || {
         let guard = rt.lock().map_err(|_| "rt lock")?;
+        let guard = guard.runtime();
         if guard.shell().terminal().is_attached() && guard.live_pty_session_id().is_some() {
             active_sid = guard.shell().left_rail().active_session_id().to_owned();
             return Ok(true);
@@ -863,11 +887,14 @@ fn ticket_370_cold_boot_detached_local_1_recovers_and_close_all_stays_zero() -> 
     // 2. External close-all AFTER initial bootstrap MUST still stay cleanly at 0 live sessions,
     //    and a successful 0-session refresh must clear any stale transient ptyd error.
     if let Ok(mut guard) = rt.lock() {
-        guard.set_last_ptyd_error(Some("UNAVAILABLE: transient error".to_owned()));
+        guard
+            .runtime_mut()
+            .set_last_ptyd_error(Some("UNAVAILABLE: transient error".to_owned()));
     }
     let _ = call_ptyd("session_close", json!({ "session_id": active_sid }))?;
     until_with(Duration::from_secs(5), || {
         let guard = rt.lock().map_err(|_| "rt lock")?;
+        let guard = guard.runtime();
         Ok(guard.shell().left_rail().sessions().is_empty()
             && guard.shell().left_rail().active_session_id().is_empty()
             && !guard.shell().terminal().is_attached()
@@ -880,7 +907,7 @@ fn ticket_370_cold_boot_detached_local_1_recovers_and_close_all_stays_zero() -> 
         "Mux must not respawn zsh after external close-all"
     );
     if let Ok(mut guard) = rt.lock() {
-        let (scene, _) = guard.build_scene(1200, 800, 1.0)?;
+        let (scene, _) = guard.runtime_mut().build_scene(1200, 800, 1.0)?;
         let welcome = scene
             .texts
             .iter()
@@ -1146,11 +1173,12 @@ fn ticket_370_cleared_active_session_bootstraps_and_conflict_retries_without_id(
             Ok(())
         })
         .spawn()?;
-    let rt = Arc::clone(fixture.runtime());
+    let rt = Arc::clone(fixture.controller());
 
     // 1. Cold boot from empty active_session_id auto-creates with session_id=None and attaches.
     until_with(Duration::from_secs(6), || {
         let guard = rt.lock().map_err(|_| "rt lock")?;
+        let guard = guard.runtime();
         Ok(guard.shell().terminal().is_attached()
             && guard.live_pty_session_id() == Some("sess-alloc-1"))
     })?;
@@ -1167,6 +1195,7 @@ fn ticket_370_cleared_active_session_bootstraps_and_conflict_retries_without_id(
     ])?;
     until_with(Duration::from_secs(6), || {
         let guard = rt.lock().map_err(|_| "rt lock")?;
+        let guard = guard.runtime();
         Ok(guard.shell().terminal().is_attached()
             && guard.live_pty_session_id() == Some("sess-alloc-2"))
     })?;
@@ -1196,6 +1225,7 @@ fn ticket_370_cleared_active_session_bootstraps_and_conflict_retries_without_id(
     assert!(
         rt.lock()
             .map_err(|_| "rt poisoned")?
+            .runtime()
             .last_ptyd_error()
             .is_none(),
         "last_ptyd_error must clear after CONFLICT recovery attaches"

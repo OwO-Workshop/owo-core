@@ -27,19 +27,20 @@ fn exercise(entry: Entry, paste: bool, inject_duplicate_leaf: bool) -> Result<Va
     let fixture = MuxControlFixture::builder("clip-mux")
         .attach_to_hub(&hub)
         .spawn()?;
-    let mux = Arc::clone(fixture.runtime());
+    let mux = Arc::clone(fixture.controller());
     let outcome = (|| -> Result<Value> {
         until(|| {
             Ok(mux
                 .lock()
                 .map_err(|_| "mux lock")?
+                .runtime()
                 .shell()
                 .terminal()
                 .is_attached())
         })?;
         let events = {
-            let mut rt = mux.lock().map_err(|_| "mux lock")?;
-            let shell = rt.shell_mut();
+            let mut ctrl = mux.lock().map_err(|_| "mux lock")?;
+            let shell = ctrl.runtime_mut().shell_mut();
             shell
                 .terminal_mut()
                 .feed_bytes("\x1b[2J\x1b[H\x1b[?1000h\x1b[?1006h\x1b[?2004hhello漢".as_bytes());
@@ -90,6 +91,7 @@ fn exercise(entry: Entry, paste: bool, inject_duplicate_leaf: bool) -> Result<Va
         if human {
             mux.lock()
                 .map_err(|_| "mux lock")?
+                .runtime_mut()
                 .inject_in_viewport(&events, 1440, 900)?;
         } else {
             let reply = invoke_frontend(
@@ -106,7 +108,7 @@ fn exercise(entry: Entry, paste: bool, inject_duplicate_leaf: bool) -> Result<Va
             invoke_frontend(entry, &sock, "mux", verb, args)?.ok_or_else(|| "no response".into())
         };
         let selection = if human {
-            json!({"text":mux.lock().map_err(|_|"mux lock")?.shell().copy_selection()})
+            json!({"text":mux.lock().map_err(|_|"mux lock")?.copy_selection()})
         } else {
             invoke("selection", json!({"session":"local-1"}))?
         };
@@ -114,8 +116,8 @@ fn exercise(entry: Entry, paste: bool, inject_duplicate_leaf: bool) -> Result<Va
 
         // Verify Option+Drag rectangular block selection matches identically across UI, CLI, and MCP.
         let block_events = {
-            let mut rt = mux.lock().map_err(|_| "mux lock")?;
-            let shell = rt.shell_mut();
+            let mut ctrl = mux.lock().map_err(|_| "mux lock")?;
+            let shell = ctrl.runtime_mut().shell_mut();
             shell
                 .terminal_mut()
                 .feed_bytes(b"\x1b[2J\x1b[H\x1b[?1000l\x1b[?1006laa bb cc\r\n11 22 33");
@@ -164,6 +166,7 @@ fn exercise(entry: Entry, paste: bool, inject_duplicate_leaf: bool) -> Result<Va
         if human {
             mux.lock()
                 .map_err(|_| "mux lock")?
+                .runtime_mut()
                 .inject_in_viewport(&block_events, 1440, 900)?;
         } else {
             let reply = invoke_frontend(
@@ -177,7 +180,7 @@ fn exercise(entry: Entry, paste: bool, inject_duplicate_leaf: bool) -> Result<Va
             assert_eq!(reply["dispatched_count"], 5, "{reply}");
         }
         let block_selection = if human {
-            json!({"text":mux.lock().map_err(|_|"mux lock")?.shell().copy_selection()})
+            json!({"text":mux.lock().map_err(|_|"mux lock")?.copy_selection()})
         } else {
             invoke("selection", json!({"session":"local-1"}))?
         };
@@ -192,12 +195,13 @@ fn exercise(entry: Entry, paste: bool, inject_duplicate_leaf: bool) -> Result<Va
                 if idx == 1 {
                     mux.lock()
                         .map_err(|_| "mux lock")?
+                        .runtime_mut()
                         .shell_mut()
                         .terminal_mut()
                         .feed_bytes(b"\x1b[?2004l");
                 }
                 let reply = if human {
-                    json!({"action":mux.lock().map_err(|_|"mux lock")?.shell_mut().paste_clipboard(text)?})
+                    json!({"action":mux.lock().map_err(|_|"mux lock")?.paste_clipboard(text)?})
                 } else {
                     invoke("paste", json!({"session":"local-1","text":text}))?
                 };
@@ -237,7 +241,7 @@ fn exercise(entry: Entry, paste: bool, inject_duplicate_leaf: bool) -> Result<Va
         }
         let rt = mux.lock().map_err(|_| "mux lock")?;
         Ok(
-            json!({"selection":selection,"block_selection":block_selection,"replies":replies,"wire":bytes,"session":rt.shell().terminal().session_id()}),
+            json!({"selection":selection,"block_selection":block_selection,"replies":replies,"wire":bytes,"session":rt.runtime().shell().terminal().session_id()}),
         )
     })();
     fixture.shutdown()?;

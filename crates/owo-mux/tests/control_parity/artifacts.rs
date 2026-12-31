@@ -54,9 +54,10 @@ impl CommandRunner for Viewer {
 
 fn rows(fixture: &MuxControlFixture) -> Result<Vec<owo_ctl::artifacts::ArtifactEntry>> {
     Ok(fixture
-        .runtime()
+        .controller()
         .lock()
         .map_err(|_| "Mux lock")?
+        .runtime()
         .shell()
         .right_panel()
         .artifacts
@@ -120,13 +121,14 @@ fn exercise(
         .use_live_host_probe()
         .initial_cwd(cwd.to_owned())
         .spawn()?;
-    let mux = Arc::clone(fixture.runtime());
+    let mux = Arc::clone(fixture.controller());
 
     let result = (|| -> Result<Value> {
         until(|| {
             Ok(mux
                 .lock()
                 .map_err(|_| "mux lock")?
+                .runtime()
                 .shell()
                 .terminal()
                 .is_attached())
@@ -244,7 +246,15 @@ fn exercise(
                 // Closing and reopening Right Panel via Cmd+B through `mux.inject` must re-fetch
                 // the Files tab without manual ⌘R or internal `.shell_mut()` poking.
                 fixture.press_key("b", true, false)?;
-                until(|| Ok(!mux.lock().map_err(|_| "mux lock")?.shell().right_panel().is_open))?;
+                until(|| {
+                    Ok(!mux
+                        .lock()
+                        .map_err(|_| "mux lock")?
+                        .runtime()
+                        .shell()
+                        .right_panel()
+                        .is_open)
+                })?;
                 fixture.press_key("b", true, false)?;
                 until(|| Ok(rows(&fixture)?.first().is_some_and(|e| e.title == "fresh.txt")))?;
             } else {
@@ -267,11 +277,15 @@ fn exercise(
             daemon.stop();
             thread::sleep(Duration::from_millis(100));
             if human {
-                mux.lock().map_err(|_| "mux lock")?.trigger_live_refresh();
+                mux.lock()
+                    .map_err(|_| "mux lock")?
+                    .runtime_mut()
+                    .trigger_live_refresh();
                 until(|| {
                     Ok(mux
                         .lock()
                         .map_err(|_| "mux lock")?
+                        .runtime()
                         .shell()
                         .right_panel()
                         .artifact_list_error
@@ -374,13 +388,14 @@ fn exercise_set_cwd(entry: Entry, root: &Path, inject_fault_cwd: bool) -> Result
         .use_live_host_probe()
         .initial_cwd(dir_a.clone())
         .spawn()?;
-    let mux = Arc::clone(fixture.runtime());
+    let mux = Arc::clone(fixture.controller());
 
     let result = (|| -> Result<Value> {
         until(|| {
             Ok(mux
                 .lock()
                 .map_err(|_| "mux lock")?
+                .runtime()
                 .shell()
                 .terminal()
                 .is_attached())
@@ -566,13 +581,14 @@ pub(super) fn artifact_list_retries_after_ptyd_reconnect() -> Result {
         .use_live_host_probe()
         .initial_cwd(root)
         .spawn()?;
-    let mux = Arc::clone(fixture.runtime());
+    let mux = Arc::clone(fixture.controller());
 
     let result = (|| -> Result {
         until(|| {
             Ok(mux
                 .lock()
                 .map_err(|_| "mux lock")?
+                .runtime()
                 .shell()
                 .terminal()
                 .is_attached())
@@ -585,6 +601,7 @@ pub(super) fn artifact_list_retries_after_ptyd_reconnect() -> Result {
             Ok(mux
                 .lock()
                 .map_err(|_| "mux lock")?
+                .runtime()
                 .shell()
                 .right_panel()
                 .artifact_list_error
@@ -595,7 +612,8 @@ pub(super) fn artifact_list_retries_after_ptyd_reconnect() -> Result {
         daemon = PtydDaemon::start(socket.clone(), PtydService::open(PtydConfig::in_dir(&data))?)?;
         until(|| Ok(daemon.is_connected()))?;
         until(|| {
-            let guard = mux.lock().map_err(|_| "mux lock")?;
+            let ctrl = mux.lock().map_err(|_| "mux lock")?;
+            let guard = ctrl.runtime();
             Ok(guard.shell().right_panel().artifact_list_error.is_none()
                 && guard
                     .shell()

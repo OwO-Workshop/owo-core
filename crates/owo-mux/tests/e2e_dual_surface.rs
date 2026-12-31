@@ -599,7 +599,9 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         MockAudioBackend::new(),
     )?
     .with_owo_home(captures_dir.clone());
-    let mux_arc = Arc::new(Mutex::new(mux_rt));
+    let mux_arc = Arc::new(Mutex::new(owo_mux::mux_controller::MuxController::new(
+        mux_rt,
+    )));
     let mux_thread = {
         let sock = sock_path.clone();
         let rt = Arc::clone(&mux_arc);

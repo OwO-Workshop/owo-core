@@ -410,12 +410,13 @@ fn live_owod_mux_loop_dispatches_auth_switch_and_confirm_and_hydrates_topbar(
         .attach_to_hub(&hub)
         .clock_ms(1_000)
         .spawn()?;
-    let rt = Arc::clone(fixture.runtime());
+    let rt = Arc::clone(fixture.controller());
 
     // Wait for initial `auth.list` hydration in `TopBarState`.
     until_with(Duration::from_secs(4), || {
         let guard = rt.lock().map_err(|_| "rt lock")?;
         Ok(guard
+            .runtime()
             .shell()
             .top_bar()
             .auth_providers
@@ -434,6 +435,7 @@ fn live_owod_mux_loop_dispatches_auth_switch_and_confirm_and_hydrates_topbar(
     until_with(Duration::from_secs(3), || {
         let guard = rt.lock().map_err(|_| "rt lock")?;
         Ok(guard
+            .runtime()
             .shell()
             .top_bar()
             .pending_handoff
@@ -446,7 +448,8 @@ fn live_owod_mux_loop_dispatches_auth_switch_and_confirm_and_hydrates_topbar(
     let _ = fixture.click_target("auth_handoff_confirm")?;
 
     until_with(Duration::from_secs(3), || {
-        let guard = rt.lock().map_err(|_| "rt lock")?;
+        let ctrl = rt.lock().map_err(|_| "rt lock")?;
+        let guard = ctrl.runtime();
         Ok(guard.shell().top_bar().pending_handoff.is_none()
             && guard.shell().top_bar().auth_providers.iter().any(|p| {
                 p.id == "claude"
@@ -456,7 +459,8 @@ fn live_owod_mux_loop_dispatches_auth_switch_and_confirm_and_hydrates_topbar(
     })?;
 
     {
-        let guard = rt.lock().map_err(|_| "rt lock")?;
+        let ctrl = rt.lock().map_err(|_| "rt lock")?;
+        let guard = ctrl.runtime();
         let claude = guard
             .shell()
             .top_bar()

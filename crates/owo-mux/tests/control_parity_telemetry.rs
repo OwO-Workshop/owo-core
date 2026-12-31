@@ -937,12 +937,13 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
             .use_live_host_probe()
             .initial_cwd(root.clone())
             .spawn()?;
-        let runtime = Arc::clone(fixture.runtime());
+        let runtime = Arc::clone(fixture.controller());
 
         let outcome = (|| -> TestResult {
             // Wait for Mux to hydrate `t5-pi-mux` from `owo-ptyd`.
             until("mux hydrate t5-pi-mux", || {
                 let guard = runtime.lock().map_err(|_| "runtime poisoned")?;
+                let guard = guard.runtime();
                 Ok(guard
                     .shell()
                     .left_rail()
@@ -995,6 +996,7 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
             // Wait for live MuxRuntime to receive `state.delta` (`ptyd.telemetry` / `ptyd.usage`).
             until("mux receive ptyd.telemetry ctx_pct=61", || {
                 let guard = runtime.lock().map_err(|_| "runtime poisoned")?;
+                let guard = guard.runtime();
                 Ok(guard
                     .shell()
                     .session_telemetry("t5-pi-mux")
@@ -1005,6 +1007,7 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
             // Repeated LiveDataPoller ticks must NOT clear ctx_pct or downgrade `"pi"`.
             {
                 let mut guard = runtime.lock().map_err(|_| "runtime poisoned")?;
+                let guard = guard.runtime_mut();
                 guard.apply_live_data_update(LiveDataUpdate::SessionAgentTelemetry {
                     session_id: "t5-pi-mux".into(),
                     agent_profile: "generic_shell".into(),
@@ -1018,6 +1021,7 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
             let _ = fixture.capture(Some(&root.join(format!("t5-{label}-live.png"))), true)?;
             {
                 let mut guard = runtime.lock().map_err(|_| "runtime poisoned")?;
+                let guard = guard.runtime_mut();
                 assert_eq!(guard.shell().monitor_wire().mode(), MonitorOverlay::Monitor);
                 let (scene, _) = guard.build_scene(
                     DEFAULT_CAPTURE_WIDTH,
@@ -1072,12 +1076,14 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
 
             until("mux clear explicit telemetry", || {
                 let guard = runtime.lock().map_err(|_| "runtime poisoned")?;
+                let guard = guard.runtime();
                 Ok(!guard.shell().has_explicit_session_telemetry("t5-pi-mux"))
             })?;
 
             let _ = fixture.capture(Some(&root.join(format!("t5-{label}-cleared.png"))), true)?;
             {
                 let mut guard = runtime.lock().map_err(|_| "runtime poisoned")?;
+                let guard = guard.runtime_mut();
                 let (scene, _) = guard.build_scene(
                     DEFAULT_CAPTURE_WIDTH,
                     DEFAULT_CAPTURE_HEIGHT,

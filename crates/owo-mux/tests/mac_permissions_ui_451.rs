@@ -454,13 +454,13 @@ fn live_owod_authd_mux_perm_report_list_audit_guide_and_deep_link() -> TestResul
         })
         .spawn()?;
 
-    let shared_rt = Arc::clone(fixture.runtime());
+    let shared_rt = Arc::clone(fixture.controller());
 
     // 1. Wait for startup `auth.perm_report` (dev.owo.mux:notifications) AND `auth:permissions.local`
     //    to hydrate both `dev.owo.speak:microphone` and `dev.owo.mux:notifications`.
     let hydrated = wait_until(Duration::from_secs(5), || {
-        shared_rt.lock().ok().is_some_and(|g| {
-            let perms = &g.shell().monitor_wire().snapshot().permissions;
+        shared_rt.lock().ok().is_some_and(|c| {
+            let perms = &c.runtime().shell().monitor_wire().snapshot().permissions;
             perms.iter().any(|p| {
                 p.bundle_id == "dev.owo.speak"
                     && p.id == "microphone"
@@ -492,8 +492,9 @@ fn live_owod_authd_mux_perm_report_list_audit_guide_and_deep_link() -> TestResul
 
     // Verify `auth.perm_guide` opened the exact System Settings deep link and populated walkthrough.
     let guide_ready = wait_until(Duration::from_secs(4), || {
-        shared_rt.lock().ok().is_some_and(|g| {
-            g.shell()
+        shared_rt.lock().ok().is_some_and(|c| {
+            c.runtime()
+                .shell()
                 .settings()
                 .active_permission_guide()
                 .is_some_and(|guide| {
@@ -518,8 +519,8 @@ fn live_owod_authd_mux_perm_report_list_audit_guide_and_deep_link() -> TestResul
 
     // Verify walkthrough panel renders in Settings scene with unique IDs.
     {
-        let mut g = shared_rt.lock().map_err(|_| "rt poisoned")?;
-        let (scene, rects) = g.build_scene(1440, 900, 1.0)?;
+        let mut c = shared_rt.lock().map_err(|_| "rt poisoned")?;
+        let (scene, rects) = c.runtime_mut().build_scene(1440, 900, 1.0)?;
         assert_unique_scene_ids(&scene, &rects, "Settings Guide Open");
         assert!(scene
             .quads
@@ -540,7 +541,8 @@ fn live_owod_authd_mux_perm_report_list_audit_guide_and_deep_link() -> TestResul
     let _ = fixture.hub().dispatch_dynamic("auth", "perm_report", grant_args)?;
 
     let granted_live = wait_until(Duration::from_secs(4), || {
-        shared_rt.lock().ok().is_some_and(|g| {
+        shared_rt.lock().ok().is_some_and(|c| {
+            let g = c.runtime();
             let perms = &g.shell().monitor_wire().snapshot().permissions;
             let mic_ok = perms.iter().any(|p| {
                 p.bundle_id == "dev.owo.speak"
@@ -614,11 +616,12 @@ fn unlock_folder_scope_verifies_dr_first_then_guides_and_clears_latch_on_grant()
         })
         .spawn()?;
 
-    let shared_rt = Arc::clone(fixture.runtime());
+    let shared_rt = Arc::clone(fixture.controller());
 
     let ready = wait_until(Duration::from_secs(4), || {
-        shared_rt.lock().ok().is_some_and(|g| {
-            g.shell()
+        shared_rt.lock().ok().is_some_and(|c| {
+            c.runtime()
+                .shell()
                 .monitor_wire()
                 .snapshot()
                 .daemons
@@ -648,8 +651,8 @@ fn unlock_folder_scope_verifies_dr_first_then_guides_and_clears_latch_on_grant()
             ]
         });
         {
-            let mut g = shared_rt.lock().map_err(|_| "rt poisoned")?;
-            g.apply_state_delta(
+            let mut c = shared_rt.lock().map_err(|_| "rt poisoned")?;
+            c.runtime_mut().apply_state_delta(
                 Some("auth"),
                 "permissions.local",
                 false,
@@ -658,8 +661,9 @@ fn unlock_folder_scope_verifies_dr_first_then_guides_and_clears_latch_on_grant()
         }
         fixture.click_target("settings_perm_unlock_banner_dev.owo.mux:documents_folder")?;
         let blocked_unaudited = wait_until(Duration::from_secs(4), || {
-            shared_rt.lock().ok().is_some_and(|g| {
-                g.shell()
+            shared_rt.lock().ok().is_some_and(|c| {
+                c.runtime()
+                    .shell()
                     .monitor_wire()
                     .snapshot()
                     .active_permission_guide
@@ -703,8 +707,8 @@ fn unlock_folder_scope_verifies_dr_first_then_guides_and_clears_latch_on_grant()
         ]
     });
     {
-        let mut g = shared_rt.lock().map_err(|_| "rt poisoned")?;
-        g.apply_state_delta(
+        let mut c = shared_rt.lock().map_err(|_| "rt poisoned")?;
+        c.runtime_mut().apply_state_delta(
             Some("auth"),
             "permissions.local",
             false,
@@ -714,8 +718,9 @@ fn unlock_folder_scope_verifies_dr_first_then_guides_and_clears_latch_on_grant()
     fixture.scroll(720.0, 500.0, 0.0, -300.0)?;
     fixture.click_target("settings_perm_unlock_dev.owo.mux:documents_folder")?;
     let dr_blocked = wait_until(Duration::from_secs(4), || {
-        shared_rt.lock().ok().is_some_and(|g| {
-            g.shell()
+        shared_rt.lock().ok().is_some_and(|c| {
+            c.runtime()
+                .shell()
                 .monitor_wire()
                 .snapshot()
                 .active_permission_guide
@@ -730,8 +735,9 @@ fn unlock_folder_scope_verifies_dr_first_then_guides_and_clears_latch_on_grant()
     fixture.scroll(720.0, 500.0, 0.0, 300.0)?;
     fixture.click_target("settings_perm_audit_guide")?;
     let unblocked = wait_until(Duration::from_secs(4), || {
-        shared_rt.lock().ok().is_some_and(|g| {
-            g.shell()
+        shared_rt.lock().ok().is_some_and(|c| {
+            c.runtime()
+                .shell()
                 .monitor_wire()
                 .snapshot()
                 .active_permission_guide
@@ -777,8 +783,8 @@ fn unlock_folder_scope_verifies_dr_first_then_guides_and_clears_latch_on_grant()
         ]
     });
     {
-        let mut g = shared_rt.lock().map_err(|_| "rt poisoned")?;
-        g.apply_state_delta(
+        let mut c = shared_rt.lock().map_err(|_| "rt poisoned")?;
+        c.runtime_mut().apply_state_delta(
             Some("auth"),
             "permissions.local",
             false,
@@ -829,7 +835,8 @@ fn unlock_folder_scope_verifies_dr_first_then_guides_and_clears_latch_on_grant()
         ]
     });
     {
-        let mut g = shared_rt.lock().map_err(|_| "rt poisoned")?;
+        let mut c = shared_rt.lock().map_err(|_| "rt poisoned")?;
+        let g = c.runtime_mut();
         g.apply_state_delta(
             Some("auth"),
             "permissions.local",

@@ -590,8 +590,9 @@ fn caffeine_trace(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
     let config = fixture.hub().config_get()?;
     assert_eq!(config["config"]["mux.caffeine"], "AC only");
     {
-        let runtime = fixture.runtime().lock().map_err(|_| "Mux lock")?;
-        assert!(runtime
+        let ctrl = fixture.controller().lock().map_err(|_| "Mux lock")?;
+        assert!(ctrl
+            .runtime()
             .shell()
             .settings()
             .entries()

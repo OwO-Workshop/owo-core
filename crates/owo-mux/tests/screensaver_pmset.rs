@@ -387,12 +387,16 @@ fn steady_state_run_caffeine_emits_zero_spurious_host_wakes_and_zero_redundant_p
         "steady-state tick_screensaver must not redundantly poll IOKit on battery"
     );
 
-    let rt = Arc::new(Mutex::new(app));
+    let ctrl = Arc::new(Mutex::new(owo_mux::mux_controller::MuxController::new(app)));
     let stop = Arc::new(AtomicBool::new(false));
     let worker = {
-        let runtime = Arc::clone(&rt);
+        let controller = Arc::clone(&ctrl);
         let shutdown = Arc::clone(&stop);
-        thread::spawn(move || MuxRuntime::run_caffeine(runtime, None, changes, shutdown))
+        thread::spawn(move || {
+            owo_mux::mux_controller::MuxController::run_caffeine(
+                controller, None, changes, shutdown,
+            )
+        })
     };
 
     // Reset counter after initial setup, then run >2.2s across 2+ 1s poll intervals on steady battery.

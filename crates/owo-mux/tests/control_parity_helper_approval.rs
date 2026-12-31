@@ -143,12 +143,13 @@ fn exercise_surface(
                     Ok(())
                 })
                 .spawn()?;
-            let mux = Arc::clone(fixture.runtime());
+            let mux = Arc::clone(fixture.controller());
             let run_res = (|| -> TestResult<Value> {
                 until(|| {
                     Ok(mux
                         .lock()
                         .map_err(|_| "mux lock")?
+                        .runtime()
                         .shell()
                         .terminal()
                         .is_attached())
@@ -164,7 +165,8 @@ fn exercise_surface(
 
                 // Step 1: Wait for inline Confirm Micro-Approval Card, verify capture, press Enter.
                 until(|| {
-                    let mut rt = mux.lock().map_err(|_| "mux lock")?;
+                    let mut ctrl = mux.lock().map_err(|_| "mux lock")?;
+                    let rt = ctrl.runtime_mut();
                     rt.poll_helper_agent();
                     Ok(rt
                         .shell()
@@ -180,8 +182,8 @@ fn exercise_surface(
                     .is_some_and(|rects| rects.iter().any(|r| r["id"] == "helper_approval_card"));
                 assert!(has_card_rect, "mux.capture must expose helper_approval_card rect");
                 {
-                    let mut rt = mux.lock().map_err(|_| "mux lock")?;
-                    let (scene, _) = rt.build_scene(1_280, 800, 1.0)?;
+                    let mut ctrl = mux.lock().map_err(|_| "mux lock")?;
+                    let (scene, _) = ctrl.runtime_mut().build_scene(1_280, 800, 1.0)?;
                     assert!(
                         scene
                             .texts
@@ -201,7 +203,8 @@ fn exercise_surface(
 
                 // Step 2: Wait for Select card, press Down + Enter to pick "eu-west".
                 until(|| {
-                    let mut rt = mux.lock().map_err(|_| "mux lock")?;
+                    let mut ctrl = mux.lock().map_err(|_| "mux lock")?;
+                    let rt = ctrl.runtime_mut();
                     rt.poll_helper_agent();
                     Ok(rt
                         .shell()
@@ -223,7 +226,8 @@ fn exercise_surface(
 
                 // Step 3: Wait for Input card, type "v2.4" + Enter.
                 until(|| {
-                    let mut rt = mux.lock().map_err(|_| "mux lock")?;
+                    let mut ctrl = mux.lock().map_err(|_| "mux lock")?;
+                    let rt = ctrl.runtime_mut();
                     rt.poll_helper_agent();
                     Ok(rt
                         .shell()
@@ -234,7 +238,8 @@ fn exercise_surface(
 
                 let mut outcome = Value::Null;
                 until(|| {
-                    let mut rt = mux.lock().map_err(|_| "mux lock")?;
+                    let mut ctrl = mux.lock().map_err(|_| "mux lock")?;
+                    let rt = ctrl.runtime_mut();
                     rt.poll_helper_agent();
                     if rt.shell().is_helper_thinking() {
                         return Ok(false);
@@ -247,7 +252,8 @@ fn exercise_surface(
                     )?);
                     Ok(outcome["done"] == true)
                 })?;
-                let rt = mux.lock().map_err(|_| "mux lock")?;
+                let ctrl = mux.lock().map_err(|_| "mux lock")?;
+                let rt = ctrl.runtime();
                 assert!(
                     rt.shell()
                         .helper_lines()

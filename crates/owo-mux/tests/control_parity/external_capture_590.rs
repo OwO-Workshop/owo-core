@@ -6,7 +6,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 
 use owo_ctl::{CaptureRequest, InjectBatchParams};
 use owo_mux::external_view::{ExternalAppViewState, EXTERNAL_VIEWPORT_HIT_ID};
-use owo_mux::mux_controller::{HostEffect, MuxController, RecordingHostEffectExecutor};
+use owo_mux::mux_controller::{HostEffect, RecordingHostEffectExecutor};
 use serde_json::{json, Value};
 
 use super::{
@@ -17,7 +17,7 @@ use super::{
 const EXTERNAL_PID: u32 = 42_424;
 
 fn spawn_docked_fixture(prefix: &str) -> Result<MuxControlFixture> {
-    MuxControlFixture::builder(prefix)
+    let fixture = MuxControlFixture::builder(prefix)
         .clock_ms(5_000)
         .with_runtime_setup(|app| {
             let running_payload = json!({
@@ -53,12 +53,16 @@ fn spawn_docked_fixture(prefix: &str) -> Result<MuxControlFixture> {
                 );
                 let _ = shell.left_rail_mut().select_session("osrs:main");
             }
-            let mut warmup_sink = RecordingHostEffectExecutor::new();
-            let _ = MuxController::drain_host_effects_with(app, &mut warmup_sink);
-            app.build_scene(1_440, 900, 1.0)?;
+            let _ = app.build_scene(1_440, 900, 1.0)?;
             Ok(())
         })
-        .spawn()
+        .spawn()?;
+    {
+        let mut warmup_sink = RecordingHostEffectExecutor::new();
+        let mut ctrl = fixture.controller().lock().map_err(|_| "Mux lock")?;
+        let _ = ctrl.drain_host_effects_with(&mut warmup_sink);
+    }
+    Ok(fixture)
 }
 
 fn inject_trace(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
@@ -92,28 +96,18 @@ fn inject_trace(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
         Entry::Settings => {
             let batch: InjectBatchParams = serde_json::from_value(click_input.clone())?;
             let bad_batch: InjectBatchParams = serde_json::from_value(invalid_input)?;
-            let mut runtime = fixture.runtime().lock().map_err(|_| "Mux lock")?;
+            let mut ctrl = fixture.controller().lock().map_err(|_| "Mux lock")?;
             let mut exec = fixture
                 .host_effects_sink()
                 .lock()
                 .map_err(|_| "sink lock")?;
-            let outcome = MuxController::apply_window_input_with_executor(
-                &mut runtime,
-                &batch,
-                1_440,
-                900,
-                false,
-                &mut *exec,
-            )?;
-            let rejected = MuxController::apply_window_input_with_executor(
-                &mut runtime,
-                &bad_batch,
-                1_440,
-                900,
-                false,
-                &mut *exec,
-            )
-            .is_err();
+            let outcome = ctrl
+                .handle_input(&batch, 1_440, 900, false, &mut *exec)
+                .result?;
+            let rejected = ctrl
+                .handle_input(&bad_batch, 1_440, 900, false, &mut *exec)
+                .result
+                .is_err();
             (outcome.dispatched.len(), rejected)
         }
         Entry::Cli | Entry::Mcp => {
@@ -176,11 +170,8 @@ fn inject_trace(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
     // Subsequent drain must emit zero leftover effects.
     let mut extra_sink = RecordingHostEffectExecutor::new();
     {
-        let mut runtime = fixture.runtime().lock().map_err(|_| "Mux lock")?;
-        assert_eq!(
-            MuxController::drain_host_effects_with(&mut runtime, &mut extra_sink),
-            0
-        );
+        let mut ctrl = fixture.controller().lock().map_err(|_| "Mux lock")?;
+        assert_eq!(ctrl.drain_host_effects_with(&mut extra_sink), 0);
     }
 
     let trace = json!({
@@ -257,12 +248,12 @@ fn capture_trace(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
     let (width, height, sha256, all_rejected) = match entry {
         Entry::Settings => {
             let req: CaptureRequest = serde_json::from_value(good_args)?;
-            let mut runtime = fixture.runtime().lock().map_err(|_| "Mux lock")?;
-            let cap = runtime.capture(&req)?;
+            let mut ctrl = fixture.controller().lock().map_err(|_| "Mux lock")?;
+            let cap = ctrl.capture(&req)?;
             let mut rejected = true;
             for bad in bad_cases {
                 let bad_req: CaptureRequest = serde_json::from_value(bad)?;
-                rejected &= runtime.capture(&bad_req).is_err();
+                rejected &= ctrl.capture(&bad_req).is_err();
             }
             (cap.width, cap.height, cap.sha256, rejected)
         }

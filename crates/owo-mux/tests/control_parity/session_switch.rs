@@ -48,7 +48,7 @@ fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
         })
         .spawn()?;
     let socket = fixture.socket().to_path_buf();
-    let shared = Arc::clone(fixture.runtime());
+    let shared = Arc::clone(fixture.controller());
     let result = (|| -> Result<Value> {
         let mut observer = fixture.hub().connect_client()?;
         let mut status = || -> Result<_> {
@@ -76,7 +76,8 @@ fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
                 json!({})
             };
             if matches!(entry, Entry::Simulator) {
-                let mut guard = shared.lock().map_err(|_| "runtime")?;
+                let mut ctrl = shared.lock().map_err(|_| "runtime")?;
+                let guard = ctrl.runtime_mut();
                 let before = guard.shell().terminal().session_id().to_owned();
                 guard.inject_window_input(&batch(event), 1440, 900, false)?;
                 assert_eq!(
@@ -97,6 +98,7 @@ fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
                 shared
                     .lock()
                     .map_err(|_| "runtime")?
+                    .runtime()
                     .shell()
                     .terminal()
                     .session_id(),
@@ -106,16 +108,15 @@ fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
         }
         let before = status()?;
         if matches!(entry, Entry::Simulator) {
-            shared.lock().map_err(|_| "runtime")?.inject_window_input(
-                &batch(key("down", &["cmd"])),
-                1440,
-                900,
-                true,
-            )?;
+            shared
+                .lock()
+                .map_err(|_| "runtime")?
+                .runtime_mut()
+                .inject_window_input(&batch(key("down", &["cmd"])), 1440, 900, true)?;
             assert!(shared
                 .lock()
                 .map_err(|_| "runtime")?
-                .inject(&batch(click("session_tile_missing")))
+                .handle_inject(&batch(click("session_tile_missing")))
                 .is_err());
         } else {
             let reply = invoke_frontend(
@@ -165,10 +166,14 @@ fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
         }))
     })();
     fixture.shutdown()?;
-    let mut guard = shared.lock().map_err(|_| "runtime")?;
-    let prior = guard.shell().terminal().session_id().to_owned();
-    guard.inject(&batch(click("keycap_nav")))?;
-    assert_eq!(guard.shell().terminal().session_id(), prior, "disconnected");
+    let mut ctrl = shared.lock().map_err(|_| "runtime")?;
+    let prior = ctrl.runtime().shell().terminal().session_id().to_owned();
+    ctrl.handle_inject(&batch(click("keycap_nav")))?;
+    assert_eq!(
+        ctrl.runtime().shell().terminal().session_id(),
+        prior,
+        "disconnected"
+    );
     result
 }
 pub(super) fn replay() -> Result {

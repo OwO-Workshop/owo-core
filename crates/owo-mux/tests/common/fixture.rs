@@ -24,7 +24,7 @@ use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::caffeine::Power;
 use owo_mux::clock::ManualClock;
 use owo_mux::host_probe::{FakeHostProbe, HostProbePort, LiveMacOsHostProbe};
-use owo_mux::mux_controller::{HostEffect, RecordingHostEffectExecutor};
+use owo_mux::mux_controller::{HostEffect, MuxController, RecordingHostEffectExecutor};
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::RenderError;
 use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxExitReason, MuxRuntime};
@@ -35,6 +35,7 @@ use super::stage_shipped_packs_in_owo_home;
 
 pub type FixtureResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 pub type FixtureRuntime = MuxRuntime<SceneRasterTarget, ManualClock, MockAudioBackend>;
+pub type FixtureController = MuxController<SceneRasterTarget, ManualClock, MockAudioBackend>;
 
 pub const DEFAULT_CONTROL_LIMIT: Duration = Duration::from_secs(10);
 
@@ -542,24 +543,24 @@ impl MuxControlFixtureBuilder {
             setup(&mut app)?;
         }
 
-        let runtime = Arc::new(Mutex::new(app));
+        let controller = Arc::new(Mutex::new(MuxController::new(app)));
         let stop = Arc::new(AtomicBool::new(false));
         let worker = {
-            let rt = Arc::clone(&runtime);
+            let ctrl = Arc::clone(&controller);
             let sock = hub.socket().to_path_buf();
             let shutdown = Arc::clone(&stop);
-            thread::spawn(move || run_owod_mux_loop(&sock, rt, shutdown))
+            thread::spawn(move || run_owod_mux_loop(&sock, ctrl, shutdown))
         };
         let caffeine_worker = caffeine_changes.map(|changes| {
-            let rt = Arc::clone(&runtime);
+            let ctrl = Arc::clone(&controller);
             let sock = hub.socket().to_path_buf();
             let shutdown = Arc::clone(&stop);
-            thread::spawn(move || MuxRuntime::run_caffeine(rt, Some(sock), changes, shutdown))
+            thread::spawn(move || MuxController::run_caffeine(ctrl, Some(sock), changes, shutdown))
         });
 
         let fixture = MuxControlFixture {
             hub,
-            runtime,
+            controller,
             clock,
             host_effects,
             host_wakes,
@@ -587,7 +588,7 @@ impl Drop for IsolatedHub {
 /// Cleans up worker threads, Unix socket, and temp dir automatically on `Drop`.
 pub struct MuxControlFixture {
     hub: IsolatedHub,
-    runtime: Arc<Mutex<FixtureRuntime>>,
+    controller: Arc<Mutex<FixtureController>>,
     clock: ManualClock,
     host_effects: Arc<Mutex<RecordingHostEffectExecutor>>,
     host_wakes: Arc<AtomicUsize>,
@@ -637,8 +638,8 @@ impl MuxControlFixture {
     }
 
     #[must_use]
-    pub fn runtime(&self) -> &Arc<Mutex<FixtureRuntime>> {
-        &self.runtime
+    pub fn controller(&self) -> &Arc<Mutex<FixtureController>> {
+        &self.controller
     }
 
     #[must_use]

@@ -2165,12 +2165,14 @@ fn ticket_123_owod_loop_fetches_schema_components_discover_boxes_and_routes_pick
     });
 
     let target = MetalOffscreenTarget::new()?;
-    let runtime = Arc::new(Mutex::new(MuxRuntime::new_live(
-        ManualClock::new(1_000),
-        target,
-        MockAudioBackend::new(),
-        Some(tmp_dir.clone()),
-    )?));
+    let runtime = Arc::new(Mutex::new(owo_mux::mux_controller::MuxController::new(
+        MuxRuntime::new_live(
+            ManualClock::new(1_000),
+            target,
+            MockAudioBackend::new(),
+            Some(tmp_dir.clone()),
+        )?,
+    )));
     let rt_loop = Arc::clone(&runtime);
     let sock_loop = sock_path.clone();
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -2184,7 +2186,8 @@ fn ticket_123_owod_loop_fetches_schema_components_discover_boxes_and_routes_pick
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut hydrated = false;
     while Instant::now() < deadline {
-        if let Ok(guard) = runtime.lock() {
+        if let Ok(ctrl) = runtime.lock() {
+            let guard = ctrl.runtime();
             let has_log = guard
                 .shell()
                 .settings()
@@ -2221,8 +2224,8 @@ fn ticket_123_owod_loop_fetches_schema_components_discover_boxes_and_routes_pick
 
     // Queue SSH session creation + plugin launch via live Session Picker clicks and verify wire RPCs.
     {
-        let mut guard = runtime.lock().map_err(|_| "lock poisoned")?;
-        let _ = guard.inject(&InjectBatchParams {
+        let mut ctrl = runtime.lock().map_err(|_| "lock poisoned")?;
+        let _ = ctrl.handle_inject(&InjectBatchParams {
             surface: Some("mux".into()),
             events: vec![
                 InjectEvent::KeyTap {
@@ -2603,12 +2606,14 @@ fn ticket_144_lazy_log_subscribe_real_rpc_frames_and_live_daemon_rusage() -> Tes
     });
 
     let target = MetalOffscreenTarget::new()?;
-    let runtime = Arc::new(Mutex::new(MuxRuntime::new_live(
-        ManualClock::new(2_000),
-        target,
-        MockAudioBackend::new(),
-        Some(tmp_dir.clone()),
-    )?));
+    let runtime = Arc::new(Mutex::new(owo_mux::mux_controller::MuxController::new(
+        MuxRuntime::new_live(
+            ManualClock::new(2_000),
+            target,
+            MockAudioBackend::new(),
+            Some(tmp_dir.clone()),
+        )?,
+    )));
     let rt_loop = Arc::clone(&runtime);
     let sock_loop = sock_path.clone();
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -2621,8 +2626,8 @@ fn ticket_144_lazy_log_subscribe_real_rpc_frames_and_live_daemon_rusage() -> Tes
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut ready = false;
     while Instant::now() < deadline {
-        if let Ok(guard) = runtime.lock() {
-            let frames = guard.shell().monitor_wire().wire_frames();
+        if let Ok(ctrl) = runtime.lock() {
+            let frames = ctrl.runtime().shell().monitor_wire().wire_frames();
             let has_health = frames.iter().any(|f| f.method == "service.health");
             let has_cfg = frames.iter().any(|f| f.method == "config.get");
             let has_call = frames.iter().any(|f| f.method == "service.call");
@@ -2638,8 +2643,9 @@ fn ticket_144_lazy_log_subscribe_real_rpc_frames_and_live_daemon_rusage() -> Tes
     if !ready {
         let recorded: Vec<String> = runtime
             .lock()
-            .map(|g| {
-                g.shell()
+            .map(|c| {
+                c.runtime()
+                    .shell()
                     .monitor_wire()
                     .wire_frames()
                     .iter()
@@ -2656,8 +2662,8 @@ fn ticket_144_lazy_log_subscribe_real_rpc_frames_and_live_daemon_rusage() -> Tes
 
     // 1. While MonitorOverlay is Closed -> Monitor, ZERO `log.subscribe` requests were sent!
     {
-        let mut guard = runtime.lock().map_err(|_| "rt lock poisoned")?;
-        let _ = guard.shell_mut().monitor_wire_mut().on_cmd_m(false);
+        let mut ctrl = runtime.lock().map_err(|_| "rt lock poisoned")?;
+        let _ = ctrl.runtime_mut().shell_mut().monitor_wire_mut().on_cmd_m(false);
     }
     std::thread::sleep(Duration::from_millis(80));
     {
@@ -2670,7 +2676,8 @@ fn ticket_144_lazy_log_subscribe_real_rpc_frames_and_live_daemon_rusage() -> Tes
 
     // 2. Verify real RPC WireFrames + zero hardcoded 24/18 us or 128/96 B notify stubs + live daemon RAM/hw.
     {
-        let guard = runtime.lock().map_err(|_| "rt lock poisoned")?;
+        let ctrl = runtime.lock().map_err(|_| "rt lock poisoned")?;
+        let guard = ctrl.runtime();
         let frames = guard.shell().monitor_wire().wire_frames();
         for method in ["service.health", "config.get", "service.call"] {
             let frame = frames
@@ -2742,8 +2749,8 @@ fn ticket_144_lazy_log_subscribe_real_rpc_frames_and_live_daemon_rusage() -> Tes
 
     // 3. Enter WireInspector -> sends `log.subscribe`.
     {
-        let mut guard = runtime.lock().map_err(|_| "rt lock poisoned")?;
-        let _ = guard.shell_mut().monitor_wire_mut().on_cmd_m(true);
+        let mut ctrl = runtime.lock().map_err(|_| "rt lock poisoned")?;
+        let _ = ctrl.runtime_mut().shell_mut().monitor_wire_mut().on_cmd_m(true);
     }
     let sub_deadline = Instant::now() + Duration::from_secs(2);
     let mut saw_subscribe = false;
@@ -2763,8 +2770,8 @@ fn ticket_144_lazy_log_subscribe_real_rpc_frames_and_live_daemon_rusage() -> Tes
 
     // 4. Close WireInspector -> sends `log.unsubscribe`.
     {
-        let mut guard = runtime.lock().map_err(|_| "rt lock poisoned")?;
-        guard.shell_mut().monitor_wire_mut().close();
+        let mut ctrl = runtime.lock().map_err(|_| "rt lock poisoned")?;
+        ctrl.runtime_mut().shell_mut().monitor_wire_mut().close();
     }
     let unsub_deadline = Instant::now() + Duration::from_secs(2);
     let mut saw_unsubscribe = false;

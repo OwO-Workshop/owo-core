@@ -460,7 +460,7 @@ fn mux_bridge_unlock_flow_blocks_unstable_dr_then_resumes_after_verified_dr_and_
             Ok(())
         })
         .spawn()?;
-    let mux = Arc::clone(fixture.runtime());
+    let mux = Arc::clone(fixture.controller());
 
     let test_res = (|| -> TestResult {
         // 1. Pauses immediately with 0 probe spawns and surfaces latched Documents row for #451 UI.
@@ -468,6 +468,7 @@ fn mux_bridge_unlock_flow_blocks_unstable_dr_then_resumes_after_verified_dr_and_
             let Ok(guard) = mux.lock() else {
                 return false;
             };
+            let guard = guard.runtime();
             let has_paused_msg = guard
                 .shell()
                 .right_panel()
@@ -487,7 +488,7 @@ fn mux_bridge_unlock_flow_blocks_unstable_dr_then_resumes_after_verified_dr_and_
         {
             let guard = mux.lock().map_err(|_| "mux lock")?;
             assert_eq!(
-                guard.tcc_gate().check_path(&docs_repo).paused_info(),
+                guard.runtime().tcc_gate().check_path(&docs_repo).paused_info(),
                 Some((
                     TccProtectedFolder::Documents,
                     TccGateBlockReason::DrUnstable
@@ -502,7 +503,8 @@ fn mux_bridge_unlock_flow_blocks_unstable_dr_then_resumes_after_verified_dr_and_
         fixture.click_target("settings_perm_unlock_dev.owo.mux:documents_folder")?;
         until(Duration::from_secs(5), || {
             mux.lock().ok().is_some_and(|g| {
-                g.shell()
+                g.runtime()
+                    .shell()
                     .monitor_wire()
                     .snapshot()
                     .active_permission_guide
@@ -527,6 +529,7 @@ fn mux_bridge_unlock_flow_blocks_unstable_dr_then_resumes_after_verified_dr_and_
         // Wait for permissions.local DR reconciliation to clear dr_blocked on the active guide.
         until(Duration::from_secs(5), || {
             mux.lock().ok().is_some_and(|g| {
+                let g = g.runtime();
                 g.tcc_gate().dr_stable()
                     && g.shell()
                         .monitor_wire()
@@ -545,6 +548,7 @@ fn mux_bridge_unlock_flow_blocks_unstable_dr_then_resumes_after_verified_dr_and_
 
         until(Duration::from_secs(5), || {
             mux.lock().ok().is_some_and(|g| {
+                let g = g.runtime();
                 g.shell()
                     .right_panel()
                     .tickets

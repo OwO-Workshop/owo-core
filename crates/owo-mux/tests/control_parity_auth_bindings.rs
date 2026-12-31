@@ -239,13 +239,14 @@ fn exercise(entry: Entry, root: &Path, inject_duplicate_leaf: bool) -> Result<Va
         .use_live_host_probe()
         .initial_cwd(root.to_owned())
         .spawn()?;
-    let mux = Arc::clone(fixture.runtime());
+    let mux = Arc::clone(fixture.controller());
 
     let obs_res = (|| -> Result<Value> {
         until(|| {
             Ok(mux
                 .lock()
                 .map_err(|_| "mux lock")?
+                .runtime()
                 .shell()
                 .terminal()
                 .is_attached())
@@ -254,6 +255,7 @@ fn exercise(entry: Entry, root: &Path, inject_duplicate_leaf: bool) -> Result<Va
             Ok(mux
                 .lock()
                 .map_err(|_| "mux lock")?
+                .runtime()
                 .shell()
                 .custom_session_presets()
                 .iter()

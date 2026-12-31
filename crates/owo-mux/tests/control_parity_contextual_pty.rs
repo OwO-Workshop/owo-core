@@ -118,13 +118,14 @@ fn ticket_594_control_parity_contextual_pty_cli_mcp_and_mux() -> TestResult {
         .use_live_host_probe()
         .initial_cwd(root.clone())
         .spawn()?;
-    let mux_rt = Arc::clone(fixture.runtime());
+    let mux_rt = Arc::clone(fixture.controller());
 
     let outcome = (|| -> TestResult {
         until("mux connected to isolated owod", || {
             Ok(mux_rt
                 .lock()
                 .map_err(|_| "lock")?
+                .runtime()
                 .is_session_control_connected())
         })?;
 
@@ -243,6 +244,7 @@ fn ticket_594_control_parity_contextual_pty_cli_mcp_and_mux() -> TestResult {
 
         until("mux reattaches contextual session without left-rail clutter", || {
             let g = mux_rt.lock().map_err(|_| "lock")?;
+            let g = g.runtime();
             let on_rail = g
                 .shell()
                 .left_rail()
@@ -298,6 +300,7 @@ fn ticket_594_control_parity_contextual_pty_cli_mcp_and_mux() -> TestResult {
         // Mux UI: open a print surface and keep the same contextual session.
         {
             let mut g = mux_rt.lock().map_err(|_| "lock")?;
+            let g = g.runtime_mut();
             let payload = json!({
                 "device_id": "h2c",
                 "device_name": "Bambu H2C",
@@ -398,6 +401,7 @@ fn ticket_594_control_parity_contextual_pty_cli_mcp_and_mux() -> TestResult {
         assert_eq!(child_pid_of(promoted_item).or(reset_pid), reset_pid);
         until("mux left rail shows promoted session", || {
             let g = mux_rt.lock().map_err(|_| "lock")?;
+            let g = g.runtime();
             Ok(g.shell()
                 .left_rail()
                 .sessions()
@@ -498,22 +502,25 @@ fn ticket_683_print_contextual_pty_real_click_typing_live_render_and_no_eviction
         .use_live_host_probe()
         .initial_cwd(root.clone())
         .spawn()?;
-    let mux_rt = Arc::clone(fixture.runtime());
+    let mux_rt = Arc::clone(fixture.controller());
 
     let outcome = (|| -> TestResult {
         until("mux connected to isolated owod", || {
             Ok(mux_rt
                 .lock()
                 .map_err(|_| "lock")?
+                .runtime()
                 .is_session_control_connected())
         })?;
         until("initial primary PTY attached", || {
             let g = mux_rt.lock().map_err(|_| "lock")?;
+            let g = g.runtime();
             Ok(g.shell().terminal().is_attached() && !g.shell().left_rail().sessions().is_empty())
         })?;
         let primary_sid = mux_rt
             .lock()
             .map_err(|_| "lock")?
+            .runtime()
             .shell()
             .left_rail()
             .active_session_id()
@@ -521,6 +528,7 @@ fn ticket_683_print_contextual_pty_real_click_typing_live_render_and_no_eviction
 
         {
             let mut g = mux_rt.lock().map_err(|_| "lock")?;
+            let g = g.runtime_mut();
             let payload = json!({
                 "device_id": "h2c",
                 "device_name": "Bambu H2C",
@@ -544,6 +552,7 @@ fn ticket_683_print_contextual_pty_real_click_typing_live_render_and_no_eviction
         let mut ctx_sid = String::new();
         until("mux creates and attaches contextual PTY for print:h2c", || {
             let g = mux_rt.lock().map_err(|_| "lock")?;
+            let g = g.runtime();
             let Some(sid) = g.shell().contextual_session_id_for_key("print:h2c") else {
                 return Ok(false);
             };
@@ -573,6 +582,7 @@ fn ticket_683_print_contextual_pty_real_click_typing_live_render_and_no_eviction
             .to_owned();
         until("mux sees extra primary session while retaining contextual PTY", || {
             let g = mux_rt.lock().map_err(|_| "lock")?;
+            let g = g.runtime();
             let has_extra = g
                 .shell()
                 .left_rail()
@@ -589,6 +599,7 @@ fn ticket_683_print_contextual_pty_real_click_typing_live_render_and_no_eviction
         let (scene_before, hits_before) = mux_rt
             .lock()
             .map_err(|_| "lock")?
+            .runtime_mut()
             .build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
         assert!(
             !hits_before
@@ -647,6 +658,7 @@ fn ticket_683_print_contextual_pty_real_click_typing_live_render_and_no_eviction
         );
         {
             let g = mux_rt.lock().map_err(|_| "lock")?;
+            let g = g.runtime();
             assert!(
                 g.shell().right_panel().ctx_agent_focused,
                 "coordinate click inside ctx_agent_terminal must focus contextual terminal"
@@ -685,6 +697,7 @@ fn ticket_683_print_contextual_pty_real_click_typing_live_render_and_no_eviction
         let mut saw_rendered_text = false;
         until("mux polls active_bytes and renders CTX683_UI_OK in scene", || {
             let mut g = mux_rt.lock().map_err(|_| "lock")?;
+            let g = g.runtime_mut();
             let poll = g.poll_terminal_result()?;
             if poll.active_bytes > 0 {
                 saw_active_bytes = true;
@@ -713,6 +726,7 @@ fn ticket_683_print_contextual_pty_real_click_typing_live_render_and_no_eviction
         ])?;
         until("mux poll_terminal_result delivers active_bytes > 0 for contextual echo", || {
             let mut g = mux_rt.lock().map_err(|_| "lock")?;
+            let g = g.runtime_mut();
             let poll = g.poll_terminal_result()?;
             if poll.active_bytes > 0 {
                 saw_active_bytes = true;

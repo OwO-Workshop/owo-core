@@ -77,13 +77,14 @@ esac
             Ok(())
         })
         .spawn()?;
-    let mux = Arc::clone(fixture.runtime());
+    let mux = Arc::clone(fixture.controller());
 
     let result = (|| -> Result<Vec<Value>> {
         until(|| {
             Ok(mux
                 .lock()
                 .map_err(|_| "mux lock")?
+                .runtime()
                 .shell()
                 .terminal()
                 .is_attached())
@@ -127,7 +128,8 @@ esac
             let mut outcome = Value::Null;
             until(|| {
                 if human {
-                    let mut rt = mux.lock().map_err(|_| "mux lock")?;
+                    let mut ctrl = mux.lock().map_err(|_| "mux lock")?;
+                    let rt = ctrl.runtime_mut();
                     rt.poll_helper_agent();
                     if rt.shell().is_helper_thinking() {
                         return Ok(false);
@@ -149,7 +151,8 @@ esac
             };
             assert!(outcome.to_string().contains(expected), "{outcome}");
             if human {
-                let rt = mux.lock().map_err(|_| "mux lock")?;
+                let ctrl = mux.lock().map_err(|_| "mux lock")?;
+                let rt = ctrl.runtime();
                 let displayed = rt
                     .shell()
                     .helper_lines()
@@ -277,13 +280,14 @@ printf '{"type":"response","command":"get_session_stats","success":true,"data":{
                 Ok(())
             })
             .spawn()?;
-        let mux = Arc::clone(fixture.runtime());
+        let mux = Arc::clone(fixture.controller());
 
         let run_res = (|| -> Result<Value> {
             until_with(PI_WAIT, || {
                 Ok(mux
                     .lock()
                     .map_err(|_| "mux lock")?
+                    .runtime()
                     .shell()
                     .terminal()
                     .is_attached())
@@ -292,7 +296,8 @@ printf '{"type":"response","command":"get_session_stats","success":true,"data":{
             // the runtime lock so `run_owod_mux_loop` cannot attach a contextual PTY mid-cycle and
             // reroute `helper_input` when `PATH` has no preinstalled agent CLIs (5 clicks vs 3).
             {
-                let mut rt = mux.lock().map_err(|_| "mux lock")?;
+                let mut ctrl = mux.lock().map_err(|_| "mux lock")?;
+                let rt = ctrl.runtime_mut();
                 let open = rt.inject(&owo_ctl::InjectBatchParams {
                     surface: Some("mux".into()),
                     events: vec![InjectEvent::KeyTap {
@@ -371,7 +376,8 @@ printf '{"type":"response","command":"get_session_stats","success":true,"data":{
             ];
             for (expected_title, events) in ui_steps {
                 until_with(PI_WAIT, || {
-                    let mut rt = mux.lock().map_err(|_| "mux lock")?;
+                    let mut ctrl = mux.lock().map_err(|_| "mux lock")?;
+                    let rt = ctrl.runtime_mut();
                     rt.poll_helper_agent();
                     Ok(rt
                         .shell()
@@ -379,7 +385,8 @@ printf '{"type":"response","command":"get_session_stats","success":true,"data":{
                         .is_some_and(|a| a.title == expected_title))
                 })
                 .map_err(|e| {
-                    let diag = mux.lock().ok().map(|rt| {
+                    let diag = mux.lock().ok().map(|ctrl| {
+                        let rt = ctrl.runtime();
                         format!(
                             "expected={expected_title:?} pref={:?} brain={:?} thinking={} pending={:?} lines={:?} calls={:?}",
                             rt.helper_agent_preference(),
@@ -397,7 +404,8 @@ printf '{"type":"response","command":"get_session_stats","success":true,"data":{
 
             let mut out = Value::Null;
             until_with(PI_WAIT, || {
-                let mut rt = mux.lock().map_err(|_| "mux lock")?;
+                let mut ctrl = mux.lock().map_err(|_| "mux lock")?;
+                let rt = ctrl.runtime_mut();
                 rt.poll_helper_agent();
                 if rt.shell().is_helper_thinking() {
                     return Ok(false);
@@ -410,7 +418,8 @@ printf '{"type":"response","command":"get_session_stats","success":true,"data":{
                 )?);
                 Ok(out["done"] == true)
             })?;
-            let rt = mux.lock().map_err(|_| "mux lock")?;
+            let ctrl = mux.lock().map_err(|_| "mux lock")?;
+            let rt = ctrl.runtime();
             assert!(rt
                 .shell()
                 .helper_lines()

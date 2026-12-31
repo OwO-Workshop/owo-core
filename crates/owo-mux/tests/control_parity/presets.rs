@@ -43,9 +43,10 @@ fn state(observer: &mut RpcClient<UnixStream>) -> Result<Value> {
 fn observed(fixture: &MuxControlFixture) -> Result<Value> {
     Ok(serde_json::to_value(
         fixture
-            .runtime()
+            .controller()
             .lock()
             .map_err(|_| "mux lock")?
+            .runtime()
             .shell()
             .custom_session_presets(),
     )?)
@@ -168,13 +169,14 @@ fn exercise(
         .use_live_host_probe()
         .initial_cwd(cwd.to_owned())
         .spawn()?;
-    let mux = Arc::clone(fixture.runtime());
+    let mux = Arc::clone(fixture.controller());
 
     let result = (|| -> Result<Value> {
         until(|| {
             Ok(mux
                 .lock()
                 .map_err(|_| "mux lock")?
+                .runtime()
                 .shell()
                 .terminal()
                 .is_attached())
@@ -193,6 +195,7 @@ fn exercise(
                 Ok(mux
                     .lock()
                     .map_err(|_| "mux lock")?
+                    .runtime()
                     .shell()
                     .left_rail()
                     .sessions()
@@ -307,12 +310,14 @@ fn exercise(
                 assert!(mux
                     .lock()
                     .map_err(|_| "mux lock")?
+                    .runtime_mut()
                     .shell_mut()
                     .upsert_custom_session_preset(serde_json::from_value(bad)?, false, 1001)
                     .is_err());
                 assert!(mux
                     .lock()
                     .map_err(|_| "mux lock")?
+                    .runtime_mut()
                     .shell_mut()
                     .upsert_custom_session_preset(serde_json::from_value(bad_icon)?, false, 1002)
                     .is_err());
@@ -528,13 +533,14 @@ fn exercise_agent(entry: Entry, root: &Path, inject_duplicate_leaf: bool) -> Res
         .use_live_host_probe()
         .initial_cwd(root.to_owned())
         .spawn()?;
-    let mux = Arc::clone(fixture.runtime());
+    let mux = Arc::clone(fixture.controller());
 
     let result = (|| -> Result<Value> {
         until(|| {
             Ok(mux
                 .lock()
                 .map_err(|_| "mux lock")?
+                .runtime()
                 .shell()
                 .terminal()
                 .is_attached())
@@ -593,6 +599,7 @@ fn exercise_agent(entry: Entry, root: &Path, inject_duplicate_leaf: bool) -> Res
             Ok(mux
                 .lock()
                 .map_err(|_| "mux lock")?
+                .runtime()
                 .shell()
                 .agent_registry()
                 .get("pi")
@@ -654,8 +661,8 @@ fn exercise_agent(entry: Entry, root: &Path, inject_duplicate_leaf: bool) -> Res
         if matches!(entry, Entry::Simulator) {
             let _ = fixture.inject_typed(&[tap(2)])?;
             {
-                let mut rt = mux.lock().map_err(|_| "mux lock")?;
-                let (_scene, hits) = rt.build_scene(1024, 768, 1.0)?;
+                let mut ctrl = mux.lock().map_err(|_| "mux lock")?;
+                let (_scene, hits) = ctrl.runtime_mut().build_scene(1024, 768, 1.0)?;
                 assert!(
                     hits.iter().any(|r| r.id == "session_picker_agent_pi"),
                     "live Mux Session Picker must expose Pi manifest card"
@@ -685,7 +692,8 @@ fn exercise_agent(entry: Entry, root: &Path, inject_duplicate_leaf: bool) -> Res
 
         // Wait for live Mux left rail to reflect the `pi` session with `"PI"` monogram in Boring mode.
         until(|| {
-            let rt = mux.lock().map_err(|_| "mux lock")?;
+            let ctrl = mux.lock().map_err(|_| "mux lock")?;
+            let rt = ctrl.runtime();
             let reg = rt.shell().agent_registry();
             Ok(rt.shell().left_rail().sessions().iter().any(|s| {
                 s.kind == owo_mux::left_rail::SessionKind::agent("pi")
@@ -727,6 +735,7 @@ fn exercise_agent(entry: Entry, root: &Path, inject_duplicate_leaf: bool) -> Res
             Ok(mux
                 .lock()
                 .map_err(|_| "mux lock")?
+                .runtime()
                 .shell()
                 .agent_registry()
                 .get("pi")
@@ -754,6 +763,7 @@ fn exercise_agent(entry: Entry, root: &Path, inject_duplicate_leaf: bool) -> Res
                 Ok(mux
                     .lock()
                     .map_err(|_| "mux lock")?
+                    .runtime()
                     .shell()
                     .agent_registry()
                     .get("pi")

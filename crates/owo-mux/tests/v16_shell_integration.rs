@@ -670,21 +670,25 @@ fn live_ptyd_zsh_shell_and_owod_log_subscribe_metric_stream() -> TestResult {
         .demo_mode(true)
         .use_live_host_probe()
         .spawn()?;
-    let rt = Arc::clone(fixture.runtime());
+    let rt = Arc::clone(fixture.controller());
 
     // Wait for Mux to auto-create the live PTY session and attach `socketpair` FD.
     until_with(Duration::from_secs(6), || {
         let guard = rt.lock().map_err(|_| "rt lock")?;
+        let guard = guard.runtime();
         Ok(guard.shell().terminal().is_attached() && guard.live_pty_session_id().is_some())
     })?;
 
     // 4. Write an echo command into the live PTY and verify output arrives in TerminalPane!
     {
         let mut guard = rt.lock().map_err(|_| "rt lock poisoned")?;
-        let _ = guard.write_active_terminal(b"echo OWO_V16_LIVE_PTY_OK\r")?;
+        let _ = guard
+            .runtime_mut()
+            .write_active_terminal(b"echo OWO_V16_LIVE_PTY_OK\r")?;
     }
     until_with(Duration::from_secs(5), || {
         let mut guard = rt.lock().map_err(|_| "rt lock")?;
+        let guard = guard.runtime_mut();
         let _ = guard.poll_active_terminal();
         let screen_text = guard
             .shell()
@@ -700,6 +704,7 @@ fn live_ptyd_zsh_shell_and_owod_log_subscribe_metric_stream() -> TestResult {
     until_with(Duration::from_secs(2), || {
         let guard = rt.lock().map_err(|_| "rt lock")?;
         Ok(guard
+            .runtime()
             .shell()
             .monitor_wire()
             .wire_frames()
@@ -721,6 +726,7 @@ fn live_ptyd_zsh_shell_and_owod_log_subscribe_metric_stream() -> TestResult {
     until_with(Duration::from_secs(4), || {
         let guard = rt.lock().map_err(|_| "rt lock")?;
         Ok(guard
+            .runtime()
             .shell()
             .monitor_wire()
             .wire_frames()

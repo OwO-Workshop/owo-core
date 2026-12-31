@@ -182,7 +182,7 @@ fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_b
         })
         .spawn()?;
     let socket = fixture.socket().to_path_buf();
-    let shared = Arc::clone(fixture.runtime());
+    let shared = Arc::clone(fixture.controller());
 
     let result = (|| -> TestResult {
         // Wait for mux service registration and connected session control.
@@ -191,7 +191,7 @@ fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_b
                 shared
                     .lock()
                     .ok()
-                    .is_some_and(|g| g.is_session_control_connected())
+                    .is_some_and(|g| g.runtime().is_session_control_connected())
             }),
             "mux did not connect session control"
         );
@@ -199,6 +199,7 @@ fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_b
         // Part A: 650ms runtime lock stall must NOT drop a session_select click (2000ms budget vs old 500ms).
         {
             let mut guard = shared.lock().map_err(|_| "rt lock")?;
+            let guard = guard.runtime_mut();
             guard.inject_window_input(
                 &batch(vec![click_target("session_tile_s2")]),
                 1440,
@@ -217,7 +218,7 @@ fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_b
                 shared
                     .lock()
                     .ok()
-                    .is_some_and(|g| g.shell().left_rail().active_session_id() == "s2")
+                    .is_some_and(|g| g.runtime().shell().left_rail().active_session_id() == "s2")
             }),
             "session_select must survive a 650ms lock stall under the 2000ms budget"
         );
@@ -232,6 +233,7 @@ fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_b
             .ok_or("missing selection_revision")?;
         {
             let mut guard = shared.lock().map_err(|_| "rt lock")?;
+            let guard = guard.runtime_mut();
             guard.inject_window_input(
                 &batch(vec![click_target("session_tile_s3")]),
                 1440,
@@ -265,7 +267,7 @@ fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_b
                 shared
                     .lock()
                     .ok()
-                    .is_some_and(|g| g.shell().left_rail().active_session_id() == "s4")
+                    .is_some_and(|g| g.runtime().shell().left_rail().active_session_id() == "s4")
             }),
             "rapid clicks must settle on final target s4"
         );
@@ -273,6 +275,7 @@ fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_b
         thread::sleep(Duration::from_millis(80));
         let (final_sid, rev_after) = {
             let guard = shared.lock().map_err(|_| "rt lock")?;
+            let guard = guard.runtime();
             let sid = guard.shell().left_rail().active_session_id().to_owned();
             let rev = guard
                 .status()
@@ -303,6 +306,7 @@ fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_b
         let burst_start = Instant::now();
         {
             let mut guard = shared.lock().map_err(|_| "rt lock")?;
+            let guard = guard.runtime_mut();
             guard.inject_window_input(
                 &batch(vec![click_target("session_tile_s1")]),
                 1440,
@@ -315,7 +319,7 @@ fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_b
                 shared
                     .lock()
                     .ok()
-                    .is_some_and(|g| g.shell().left_rail().active_session_id() == "s1")
+                    .is_some_and(|g| g.runtime().shell().left_rail().active_session_id() == "s1")
             }),
             "session_select after 24-frame burst must complete well under 400ms (elapsed {:?})",
             burst_start.elapsed()
@@ -325,6 +329,7 @@ fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_b
         // session_reconnect_<sid> route strictly through owod mux.session_select, never locally.
         {
             let mut guard = shared.lock().map_err(|_| "rt lock")?;
+            let guard = guard.runtime_mut();
             common::load_shipped_packs_into_shell(guard.shell_mut());
             let _ = owo_mux::pack_loader::load_biome_pack_dir(
                 &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -351,13 +356,14 @@ fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_b
                 shared
                     .lock()
                     .ok()
-                    .is_some_and(|g| g.shell().left_rail().active_session_id() == "s3")
+                    .is_some_and(|g| g.runtime().shell().left_rail().active_session_id() == "s3")
             }),
             "inactive session_avatar_s3 click must select s3 via owod"
         );
 
         {
             let mut guard = shared.lock().map_err(|_| "rt lock")?;
+            let guard = guard.runtime_mut();
             let disc_overview = json!({
                 "service_id": "ptyd",
                 "sessions": [{ "id": "s2", "live": true, "link_state": "disconnected" }]
@@ -381,7 +387,7 @@ fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_b
                 shared
                     .lock()
                     .ok()
-                    .is_some_and(|g| g.shell().left_rail().active_session_id() == "s2")
+                    .is_some_and(|g| g.runtime().shell().left_rail().active_session_id() == "s2")
             }),
             "session_reconnect_s2 click must select s2 via owod"
         );
@@ -404,14 +410,14 @@ fn host_wake_skips_visible_bridge_poll_and_resumes_when_occluded() -> TestResult
             Ok(())
         })
         .spawn()?;
-    let shared = Arc::clone(fixture.runtime());
+    let shared = Arc::clone(fixture.controller());
 
     let result = (|| -> TestResult {
         assert!(wait_until(Duration::from_secs(3), || {
             shared
                 .lock()
                 .ok()
-                .is_some_and(|g| g.is_session_control_connected())
+                .is_some_and(|g| g.runtime().is_session_control_connected())
         }));
 
         peer.write_all(b"kqueue-owned-bytes\r\n")?;
@@ -421,6 +427,7 @@ fn host_wake_skips_visible_bridge_poll_and_resumes_when_occluded() -> TestResult
 
         {
             let mut guard = shared.lock().map_err(|_| "rt lock")?;
+            let guard = guard.runtime_mut();
             let visible_before = guard
                 .shell()
                 .terminal()
@@ -452,7 +459,8 @@ fn host_wake_skips_visible_bridge_poll_and_resumes_when_occluded() -> TestResult
         assert!(
             wait_until(Duration::from_secs(1), || {
                 shared.lock().ok().is_some_and(|g| {
-                    g.shell()
+                    g.runtime()
+                        .shell()
                         .terminal()
                         .with_vt(|vt| vt.visible_lines())
                         .join("\n")

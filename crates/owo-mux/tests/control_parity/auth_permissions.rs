@@ -377,8 +377,8 @@ pub(super) fn perm_list() -> Result {
         fixture.open_settings_category("auth")?;
         fixture.click_target("settings_perm_refresh")?;
         until(|| {
-            Ok(fixture.runtime().lock().ok().is_some_and(|g| {
-                let rows = g.shell().settings().mac_permissions();
+            Ok(fixture.controller().lock().ok().is_some_and(|c| {
+                let rows = c.runtime().shell().settings().mac_permissions();
                 rows.len() == 2
                     && rows.iter().any(|r| r.id == "microphone" && r.status == "granted")
                     && rows.iter().any(|r| r.id == "accessibility" && r.status == "denied")
@@ -702,8 +702,13 @@ pub(super) fn perm_audit() -> Result {
             fixture.click_target("settings_perm_audit")?;
             until(|| Ok(read_permissions_state(&mut observer)?["summary_state"] == "alert"))?;
             until(|| {
-                Ok(fixture.runtime().lock().ok().is_some_and(|g| {
-                    g.shell().monitor_wire().snapshot().unstable_dr_bundle_count() == 1
+                Ok(fixture.controller().lock().ok().is_some_and(|c| {
+                    c.runtime()
+                        .shell()
+                        .monitor_wire()
+                        .snapshot()
+                        .unstable_dr_bundle_count()
+                        == 1
                 }))
             })?;
             assert_eq!(mux_audit_calls.load(Ordering::Acquire), 1);
@@ -712,8 +717,8 @@ pub(super) fn perm_audit() -> Result {
             // through the exact same `owod` `auth.perm_audit` owner action (1 additional audit).
             fixture.press_key("Escape", false, false)?;
             {
-                let mut g = fixture.runtime().lock().map_err(|_| "mux rt poisoned")?;
-                g.shell_mut().right_panel_mut().tcc_card =
+                let mut c = fixture.controller().lock().map_err(|_| "mux rt poisoned")?;
+                c.runtime_mut().shell_mut().right_panel_mut().tcc_card =
                     Some(owo_mux::right_panel::RightPanelTccCard {
                         folder: owo_ctl::TccProtectedFolder::Documents,
                         reason: owo_ctl::TccGateBlockReason::DrUnstable,
@@ -898,8 +903,9 @@ pub(super) fn perm_guide() -> Result {
         let mut observer = fixture.hub().connect_client()?;
         until(|| Ok(!read_permissions_state(&mut observer)?.is_null()))?;
         until(|| {
-            Ok(fixture.runtime().lock().ok().is_some_and(|g| {
-                g.shell()
+            Ok(fixture.controller().lock().ok().is_some_and(|c| {
+                c.runtime()
+                    .shell()
                     .settings()
                     .mac_permissions()
                     .iter()
@@ -911,16 +917,19 @@ pub(super) fn perm_guide() -> Result {
         fixture.scroll(720.0, 500.0, 0.0, -250.0)?;
         fixture.click_target("settings_perm_guide_dev.owo.mux:screen_recording")?;
         until(|| {
-            Ok(fixture
-                .runtime()
-                .lock()
-                .ok()
-                .is_some_and(|g| g.shell().settings().active_permission_guide().is_some()))
+            Ok(fixture.controller().lock().ok().is_some_and(|c| {
+                c.runtime()
+                    .shell()
+                    .settings()
+                    .active_permission_guide()
+                    .is_some()
+            }))
         })?;
         let guide = fixture
-            .runtime()
+            .controller()
             .lock()
             .map_err(|_| "mux rt poisoned")?
+            .runtime()
             .shell()
             .settings()
             .active_permission_guide()

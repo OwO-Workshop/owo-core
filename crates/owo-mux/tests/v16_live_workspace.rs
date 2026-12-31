@@ -1271,7 +1271,9 @@ fn ticket_109_owod_loop_cmd_r_sends_immediate_health_auth_session_list_and_sigwi
         let scr = rt_raw.shell().terminal();
         (scr.with_vt(|vt| vt.cols()), scr.with_vt(|vt| vt.rows()))
     };
-    let rt = Arc::new(Mutex::new(rt_raw));
+    let rt = Arc::new(Mutex::new(owo_mux::mux_controller::MuxController::new(
+        rt_raw,
+    )));
 
     let mux_stop = Arc::new(AtomicBool::new(false));
     let mux_rt = Arc::clone(&rt);
@@ -1309,7 +1311,7 @@ fn ticket_109_owod_loop_cmd_r_sends_immediate_health_auth_session_list_and_sigwi
             }],
             extra: Map::new(),
         };
-        let _ = guard.inject(&batch)?;
+        let _ = guard.handle_inject(&batch)?;
     }
 
     let refresh_deadline = Instant::now() + Duration::from_secs(2);
@@ -2389,12 +2391,13 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
         .staged_packs(true)
         .use_live_host_probe()
         .spawn()?;
-    let rt1 = Arc::clone(fix1.runtime());
+    let rt1 = Arc::clone(fix1.controller());
 
     // Wait for initial live PTY session #1 to attach.
     let mut s1 = String::new();
     until_with(Duration::from_secs(10), || {
         let guard = rt1.lock().map_err(|_| "rt1 lock")?;
+        let guard = guard.runtime();
         if guard.shell().terminal().is_attached() && guard.live_pty_session_id().is_some() {
             s1 = guard.shell().left_rail().active_session_id().to_owned();
             return Ok(true);
@@ -2418,6 +2421,7 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
         let res = hub.dispatch_dynamic("ptyd", "session_list", Map::new())?;
         let live = map_ptyd_sessions(&res, "mac");
         let guard = rt1.lock().map_err(|_| "rt1 lock")?;
+        let guard = guard.runtime();
         let active = guard.shell().left_rail().active_session_id();
         Ok(live.len() >= 2
             && active != s1
@@ -2429,6 +2433,7 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
     let s2 = rt1
         .lock()
         .map_err(|_| "rt1 poisoned")?
+        .runtime()
         .shell()
         .left_rail()
         .active_session_id()
@@ -2439,6 +2444,7 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
     //    ptyd/owod echoes cannot race with inline rename drafts or buddy customization).
     {
         let mut guard = rt1.lock().map_err(|_| "rt1 poisoned")?;
+        let guard = guard.runtime_mut();
         let now_ms = owo_ctl::Clock::now_ms(fix1.clock());
         assert!(guard.shell_mut().select_biome_recorded("deep-ocean", now_ms));
         guard.shell_mut().set_reduce_motion(true, now_ms + 2);
@@ -2546,7 +2552,7 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
         let rt_ws = rt1
             .lock()
             .ok()
-            .and_then(|g| serde_json::to_value(g.persisted_workspace_state()).ok())
+            .and_then(|g| serde_json::to_value(g.runtime().persisted_workspace_state()).ok())
             .unwrap_or(Value::Null);
         let pty_list = hub
             .dispatch_dynamic("ptyd", "session_list", Map::new())
@@ -2581,10 +2587,11 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
         .staged_packs(true)
         .use_live_host_probe()
         .spawn()?;
-    let rt2 = Arc::clone(fix2.runtime());
+    let rt2 = Arc::clone(fix2.controller());
 
     until_with(Duration::from_secs(10), || {
         let guard = rt2.lock().map_err(|_| "rt2 lock")?;
+        let guard = guard.runtime();
         Ok(guard.shell().terminal().is_attached()
             && guard.shell().active_biome_id() == "deep-ocean"
             && guard
@@ -2598,6 +2605,7 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
 
     {
         let guard = rt2.lock().map_err(|_| "rt2 poisoned")?;
+        let guard = guard.runtime();
         assert_eq!(guard.chrome_style(), ChromeStyle::Pixel);
         assert_eq!(guard.shell().active_biome_id(), "deep-ocean");
         assert!(guard.shell().reduce_motion());
@@ -3764,9 +3772,9 @@ fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() 
         Ok(hub.config_get()?["config"]["display.biome"] == json!(persisted_biome))
     })?;
     {
-        let guard = fix2.runtime().lock().map_err(|_| "rt2 poisoned")?;
-        assert_eq!(guard.chrome_style(), ChromeStyle::Pixel);
-        assert_eq!(guard.shell().active_biome_id(), persisted_biome);
+        let guard = fix2.controller().lock().map_err(|_| "rt2 poisoned")?;
+        assert_eq!(guard.runtime().chrome_style(), ChromeStyle::Pixel);
+        assert_eq!(guard.runtime().shell().active_biome_id(), persisted_biome);
     }
     fix2.shutdown()?;
 
@@ -3777,9 +3785,9 @@ fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() 
         .staged_packs(true)
         .spawn()?;
     until_with(Duration::from_secs(3), || {
-        let guard = fix3.runtime().lock().map_err(|_| "rt3 poisoned")?;
-        Ok(guard.chrome_style() == ChromeStyle::Pixel
-            && guard.shell().active_biome_id() == persisted_biome)
+        let guard = fix3.controller().lock().map_err(|_| "rt3 poisoned")?;
+        Ok(guard.runtime().chrome_style() == ChromeStyle::Pixel
+            && guard.runtime().shell().active_biome_id() == persisted_biome)
     })?;
     // Allow > CONFIG_WRITE_DEBOUNCE (120ms) to prove zero redundant config.set writes occur.
     std::thread::sleep(Duration::from_millis(200));
@@ -4404,12 +4412,13 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
         .attach_to_hub(&hub)
         .use_live_host_probe()
         .spawn()?;
-    let rt = Arc::clone(fixture.runtime());
+    let rt = Arc::clone(fixture.controller());
 
     // Wait for Mux to hydrate `rem-1` in Disconnected state from mock ptyd.
     until_with(Duration::from_secs(3), || {
         let guard = rt.lock().map_err(|_| "rt lock")?;
         Ok(guard
+            .runtime()
             .shell()
             .left_rail()
             .sessions()
@@ -4423,6 +4432,7 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
     rem_pty_peer.set_nonblocking(true)?;
     {
         let mut guard = rt.lock().map_err(|_| "rt lock")?;
+        let guard = guard.runtime_mut();
         guard.shell_mut().attach_active_pty_stream(rem_pty_client)?;
         let remote_art = ArtifactRef {
             artifact_id: "art-e2e-150".into(),
@@ -4444,7 +4454,7 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
     let _ = fixture.click_target("right_artifact_0")?;
     {
         let mut guard = rt.lock().map_err(|_| "rt lock")?;
-        let _ = guard.shell_mut().handle_dropped_files(
+        let _ = guard.runtime_mut().shell_mut().handle_dropped_files(
             &["/tmp/report.txt".into()],
             (720.0, 420.0),
             DEFAULT_CAPTURE_WIDTH,
@@ -4462,6 +4472,7 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
             }
         }
         let guard = rt.lock().map_err(|_| "rt lock")?;
+        let guard = guard.runtime();
         let link_ok = guard
             .shell()
             .left_rail()
@@ -5261,9 +5272,10 @@ fn ticket_212_buddy_brain_syncs_via_config_set_and_restores_on_startup() -> Test
     let _ = fix1.click_target("habitat_buddy")?;
     let _ = fix1.click_target("buddy_brain_val_pill")?;
     assert_eq!(
-        fix1.runtime()
+        fix1.controller()
             .lock()
             .map_err(|_| "rt1 lock")?
+            .runtime()
             .persisted_display_state()
             .buddy_brain,
         "local_llm",
@@ -5283,9 +5295,10 @@ fn ticket_212_buddy_brain_syncs_via_config_set_and_restores_on_startup() -> Test
         .spawn()?;
     until_with(Duration::from_secs(3), || {
         Ok(fix2
-            .runtime()
+            .controller()
             .lock()
             .map_err(|_| "rt2 lock")?
+            .runtime()
             .persisted_display_state()
             .buddy_brain
             == "local_llm")
@@ -5853,14 +5866,16 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
             Ok(())
         })
         .spawn()?;
-    let shared_rt = Arc::clone(fixture.runtime());
+    let shared_rt = Arc::clone(fixture.controller());
 
     // Open Helper, verify auto-selected BRAIN: BUDDY, submit unknown NL prompt.
     let open_res = fixture.press_key_mods("k", &["cmd"], 2)?;
     assert_eq!(open_res["helper_modal_open"], json!(true));
     {
         let mut guard = shared_rt.lock().map_err(|_| "rt lock")?;
-        let (sc, _) = guard.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+        let (sc, _) = guard
+            .runtime_mut()
+            .build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
         assert_eq!(
             sc.texts
                 .iter()
@@ -5883,12 +5898,14 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
     // Wait for non-blocking buddy.ask RPC to complete and execute set_biome -> halloween.
     until_with(Duration::from_secs(3), || {
         Ok(shared_rt.lock().ok().is_some_and(|g| {
+            let g = g.runtime();
             !g.shell().is_helper_thinking() && g.shell().active_biome_id() == "halloween"
         }))
     })?;
 
     {
         let guard = shared_rt.lock().map_err(|_| "rt lock")?;
+        let guard = guard.runtime();
         assert!(
             !guard.shell().is_helper_thinking(),
             "buddy.ask response must clear thinking state"
@@ -5936,7 +5953,7 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
     // 3. Verify all remaining HelperWorkspaceAction variants execute directly in BoringShell.
     {
         let mut guard = shared_rt.lock().map_err(|_| "rt lock")?;
-        let shell = guard.shell_mut();
+        let shell = guard.runtime_mut().shell_mut();
 
         // select_buddy
         assert!(shell.apply_buddy_ask_response(
@@ -6439,7 +6456,7 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
             Ok(())
         })
         .spawn()?;
-    let shared_mux = Arc::clone(fixture.runtime());
+    let shared_mux = Arc::clone(fixture.controller());
 
     // Wait until buddy service registers on owod, then queue prompt submission.
     until_with(Duration::from_secs(3), || {
@@ -6457,7 +6474,7 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
     // LlmWorker -> state.publish("buddy.ambient") -> state.delta back to owo-mux!
     {
         let mut guard = shared_mux.lock().map_err(|_| "mux lock")?;
-        guard.shell_mut().queue_mux_buddy_event(
+        guard.runtime_mut().shell_mut().queue_mux_buddy_event(
             "mux.prompt_submitted",
             "cargo test --workspace",
             None,
@@ -6468,6 +6485,7 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
 
     until_with(Duration::from_secs(3), || {
         let mut guard = shared_mux.lock().map_err(|_| "mux lock")?;
+        let guard = guard.runtime_mut();
         let (scene, _) = guard.build_scene(1_440, 900, 1.0)?;
         let bubble_ok = scene
             .texts
@@ -6498,7 +6516,8 @@ fn ticket_230_mux_session_next_and_prev_rpc_over_hub_server(
         .demo_mode(true)
         .spawn()?;
     let (expected_next, expected_after_two) = {
-        let guard = fixture.runtime().lock().map_err(|_| "mux lock")?;
+        let guard = fixture.controller().lock().map_err(|_| "mux lock")?;
+        let guard = guard.runtime();
         let session_ids: Vec<String> = guard
             .shell()
             .left_rail()
@@ -6566,9 +6585,15 @@ fn ticket_230_mux_session_next_and_prev_rpc_over_hub_server(
     );
 
     {
-        let guard = fixture.runtime().lock().map_err(|_| "mux lock")?;
-        assert_eq!(guard.shell().left_rail().active_session_id(), expected_next);
-        assert_eq!(guard.shell().terminal().session_id(), expected_next);
+        let guard = fixture.controller().lock().map_err(|_| "mux lock")?;
+        assert_eq!(
+            guard.runtime().shell().left_rail().active_session_id(),
+            expected_next
+        );
+        assert_eq!(
+            guard.runtime().shell().terminal().session_id(),
+            expected_next
+        );
     }
 
     fixture.shutdown()?;
@@ -7296,12 +7321,13 @@ fn ticket_243_e2e_external_rename_folder_sync_and_close_all_never_respawns_zsh()
         .attach_to_hub(&hub)
         .use_live_host_probe()
         .spawn()?;
-    let rt = Arc::clone(fixture.runtime());
+    let rt = Arc::clone(fixture.controller());
 
     // 1. Wait for cold-boot initial PTY session to attach once.
     let mut initial_sid = String::new();
     until_with(Duration::from_secs(6), || {
         let guard = rt.lock().map_err(|_| "rt lock")?;
+        let guard = guard.runtime();
         if guard.shell().terminal().is_attached() && guard.live_pty_session_id().is_some() {
             initial_sid = guard.shell().left_rail().active_session_id().to_owned();
             return Ok(true);
@@ -7337,6 +7363,7 @@ fn ticket_243_e2e_external_rename_folder_sync_and_close_all_never_respawns_zsh()
     // Wait for Mux to live-sync both session rename and folder rename via ptyd.*.changed events!
     until_with(Duration::from_secs(5), || {
         let guard = rt.lock().map_err(|_| "rt lock")?;
+        let guard = guard.runtime();
         let has_sess = guard.shell().left_rail().sessions().iter().any(|s| {
             s.id == initial_sid && s.name == "butt 1" && s.folder_id() == Some(fid.as_str())
         });
@@ -7353,6 +7380,7 @@ fn ticket_243_e2e_external_rename_folder_sync_and_close_all_never_respawns_zsh()
     let _ = call_ptyd("session_close", json!({ "session_id": initial_sid }))?;
     until_with(Duration::from_secs(5), || {
         let guard = rt.lock().map_err(|_| "rt lock")?;
+        let guard = guard.runtime();
         Ok(guard.shell().left_rail().sessions().is_empty()
             && guard.shell().left_rail().active_session_id().is_empty()
             && !guard.shell().terminal().is_attached()
@@ -7368,8 +7396,8 @@ fn ticket_243_e2e_external_rename_folder_sync_and_close_all_never_respawns_zsh()
     );
     {
         let guard = rt.lock().map_err(|_| "rt lock")?;
-        assert!(guard.shell().left_rail().sessions().is_empty());
-        assert!(!guard.shell().terminal().is_attached());
+        assert!(guard.runtime().shell().left_rail().sessions().is_empty());
+        assert!(!guard.runtime().shell().terminal().is_attached());
     }
 
     fixture.shutdown()?;
@@ -8134,19 +8162,19 @@ fn ticket_482_helper_brain_pi_persists_via_config_set_and_restores_on_restart() 
         },
     ])?;
     {
-        let guard = fix1.runtime().lock().map_err(|_| "rt lock")?;
+        let guard = fix1.controller().lock().map_err(|_| "rt lock")?;
         assert_eq!(
-            guard.shell().helper_brain_selection(),
+            guard.runtime().shell().helper_brain_selection(),
             HelperBrainSelection::Pi
         );
-        assert_eq!(guard.persisted_display_state().helper_agent, "pi");
+        assert_eq!(guard.runtime().persisted_display_state().helper_agent, "pi");
     }
     let cap_png = hub.root().join("helper-pi.png");
     let cap = fix1.capture_sized(Some(1_280), Some(800), Some(&cap_png), true)?;
     assert!(cap_png.exists() && cap["width"] == json!(1_280));
     {
-        let mut guard = fix1.runtime().lock().map_err(|_| "rt lock")?;
-        let (scene, _) = guard.build_scene(1_280, 800, 1.0)?;
+        let mut guard = fix1.controller().lock().map_err(|_| "rt lock")?;
+        let (scene, _) = guard.runtime_mut().build_scene(1_280, 800, 1.0)?;
         assert!(
             scene
                 .texts
@@ -8168,9 +8196,10 @@ fn ticket_482_helper_brain_pi_persists_via_config_set_and_restores_on_restart() 
         .spawn()?;
     until_with(Duration::from_secs(4), || {
         Ok(fix2
-            .runtime()
+            .controller()
             .lock()
             .map_err(|_| "rt2 lock")?
+            .runtime()
             .shell()
             .helper_brain_selection()
             == HelperBrainSelection::Pi)
@@ -8496,18 +8525,19 @@ fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_dispos
         .attach_to_hub(&hub)
         .initial_cwd(tmp.clone())
         .spawn()?;
-    let live_rt = Arc::clone(fixture.runtime());
+    let live_rt = Arc::clone(fixture.controller());
 
     until_with(Duration::from_secs(4), || {
         Ok(live_rt
             .lock()
-            .is_ok_and(|g| g.is_session_control_connected()))
+            .is_ok_and(|g| g.runtime().is_session_control_connected()))
     })?;
 
     // Without touching display.biome (remains default `slate-dark`, show_habitat = false),
     // submitting a Helper prompt with `helper.agent = "buddy"` triggers `service.start("buddy")`!
     {
         let mut guard = live_rt.lock().map_err(|_| "live_rt lock")?;
+        let guard = guard.runtime_mut();
         assert_eq!(guard.shell().active_biome_id(), "minimal");
         assert_eq!(guard.chrome_style(), ChromeStyle::Minimal);
         let _ = guard.apply_config_map(

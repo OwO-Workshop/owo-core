@@ -123,14 +123,15 @@ fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
         })
         .spawn()?;
     let socket = fixture.socket().to_path_buf();
-    let shared = Arc::clone(fixture.runtime());
+    let shared = Arc::clone(fixture.controller());
     let result = (|| -> Result<Value> {
         let mut observer = fixture.hub().connect_client()?;
         let _print = publish_product_state(&socket, "print", "print.status.h2c", print_payload()?)?;
         let _osrs = publish_product_state(&socket, "osrs", "osrs.session", osrs_payload()?)?;
         until(|| {
-            let guard = shared.lock().map_err(|_| "runtime")?;
-            let ids: Vec<&str> = guard
+            let ctrl = shared.lock().map_err(|_| "runtime")?;
+            let ids: Vec<&str> = ctrl
+                .runtime()
                 .shell()
                 .left_rail()
                 .sessions()
@@ -168,12 +169,11 @@ fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
                 json!({})
             };
             if matches!(entry, Entry::Simulator) {
-                shared.lock().map_err(|_| "runtime")?.inject_window_input(
-                    &batch(event),
-                    1440,
-                    900,
-                    false,
-                )?;
+                shared
+                    .lock()
+                    .map_err(|_| "runtime")?
+                    .runtime_mut()
+                    .inject_window_input(&batch(event), 1440, 900, false)?;
             } else {
                 let reply = invoke_frontend(entry, &socket, "mux", action, args)?.ok_or("reply")?;
                 if action == "session_select" {
@@ -189,6 +189,7 @@ fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
             let stage = shared
                 .lock()
                 .map_err(|_| "runtime")?
+                .runtime()
                 .current_mux_stage_snapshot(1)
                 .ok_or("mux.stage")?;
             assert_eq!(stage.active_session_id, active);
@@ -213,7 +214,7 @@ fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
             assert!(shared
                 .lock()
                 .map_err(|_| "runtime")?
-                .inject(&batch(click("session_tile_missing")))
+                .handle_inject(&batch(click("session_tile_missing")))
                 .is_err());
         } else {
             let reply = invoke_frontend(

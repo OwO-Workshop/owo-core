@@ -1,5 +1,6 @@
 use super::*;
 use owo_ctl::{InjectBatchParams, InjectEvent};
+use owo_mux::mux_controller::{HostEffect, RecordingHostEffectExecutor};
 
 fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
     let effects = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -8,8 +9,8 @@ fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
     let socket = fixture.socket().to_path_buf();
     {
         let captured = effects.clone();
-        let mut rt = fixture.runtime().lock().map_err(|_| "runtime")?;
-        rt.set_link_opener(
+        let mut ctrl = fixture.controller().lock().map_err(|_| "runtime")?;
+        ctrl.runtime_mut().set_link_opener(
             socket.clone(),
             Arc::new(move |target| {
                 captured
@@ -28,7 +29,7 @@ fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
     }
     fs::write(root.join("my file.rs"), "hello")?;
     fs::create_dir(root.join("src"))?;
-    let mux = Arc::clone(fixture.runtime());
+    let mux = Arc::clone(fixture.controller());
     let result = (|| -> Result<Value> {
         let mut observer = fixture.hub().connect_client()?;
         let mut state = || -> Result<_> {
@@ -61,8 +62,8 @@ fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
         .enumerate()
         {
             let (x, y) = {
-                let mut rt = mux.lock().map_err(|_| "runtime")?;
-                let shell = rt.shell_mut();
+                let mut ctrl = mux.lock().map_err(|_| "runtime")?;
+                let shell = ctrl.runtime_mut().shell_mut();
                 shell
                     .terminal_mut()
                     .feed_bytes(format!("\x1b[2J\x1b[H{text}").as_bytes());
@@ -97,7 +98,8 @@ fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
                         InjectEvent::PointerUp { x, y, button: None },
                     ];
                     {
-                        let mut rt = mux.lock().map_err(|_| "runtime")?;
+                        let mut ctrl = mux.lock().map_err(|_| "runtime")?;
+                        let rt = ctrl.runtime_mut();
                         rt.inject_in_viewport(
                             &InjectBatchParams {
                                 events: vec![InjectEvent::PointerMove { x, y }],
@@ -115,7 +117,8 @@ fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
                                 .any(|q| q.id.starts_with("term_link_hover_")),
                             "hovering link {text} must emit underline preview quad"
                         );
-                        rt.inject_in_viewport(
+                        let mut sink = RecordingHostEffectExecutor::new();
+                        let plain_outcome = ctrl.handle_input(
                             &InjectBatchParams {
                                 events: plain_events,
                                 surface: Some("mux".into()),
@@ -123,9 +126,15 @@ fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
                             },
                             1440,
                             900,
-                        )?;
+                            false,
+                            &mut sink,
+                        );
+                        let _ = plain_outcome.result?;
                         assert!(
-                            rt.take_link_request().is_none(),
+                            !sink
+                                .executed
+                                .iter()
+                                .any(|effect| matches!(effect, HostEffect::HyperlinkOpen { .. })),
                             "plain left-click without Command must not launch {text}"
                         );
                     }
@@ -155,8 +164,9 @@ fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
                         },
                     ];
                     let request = {
-                        let mut rt = mux.lock().map_err(|_| "runtime")?;
-                        rt.inject_in_viewport(
+                        let mut ctrl = mux.lock().map_err(|_| "runtime")?;
+                        let mut sink = RecordingHostEffectExecutor::new();
+                        let outcome = ctrl.handle_input(
                             &InjectBatchParams {
                                 events,
                                 surface: Some("mux".into()),
@@ -164,11 +174,25 @@ fn exercise(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value> {
                             },
                             1440,
                             900,
-                        )?;
-                        let request = rt
-                            .take_link_request()
-                            .ok_or_else(|| format!("missing UI request for {text}"))?;
-                        assert!(rt.take_link_request().is_none());
+                            false,
+                            &mut sink,
+                        );
+                        let _ = outcome.result?;
+                        let link = sink.executed.into_iter().find_map(|effect| match effect {
+                            HostEffect::HyperlinkOpen {
+                                url,
+                                row,
+                                column,
+                                session,
+                            } => Some((row, column, session, url)),
+                            _ => None,
+                        });
+                        let (row, column, session, url) =
+                            link.ok_or_else(|| format!("missing UI request for {text}"))?;
+                        let request = ctrl
+                            .link_request_for_open(row, column, session, url)
+                            .ok_or_else(|| format!("missing link request for {text}"))?;
+                        assert!(ctrl.collect_host_effects().host.is_empty());
                         request
                     };
                     match request() {
