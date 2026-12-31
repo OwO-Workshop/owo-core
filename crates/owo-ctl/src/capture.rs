@@ -1,6 +1,6 @@
 //! Unified capture-staging, PNG validation, and atomic `0600` promotion policy (`CHARTER.md` §9).
 //!
-//! All Rust capture surfaces (`owo-mux`, `owo-osrs`) share this single owner:
+//! All Rust capture surfaces (`owo-mux`, `owo-osrs`, `owo-hw-broker`) share this single owner:
 //! 1. **Stage**: Write raw capture bytes strictly inside `${OWO_HOME}/global/captures/`
 //!    (`0700` dir, `O_NOFOLLOW`, `0600` regular file).
 //! 2. **Validate**: Verify regular non-symlink file, `0600` mode, `<= 16 MiB`, PNG magic,
@@ -12,11 +12,11 @@
 
 use std::ffi::CString;
 use std::fmt;
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -41,7 +41,8 @@ static CAPTURE_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 pub enum CaptureError {
     /// Invalid path syntax, traversal, non-`.png` extension, or invalid UTF-8.
     InvalidPath(String),
-    /// Symlink, non-regular file, wrong owner UID, or world-writable directory violation.
+    /// Symlink, non-regular file, wrong owner UID, special mode bits (`0o7000`), or
+    /// group/world-writable (`0o022`) directory/file violation.
     PermissionDenied(String),
     /// Malformed, truncated, corrupt CRC-32, oversize, or out-of-bounds PNG payload.
     InvalidPng(String),
@@ -104,7 +105,8 @@ pub struct ValidatedPng {
 pub enum CapturesDirHealth {
     /// Captures directory is `0700` (or does not exist yet with clean ancestors).
     Ok { detail: String },
-    /// Captures directory exists with non-world-writable mode other than `0700`.
+    /// Captures directory exists with a non-group/world-writable mode other than `0700`
+    /// (for example `0750` or `0755`) that will auto-tighten to `0700` on capture.
     Warn { detail: String },
     /// Captures directory or an ancestor (`owo_home`, `global`) violates security policy.
     Fail { detail: String },
@@ -289,8 +291,9 @@ fn open_capture_dir_nofollow(dir: &Path, label: &str) -> Result<OwnedFd, Capture
 }
 
 fn fstat_fd(fd: &OwnedFd) -> Result<libc::stat, CaptureError> {
-    // SAFETY: `st` is zero-initialized and populated by `fstat` on the open FD.
+    // SAFETY: `libc::stat` is a plain C struct safe to zero-initialize before `fstat`.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is a live owned descriptor and `st` is writable.
     if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) } != 0 {
         return Err(CaptureError::Io(io::Error::last_os_error()));
     }
@@ -306,8 +309,7 @@ fn validate_existing_capture_dir(dir: &Path) -> Result<Option<u32>, CaptureError
                     dir.display()
                 )));
             }
-            // SAFETY: `geteuid` is always safe and infallible.
-            let euid = unsafe { libc::geteuid() };
+            let euid = crate::transport::current_euid();
             if meta.uid() != euid {
                 return Err(CaptureError::PermissionDenied(format!(
                     "capture directory '{}' is owned by uid {}, expected {euid}",
@@ -323,11 +325,12 @@ fn validate_existing_capture_dir(dir: &Path) -> Result<Option<u32>, CaptureError
                     mode
                 )));
             }
-            if (mode & 0o002) != 0 {
+            if (mode & 0o022) != 0 {
                 return Err(CaptureError::PermissionDenied(format!(
-                    "capture directory '{}' is world-writable (mode {:04o})",
+                    "capture directory '{}' is group/world-writable (mode {:04o}); inspect contents and run `chmod 0700 '{}'`",
                     dir.display(),
-                    mode
+                    mode,
+                    dir.display()
                 )));
             }
             Ok(Some(mode))
@@ -340,59 +343,24 @@ fn validate_existing_capture_dir(dir: &Path) -> Result<Option<u32>, CaptureError
     }
 }
 
+fn map_sqlite_fs_err(err: CtlError) -> CaptureError {
+    match err {
+        CtlError::Io { source, .. } if source.kind() != io::ErrorKind::PermissionDenied => {
+            CaptureError::Io(source)
+        }
+        other => CaptureError::PermissionDenied(other.to_string()),
+    }
+}
+
 fn ensure_private_capture_dir(dir: &Path) -> Result<(), CaptureError> {
     let clean = strip_trailing_slashes(dir);
     validate_no_symlinks_in_capture_path(&clean)?;
-    if validate_existing_capture_dir(&clean)?.is_none() {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&clean)?;
-        let _ = validate_existing_capture_dir(&clean)?;
-    }
-
-    let dir_fd = open_capture_dir_nofollow(&clean, "capture directory")?;
-    let st = fstat_fd(&dir_fd)?;
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-        return Err(CaptureError::PermissionDenied(format!(
-            "capture directory '{}' is not a directory",
-            clean.display()
-        )));
-    }
-    // SAFETY: `geteuid` is always safe and infallible.
-    let euid = unsafe { libc::geteuid() };
-    if st.st_uid != euid {
-        return Err(CaptureError::PermissionDenied(format!(
-            "capture directory '{}' is owned by uid {}, expected {euid}",
-            clean.display(),
-            st.st_uid
-        )));
-    }
-    let full_mode = st.st_mode & 0o7777;
-    if (full_mode & 0o7000) != 0 {
-        return Err(CaptureError::PermissionDenied(format!(
-            "capture directory '{}' has disallowed special mode bits (mode {:04o})",
-            clean.display(),
-            full_mode
-        )));
-    }
-    if (st.st_mode & libc::S_IWOTH) != 0 {
-        return Err(CaptureError::PermissionDenied(format!(
-            "capture directory '{}' is world-writable",
-            clean.display()
-        )));
-    }
-    if full_mode != 0o700 {
-        // SAFETY: `fchmod` operates on the verified open directory FD (zero path TOCTOU).
-        if unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
-            return Err(CaptureError::Io(io::Error::last_os_error()));
-        }
-    }
-    Ok(())
+    crate::sqlite_fs::ensure_dir_0700(&clean).map_err(map_sqlite_fs_err)
 }
 
 /// Inspects `${OWO_HOME}`, `${OWO_HOME}/global`, and `${OWO_HOME}/global/captures` using the
-/// exact same ancestor-symlink and non-world-writable security policy as [`ensure_captures_dir`].
+/// exact same ancestor-symlink and non-group/world-writable (`0o022`) security policy as
+/// [`ensure_captures_dir`].
 #[must_use]
 pub fn inspect_captures_dir(owo_home: &Path) -> CapturesDirHealth {
     let clean_home = strip_trailing_slashes(owo_home);
@@ -437,7 +405,7 @@ pub fn inspect_captures_dir(owo_home: &Path) -> CapturesDirHealth {
 }
 
 /// Ensures `${OWO_HOME}/global/captures` exists with `0700` permissions, owner UID match,
-/// non-world-writable ancestors, and zero symlinks.
+/// non-group/world-writable (`0o022`) and special-bit-free (`0o7000`) ancestors, and zero symlinks.
 pub fn ensure_captures_dir(owo_home: &Path) -> Result<PathBuf, CaptureError> {
     let root = strip_trailing_slashes(owo_home);
     ensure_private_capture_dir(&root)?;
@@ -675,6 +643,63 @@ fn promote_via_dirfd_temp_rename(
     )))
 }
 
+/// Atomically writes `bytes` to `dest` with mode `0600` using pinned `O_NOFOLLOW` directory FDs.
+///
+/// Rejects relative paths, `.`/`..`, ancestor or target symlinks (outside macOS top-level
+/// `/tmp`/`/var`), missing parents (never creates or `chmod`s the parent), group/world-writable
+/// (`0o022`) or special-bit (`0o7000`) parents, and existing symlink/directory/FIFO/socket targets.
+pub fn write_atomic_0600_nofollow(dest: &Path, bytes: &[u8]) -> Result<(), CaptureError> {
+    validate_no_symlinks_in_capture_path(dest)?;
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            CaptureError::InvalidPath(format!(
+                "capture path '{}' must have a parent directory",
+                dest.display()
+            ))
+        })?;
+    let file_name = dest.file_name().ok_or_else(|| {
+        CaptureError::InvalidPath(format!(
+            "capture path '{}' must include a filename",
+            dest.display()
+        ))
+    })?;
+    let name_c = CString::new(file_name.as_bytes()).map_err(|_| {
+        CaptureError::InvalidPath(format!(
+            "capture path '{}' filename contains NUL byte",
+            dest.display()
+        ))
+    })?;
+
+    let parent_fd = open_capture_dir_nofollow(parent, "capture parent directory")?;
+    let parent_st = fstat_fd(&parent_fd)?;
+    if (parent_st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(CaptureError::PermissionDenied(format!(
+            "capture parent '{}' is not a directory",
+            parent.display()
+        )));
+    }
+    let parent_mode = parent_st.st_mode & 0o7777;
+    if (parent_mode & 0o7000) != 0 {
+        return Err(CaptureError::PermissionDenied(format!(
+            "capture parent '{}' has disallowed special mode bits (mode {parent_mode:04o}); inspect contents and run `chmod 0700 '{}'`",
+            parent.display(),
+            parent.display()
+        )));
+    }
+    if (parent_mode & 0o022) != 0 {
+        return Err(CaptureError::PermissionDenied(format!(
+            "capture parent '{}' is group/world-writable (mode {parent_mode:04o}); inspect contents and run `chmod 0700 '{}'`",
+            parent.display(),
+            parent.display()
+        )));
+    }
+
+    verify_target_slot_nofollow(parent_fd.as_raw_fd(), &name_c, dest)?;
+    promote_via_dirfd_temp_rename(parent_fd.as_raw_fd(), &name_c, dest, bytes)
+}
+
 /// Atomically promotes a validated `0600` staged PNG from `${OWO_HOME}/global/captures/` to an
 /// approved caller `target` path using verified `O_NOFOLLOW` directory FDs.
 pub fn promote_staged_png(
@@ -716,8 +741,9 @@ pub fn promote_staged_png(
     let staged_parent_fd = open_capture_dir_nofollow(staged_parent, "captures directory")?;
     let target_parent_fd = open_capture_dir_nofollow(target_parent, "out_path parent")?;
 
-    // Verify staged slot via fstatat(AT_SYMLINK_NOFOLLOW) before promotion.
+    // SAFETY: `libc::stat` is a plain C struct safe to zero-initialize before `fstatat`.
     let mut staged_st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `staged_parent_fd` is an open directory FD and `staged_name_c` is NUL-terminated.
     if unsafe {
         libc::fstatat(
             staged_parent_fd.as_raw_fd(),
@@ -739,8 +765,7 @@ pub fn promote_staged_png(
             staged_path.display()
         )));
     }
-    // SAFETY: `geteuid` is always safe and infallible.
-    let euid = unsafe { libc::geteuid() };
+    let euid = crate::transport::current_euid();
     if staged_st.st_uid != euid {
         return Err(CaptureError::PermissionDenied(format!(
             "staged capture '{}' is owned by uid {}, expected {euid}",
@@ -990,8 +1015,7 @@ pub fn read_and_validate_png_file_with_max_dim(
             path.display()
         )));
     }
-    // SAFETY: `geteuid` is always safe and infallible.
-    let euid = unsafe { libc::geteuid() };
+    let euid = crate::transport::current_euid();
     if meta.uid() != euid {
         return Err(CaptureError::PermissionDenied(format!(
             "capture PNG '{}' is owned by uid {}, expected {euid}",
@@ -1005,6 +1029,14 @@ pub fn read_and_validate_png_file_with_max_dim(
             "capture PNG '{}' has disallowed special mode bits (mode {:04o})",
             path.display(),
             file_mode
+        )));
+    }
+    if (file_mode & 0o022) != 0 {
+        return Err(CaptureError::PermissionDenied(format!(
+            "capture PNG '{}' is group/world-writable (mode {:04o}); inspect contents and run `chmod 0600 '{}'`",
+            path.display(),
+            file_mode,
+            path.display()
         )));
     }
     if meta.len() > u64::try_from(CAPTURE_MAX_PNG_BYTES).unwrap_or(u64::MAX) {
@@ -1108,8 +1140,7 @@ pub fn stage_validate_and_promote_png(
             ))
         })?;
     let meta = staged_file.metadata()?;
-    // SAFETY: `geteuid` is always safe and infallible.
-    let euid = unsafe { libc::geteuid() };
+    let euid = crate::transport::current_euid();
     if !meta.is_file() || meta.uid() != euid || (meta.permissions().mode() & 0o7777) != 0o600 {
         return Err(CaptureError::PermissionDenied(format!(
             "staged capture '{}' failed inode/mode verification",
@@ -1397,6 +1428,75 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read(&existing)?, new_bytes);
+
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_captures_dir_and_inspect_fail_closed_on_group_writable_0775_dir() -> TestResult {
+        let root = TempRoot::new("group-writable")?;
+        let owo_home = root.0.join("owo");
+        let cap_dir = ensure_captures_dir(&owo_home)?;
+
+        // Safe non-writable 0750 -> Warn and auto-tightens to 0700.
+        fs::set_permissions(&cap_dir, Permissions::from_mode(0o750))?;
+        assert!(matches!(
+            inspect_captures_dir(&owo_home),
+            CapturesDirHealth::Warn { .. }
+        ));
+        let _ = ensure_captures_dir(&owo_home)?;
+        assert_eq!(
+            fs::symlink_metadata(&cap_dir)?.permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Group-writable 0775 (mode & 0o022 != 0) must fail closed without chmod.
+        fs::set_permissions(&cap_dir, Permissions::from_mode(0o775))?;
+        assert!(matches!(
+            inspect_captures_dir(&owo_home),
+            CapturesDirHealth::Fail { ref detail }
+                if detail.contains("group/world-writable") && detail.contains("chmod 0700")
+        ));
+        assert!(matches!(
+            ensure_captures_dir(&owo_home),
+            Err(CaptureError::PermissionDenied(ref msg))
+                if msg.contains("group/world-writable") && msg.contains("chmod 0700")
+        ));
+        assert_eq!(
+            fs::symlink_metadata(&cap_dir)?.permissions().mode() & 0o7777,
+            0o775,
+            "fail-closed must not chmod group-writable captures dir"
+        );
+        fs::set_permissions(&cap_dir, Permissions::from_mode(0o700))?;
+
+        // Valid staged PNG tampered to 0664/0666 fails closed without chmod; 0644 tightens to 0600.
+        let png = synthetic_png(32, 24);
+        for bad_mode in [0o664_u32, 0o666_u32] {
+            let p = cap_dir.join(format!("tampered-{bad_mode:o}.png"));
+            fs::write(&p, &png)?;
+            fs::set_permissions(&p, Permissions::from_mode(bad_mode))?;
+            assert!(matches!(
+                read_and_validate_png_file_with_max_dim(&p, CAPTURE_MAX_PNG_DIM),
+                Err(CaptureError::PermissionDenied(ref msg))
+                    if msg.contains("group/world-writable") && msg.contains("chmod 0600")
+            ));
+            assert_eq!(
+                fs::symlink_metadata(&p)?.permissions().mode() & 0o7777,
+                bad_mode,
+                "fail-closed must not chmod tampered staged PNG"
+            );
+        }
+        let safe_png = cap_dir.join("safe-0644.png");
+        fs::write(&safe_png, &png)?;
+        fs::set_permissions(&safe_png, Permissions::from_mode(0o644))?;
+        let (validated, bytes) =
+            read_and_validate_png_file_with_max_dim(&safe_png, CAPTURE_MAX_PNG_DIM)?;
+        assert_eq!((validated.width, validated.height), (32, 24));
+        assert_eq!(bytes, png);
+        assert_eq!(
+            fs::symlink_metadata(&safe_png)?.permissions().mode() & 0o7777,
+            0o600
+        );
 
         Ok(())
     }

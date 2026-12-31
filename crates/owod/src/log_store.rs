@@ -663,9 +663,7 @@ impl LogStore {
         config: LogStoreConfig,
         clock: Arc<dyn Clock + Send + Sync>,
     ) -> Result<Self, LogStoreError> {
-        let writer_lock = owo_sqlite::DbLock::acquire(&config.db_path).map_err(|err| {
-            LogStoreError::Db(DbError::InvalidPath(format!("database writer lock: {err}")))
-        })?;
+        let writer_lock = owo_sqlite::DbLock::acquire(&config.db_path)?;
         let mut conn = open_hardened_connection(&config.db_path, DbOpenOptions::owo_log())?;
         initialize_log_schema(&mut conn, &config.db_path)?;
 
@@ -1198,6 +1196,9 @@ fn initialize_log_schema(conn: &mut Connection, db_path: &Path) -> Result<(), Lo
         }));
     }
     if ver == 0 {
+        // Preflight db-versions.json before creating schema so a tampered/corrupt ledger
+        // cannot leave owo-log.db initialized at v1 without its version ledger record.
+        owo_sqlite::preflight_db_versions_json(db_path)?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| LogStoreError::sqlite("begin owo-log schema v1", err))?;

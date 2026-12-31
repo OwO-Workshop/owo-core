@@ -1,21 +1,19 @@
-//! Software `600x450` RGB565 framebuffer rasterizer, burn-in pixel shift, and dirfd-pinned
-//! atomic `0600` PNG capture writer (`CHARTER.md` §§6, 9).
+//! Software `600x450` RGB565 framebuffer rasterizer, burn-in pixel shift, and hardened
+//! atomic `0600` PNG capture writer delegating to [`owo_ctl::capture`] and
+//! [`owo_ctl::sqlite_fs`] (`CHARTER.md` §§6, 9).
 
-use std::ffi::CString;
-use std::fs::{self, File};
-use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use owo_ctl::{
-    ArtifactKind, ArtifactRef, CaptureRequest, CaptureResult, DrawCmd, validate_artifact_path,
+    ArtifactKind, ArtifactRef, CaptureError, CaptureRequest, CaptureResult, DrawCmd,
+    StagedCaptureGuard, stage_validate_and_promote_png, strip_trailing_slashes,
+    validate_artifact_path, validate_capture_out_path, write_atomic_0600_nofollow,
 };
 
 use crate::cobs::PsramAssetCache;
 use crate::error::HwError;
-use crate::hash::{encode_rgba_png, rgb565_to_rgba8, sha256_hex};
+use crate::hash::{encode_rgba_png, rgb565_to_rgba8};
 use crate::sim_window::SimWindowLayout;
 
 /// Canonical `OwO Terminal` AMOLED logical/physical width in pixels.
@@ -425,6 +423,9 @@ impl Rgb565Framebuffer {
                 )));
             }
         }
+        if let Some(explicit) = req.out_path.as_deref() {
+            let _ = validate_capture_out_path(explicit).map_err(map_capture_error)?;
+        }
         let started = Instant::now();
         let scale = req.scale.unwrap_or(1.0);
         let logical_w = req.width.unwrap_or(self.width);
@@ -447,23 +448,19 @@ impl Rgb565Framebuffer {
 
         let rgba = self.to_scaled_rgba8(phys_w, phys_h)?;
         let png_bytes = encode_rgba_png(phys_w, phys_h, &rgba)?;
-        let sha256 = sha256_hex(&png_bytes);
 
-        let dest_path = match req.out_path.as_deref() {
-            Some(explicit) => {
-                if !explicit.ends_with(".png") {
-                    return Err(HwError::PathRejected(
-                        "capture out_path must end with '.png'".into(),
-                    ));
-                }
-                PathBuf::from(explicit)
-            }
-            None => {
-                let captures_dir = ensure_captures_dir(owo_home)?;
-                captures_dir.join(format!("hw-capture-{capture_seq:06}.png"))
-            }
-        };
-        write_atomic_0600(&dest_path, &png_bytes, capture_seq)?;
+        let (dest_path, validated) = stage_validate_and_promote_png(
+            owo_home,
+            "hw-capture",
+            &png_bytes,
+            req.out_path.as_deref(),
+            MAX_CAPTURE_DIM,
+        )
+        .map_err(map_capture_error)?;
+        let mut cleanup_guard = req
+            .out_path
+            .is_none()
+            .then(|| StagedCaptureGuard::new(dest_path.clone()));
 
         let png_path = dest_path
             .to_str()
@@ -481,7 +478,7 @@ impl Rgb565Framebuffer {
             path: png_path.clone(),
             mime_type: "image/png".to_owned(),
             byte_len: png_bytes.len() as u64,
-            sha256: sha256.clone(),
+            sha256: validated.sha256.clone(),
             expires_at_unix_ms: None,
             host_id: req.host_id.clone(),
             kind: Some(ArtifactKind::Screenshot),
@@ -493,7 +490,7 @@ impl Rgb565Framebuffer {
             width: phys_w,
             height: phys_h,
             scale,
-            sha256,
+            sha256: validated.sha256,
             // Strictly biome-blind and buddy-blind: reports only neutral hardware pixel format.
             skin: "hardware-rgb565".to_owned(),
             display_mode: "hardware".to_owned(),
@@ -506,142 +503,21 @@ impl Rgb565Framebuffer {
             extra: serde_json::Map::new(),
         };
         result.validate()?;
+        if let Some(ref mut guard) = cleanup_guard {
+            guard.disarm();
+        }
         Ok(result)
     }
 }
 
-// ---------------------------------------------------------------------------
-// Dirfd-pinned component-by-component `O_NOFOLLOW` atomic `0600` capture writer
-// ---------------------------------------------------------------------------
-
-fn strip_trailing_slashes(path: &Path) -> PathBuf {
-    let bytes = path.as_os_str().as_bytes();
-    let mut end = bytes.len();
-    while end > 1 && bytes[end - 1] == b'/' {
-        end -= 1;
+fn map_capture_error(err: CaptureError) -> HwError {
+    match err {
+        CaptureError::InvalidPath(msg)
+        | CaptureError::PermissionDenied(msg)
+        | CaptureError::NotFound(msg) => HwError::PathRejected(msg),
+        CaptureError::InvalidPng(msg) => HwError::PngEncoding(msg),
+        CaptureError::Io(io_err) => HwError::Io(io_err),
     }
-    PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end]))
-}
-
-/// Normalizes macOS top-level `/tmp` and `/var` system links into `/private/tmp` and
-/// `/private/var` before component-by-component `O_NOFOLLOW` directory walking, while
-/// rejecting `.`/`..` and non-absolute paths.
-fn normalize_abs_no_dot_segments(path: &Path) -> Result<Vec<CString>, HwError> {
-    let clean = strip_trailing_slashes(path);
-    if !clean.is_absolute() {
-        return Err(HwError::PathRejected(format!(
-            "path '{}' must be absolute",
-            path.display()
-        )));
-    }
-    let mut segs: Vec<Vec<u8>> = Vec::new();
-    for comp in clean.components() {
-        match comp {
-            Component::RootDir => {}
-            Component::Normal(s) => segs.push(s.as_bytes().to_vec()),
-            Component::CurDir | Component::ParentDir => {
-                return Err(HwError::PathRejected(format!(
-                    "path '{}' must not contain '.' or '..' segments",
-                    path.display()
-                )));
-            }
-            Component::Prefix(_) => {
-                return Err(HwError::PathRejected(format!(
-                    "unsupported path prefix in '{}'",
-                    path.display()
-                )));
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    if let Some(first) = segs.first() {
-        if first.as_slice() == b"tmp" || first.as_slice() == b"var" {
-            let sys_root = if first.as_slice() == b"tmp" {
-                Path::new("/tmp")
-            } else {
-                Path::new("/var")
-            };
-            if fs::symlink_metadata(sys_root)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-            {
-                segs.insert(0, b"private".to_vec());
-            }
-        }
-    }
-
-    let mut out = Vec::with_capacity(segs.len());
-    for seg in segs {
-        let cstr = CString::new(seg)
-            .map_err(|_| HwError::PathRejected("path segment contains NUL byte".into()))?;
-        out.push(cstr);
-    }
-    Ok(out)
-}
-
-/// Walks every directory component from `/` using `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
-/// so no intermediate or terminal symlink can ever be traversed (zero TOCTOU).
-fn open_dir_walk_nofollow(path: &Path, create_missing: bool) -> Result<OwnedFd, HwError> {
-    let segs = normalize_abs_no_dot_segments(path)?;
-    // SAFETY: Opening `"/"` read-only with `O_DIRECTORY | O_CLOEXEC`.
-    let root_fd = unsafe {
-        libc::open(
-            c"/".as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if root_fd < 0 {
-        return Err(HwError::Io(io::Error::last_os_error()));
-    }
-    // SAFETY: `root_fd >= 0` is newly opened.
-    let mut cur = unsafe { OwnedFd::from_raw_fd(root_fd) };
-
-    for seg in &segs {
-        if create_missing {
-            // SAFETY: Creates missing directory segment inside pinned `cur` FD with mode `0700`.
-            let rc = unsafe { libc::mkdirat(cur.as_raw_fd(), seg.as_ptr(), 0o700) };
-            if rc != 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() != io::ErrorKind::AlreadyExists {
-                    return Err(HwError::Io(err));
-                }
-            }
-        }
-        // SAFETY: Opens next component strictly without following symlinks.
-        let next_fd = unsafe {
-            libc::openat(
-                cur.as_raw_fd(),
-                seg.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if next_fd < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ELOOP)
-                || err.raw_os_error() == Some(libc::ENOTDIR)
-            {
-                return Err(HwError::PathRejected(format!(
-                    "path component '{}' in '{}' is a symlink or not a directory",
-                    seg.to_string_lossy(),
-                    path.display()
-                )));
-            }
-            return Err(HwError::Io(err));
-        }
-        // SAFETY: `next_fd >= 0` is newly opened and replaces `cur`.
-        cur = unsafe { OwnedFd::from_raw_fd(next_fd) };
-    }
-    Ok(cur)
-}
-
-fn fstat_fd(fd: &OwnedFd) -> Result<libc::stat, HwError> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `fd` is open and `st` is writable.
-    if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) } != 0 {
-        return Err(HwError::Io(io::Error::last_os_error()));
-    }
-    Ok(st)
 }
 
 /// Resolves `$OWO_HOME` (`explicit` > `OWO_HOME` env > `$HOME/.owo`).
@@ -680,75 +556,17 @@ fn default_home_owo() -> Result<PathBuf, HwError> {
     Ok(home_path.join(".owo"))
 }
 
-fn ensure_private_dir(path: &Path) -> Result<(), HwError> {
-    let dir_fd = open_dir_walk_nofollow(path, true)?;
-    let st = fstat_fd(&dir_fd)?;
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-        return Err(HwError::PathRejected(format!(
-            "path '{}' is not a directory",
-            path.display()
-        )));
-    }
-    // SAFETY: `geteuid` is infallible.
-    let euid = unsafe { libc::geteuid() };
-    if st.st_uid != euid {
-        return Err(HwError::PathRejected(format!(
-            "directory '{}' is owned by uid {}, expected {euid}",
-            path.display(),
-            st.st_uid
-        )));
-    }
-    if (st.st_mode & 0o777) != 0o700 {
-        // SAFETY: `dir_fd` is a pinned `O_NOFOLLOW` directory FD.
-        if unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
-            return Err(HwError::Io(io::Error::last_os_error()));
-        }
-    }
-    Ok(())
-}
-
-/// Ensures `<owo_home>/global/captures/` exists with mode `0700` and zero symlinks.
+/// Ensures `<owo_home>/global/captures/` exists with mode `0700` and zero symlinks,
+/// failing closed on group/world-writable directories (`mode & 0o022 != 0`).
 pub fn ensure_captures_dir(owo_home: &Path) -> Result<PathBuf, HwError> {
-    let root = strip_trailing_slashes(owo_home);
-    ensure_private_dir(&root)?;
-    let global_dir = root.join("global");
-    ensure_private_dir(&global_dir)?;
-    let captures_dir = global_dir.join("captures");
-    ensure_private_dir(&captures_dir)?;
-    Ok(captures_dir)
+    owo_ctl::ensure_captures_dir(owo_home).map_err(map_capture_error)
 }
 
-fn check_dest_missing_or_regular_file(dir_fd: &OwnedFd, dest_name: &CString) -> Result<(), HwError> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `dir_fd` is open and `dest_name` is NUL-terminated.
-    let rc = unsafe {
-        libc::fstatat(
-            dir_fd.as_raw_fd(),
-            dest_name.as_ptr(),
-            &raw mut st,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if rc == 0 {
-        let kind = st.st_mode & libc::S_IFMT;
-        if kind != libc::S_IFREG {
-            return Err(HwError::PathRejected(
-                "capture destination must not be a symlink, directory, or special file".into(),
-            ));
-        }
-        return Ok(());
-    }
-    let err = io::Error::last_os_error();
-    if err.kind() == io::ErrorKind::NotFound {
-        return Ok(());
-    }
-    Err(HwError::Io(err))
-}
-
-/// Writes `bytes` atomically to `dest` with mode `0600` via component-by-component dirfd
-/// walk (`O_NOFOLLOW`) -> `openat(O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC)` -> `fchmod(0600)` ->
-/// `fsync` -> `renameat` -> `fsync(dir_fd)`.
-pub fn write_atomic_0600(dest: &Path, bytes: &[u8], temp_seq: u64) -> Result<(), HwError> {
+/// Writes `bytes` atomically to `dest` with mode `0600` via [`owo_ctl::write_atomic_0600_nofollow`],
+/// rejecting traversal, ancestor or target symlinks (outside macOS top-level `/tmp`/`/var`),
+/// missing parents, group/world-writable (`0o022`) or special-bit (`0o7000`) parents, and
+/// non-regular targets without mutating parent directory permissions.
+pub fn write_atomic_0600(dest: &Path, bytes: &[u8], _temp_seq: u64) -> Result<(), HwError> {
     let dest_str = dest
         .to_str()
         .ok_or_else(|| HwError::PathRejected("capture path must be valid UTF-8".into()))?;
@@ -758,80 +576,7 @@ pub fn write_atomic_0600(dest: &Path, bytes: &[u8], temp_seq: u64) -> Result<(),
             "capture path '{dest_str}' must not contain '.' segments"
         )));
     }
-
-    let parent = dest.parent().ok_or_else(|| {
-        HwError::PathRejected("capture path must have a parent directory".into())
-    })?;
-    let file_name = dest
-        .file_name()
-        .ok_or_else(|| HwError::PathRejected("capture path must include a file name".into()))?;
-    let dest_cstr = CString::new(file_name.as_bytes())
-        .map_err(|_| HwError::PathRejected("capture file name contains NUL byte".into()))?;
-
-    let dir_fd = open_dir_walk_nofollow(parent, false)?;
-    check_dest_missing_or_regular_file(&dir_fd, &dest_cstr)?;
-
-    let pid = std::process::id();
-    let mut attempt = 0u32;
-    let (tmp_cstr, mut file) = loop {
-        let tmp_name = format!(".owo-hw-capture-{pid}-{temp_seq}-{attempt}.tmp");
-        let tmp_cstr = CString::new(tmp_name)
-            .map_err(|_| HwError::PathRejected("invalid temp file name".into()))?;
-        // SAFETY: Creates an exclusive `0600` temp file inside pinned `dir_fd`.
-        let fd = unsafe {
-            libc::openat(
-                dir_fd.as_raw_fd(),
-                tmp_cstr.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if fd >= 0 {
-            // SAFETY: `fd >= 0` is newly opened and exclusively owned by `File`.
-            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-            break (tmp_cstr, File::from(owned));
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::AlreadyExists && attempt < 16 {
-            attempt += 1;
-            continue;
-        }
-        return Err(HwError::Io(err));
-    };
-
-    let commit_res = (|| -> Result<(), HwError> {
-        file.write_all(bytes)?;
-        // SAFETY: `file` holds a valid open FD.
-        if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
-            return Err(HwError::Io(io::Error::last_os_error()));
-        }
-        file.sync_all()?;
-        drop(file);
-
-        check_dest_missing_or_regular_file(&dir_fd, &dest_cstr)?;
-        // SAFETY: Atomic rename inside pinned `dir_fd`.
-        if unsafe {
-            libc::renameat(
-                dir_fd.as_raw_fd(),
-                tmp_cstr.as_ptr(),
-                dir_fd.as_raw_fd(),
-                dest_cstr.as_ptr(),
-            )
-        } != 0
-        {
-            return Err(HwError::Io(io::Error::last_os_error()));
-        }
-        // Best-effort directory fsync for rename durability.
-        // SAFETY: `dir_fd` is an open directory descriptor.
-        let _ = unsafe { libc::fsync(dir_fd.as_raw_fd()) };
-        Ok(())
-    })();
-
-    if commit_res.is_err() {
-        // SAFETY: Best-effort cleanup of the exclusive temp file inside pinned `dir_fd`.
-        let _ = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), tmp_cstr.as_ptr(), 0) };
-    }
-    commit_res
+    write_atomic_0600_nofollow(dest, bytes).map_err(map_capture_error)
 }
 
 // ---------------------------------------------------------------------------
@@ -930,5 +675,146 @@ mod tests {
             &mut cache,
         );
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn ensure_captures_dir_and_capture_png_fail_closed_on_group_world_writable_dirs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("oc689-hw-cap-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base)?;
+
+        for bad_mode in [0o775_u32, 0o777_u32] {
+            let home = base.join(format!("home-{bad_mode:o}"));
+            let cap_dir = home.join("global/captures");
+            fs::create_dir_all(&cap_dir)?;
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+            fs::set_permissions(home.join("global"), fs::Permissions::from_mode(0o700))?;
+            fs::set_permissions(&cap_dir, fs::Permissions::from_mode(bad_mode))?;
+
+            let err = ensure_captures_dir(&home)
+                .err()
+                .ok_or("ensure_captures_dir must fail closed on 0o022 dir")?;
+            assert!(
+                matches!(err, HwError::PathRejected(ref msg) if msg.contains("chmod 0700")),
+                "expected PathRejected with chmod 0700 guidance on {bad_mode:04o}, got {err:?}"
+            );
+            let after_ensure = fs::symlink_metadata(&cap_dir)?.permissions().mode() & 0o777;
+            assert_eq!(after_ensure, bad_mode, "fail-closed must not chmod dir");
+
+            let fb = Rgb565Framebuffer::default();
+            let cap_err = fb
+                .capture_png(&CaptureRequest::default(), &home, 1)
+                .err()
+                .ok_or("capture_png must fail closed on 0o022 dir")?;
+            assert!(
+                matches!(cap_err, HwError::PathRejected(ref msg) if msg.contains("chmod 0700")),
+                "expected PathRejected on {bad_mode:04o}, got {cap_err:?}"
+            );
+            let after_cap = fs::symlink_metadata(&cap_dir)?.permissions().mode() & 0o777;
+            assert_eq!(after_cap, bad_mode, "capture_png must not chmod dir");
+        }
+
+        // Nearest valid passing neighbor: safe read-excessive 0755 auto-tightens to 0700
+        // and succeeds for both ensure_captures_dir and capture_png.
+        let safe_home = base.join("safe-0755");
+        let safe_cap = safe_home.join("global/captures");
+        fs::create_dir_all(&safe_cap)?;
+        fs::set_permissions(&safe_home, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(safe_home.join("global"), fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&safe_cap, fs::Permissions::from_mode(0o755))?;
+
+        let resolved = ensure_captures_dir(&safe_home)?;
+        assert_eq!(resolved, safe_cap);
+        assert_eq!(
+            fs::symlink_metadata(&safe_cap)?.permissions().mode() & 0o7777,
+            0o700
+        );
+        let fb = Rgb565Framebuffer::default();
+        let captured = fb.capture_png(&CaptureRequest::default(), &safe_home, 1)?;
+        assert_eq!(
+            fs::symlink_metadata(&captured.png_path)?
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn write_atomic_0600_enforces_ancestor_symlinks_022_and_preserves_external_parent_mode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let base = std::env::temp_dir().join(format!("oc689-hw-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base)?;
+
+        for bad_mode in [0o775_u32, 0o777_u32] {
+            let dir = base.join(format!("parent-{bad_mode:o}"));
+            fs::create_dir_all(&dir)?;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(bad_mode))?;
+            let dest = dir.join("shot.png");
+
+            let err = write_atomic_0600(&dest, b"payload", 1)
+                .err()
+                .ok_or("write_atomic_0600 must fail closed on 0o022 parent")?;
+            assert!(
+                matches!(err, HwError::PathRejected(ref msg) if msg.contains("chmod 0700")),
+                "expected PathRejected with chmod 0700 guidance on {bad_mode:04o}, got {err:?}"
+            );
+            assert!(!dest.exists());
+            let after = fs::symlink_metadata(&dir)?.permissions().mode() & 0o7777;
+            assert_eq!(after, bad_mode, "fail-closed must not chmod parent dir");
+        }
+
+        // Intermediate ancestor symlink must fail closed without creating target.
+        let real_anc = base.join("real-anc");
+        let real_sub = real_anc.join("sub");
+        fs::create_dir_all(&real_sub)?;
+        fs::set_permissions(&real_sub, fs::Permissions::from_mode(0o700))?;
+        let sym_anc = base.join("sym-anc");
+        symlink(&real_anc, &sym_anc)?;
+        let anc_dest = sym_anc.join("sub/escape.png");
+        assert!(matches!(
+            write_atomic_0600(&anc_dest, b"nope", 2),
+            Err(HwError::PathRejected(_))
+        ));
+        assert!(!real_sub.join("escape.png").exists());
+
+        // Missing parent must fail closed without creating directories.
+        let missing_dir = base.join("does-not-exist");
+        assert!(matches!(
+            write_atomic_0600(&missing_dir.join("shot.png"), b"nope", 3),
+            Err(HwError::PathRejected(_))
+        ));
+        assert!(!missing_dir.exists());
+
+        // Nearest valid passing neighbor: existing 0755 external parent succeeds without chmodding parent.
+        let safe_dir = base.join("parent-0755");
+        fs::create_dir_all(&safe_dir)?;
+        fs::set_permissions(&safe_dir, fs::Permissions::from_mode(0o755))?;
+        let safe_dest = safe_dir.join("ok.png");
+        write_atomic_0600(&safe_dest, b"ok", 4)?;
+        assert_eq!(fs::read(&safe_dest)?, b"ok");
+        assert_eq!(
+            fs::symlink_metadata(&safe_dest)?.permissions().mode() & 0o7777,
+            0o600
+        );
+        assert_eq!(
+            fs::symlink_metadata(&safe_dir)?.permissions().mode() & 0o7777,
+            0o755,
+            "external parent directory mode must remain untouched"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
     }
 }

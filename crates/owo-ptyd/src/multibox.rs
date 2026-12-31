@@ -16,8 +16,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    is_valid_host_id, ArtifactRef, Clock, ErrorCode, UptimeClock, RESERVED_HOST_ALL,
-    RESERVED_HOST_LOCAL,
+    is_valid_host_id, open_regular_nofollow, ArtifactRef, Clock, CtlError, ErrorCode,
+    TempPathGuard, UmaskGuard, UptimeClock, RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
 };
 use serde::{Deserialize, Serialize};
 
@@ -995,6 +995,24 @@ impl ArtifactPuller {
             expected_sha,
             std::process::id()
         ));
+        let mut staging_guard = TempPathGuard::file(staging_path.clone());
+        // Pre-create staging file at 0600 under umask 0077 so external scp writes never inherit
+        // group-writable bits under Linux umask 0002 or expose bytes before SHA-256 verification.
+        {
+            let _umask = UmaskGuard::restrict_077().map_err(DbError::from)?;
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&staging_path)
+                .map_err(|err| {
+                    MultiBoxError::io(
+                        format!("create pull staging '{}'", staging_path.display()),
+                        err,
+                    )
+                })?;
+        }
         let staging_str = staging_path.to_str().ok_or_else(|| {
             MultiBoxError::InvalidInput("staging path must be valid UTF-8".into())
         })?;
@@ -1018,7 +1036,6 @@ impl ArtifactPuller {
         ];
         let scp_out = self.runner.run("scp", &scp_args)?;
         if !scp_out.success() {
-            let _ = fs::remove_file(&staging_path);
             let stderr = String::from_utf8_lossy(&scp_out.stderr).trim().to_owned();
             let detail = if stderr.is_empty() {
                 format!("scp exited with status {}", scp_out.status_code)
@@ -1032,25 +1049,15 @@ impl ArtifactPuller {
         }
 
         // 4. Verify size + SHA-256 integrity fail-closed before promoting to `(host_id, sha256)` cache.
-        let verified_len = match verify_regular_file_sha256(
+        let verified_len = verify_regular_file_sha256(
             &staging_path,
             host_id,
             &expected_sha,
             Some(artifact.byte_len),
             true,
-        ) {
-            Ok(len) => len,
-            Err(err) => {
-                let _ = fs::remove_file(&staging_path);
-                return Err(err);
-            }
-        };
-        if let Err(err) = harden_regular_file_0600(&staging_path) {
-            let _ = fs::remove_file(&staging_path);
-            return Err(err.into());
-        }
+        )?;
+        harden_regular_file_0600(&staging_path)?;
         fs::rename(&staging_path, &final_path).map_err(|err| {
-            let _ = fs::remove_file(&staging_path);
             MultiBoxError::io(
                 format!(
                     "promote cached artifact '{}' -> '{}'",
@@ -1060,6 +1067,7 @@ impl ArtifactPuller {
                 err,
             )
         })?;
+        staging_guard.disarm();
         harden_regular_file_0600(&final_path)?;
 
         let final_str = final_path.to_str().ok_or_else(|| {
@@ -1212,26 +1220,20 @@ fn validate_local_upload_file(path: &Path) -> Result<(String, u64, String), Mult
             "unsafe local upload path '{raw}'"
         )));
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|err| {
-            if err.raw_os_error() == Some(libc::ELOOP) {
-                MultiBoxError::Storage(DbError::SymlinkRefused(path.to_path_buf()))
-            } else {
-                MultiBoxError::io(format!("open upload file '{}'", path.display()), err)
-            }
-        })?;
+    let file = open_regular_nofollow(path).map_err(|err| match err {
+        CtlError::SymlinkRefused(p) => MultiBoxError::Storage(DbError::SymlinkRefused(p)),
+        CtlError::InvalidPath { .. } => MultiBoxError::InvalidInput(format!(
+            "upload path '{}' is not a regular file",
+            path.display()
+        )),
+        CtlError::Io { source, .. } => {
+            MultiBoxError::io(format!("open upload file '{}'", path.display()), source)
+        }
+        other => MultiBoxError::Storage(DbError::from(other)),
+    })?;
     let meta = file
         .metadata()
         .map_err(|err| MultiBoxError::io(format!("fstat upload file '{}'", path.display()), err))?;
-    if !meta.is_file() {
-        return Err(MultiBoxError::InvalidInput(format!(
-            "upload path '{}' is not a regular file",
-            path.display()
-        )));
-    }
     if meta.len() > MAX_ARTIFACT_PULL_BYTES {
         return Err(MultiBoxError::InvalidInput(format!(
             "upload file '{}' ({} B) exceeds max size {MAX_ARTIFACT_PULL_BYTES} B",
@@ -1499,26 +1501,20 @@ fn verify_regular_file_sha256(
     expected_byte_len: Option<u64>,
     verify_owner_uid: bool,
 ) -> Result<u64, MultiBoxError> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|err| {
-            if err.raw_os_error() == Some(libc::ELOOP) {
-                MultiBoxError::Storage(DbError::SymlinkRefused(path.to_path_buf()))
-            } else {
-                MultiBoxError::io(format!("open artifact '{}'", path.display()), err)
-            }
-        })?;
+    let mut file = open_regular_nofollow(path).map_err(|err| match err {
+        CtlError::SymlinkRefused(p) => MultiBoxError::Storage(DbError::SymlinkRefused(p)),
+        CtlError::InvalidPath { .. } => MultiBoxError::InvalidInput(format!(
+            "artifact '{}' is not a regular file",
+            path.display()
+        )),
+        CtlError::Io { source, .. } => {
+            MultiBoxError::io(format!("open artifact '{}'", path.display()), source)
+        }
+        other => MultiBoxError::Storage(DbError::from(other)),
+    })?;
     let meta = file
         .metadata()
         .map_err(|err| MultiBoxError::io(format!("fstat artifact '{}'", path.display()), err))?;
-    if !meta.is_file() {
-        return Err(MultiBoxError::InvalidInput(format!(
-            "artifact '{}' is not a regular file",
-            path.display()
-        )));
-    }
     if verify_owner_uid {
         let expected_uid = current_euid();
         if meta.uid() != expected_uid {

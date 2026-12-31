@@ -2,61 +2,31 @@
 //! pre-migration `VACUUM INTO .pre-v<N>.bak`, `db-versions.json`, and clean shutdown WAL checkpoint).
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use owo_ctl::sqlite_fs::{SQLITE_HEADER_MIN_LEN, check_not_symlink};
 use owo_sqlite::{DbLock, SqliteError};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::care::{
     hearts_from_happiness, TamagotchiStats, ENERGY_MAX, ENERGY_MIN, HAPPINESS_MAX, HAPPINESS_MIN,
 };
 use crate::error::BuddyError;
 
+pub use owo_ctl::sqlite_fs::SQLITE_MAGIC;
+pub use owo_sqlite::{
+    DB_VERSIONS_FILENAME, DbVersionRecord, Migration as BuddyMigration,
+    MigrationOutcome as BuddyMigrationOutcome, pre_migration_backup_path,
+};
+
 /// Canonical filename for the Buddy private SQLite store under `~/.owo/buddy/`.
 pub const BUDDY_DB_FILENAME: &str = "buddy.db";
 
-/// Version ledger written beside `buddy.db` for offline `owo rollback`.
-pub const DB_VERSIONS_FILENAME: &str = "db-versions.json";
-
 /// Current `PRAGMA user_version` schema version for `buddy.db`.
 pub const BUDDY_DB_SCHEMA_VERSION: u32 = 1;
-
-/// SQLite 3 file header magic bytes (`[0..16]`).
-pub const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
-const SQLITE_HEADER_MIN_LEN: usize = 64;
-
-/// Forward-only schema migration step for `buddy.db`.
-#[derive(Debug, Clone, Copy)]
-pub struct BuddyMigration {
-    pub version: u32,
-    pub name: &'static str,
-    pub sql: &'static str,
-}
-
-/// Persisted record in `<buddy_dir>/db-versions.json` for offline `owo rollback`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DbVersionRecord {
-    pub user_version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pre_migration_backup: Option<String>,
-    pub updated_ts_ms: u64,
-    #[serde(default, flatten)]
-    pub extra: Map<String, Value>,
-}
-
-/// Summary returned after opening and migrating `buddy.db`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BuddyMigrationOutcome {
-    pub previous_version: u32,
-    pub current_version: u32,
-    pub applied_versions: Vec<u32>,
-    pub pre_migration_backup: Option<PathBuf>,
-}
 
 /// Persisted row in `buddy_profiles`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,126 +123,69 @@ pub fn resolve_default_buddy_root() -> Result<PathBuf, BuddyError> {
     Ok(base.join("buddy"))
 }
 
-/// Returns the canonical pre-migration backup path (`<db>.pre-v<target>.bak`).
-#[must_use]
-pub fn pre_migration_backup_path(db_path: &Path, target_version: u32) -> PathBuf {
-    append_suffix(db_path, &format!(".pre-v{target_version}.bak"))
-}
-
-fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
-}
-
 pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn ensure_not_symlink(path: &Path) -> Result<Option<fs::Metadata>, BuddyError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(BuddyError::SymlinkRefused(path.to_path_buf()));
+impl From<SqliteError> for BuddyError {
+    fn from(err: SqliteError) -> Self {
+        match err {
+            SqliteError::InvalidPath(msg) => Self::InvalidParams(msg),
+            SqliteError::SymlinkRefused(path) => Self::SymlinkRefused(path),
+            SqliteError::InsecurePermissions {
+                path,
+                mode,
+                uid,
+                expected_uid,
+                reason,
+            } => Self::InsecurePermissions {
+                path,
+                mode,
+                uid,
+                expected_uid,
+                reason,
+            },
+            SqliteError::InvalidSqliteHeader { path, reason } => {
+                Self::InvalidSqliteHeader { path, reason }
             }
-            Ok(Some(meta))
+            SqliteError::SchemaDowngrade {
+                db_path,
+                current_version,
+                supported_version,
+            } => Self::SchemaDowngrade {
+                db_path,
+                current_version,
+                supported_version,
+            },
+            SqliteError::IntegrityCheckFailed { path, details } => {
+                Self::IntegrityCheckFailed { path, details }
+            }
+            SqliteError::BackupMissing(path) => Self::NotFound(format!(
+                "required SQLite backup missing at '{}'",
+                path.display()
+            )),
+            SqliteError::WriterLocked { path } => {
+                Self::Conflict(format!("database writer lock held at '{}'", path.display()))
+            }
+            SqliteError::Io { context, source } => Self::Io { context, source },
+            SqliteError::Sqlite { context, source } => Self::Sqlite { context, source },
+            SqliteError::Json { context, source } => Self::Json { context, source },
+            SqliteError::LockPoisoned => Self::LockPoisoned,
+            other => Self::InvalidParams(other.to_string()),
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(BuddyError::io(format!("stat '{}'", path.display()), err)),
     }
-}
-
-fn harden_db_and_sidecars(db_path: &Path) -> Result<(), BuddyError> {
-    owo_sqlite::harden_db_and_sidecars(db_path).map_err(map_sqlite_error)
 }
 
 /// Reads `PRAGMA user_version` directly from SQLite file header bytes `[60..64]`.
 pub fn read_sqlite_header_user_version(db_path: &Path) -> Result<u32, BuddyError> {
-    owo_sqlite::read_sqlite_header_user_version(db_path).map_err(map_sqlite_error)
-}
-
-fn wal_checkpoint_truncate(conn: &Connection) -> Result<bool, BuddyError> {
-    owo_sqlite::wal_checkpoint_truncate(conn).map_err(map_sqlite_error)
-}
-
-fn open_hardened_connection(db_path: &Path) -> Result<Connection, BuddyError> {
-    owo_sqlite::open_hardened_connection(db_path, owo_sqlite::DbOpenOptions::primary_unlocked())
-        .map_err(map_sqlite_error)
-}
-
-fn map_sqlite_error(err: SqliteError) -> BuddyError {
-    match err {
-        SqliteError::InvalidPath(msg) => BuddyError::InvalidParams(msg),
-        SqliteError::SymlinkRefused(path) => BuddyError::SymlinkRefused(path),
-        SqliteError::InsecurePermissions {
-            path,
-            mode,
-            uid,
-            expected_uid,
-            reason,
-        } => BuddyError::InsecurePermissions {
-            path,
-            mode,
-            uid,
-            expected_uid,
-            reason,
-        },
-        SqliteError::InvalidSqliteHeader { path, reason } => {
-            BuddyError::InvalidSqliteHeader { path, reason }
-        }
-        SqliteError::SchemaDowngrade {
-            db_path,
-            current_version,
-            supported_version,
-        } => BuddyError::SchemaDowngrade {
-            db_path,
-            current_version,
-            supported_version,
-        },
-        SqliteError::IntegrityCheckFailed { path, details } => {
-            BuddyError::IntegrityCheckFailed { path, details }
-        }
-        SqliteError::BackupMissing(path) => BuddyError::NotFound(format!(
-            "required SQLite backup missing at '{}'",
-            path.display()
-        )),
-        SqliteError::WriterLocked { path } => {
-            BuddyError::Conflict(format!("database writer lock held at '{}'", path.display()))
-        }
-        SqliteError::Io { context, source } => BuddyError::Io { context, source },
-        SqliteError::Sqlite { context, source } => BuddyError::Sqlite { context, source },
-        SqliteError::Json { context, source } => BuddyError::Json { context, source },
-        SqliteError::LockPoisoned => BuddyError::LockPoisoned,
-    }
-}
-
-fn apply_migrations(
-    conn: &mut Connection,
-    db_path: &Path,
-    migrations: &[BuddyMigration],
-) -> Result<BuddyMigrationOutcome, BuddyError> {
-    let mapped: Vec<owo_sqlite::Migration> = migrations
-        .iter()
-        .map(|m| owo_sqlite::Migration {
-            version: m.version,
-            name: m.name,
-            sql: m.sql,
-        })
-        .collect();
-    let outcome = owo_sqlite::apply_migrations(conn, db_path, &mapped).map_err(map_sqlite_error)?;
-    Ok(BuddyMigrationOutcome {
-        previous_version: outcome.previous_version,
-        current_version: outcome.current_version,
-        applied_versions: outcome.applied_versions,
-        pre_migration_backup: outcome.pre_migration_backup,
-    })
+    owo_sqlite::read_sqlite_header_user_version(db_path).map_err(BuddyError::from)
 }
 
 /// Quarantines a corrupt `buddy.db` and restores the verified `.lkg` snapshot.
 pub fn recover_from_lkg(db_path: &Path) -> Result<owo_sqlite::RecoveryReport, BuddyError> {
-    owo_sqlite::recover_from_lkg(db_path).map_err(map_sqlite_error)
+    owo_sqlite::recover_from_lkg(db_path).map_err(BuddyError::from)
 }
 
 /// Restores `.pre-v<target>.bak` and refreshes `.lkg` to the restored version.
@@ -280,7 +193,7 @@ pub fn restore_pre_migration_backup(
     db_path: &Path,
     target_version: u32,
 ) -> Result<owo_sqlite::RecoveryReport, BuddyError> {
-    owo_sqlite::restore_pre_migration_backup(db_path, target_version).map_err(map_sqlite_error)
+    owo_sqlite::restore_pre_migration_backup(db_path, target_version).map_err(BuddyError::from)
 }
 
 /// Hardened single-writer handle for `~/.owo/buddy/buddy.db`.
@@ -306,7 +219,7 @@ impl BuddyDb {
         // Check on-disk SQLite header BEFORE opening RW / setting WAL so newer-schema DBs
         // are refused fail-closed without mutating bytes on disk.
         if let Some(target_version) = migrations.iter().map(|m| m.version).max() {
-            if let Some(meta) = ensure_not_symlink(db_path)? {
+            if let Some(meta) = check_not_symlink(db_path).map_err(SqliteError::from)? {
                 if meta.is_file() && meta.len() >= SQLITE_HEADER_MIN_LEN as u64 {
                     let header_ver = read_sqlite_header_user_version(db_path)?;
                     if header_ver > target_version {
@@ -319,9 +232,12 @@ impl BuddyDb {
                 }
             }
         }
-        let writer_lock = DbLock::acquire(db_path).map_err(map_sqlite_error)?;
-        let mut conn = open_hardened_connection(db_path)?;
-        let migration_outcome = apply_migrations(&mut conn, db_path, migrations)?;
+        let writer_lock = DbLock::acquire(db_path)?;
+        let mut conn = owo_sqlite::open_hardened_connection(
+            db_path,
+            owo_sqlite::DbOpenOptions::primary_unlocked(),
+        )?;
+        let migration_outcome = owo_sqlite::apply_migrations(&mut conn, db_path, migrations)?;
         Ok(Self {
             path: db_path.to_path_buf(),
             conn,
@@ -333,8 +249,7 @@ impl BuddyDb {
     /// Opens an existing `buddy.db` read-only without taking the exclusive writer flock.
     pub fn open_readonly(db_path: &Path) -> Result<Self, BuddyError> {
         let conn =
-            owo_sqlite::open_readonly_connection(db_path, owo_sqlite::DEFAULT_BUSY_TIMEOUT_MS)
-                .map_err(map_sqlite_error)?;
+            owo_sqlite::open_readonly_connection(db_path, owo_sqlite::DEFAULT_BUSY_TIMEOUT_MS)?;
         let current_version = read_sqlite_header_user_version(db_path)?;
         Ok(Self {
             path: db_path.to_path_buf(),
@@ -344,6 +259,7 @@ impl BuddyDb {
                 current_version,
                 applied_versions: Vec::new(),
                 pre_migration_backup: None,
+                lkg_path: None,
             },
             _writer_lock: None,
         })
@@ -356,12 +272,12 @@ impl BuddyDb {
 
     /// Checkpoints WAL (`TRUNCATE`) and closes the SQLite connection cleanly on daemon shutdown.
     pub fn checkpoint_and_close(self) -> Result<bool, BuddyError> {
-        let ok = wal_checkpoint_truncate(&self.conn)?;
+        let ok = owo_sqlite::wal_checkpoint_truncate(&self.conn)?;
         let path = self.path;
         self.conn
             .close()
             .map_err(|(_c, err)| BuddyError::sqlite("close buddy.db", err))?;
-        harden_db_and_sidecars(&path)?;
+        owo_sqlite::harden_db_and_sidecars(&path)?;
         Ok(ok)
     }
 

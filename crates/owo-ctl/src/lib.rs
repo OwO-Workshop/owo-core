@@ -107,7 +107,7 @@ pub use capture::{
     ensure_captures_dir, inspect_captures_dir, promote_staged_png,
     read_and_validate_png_file_with_max_dim, stage_validate_and_promote_png,
     strip_trailing_slashes, validate_capture_out_path, validate_png_bytes,
-    validate_png_bytes_with_max_dim,
+    validate_png_bytes_with_max_dim, write_atomic_0600_nofollow,
 };
 pub use client::{CtlClient, DaemonSession, PeerReverifyFn, SyncCursor, SyncStep};
 pub use clock::{Clock, UptimeClock};
@@ -233,10 +233,11 @@ pub use server::{
 pub use sim::SimClock;
 pub use sqlite_fs::{
     DB_VERSIONS_FILENAME, O_NOFOLLOW, SQLITE_HEADER_MIN_LEN, SQLITE_MAGIC,
-    SQLITE_USER_VERSION_OFFSET, TempPathGuard, append_suffix, copy_atomic_0600, ensure_dir_0700,
-    ensure_external_dir, fsync_dir, harden_regular_file_0600, open_regular_nofollow,
-    read_sqlite_header_user_version, refresh_lkg_from_db_file, remove_sqlite_sidecars,
-    stage_and_commit_0600, unique_tmp_path, write_atomic_0600, write_atomic_0600_external,
+    SQLITE_USER_VERSION_OFFSET, TempPathGuard, append_suffix, check_not_symlink, copy_atomic_0600,
+    ensure_dir_0700, ensure_external_dir, fsync_dir, harden_regular_file_0600,
+    harden_regular_file_0600_if_exists, open_regular_nofollow, read_sqlite_header_user_version,
+    refresh_lkg_from_db_file, remove_sqlite_sidecars, stage_and_commit_0600, unique_tmp_path,
+    write_atomic_0600, write_atomic_0600_external,
 };
 pub use stream::{
     CBOR_RESERVED_BIT, FRAME_LEN_MASK, FrameHeaderKind, INBAND_FRAME_BIT, INBAND_STREAM_ID_LEN,

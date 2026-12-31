@@ -10,25 +10,25 @@
 //!   and `(host_id, sha256)` remote artifact cache.
 
 use std::fmt;
-use std::fs::{self, DirBuilder, OpenOptions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use owo_ctl::ErrorCode;
+use owo_ctl::{CtlError, ErrorCode};
 use owo_sqlite::SqliteError;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 
 use crate::ring::DEFAULT_MAX_RING_BYTES;
 
+pub use owo_ctl::sqlite_fs::SQLITE_MAGIC;
+pub use owo_sqlite::{
+    DB_VERSIONS_FILENAME, DbVersionRecord, Migration, MigrationOutcome, RecoveryReport, lkg_path,
+    pre_migration_backup_path,
+};
+
 /// Canonical database filename under `~/.owo/products/ptyd/`.
 pub const PTYD_DB_FILENAME: &str = "ptyd.db";
-
-/// Version ledger written beside `ptyd.db` for offline `owo rollback`.
-pub const DB_VERSIONS_FILENAME: &str = "db-versions.json";
 
 /// Current `PRAGMA user_version` schema version for `ptyd.db`.
 pub const PTYD_DB_SCHEMA_VERSION: u32 = 4;
@@ -45,9 +45,6 @@ fn default_session_role() -> String {
 
 /// Maximum number of decoupled auth provider bindings persisted per session.
 pub const MAX_AUTH_BINDINGS: usize = 16;
-
-/// SQLite 3 file header magic bytes (`[0..16]`).
-pub const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
 /// Fail-closed storage error type for `ptyd.db`.
 #[derive(Debug)]
@@ -115,18 +112,63 @@ impl DbError {
         }
     }
 
-    fn io(context: impl Into<String>, source: io::Error) -> Self {
-        Self::Io {
-            context: context.into(),
-            source,
-        }
-    }
-
     fn sqlite(context: impl Into<String>, source: rusqlite::Error) -> Self {
         Self::Sqlite {
             context: context.into(),
             source,
         }
+    }
+}
+
+impl From<SqliteError> for DbError {
+    fn from(err: SqliteError) -> Self {
+        match err {
+            SqliteError::InvalidPath(msg) => Self::InvalidPath(msg),
+            SqliteError::SymlinkRefused(path) => Self::SymlinkRefused(path),
+            SqliteError::InsecurePermissions {
+                path,
+                mode,
+                uid,
+                expected_uid,
+                reason,
+            } => Self::InsecurePermissions {
+                path,
+                mode,
+                uid,
+                expected_uid,
+                reason,
+            },
+            SqliteError::InvalidSqliteHeader { path, reason } => {
+                Self::InvalidSqliteHeader { path, reason }
+            }
+            SqliteError::SchemaDowngrade {
+                db_path,
+                current_version,
+                supported_version,
+            } => Self::SchemaDowngrade {
+                db_path,
+                current_version,
+                supported_version,
+            },
+            SqliteError::IntegrityCheckFailed { path, details } => {
+                Self::IntegrityCheckFailed { path, details }
+            }
+            SqliteError::BackupMissing(path) => Self::BackupMissing(path),
+            SqliteError::WriterLocked { path } => {
+                Self::Conflict(format!("database writer lock held at '{}'", path.display()))
+            }
+            SqliteError::Io { context, source } => Self::Io { context, source },
+            SqliteError::Sqlite { context, source } => Self::Sqlite { context, source },
+            SqliteError::Json { context, source } => Self::Json { context, source },
+            SqliteError::LockPoisoned => Self::LockPoisoned,
+            other => Self::InvalidPath(other.to_string()),
+        }
+    }
+}
+
+impl From<CtlError> for DbError {
+    fn from(err: CtlError) -> Self {
+        Self::from(SqliteError::from(err))
     }
 }
 
@@ -188,44 +230,6 @@ impl std::error::Error for DbError {
             _ => None,
         }
     }
-}
-
-/// Forward-only schema migration step.
-#[derive(Debug, Clone, Copy)]
-pub struct Migration {
-    pub version: u32,
-    pub name: &'static str,
-    pub sql: &'static str,
-}
-
-/// Summary returned by [`apply_migrations`] and [`PtydStore::open`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MigrationOutcome {
-    pub previous_version: u32,
-    pub current_version: u32,
-    pub applied_versions: Vec<u32>,
-    pub pre_migration_backup: Option<PathBuf>,
-    pub lkg_path: Option<PathBuf>,
-}
-
-/// Summary returned by [`recover_from_lkg`] and [`restore_pre_migration_backup`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecoveryReport {
-    pub db_path: PathBuf,
-    pub source_path: PathBuf,
-    pub quarantine_path: Option<PathBuf>,
-    pub restored_version: u32,
-}
-
-/// Persisted record in `<db_dir>/db-versions.json` for offline `owo rollback`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DbVersionRecord {
-    pub user_version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pre_migration_backup: Option<String>,
-    pub updated_ts_ms: u64,
-    #[serde(default, flatten)]
-    pub extra: Map<String, Value>,
 }
 
 /// Persisted folder metadata in `ptyd.db`.
@@ -568,32 +572,7 @@ pub fn default_ssh_control_dir() -> Result<PathBuf, DbError> {
     ensure_hardened_dir(&dir)
 }
 
-/// Returns the canonical pre-migration backup path (`<db>.pre-v<N>.bak`).
-#[must_use]
-pub fn pre_migration_backup_path(db_path: &Path, target_version: u32) -> PathBuf {
-    append_suffix(db_path, &format!(".pre-v{target_version}.bak"))
-}
-
-/// Returns the canonical last-known-good snapshot path (`<db>.lkg`).
-#[must_use]
-pub fn lkg_path(db_path: &Path) -> PathBuf {
-    append_suffix(db_path, ".lkg")
-}
-
-fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
-}
-
-fn umask_guard() -> Result<owo_ctl::UmaskGuard, DbError> {
-    owo_ctl::UmaskGuard::restrict_077().map_err(|_| DbError::LockPoisoned)
-}
-
-pub(crate) fn current_euid() -> u32 {
-    // SAFETY: `libc::geteuid` is an infallible POSIX getter.
-    unsafe { libc::geteuid() }
-}
+pub(crate) use owo_ctl::transport::current_euid;
 
 pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -601,265 +580,59 @@ pub(crate) fn now_unix_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn ensure_not_symlink(path: &Path) -> Result<Option<fs::Metadata>, DbError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(DbError::SymlinkRefused(path.to_path_buf()));
-            }
-            Ok(Some(meta))
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(DbError::io(format!("stat '{}'", path.display()), err)),
-    }
-}
-
-/// Ensures `dir` exists as a non-symlink directory owned by `geteuid()` with `0700` permissions,
-/// opening with `O_NOFOLLOW | O_DIRECTORY` to defeat symlink TOCTOU.
+/// Ensures `dir` exists as a non-symlink directory owned by `geteuid()` with `0700` permissions
+/// via [`owo_ctl::sqlite_fs::ensure_dir_0700`], failing closed on `mode & 0o022 != 0`.
 pub(crate) fn ensure_hardened_dir(dir: &Path) -> Result<PathBuf, DbError> {
-    if ensure_not_symlink(dir)?.is_none() {
-        let _umask = umask_guard()?;
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(|err| DbError::io(format!("mkdir 0700 '{}'", dir.display()), err))?;
-    }
-
-    let dir_fd = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open(dir)
-        .map_err(|err| match err.raw_os_error() {
-            Some(libc::ELOOP) => DbError::SymlinkRefused(dir.to_path_buf()),
-            Some(libc::ENOTDIR) => {
-                DbError::InvalidPath(format!("'{}' is not a directory", dir.display()))
-            }
-            _ => DbError::io(format!("open dir '{}'", dir.display()), err),
-        })?;
-
-    let meta = dir_fd
-        .metadata()
-        .map_err(|err| DbError::io(format!("fstat dir '{}'", dir.display()), err))?;
-    if !meta.is_dir() {
-        return Err(DbError::InvalidPath(format!(
-            "'{}' is not a directory",
-            dir.display()
-        )));
-    }
-    let expected_uid = current_euid();
-    if meta.uid() != expected_uid {
-        return Err(DbError::InsecurePermissions {
-            path: dir.to_path_buf(),
-            mode: meta.mode() & 0o777,
-            uid: meta.uid(),
-            expected_uid,
-            reason: "directory is not owned by current user".into(),
-        });
-    }
-    if (meta.mode() & 0o077) != 0 {
-        dir_fd
-            .set_permissions(fs::Permissions::from_mode(0o700))
-            .map_err(|err| DbError::io(format!("fchmod 0700 '{}'", dir.display()), err))?;
-    }
-
+    owo_ctl::ensure_dir_0700(dir)?;
     Ok(dir.to_path_buf())
 }
 
-/// Opens `path` with `O_NOFOLLOW` (if present), verifies regular-file type + owner UID,
-/// and enforces `0600` permissions via `fchmod`.
+/// Hardens `path` to `0600` via [`owo_ctl::sqlite_fs::harden_regular_file_0600_if_exists`],
+/// returning `Ok(())` when absent and failing closed on symlinks or `mode & 0o022 != 0`.
 pub(crate) fn harden_regular_file_0600(path: &Path) -> Result<(), DbError> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-    {
-        Ok(f) => f,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(DbError::SymlinkRefused(path.to_path_buf()));
-        }
-        Err(err) => return Err(DbError::io(format!("open '{}'", path.display()), err)),
-    };
-
-    let meta = file
-        .metadata()
-        .map_err(|err| DbError::io(format!("fstat '{}'", path.display()), err))?;
-    if !meta.is_file() {
-        return Err(DbError::InvalidPath(format!(
-            "'{}' is not a regular file",
-            path.display()
-        )));
-    }
-    let expected_uid = current_euid();
-    if meta.uid() != expected_uid {
-        return Err(DbError::InsecurePermissions {
-            path: path.to_path_buf(),
-            mode: meta.mode() & 0o777,
-            uid: meta.uid(),
-            expected_uid,
-            reason: "file is not owned by current user".into(),
-        });
-    }
-    if (meta.mode() & 0o777) != 0o600 {
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|err| DbError::io(format!("fchmod 0600 '{}'", path.display()), err))?;
-        let verified = file
-            .metadata()
-            .map_err(|err| DbError::io(format!("verify fstat '{}'", path.display()), err))?;
-        let mode = verified.mode() & 0o777;
-        if mode != 0o600 {
-            return Err(DbError::InsecurePermissions {
-                path: path.to_path_buf(),
-                mode,
-                uid: verified.uid(),
-                expected_uid,
-                reason: "file permissions must be 0600".into(),
-            });
-        }
-    }
-    Ok(())
+    owo_ctl::harden_regular_file_0600_if_exists(path).map_err(DbError::from)
 }
 
 /// Opens a hardened single-writer SQLite connection (`0600`, `WAL`, `fullfsync=ON`,
 /// `synchronous=FULL`, `foreign_keys=ON`).
 pub fn open_hardened_connection(db_path: &Path) -> Result<Connection, DbError> {
     owo_sqlite::open_hardened_connection(db_path, owo_sqlite::DbOpenOptions::primary_unlocked())
-        .map_err(map_sqlite_error)
+        .map_err(DbError::from)
 }
 
 /// Reads `PRAGMA user_version` directly from SQLite file header bytes `[60..64]` (big-endian `u32`).
 pub fn read_sqlite_header_user_version(db_path: &Path) -> Result<u32, DbError> {
-    owo_sqlite::read_sqlite_header_user_version(db_path).map_err(map_sqlite_error)
+    owo_sqlite::read_sqlite_header_user_version(db_path).map_err(DbError::from)
 }
 
 /// Reads `PRAGMA user_version` via SQLite on an open connection.
 pub fn read_pragma_user_version(conn: &Connection) -> Result<u32, DbError> {
-    let raw: i64 = conn
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(|err| DbError::sqlite("query user_version", err))?;
-    u32::try_from(raw).map_err(|_| DbError::InvalidSqliteHeader {
-        path: PathBuf::from("<connection>"),
-        reason: format!("negative or out-of-range user_version {raw}"),
-    })
+    owo_sqlite::read_pragma_user_version(conn).map_err(DbError::from)
 }
 
 /// Runs `PRAGMA quick_check` and fails closed on any defect.
 pub fn verify_quick_check(conn: &Connection, db_path: &Path) -> Result<(), DbError> {
-    let mut stmt = conn
-        .prepare("PRAGMA quick_check;")
-        .map_err(|err| DbError::sqlite("prepare quick_check", err))?;
-    let rows = stmt
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|err| DbError::sqlite("query quick_check", err))?;
-
-    let mut saw_ok = false;
-    let mut issues = Vec::new();
-    for row in rows {
-        let line = row.map_err(|err| DbError::sqlite("read quick_check row", err))?;
-        if line == "ok" {
-            saw_ok = true;
-        } else {
-            issues.push(line);
-        }
-    }
-    if !issues.is_empty() {
-        return Err(DbError::IntegrityCheckFailed {
-            path: db_path.to_path_buf(),
-            details: issues.join("; "),
-        });
-    }
-    if !saw_ok {
-        return Err(DbError::IntegrityCheckFailed {
-            path: db_path.to_path_buf(),
-            details: "PRAGMA quick_check returned zero rows".into(),
-        });
-    }
-    Ok(())
+    owo_sqlite::verify_quick_check(conn, db_path).map_err(DbError::from)
 }
 
 /// Applies forward-only migrations to `conn` and `db_path`, creating a fresh `0600` pre-migration
 /// `VACUUM INTO <db>.pre-v<target>.bak` snapshot whenever upgrading an existing database.
-fn map_sqlite_error(err: SqliteError) -> DbError {
-    match err {
-        SqliteError::InvalidPath(msg) => DbError::InvalidPath(msg),
-        SqliteError::SymlinkRefused(path) => DbError::SymlinkRefused(path),
-        SqliteError::InsecurePermissions {
-            path,
-            mode,
-            uid,
-            expected_uid,
-            reason,
-        } => DbError::InsecurePermissions {
-            path,
-            mode,
-            uid,
-            expected_uid,
-            reason,
-        },
-        SqliteError::InvalidSqliteHeader { path, reason } => {
-            DbError::InvalidSqliteHeader { path, reason }
-        }
-        SqliteError::SchemaDowngrade {
-            db_path,
-            current_version,
-            supported_version,
-        } => DbError::SchemaDowngrade {
-            db_path,
-            current_version,
-            supported_version,
-        },
-        SqliteError::IntegrityCheckFailed { path, details } => {
-            DbError::IntegrityCheckFailed { path, details }
-        }
-        SqliteError::BackupMissing(path) => DbError::BackupMissing(path),
-        SqliteError::WriterLocked { path } => {
-            DbError::Conflict(format!("database writer lock held at '{}'", path.display()))
-        }
-        SqliteError::Io { context, source } => DbError::Io { context, source },
-        SqliteError::Sqlite { context, source } => DbError::Sqlite { context, source },
-        SqliteError::Json { context, source } => DbError::Json { context, source },
-        SqliteError::LockPoisoned => DbError::LockPoisoned,
-    }
-}
-
 pub fn apply_migrations(
     conn: &mut Connection,
     db_path: &Path,
     migrations: &[Migration],
 ) -> Result<MigrationOutcome, DbError> {
-    let mapped: Vec<owo_sqlite::Migration> = migrations
-        .iter()
-        .map(|m| owo_sqlite::Migration {
-            version: m.version,
-            name: m.name,
-            sql: m.sql,
-        })
-        .collect();
-    let outcome = owo_sqlite::apply_migrations(conn, db_path, &mapped).map_err(map_sqlite_error)?;
-    Ok(MigrationOutcome {
-        previous_version: outcome.previous_version,
-        current_version: outcome.current_version,
-        applied_versions: outcome.applied_versions,
-        pre_migration_backup: outcome.pre_migration_backup,
-        lkg_path: outcome.lkg_path,
-    })
+    owo_sqlite::apply_migrations(conn, db_path, migrations).map_err(DbError::from)
 }
 
 /// Writes an atomic, `0600`, `quick_check`-verified `.lkg` last-known-good snapshot.
 pub fn write_lkg_checkpoint(conn: &Connection, db_path: &Path) -> Result<PathBuf, DbError> {
-    owo_sqlite::write_lkg_checkpoint(conn, db_path).map_err(map_sqlite_error)
+    owo_sqlite::write_lkg_checkpoint(conn, db_path).map_err(DbError::from)
 }
 
 /// Quarantines a corrupt database and atomically restores verified `<db>.lkg`.
 pub fn recover_from_lkg(db_path: &Path) -> Result<RecoveryReport, DbError> {
-    let report = owo_sqlite::recover_from_lkg(db_path).map_err(map_sqlite_error)?;
-    Ok(RecoveryReport {
-        db_path: report.db_path,
-        source_path: report.source_path,
-        quarantine_path: report.quarantine_path,
-        restored_version: report.restored_version,
-    })
+    owo_sqlite::recover_from_lkg(db_path).map_err(DbError::from)
 }
 
 /// Validates `<db>.pre-v<target_version>.bak` header bytes `[60..64]`, atomically restores it,
@@ -869,14 +642,7 @@ pub fn restore_pre_migration_backup(
     db_path: &Path,
     target_version: u32,
 ) -> Result<RecoveryReport, DbError> {
-    let report = owo_sqlite::restore_pre_migration_backup(db_path, target_version)
-        .map_err(map_sqlite_error)?;
-    Ok(RecoveryReport {
-        db_path: report.db_path,
-        source_path: report.source_path,
-        quarantine_path: report.quarantine_path,
-        restored_version: report.restored_version,
-    })
+    owo_sqlite::restore_pre_migration_backup(db_path, target_version).map_err(DbError::from)
 }
 
 fn validate_non_empty_id(value: &str, field: &str) -> Result<String, DbError> {
@@ -940,7 +706,7 @@ impl PtydStore {
         db_path: &Path,
         migrations: &[Migration],
     ) -> Result<(Self, MigrationOutcome), DbError> {
-        let writer_lock = owo_sqlite::DbLock::acquire(db_path).map_err(map_sqlite_error)?;
+        let writer_lock = owo_sqlite::DbLock::acquire(db_path)?;
         let mut conn = open_hardened_connection(db_path)?;
         let outcome = apply_migrations(&mut conn, db_path, migrations)?;
         Ok((
@@ -955,8 +721,7 @@ impl PtydStore {
     /// Opens an existing `ptyd.db` read-only without taking the exclusive writer flock.
     pub fn open_readonly(db_path: &Path) -> Result<(Self, MigrationOutcome), DbError> {
         let conn =
-            owo_sqlite::open_readonly_connection(db_path, owo_sqlite::DEFAULT_BUSY_TIMEOUT_MS)
-                .map_err(map_sqlite_error)?;
+            owo_sqlite::open_readonly_connection(db_path, owo_sqlite::DEFAULT_BUSY_TIMEOUT_MS)?;
         let current_version = read_sqlite_header_user_version(db_path)?;
         Ok((
             Self {
@@ -1862,6 +1627,7 @@ pub(crate) fn validate_clean_abs_cwd(cwd: &str) -> Result<&Path, DbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -1989,6 +1755,123 @@ mod tests {
         assert!(store.update_session_cwd("s1", "relative/path").is_err());
         assert!(store.update_session_cwd("s1", "/tmp/../etc").is_err());
         assert!(store.update_session_cwd("missing", "/tmp").is_err());
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_hardened_dir_fails_closed_on_group_world_writable_and_symlinks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("oc689-ptyd-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base)?;
+
+        for bad_mode in [0o775_u32, 0o777_u32] {
+            let dir = base.join(format!("bad-{bad_mode:o}"));
+            fs::create_dir_all(&dir)?;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(bad_mode))?;
+
+            let err = ensure_hardened_dir(&dir)
+                .err()
+                .ok_or("group/world-writable dir must fail closed")?;
+            assert!(
+                matches!(
+                    err,
+                    DbError::InsecurePermissions { mode, ref reason, .. }
+                        if (mode & 0o777) == bad_mode && reason.contains("chmod 0700")
+                ),
+                "expected fail-closed InsecurePermissions({bad_mode:#o}), got {err:?}"
+            );
+            let after = fs::symlink_metadata(&dir)?.permissions().mode() & 0o7777;
+            assert_eq!(after, bad_mode, "fail-closed must not chmod dir");
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+
+        // Directory symlink (with and without trailing slash) fails closed with SymlinkRefused.
+        let real_dir = base.join("real-dir");
+        fs::create_dir_all(&real_dir)?;
+        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o700))?;
+        let link_dir = base.join("link-dir");
+        symlink(&real_dir, &link_dir)?;
+        let link_dir_trailing = PathBuf::from(format!("{}/", link_dir.display()));
+        for sym in [&link_dir, &link_dir_trailing] {
+            assert!(matches!(
+                ensure_hardened_dir(sym),
+                Err(DbError::SymlinkRefused(ref p)) if p == &link_dir
+            ));
+        }
+
+        // Nearest valid passing neighbor: safe read-excessive 0755 auto-tightens to 0700.
+        let safe = base.join("safe-0755");
+        fs::create_dir_all(&safe)?;
+        fs::set_permissions(&safe, fs::Permissions::from_mode(0o755))?;
+        assert_eq!(ensure_hardened_dir(&safe)?, safe);
+        assert_eq!(
+            fs::symlink_metadata(&safe)?.permissions().mode() & 0o7777,
+            0o700
+        );
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn harden_regular_file_0600_fails_closed_on_group_world_writable_and_symlinks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("oc689-ptyd-file-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base)?;
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700))?;
+
+        for bad_mode in [0o664_u32, 0o666_u32] {
+            let file = base.join(format!("bad-{bad_mode:o}.dat"));
+            fs::write(&file, b"payload")?;
+            fs::set_permissions(&file, fs::Permissions::from_mode(bad_mode))?;
+
+            let err = harden_regular_file_0600(&file)
+                .err()
+                .ok_or("group/world-writable file must fail closed")?;
+            assert!(
+                matches!(
+                    err,
+                    DbError::InsecurePermissions { mode, ref reason, .. }
+                        if (mode & 0o777) == bad_mode && reason.contains("chmod 0600")
+                ),
+                "expected fail-closed InsecurePermissions({bad_mode:#o}), got {err:?}"
+            );
+            let after = fs::symlink_metadata(&file)?.permissions().mode() & 0o7777;
+            assert_eq!(after, bad_mode, "fail-closed must not chmod file");
+        }
+
+        // File symlink and dangling symlink both fail closed with SymlinkRefused.
+        let safe = base.join("safe-0644.dat");
+        fs::write(&safe, b"ok")?;
+        let sym_file = base.join("sym-file.dat");
+        symlink(&safe, &sym_file)?;
+        assert!(matches!(
+            harden_regular_file_0600(&sym_file),
+            Err(DbError::SymlinkRefused(ref p)) if p == &sym_file
+        ));
+        let dangling = base.join("dangling.dat");
+        symlink(base.join("missing-target.dat"), &dangling)?;
+        assert!(matches!(
+            harden_regular_file_0600(&dangling),
+            Err(DbError::SymlinkRefused(ref p)) if p == &dangling
+        ));
+
+        // Nearest valid passing neighbors: 0644 auto-tightens to 0600; missing path returns Ok.
+        fs::set_permissions(&safe, fs::Permissions::from_mode(0o644))?;
+        harden_regular_file_0600(&safe)?;
+        assert_eq!(
+            fs::symlink_metadata(&safe)?.permissions().mode() & 0o7777,
+            0o600
+        );
+        harden_regular_file_0600(&base.join("does-not-exist.dat"))?;
 
         let _ = fs::remove_dir_all(&base);
         Ok(())
