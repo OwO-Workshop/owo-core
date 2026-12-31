@@ -613,44 +613,55 @@ final class CameraOverlayCompositorTests: XCTestCase {
         let lkgDisfluencies = try XCTUnwrap(SpeakRuntimeConfig.loadLKG(from: lkgURL))
         XCTAssertTrue(lkgDisfluencies.filterDisfluencies)
 
-        // Studio ViewModel + WindowController Settings tab wraps in NSScrollView & reflects Camera Overlay + Camera permission.
-        let vm = SpeakStudioViewModel(
-            actions: SpeakUIActions(dispatcher: dispatcher) { _ in throw OwoCtlError.invalidParams("unexpected RPC") },
-            skin: NativeMinimalSkin(palette: .nordClean),
-            config: dispatcher.latestConfig,
-            isNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced,
-            permissionsProvider: {
-                SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true, cameraGranted: true)
+        // Studio Store + WindowController Settings tab wraps in NSScrollView & reflects Camera Overlay + Camera permission.
+        let uiActions = SpeakUIActions(dispatcher: dispatcher) { _ in throw OwoCtlError.invalidParams("unexpected RPC") }
+        let studioBackend = SpeakStudioControlBackend(
+            initialSnapshot: SpeakStudioDaemonSnapshot(
+                config: dispatcher.latestConfig,
+                theme: SpeakStudioThemeState(from: NativeMinimalSkin(palette: .nordClean)),
+                isNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced,
+                isSyncedToOwod: false,
+                permissions: SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true, cameraGranted: true),
+                cameraExtensionStatus: .notInstalled
+            ),
+            serviceCall: { action, arguments in
+                try uiActions.call(action, arguments)
             },
-            cameraExtensionStatusProvider: { .notInstalled },
-            onUpdateSetting: { key, value in
-                try dispatcher.applyLocalUserSetting(key: key, value: value)
+            standaloneUpdateSetting: { key, value in
+                let updated = try dispatcher.applyLocalUserSetting(key: key, value: value)
+                return SpeakStudioSettingUpdateResult(
+                    appliedConfig: updated,
+                    appliedTheme: SpeakStudioThemeState(from: registry.currentSkin),
+                    appliedNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced
+                )
             }
         )
-        XCTAssertTrue(vm.permissions.cameraGranted)
-        XCTAssertEqual(vm.cameraExtensionStatus, .notInstalled)
-        XCTAssertEqual(vm.cameraExtensionStatusLabel, "Not Installed")
-        XCTAssertEqual(vm.cameraExtensionActionTitle, "Enable")
-        await vm.requestSetup(.cameraExtension)
+        let store = SpeakStudioStore(backend: studioBackend, copiedFeedbackDurationNs: nil)
+        XCTAssertTrue(store.currentSnapshot.permissions.cameraGranted)
+        XCTAssertEqual(store.currentSnapshot.cameraExtensionStatus, .notInstalled)
+        let vcRow = try XCTUnwrap(store.renderState.settingsTab.permissionRows.first(where: { $0.target == .cameraExtension }))
+        XCTAssertEqual(vcRow.status, "Not Installed")
+        XCTAssertEqual(vcRow.actionTitle, "Enable")
+        let setupOk = await store.requestSetup(.cameraExtension)
+        XCTAssertTrue(setupOk)
         XCTAssertEqual(adapter.cameraPromptCount, 1)
         XCTAssertEqual(cameraPort.activateCount, 1)
 
-        await vm.setOverlay(false)
-        vm.apply(config: dispatcher.latestConfig, isNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced)
-        XCTAssertFalse(vm.config.cameraOverlay)
+        let overlayOk = await store.setOverlay(false)
+        XCTAssertTrue(overlayOk)
+        store.apply(config: dispatcher.latestConfig, isNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced)
+        XCTAssertFalse(store.renderState.settingsTab.cameraOverlay)
         XCTAssertFalse(dispatcher.latestConfig.cameraOverlay)
 
         // WindowController Settings tab uses NSScrollView so rows never clip.
-        vm.selectTab(.settings)
-        let windowController = SpeakStudioWindowController(viewModel: vm)
+        store.selectTab(.settings)
+        let windowController = SpeakStudioWindowController(store: store)
         XCTAssertEqual(windowController.windowFrame.size, NSSize(width: 660, height: 462))
 
         // Offscreen `speak-panel` Settings parity includes Camera Overlay & Camera permission, with zero OwO/Buddy brand jargon in Boring.
-        let snap = vm.makeCaptureSnapshot()
         let prims = SpeakOffscreenRenderer.renderStudioPanelPrimitives(
-            skin: NativeMinimalSkin(palette: .nordClean),
             layout: SpeakStudioLayout(),
-            snapshot: snap
+            renderState: store.renderState
         )
         let texts = prims.compactMap { prim -> String? in
             if case .text(_, _, _, _, let content, _, _, _, _, _) = prim { return content }
@@ -926,15 +937,17 @@ final class CameraOverlayCompositorTests: XCTestCase {
         )
 
         // SpeakOffscreenRenderer settings Theme row renders "Nord Clean" when clamped under nativeMinimalOnly=true.
-        let studioSnapshot = SpeakStudioCaptureSnapshot(
-            selectedTab: .settings,
-            config: dispatcher.latestConfig,
-            isNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced
+        let renderState = SpeakStudioRenderState.project(
+            snapshot: SpeakStudioDaemonSnapshot(
+                config: dispatcher.latestConfig,
+                theme: SpeakStudioThemeState(from: registry.currentSkin),
+                isNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced
+            ),
+            ui: SpeakStudioUIState(selectedTab: .settings)
         )
         let settingsPrimitives = SpeakOffscreenRenderer.renderStudioPanelPrimitives(
-            skin: registry.currentSkin,
             layout: SpeakStudioLayout(),
-            snapshot: studioSnapshot
+            renderState: renderState
         )
         let renderedTexts = settingsPrimitives.compactMap { prim -> String? in
             if case .text(_, _, _, _, let content, _, _, _, _, _) = prim { return content }

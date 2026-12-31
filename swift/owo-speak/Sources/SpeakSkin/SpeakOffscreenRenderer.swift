@@ -199,14 +199,15 @@ public enum SpeakOffscreenRenderer {
         }
     }
 
-    /// Renders deterministic CoreGraphics primitives for the Variant C `660x462` Studio Window (`surface: "speak-panel"`).
+    /// Renders deterministic CoreGraphics primitives for the Variant C `660x462` Studio Window (`surface: "speak-panel"`)
+    /// strictly from `SpeakStudioRenderState` so AppKit and offscreen capture stay structurally identical.
     public static func renderStudioPanelPrimitives(
-        skin: any SpeakSkin,
         layout: SpeakStudioLayout,
-        snapshot: SpeakStudioCaptureSnapshot
+        renderState: SpeakStudioRenderState
     ) -> [SpeakDrawPrimitive] {
-        let tokens = skin.themeTokens
-        let isFun = skin.usesPixelAssets
+        let chrome = renderState.chrome
+        let tokens = chrome.theme.tokens
+        let isFun = chrome.theme.usesPixelAssets
         let outerRadius: Double = isFun ? 0.0 : 10.0
         let controlRadius: Double = isFun ? 0.0 : 6.0
 
@@ -235,43 +236,28 @@ public enum SpeakOffscreenRenderer {
             color: tokens.border
         ))
 
-        let brandText = isFun ? "OWO SPEAK" : "Speak"
         prims.append(.text(
             x: layout.brandHeader.x, y: layout.brandHeader.y,
             width: layout.brandHeader.width, height: 20,
-            content: brandText, fontSize: 14, monospace: isFun, bold: true, alignment: .left, color: tokens.text
+            content: chrome.brandTitle, fontSize: 14, monospace: isFun, bold: true, alignment: .left, color: tokens.text
         ))
 
-        let isMeeting = snapshot.activeMeeting != nil && snapshot.state.isListening
-        let isDictating = snapshot.activeMeeting == nil && snapshot.state.isListening
-        let statusText: String
         let statusColor: RGBA8Color
-        if isMeeting {
-            let mmss: String
-            if case .listening(_, let elapsedMs, _) = snapshot.state {
-                mmss = SpeakStatusBarPresentation.formatMMSS(elapsedMs: elapsedMs)
-            } else {
-                mmss = "00:00"
-            }
-            statusText = isFun ? "MEETING \(mmss)" : "Meeting \(mmss)"
-            statusColor = tokens.err
-        } else if isDictating {
-            statusText = isFun ? "LISTENING" : "Listening"
-            statusColor = tokens.accent
-        } else {
-            statusText = isFun ? "READY" : "Ready"
-            statusColor = tokens.muted
+        switch chrome.statusBadgeTone {
+        case .meeting, .error: statusColor = tokens.err
+        case .listening: statusColor = tokens.accent
+        case .idle, .transcribing, .done: statusColor = tokens.muted
         }
         prims.append(.text(
             x: layout.brandHeader.x, y: layout.brandHeader.y + 21,
             width: layout.brandHeader.width, height: 16,
-            content: statusText, fontSize: 11, monospace: isFun, bold: isMeeting, alignment: .left, color: statusColor
+            content: chrome.statusBadgeText, fontSize: 11, monospace: isFun, bold: chrome.isStatusBadgeBold,
+            alignment: .left, color: statusColor
         ))
 
-        for (idx, tab) in SpeakStudioLayout.navigationOrder.enumerated() {
+        for (idx, item) in chrome.navItems.enumerated() where idx < layout.navItems.count {
             let rect = layout.navItems[idx]
-            let active = (tab == snapshot.selectedTab)
-            if active {
+            if item.isActive {
                 prims.append(.fillRoundedRect(
                     x: rect.x, y: rect.y, width: rect.width, height: rect.height,
                     radius: controlRadius, color: tokens.panel2
@@ -283,69 +269,86 @@ public enum SpeakOffscreenRenderer {
             }
             prims.append(.text(
                 x: rect.x + 10, y: rect.y + 6, width: rect.width - 16, height: 20,
-                content: tabTitle(tab), fontSize: 12.5, monospace: isFun, bold: active, alignment: .left,
-                color: active ? tokens.text : tokens.muted
+                content: item.title, fontSize: 12.5, monospace: isFun, bold: item.isActive, alignment: .left,
+                color: item.isActive ? tokens.text : tokens.muted
             ))
         }
 
         // Persistent 2-button dock
-        let dictTitle = isDictating ? "End Dictation" : "Start Dictation (⌘⇧D)"
         prims.append(.fillRoundedRect(
             x: layout.dockDictationButton.x, y: layout.dockDictationButton.y,
             width: layout.dockDictationButton.width, height: layout.dockDictationButton.height,
-            radius: controlRadius, color: isDictating ? tokens.accent : tokens.panel2
+            radius: controlRadius, color: chrome.isDictating ? tokens.accent : tokens.panel2
         ))
         prims.append(.strokeRoundedRect(
             x: layout.dockDictationButton.x, y: layout.dockDictationButton.y,
             width: layout.dockDictationButton.width, height: layout.dockDictationButton.height,
-            radius: controlRadius, lineWidth: tokens.borderPx, color: isDictating ? tokens.accent : tokens.border
+            radius: controlRadius, lineWidth: tokens.borderPx, color: chrome.isDictating ? tokens.accent : tokens.border
         ))
+        let dictTextColor: RGBA8Color = chrome.isDictating
+            ? RGBA8Color(r: 0x0F, g: 0x11, b: 0x17)
+            : (chrome.canToggleDictation ? tokens.text : tokens.muted)
         prims.append(.text(
             x: layout.dockDictationButton.x + 6, y: layout.dockDictationButton.y + 7,
             width: layout.dockDictationButton.width - 12, height: 18,
-            content: dictTitle, fontSize: 11, monospace: isFun, bold: true, alignment: .center,
-            color: isDictating ? RGBA8Color(r: 0x0F, g: 0x11, b: 0x17) : tokens.text
+            content: chrome.dictationButtonTitle, fontSize: 11, monospace: isFun, bold: true, alignment: .center,
+            color: dictTextColor
         ))
 
-        let mtgTitle = isMeeting ? "End Meeting" : "Start Meeting"
         prims.append(.fillRoundedRect(
             x: layout.dockMeetingButton.x, y: layout.dockMeetingButton.y,
             width: layout.dockMeetingButton.width, height: layout.dockMeetingButton.height,
-            radius: controlRadius, color: isMeeting ? tokens.err : tokens.panel2
+            radius: controlRadius, color: chrome.isRecordingMeeting ? tokens.err : tokens.panel2
         ))
         prims.append(.strokeRoundedRect(
             x: layout.dockMeetingButton.x, y: layout.dockMeetingButton.y,
             width: layout.dockMeetingButton.width, height: layout.dockMeetingButton.height,
-            radius: controlRadius, lineWidth: tokens.borderPx, color: isMeeting ? tokens.err : tokens.border
+            radius: controlRadius, lineWidth: tokens.borderPx, color: chrome.isRecordingMeeting ? tokens.err : tokens.border
         ))
+        let mtgTextColor: RGBA8Color = chrome.isRecordingMeeting
+            ? RGBA8Color(r: 255, g: 255, b: 255)
+            : (chrome.canToggleMeeting ? tokens.text : tokens.muted)
         prims.append(.text(
             x: layout.dockMeetingButton.x + 6, y: layout.dockMeetingButton.y + 7,
             width: layout.dockMeetingButton.width - 12, height: 18,
-            content: mtgTitle, fontSize: 11, monospace: isFun, bold: true, alignment: .center,
-            color: isMeeting ? RGBA8Color(r: 255, g: 255, b: 255) : tokens.text
+            content: chrome.meetingButtonTitle, fontSize: 11, monospace: isFun, bold: true, alignment: .center,
+            color: mtgTextColor
         ))
 
-        // Top header title + Pin + Close
-        let headerTitle = isFun ? tabTitle(snapshot.selectedTab).uppercased() : tabTitle(snapshot.selectedTab)
         prims.append(.text(
             x: layout.topHeader.x + 16, y: 10, width: 180, height: 20,
-            content: headerTitle, fontSize: 13.5, monospace: isFun, bold: true, alignment: .left, color: tokens.text
+            content: chrome.headerTitle, fontSize: 13.5, monospace: isFun, bold: true, alignment: .left, color: tokens.text
         ))
+        if chrome.headerFeedbackTone != .none, !chrome.headerFeedbackText.isEmpty {
+            let feedbackColor = (chrome.headerFeedbackTone == .error) ? tokens.err : tokens.ok
+            prims.append(.text(
+                x: layout.topHeader.x + 196,
+                y: 11,
+                width: max(40, layout.pinButton.x - layout.topHeader.x - 204),
+                height: 18,
+                content: chrome.headerFeedbackText,
+                fontSize: 11,
+                monospace: isFun,
+                bold: false,
+                alignment: .right,
+                color: feedbackColor
+            ))
+        }
         prims.append(.fillRoundedRect(
             x: layout.pinButton.x, y: layout.pinButton.y,
             width: layout.pinButton.width, height: layout.pinButton.height,
-            radius: controlRadius, color: snapshot.isPinned ? tokens.accent : tokens.panel2
+            radius: controlRadius, color: chrome.isPinned ? tokens.accent : tokens.panel2
         ))
         prims.append(.strokeRoundedRect(
             x: layout.pinButton.x, y: layout.pinButton.y,
             width: layout.pinButton.width, height: layout.pinButton.height,
-            radius: controlRadius, lineWidth: tokens.borderPx, color: snapshot.isPinned ? tokens.accent : tokens.border
+            radius: controlRadius, lineWidth: tokens.borderPx, color: chrome.isPinned ? tokens.accent : tokens.border
         ))
         prims.append(.text(
             x: layout.pinButton.x, y: layout.pinButton.y + 4,
             width: layout.pinButton.width, height: 16,
-            content: snapshot.isPinned ? "Pinned" : "Pin", fontSize: 11, monospace: isFun, bold: snapshot.isPinned,
-            alignment: .center, color: snapshot.isPinned ? RGBA8Color(r: 0x0F, g: 0x11, b: 0x17) : tokens.text
+            content: chrome.pinButtonTitle, fontSize: 11, monospace: isFun, bold: chrome.isPinned,
+            alignment: .center, color: chrome.isPinned ? RGBA8Color(r: 0x0F, g: 0x11, b: 0x17) : tokens.text
         ))
         prims.append(.fillRoundedRect(
             x: layout.closeButton.x, y: layout.closeButton.y,
@@ -363,73 +366,115 @@ public enum SpeakOffscreenRenderer {
             content: "×", fontSize: 13, monospace: isFun, bold: true, alignment: .center, color: tokens.muted
         ))
 
-        // Content pane preview rows
         let paneX = layout.contentPane.x + 14
         let paneW = layout.contentPane.width - 28
-        var rowY = layout.contentPane.y + 14
-        switch snapshot.selectedTab {
+        var rowY = layout.contentPane.y + 12
+
+        switch chrome.selectedTab {
         case .dictations:
-            for rec in snapshot.dictations.prefix(5) {
-                appendStudioRecordCard(&prims, x: paneX, y: rowY, width: paneW, title: rec.text, tokens: tokens, isFun: isFun, radius: controlRadius)
-                rowY += SpeakStudioLayout.recordRowHeight + 8
-            }
-        case .meetings:
-            for rec in snapshot.meetings.prefix(5) {
-                appendStudioRecordCard(&prims, x: paneX, y: rowY, width: paneW, title: rec.text, tokens: tokens, isFun: isFun, radius: controlRadius)
-                rowY += SpeakStudioLayout.recordRowHeight + 8
-            }
-        case .snippets:
-            for snippet in snapshot.snippets.prefix(5) {
-                appendStudioRecordCard(&prims, x: paneX, y: rowY, width: paneW, title: "\(snippet.trigger) -> \(snippet.expansion)", tokens: tokens, isFun: isFun, radius: controlRadius)
-                rowY += SpeakStudioLayout.recordRowHeight + 8
-            }
-        case .settings:
-            var settingRows: [(String, String)] = [
-                ("Pill Position", snapshot.config.panelPosition == "top" ? "Top" : "Bottom"),
-                ("Auto-Paste", snapshot.config.autoPaste ? "On" : "Off"),
-                ("Encrypt Vault (.owoe)", snapshot.config.encrypt ? "On" : "Off"),
-                ("Compute Engine", snapshot.config.computeMode == .cpuAndGPU ? "GPU" : "Apple ANE"),
-            ]
-            let catalog = BiomeCatalog.load()
-            let resolved = SpeakDisplayPolicy.normalizeAndClampAppearance(
-                skin: snapshot.config.skin,
-                biome: snapshot.config.displayBiome,
-                palette: snapshot.config.displayColorScheme,
-                nativeMinimalOnly: snapshot.isNativeMinimalOnlyEnforced,
-                catalog: catalog
+            appendStudioRecordsTab(
+                &prims,
+                tabState: renderState.dictationsTab,
+                paneX: paneX,
+                startY: rowY,
+                paneW: paneW,
+                tokens: tokens,
+                isFun: isFun,
+                radius: controlRadius
             )
-            let activeThemeSlug = (resolved.biome == BiomeCatalog.defaultBiomeID)
-                ? resolved.palette
-                : resolved.biome
-            settingRows.append(("Theme", catalog.displayName(for: activeThemeSlug)))
-            settingRows.append(("Camera Overlay", snapshot.config.cameraOverlay ? "On" : "Off"))
-            settingRows.append(("Virtual Camera", snapshot.cameraExtensionStatus.label(permissions: snapshot.permissions)))
-            for (k, v) in settingRows {
-                prims.append(.fillRoundedRect(x: paneX, y: rowY, width: paneW, height: 38, radius: controlRadius, color: tokens.panel))
-                prims.append(.strokeRoundedRect(x: paneX, y: rowY, width: paneW, height: 38, radius: controlRadius, lineWidth: tokens.borderPx, color: tokens.border))
-                prims.append(.text(x: paneX + 12, y: rowY + 10, width: 220, height: 18, content: k, fontSize: 12, monospace: isFun, bold: false, alignment: .left, color: tokens.text))
-                prims.append(.text(x: paneX + 152, y: rowY + 10, width: paneW - 164, height: 18, content: v, fontSize: 11.5, monospace: isFun, bold: true, alignment: .center, color: tokens.accent))
-                rowY += 46
+        case .meetings:
+            appendStudioRecordsTab(
+                &prims,
+                tabState: renderState.meetingsTab,
+                paneX: paneX,
+                startY: rowY,
+                paneW: paneW,
+                tokens: tokens,
+                isFun: isFun,
+                radius: controlRadius
+            )
+        case .snippets:
+            appendStudioSnippetsTab(
+                &prims,
+                tabState: renderState.snippetsTab,
+                paneX: paneX,
+                startY: rowY,
+                paneW: paneW,
+                tokens: tokens,
+                isFun: isFun,
+                radius: controlRadius
+            )
+        case .settings:
+            let settings = renderState.settingsTab
+            rowY = layout.contentPane.y + 10
+            let rowH: Double = 29
+            let rowStep: Double = 33
+
+            for row in settings.settingValueRows {
+                prims.append(.fillRoundedRect(x: paneX, y: rowY, width: paneW, height: rowH, radius: controlRadius, color: tokens.panel))
+                prims.append(.strokeRoundedRect(x: paneX, y: rowY, width: paneW, height: rowH, radius: controlRadius, lineWidth: tokens.borderPx, color: tokens.border))
+                prims.append(.text(x: paneX + 12, y: rowY + 6, width: 210, height: 17, content: row.title, fontSize: 11.5, monospace: isFun, bold: false, alignment: .left, color: tokens.text))
+                prims.append(.text(x: paneX + 226, y: rowY + 6, width: paneW - 238, height: 17, content: row.valueLabel, fontSize: 11, monospace: isFun, bold: true, alignment: .right, color: tokens.accent))
+                rowY += rowStep
             }
-            // Permissions summary parity row (Mic, Speech, Camera, Accessibility)
-            prims.append(.fillRoundedRect(x: paneX, y: rowY, width: paneW, height: 38, radius: controlRadius, color: tokens.panel))
-            prims.append(.strokeRoundedRect(x: paneX, y: rowY, width: paneW, height: 38, radius: controlRadius, lineWidth: tokens.borderPx, color: tokens.border))
-            let permItems: [(String, Bool, Double)] = [
-                ("Mic", snapshot.permissions.micGranted, 12),
-                ("Speech", snapshot.permissions.speechGranted, 76),
-                ("Camera", snapshot.permissions.cameraGranted, 158),
-                ("Accessibility", snapshot.permissions.accessibilityTrusted, 240),
-            ]
-            for (name, granted, offsetX) in permItems {
-                prims.append(.fillRoundedRect(
-                    x: paneX + offsetX, y: rowY + 15, width: 8, height: 8,
-                    radius: isFun ? 0 : 4, color: granted ? tokens.ok : tokens.warn
-                ))
+
+            for permRow in settings.permissionRows {
+                prims.append(.fillRoundedRect(x: paneX, y: rowY, width: paneW, height: rowH, radius: controlRadius, color: tokens.panel))
+                prims.append(.strokeRoundedRect(x: paneX, y: rowY, width: paneW, height: rowH, radius: controlRadius, lineWidth: tokens.borderPx, color: tokens.border))
+                prims.append(.text(x: paneX + 12, y: rowY + 6, width: 168, height: 17, content: permRow.title, fontSize: 11.5, monospace: isFun, bold: false, alignment: .left, color: tokens.text))
+                let actionButtonW: Double = permRow.actionTitle == nil ? 0 : 80
+                let statusW = max(60, paneW - 196 - actionButtonW)
                 prims.append(.text(
-                    x: paneX + offsetX + 12, y: rowY + 11, width: 92, height: 16,
-                    content: name, fontSize: 11, monospace: isFun, bold: false, alignment: .left, color: tokens.text
+                    x: paneX + 184,
+                    y: rowY + 6,
+                    width: statusW,
+                    height: 17,
+                    content: permRow.status,
+                    fontSize: 10.5,
+                    monospace: isFun,
+                    bold: false,
+                    alignment: .right,
+                    color: tokens.text
                 ))
+                if let actionTitle = permRow.actionTitle {
+                    let btnX = paneX + paneW - 80
+                    prims.append(.fillRoundedRect(x: btnX, y: rowY + 4, width: 72, height: 21, radius: controlRadius, color: tokens.panel2))
+                    prims.append(.strokeRoundedRect(x: btnX, y: rowY + 4, width: 72, height: 21, radius: controlRadius, lineWidth: tokens.borderPx, color: tokens.borderHi))
+                    prims.append(.text(x: btnX, y: rowY + 6, width: 72, height: 17, content: actionTitle, fontSize: 10.5, monospace: isFun, bold: false, alignment: .center, color: tokens.text))
+                }
+                rowY += rowStep
             }
+
+            let vault = settings.vaultRow
+            prims.append(.fillRoundedRect(x: paneX, y: rowY, width: paneW, height: rowH, radius: controlRadius, color: tokens.panel))
+            prims.append(.strokeRoundedRect(x: paneX, y: rowY, width: paneW, height: rowH, radius: controlRadius, lineWidth: tokens.borderPx, color: tokens.border))
+            prims.append(.text(
+                x: paneX + 12,
+                y: rowY + 6,
+                width: max(60, paneW - 92),
+                height: 17,
+                content: vault.displayPath,
+                fontSize: 11,
+                monospace: true,
+                bold: false,
+                alignment: .left,
+                color: tokens.muted
+            ))
+            let revealX = paneX + paneW - 72
+            prims.append(.fillRoundedRect(x: revealX, y: rowY + 4, width: 64, height: 21, radius: controlRadius, color: tokens.panel2))
+            prims.append(.strokeRoundedRect(x: revealX, y: rowY + 4, width: 64, height: 21, radius: controlRadius, lineWidth: tokens.borderPx, color: tokens.border))
+            prims.append(.text(
+                x: revealX,
+                y: rowY + 6,
+                width: 64,
+                height: 17,
+                content: vault.actionTitle,
+                fontSize: 10.5,
+                monospace: isFun,
+                bold: false,
+                alignment: .center,
+                color: tokens.text
+            ))
         }
 
         // Outer window frame border
@@ -441,12 +486,99 @@ public enum SpeakOffscreenRenderer {
         return prims
     }
 
-    private static func tabTitle(_ tab: SpeakPanelTab) -> String {
-        switch tab {
-        case .dictations: return "Dictations"
-        case .meetings: return "Meetings"
-        case .snippets: return "Snippets"
-        case .settings: return "Settings"
+    private static func appendStudioRecordsTab(
+        _ prims: inout [SpeakDrawPrimitive],
+        tabState: SpeakStudioRecordsTabState,
+        paneX: Double,
+        startY: Double,
+        paneW: Double,
+        tokens: SpeakThemeTokens,
+        isFun: Bool,
+        radius: Double
+    ) {
+        var rowY = startY
+        if let banner = tabState.recordingBannerText {
+            prims.append(.fillRoundedRect(x: paneX, y: rowY, width: paneW, height: 34, radius: radius, color: tokens.panel))
+            prims.append(.strokeRoundedRect(x: paneX, y: rowY, width: paneW, height: 34, radius: radius, lineWidth: tokens.borderPx, color: tokens.err))
+            prims.append(.fillRoundedRect(x: paneX + 12, y: rowY + 12, width: 10, height: 10, radius: isFun ? 0 : 5, color: tokens.err))
+            prims.append(.text(
+                x: paneX + 30, y: rowY + 8, width: paneW - 44, height: 18,
+                content: banner, fontSize: 12.5, monospace: true, bold: true, alignment: .left, color: tokens.err
+            ))
+            rowY += 44
+        }
+
+        if let emptyMessage = tabState.emptyMessage {
+            prims.append(.text(
+                x: paneX + 4, y: rowY + 16, width: paneW - 8, height: 22,
+                content: emptyMessage, fontSize: 12, monospace: isFun, bold: false, alignment: .left, color: tokens.muted
+            ))
+            return
+        }
+
+        let maxRows = tabState.recordingBannerText != nil ? 4 : 5
+        for row in tabState.rows.prefix(maxRows) {
+            appendStudioRecordCard(
+                &prims,
+                x: paneX,
+                y: rowY,
+                width: paneW,
+                title: row.displayText,
+                subtitle: row.metadataText,
+                isExpanded: row.isExpanded,
+                tokens: tokens,
+                isFun: isFun,
+                radius: radius
+            )
+            rowY += SpeakStudioLayout.recordRowHeight + 8
+        }
+    }
+
+    private static func appendStudioSnippetsTab(
+        _ prims: inout [SpeakDrawPrimitive],
+        tabState: SpeakStudioSnippetsTabState,
+        paneX: Double,
+        startY: Double,
+        paneW: Double,
+        tokens: SpeakThemeTokens,
+        isFun: Bool,
+        radius: Double
+    ) {
+        var rowY = startY
+        // Inline Add bar matching AppKit buildSnippetsView
+        prims.append(.fillRoundedRect(x: paneX, y: rowY, width: paneW, height: 40, radius: radius, color: tokens.panel))
+        prims.append(.strokeRoundedRect(x: paneX, y: rowY, width: paneW, height: 40, radius: radius, lineWidth: tokens.borderPx, color: tokens.border))
+        prims.append(.text(x: paneX + 10, y: rowY + 11, width: 120, height: 18, content: "Trigger", fontSize: 11.5, monospace: isFun, bold: false, alignment: .left, color: tokens.muted))
+        prims.append(.text(x: paneX + 140, y: rowY + 11, width: max(40, paneW - 210), height: 18, content: "Expansion", fontSize: 11.5, monospace: isFun, bold: false, alignment: .left, color: tokens.muted))
+        prims.append(.fillRoundedRect(x: paneX + paneW - 62, y: rowY + 7, width: 54, height: 26, radius: radius, color: tokens.accent))
+        prims.append(.text(x: paneX + paneW - 62, y: rowY + 12, width: 54, height: 16, content: "Add", fontSize: 11.5, monospace: isFun, bold: true, alignment: .center, color: RGBA8Color(r: 0x0F, g: 0x11, b: 0x17)))
+        rowY += 50
+
+        if let emptyMessage = tabState.emptyMessage {
+            prims.append(.text(
+                x: paneX + 4, y: rowY + 12, width: paneW - 8, height: 22,
+                content: emptyMessage, fontSize: 12, monospace: isFun, bold: false, alignment: .left, color: tokens.muted
+            ))
+            return
+        }
+
+        for snippet in tabState.rows.prefix(5) {
+            let h = SpeakStudioLayout.recordRowHeight
+            prims.append(.fillRoundedRect(x: paneX, y: rowY, width: paneW, height: h, radius: radius, color: tokens.panel))
+            prims.append(.strokeRoundedRect(x: paneX, y: rowY, width: paneW, height: h, radius: radius, lineWidth: tokens.borderPx, color: tokens.border))
+            prims.append(.text(
+                x: paneX + 10, y: rowY + 8, width: max(40, paneW - 134), height: 18,
+                content: snippet.trigger, fontSize: 12.5, monospace: true, bold: true, alignment: .left, color: tokens.accent
+            ))
+            prims.append(.text(
+                x: paneX + 10, y: rowY + 28, width: max(40, paneW - 134), height: 18,
+                content: snippet.expansion, fontSize: 12, monospace: isFun, bold: false, alignment: .left, color: tokens.text
+            ))
+            prims.append(.fillRoundedRect(x: paneX + paneW - 116, y: rowY + 14, width: 50, height: 26, radius: radius, color: tokens.panel2))
+            prims.append(.text(x: paneX + paneW - 116, y: rowY + 19, width: 50, height: 16, content: "Copy", fontSize: 11, monospace: isFun, bold: false, alignment: .center, color: tokens.text))
+            prims.append(.fillRoundedRect(x: paneX + paneW - 60, y: rowY + 14, width: 52, height: 26, radius: radius, color: tokens.panel2))
+            prims.append(.text(x: paneX + paneW - 60, y: rowY + 19, width: 52, height: 16, content: "Delete", fontSize: 11, monospace: isFun, bold: false, alignment: .center, color: tokens.err))
+            rowY += h + 8
         }
     }
 
@@ -456,16 +588,22 @@ public enum SpeakOffscreenRenderer {
         y: Double,
         width: Double,
         title: String,
+        subtitle: String,
+        isExpanded: Bool,
         tokens: SpeakThemeTokens,
         isFun: Bool,
         radius: Double
     ) {
         let h = SpeakStudioLayout.recordRowHeight
-        prims.append(.fillRoundedRect(x: x, y: y, width: width, height: h, radius: radius, color: tokens.panel))
-        prims.append(.strokeRoundedRect(x: x, y: y, width: width, height: h, radius: radius, lineWidth: tokens.borderPx, color: tokens.border))
+        prims.append(.fillRoundedRect(x: x, y: y, width: width, height: h, radius: radius, color: isExpanded ? tokens.panel2 : tokens.panel))
+        prims.append(.strokeRoundedRect(x: x, y: y, width: width, height: h, radius: radius, lineWidth: tokens.borderPx, color: isExpanded ? tokens.borderHi : tokens.border))
         prims.append(.text(
-            x: x + 10, y: y + 10, width: max(40, width - 134), height: 20,
+            x: x + 10, y: y + 8, width: max(40, width - 134), height: 20,
             content: title, fontSize: 12, monospace: isFun, bold: false, alignment: .left, color: tokens.text
+        ))
+        prims.append(.text(
+            x: x + 10, y: y + 32, width: max(40, width - 134), height: 15,
+            content: subtitle, fontSize: 10.5, monospace: isFun, bold: false, alignment: .left, color: tokens.muted
         ))
         prims.append(.fillRoundedRect(x: x + width - 116, y: y + 14, width: 50, height: 26, radius: radius, color: tokens.panel2))
         prims.append(.text(x: x + width - 116, y: y + 19, width: 50, height: 16, content: "Copy", fontSize: 11, monospace: isFun, bold: false, alignment: .center, color: tokens.text))
@@ -473,10 +611,10 @@ public enum SpeakOffscreenRenderer {
         prims.append(.text(x: x + width - 60, y: y + 19, width: 52, height: 16, content: "Delete", fontSize: 11, monospace: isFun, bold: false, alignment: .center, color: tokens.err))
     }
 
-    /// Renders the Variant C Studio Window (`surface: "speak-panel"`) into a deterministic CoreGraphics RGBA8 PNG byte buffer.
+    /// Renders the Variant C Studio Window (`surface: "speak-panel"`) into a deterministic CoreGraphics RGBA8 PNG byte buffer
+    /// strictly from `SpeakStudioRenderState`.
     public static func renderStudioPanelPNGBytes(
-        skin: any SpeakSkin,
-        snapshot: SpeakStudioCaptureSnapshot = SpeakStudioCaptureSnapshot(),
+        renderState: SpeakStudioRenderState,
         width: UInt32 = SpeakStudioLayout.canonicalWidth,
         height: UInt32 = SpeakStudioLayout.canonicalHeight,
         scale: Double = 2.0
@@ -493,7 +631,7 @@ public enum SpeakOffscreenRenderer {
         }
 
         let layout = SpeakStudioLayout(width: width, height: height)
-        let primitives = renderStudioPanelPrimitives(skin: skin, layout: layout, snapshot: snapshot)
+        let primitives = renderStudioPanelPrimitives(layout: layout, renderState: renderState)
 
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
@@ -544,7 +682,7 @@ public enum SpeakOffscreenRenderer {
         presentation: SpeakPillPresentation = .full,
         mode: SpeakPillPresentationMode? = nil,
         anchor: SpeakPanelPosition = .bottom,
-        studioSnapshot: SpeakStudioCaptureSnapshot? = nil
+        studioRenderState: SpeakStudioRenderState? = nil
     ) throws -> CaptureResult {
         let isStudioPanel = (request.surface == studioPanelSurface)
         let defaultWidth = isStudioPanel ? SpeakStudioLayout.canonicalWidth : SpeakSkinLayout.canonicalWidth
@@ -565,11 +703,19 @@ public enum SpeakOffscreenRenderer {
         let pngData: Data
         let layoutRects: [LayoutRect]?
         let renderMs: UInt64
+        var effectiveSkinID = skin.id
+        var effectiveDisplayMode = skin.displayMode
         if isStudioPanel {
-            let effectiveSnapshot = studioSnapshot ?? SpeakStudioCaptureSnapshot(state: state)
+            let effectiveRenderState = studioRenderState ?? SpeakStudioRenderState.project(
+                snapshot: SpeakStudioDaemonSnapshot(
+                    speakState: state,
+                    theme: SpeakStudioThemeState(from: skin)
+                )
+            )
+            effectiveSkinID = effectiveRenderState.chrome.theme.skinID
+            effectiveDisplayMode = effectiveSkinID.displayMode
             let rendered = try renderStudioPanelPNGBytes(
-                skin: skin,
-                snapshot: effectiveSnapshot,
+                renderState: effectiveRenderState,
                 width: width,
                 height: height,
                 scale: scale
@@ -608,8 +754,8 @@ public enum SpeakOffscreenRenderer {
             height: height,
             scale: scale,
             sha256: persisted.validated.sha256,
-            skin: skin.id.rawValue,
-            displayMode: skin.displayMode,
+            skin: effectiveSkinID.rawValue,
+            displayMode: effectiveDisplayMode,
             chromeStyle: skin.chromeStyle,
             slotMode: skin.slotMode,
             colorScheme: skin.colorSchemeSlug,
@@ -664,11 +810,23 @@ public enum SpeakOffscreenRenderer {
         guard let attrStr = CFAttributedStringCreate(nil, content as CFString, attrs as CFDictionary) else {
             return
         }
-        let line = CTLineCreateWithAttributedString(attrStr)
+        let rawLine = CTLineCreateWithAttributedString(attrStr)
         var ascent: CGFloat = 0
         var descent: CGFloat = 0
         var leading: CGFloat = 0
-        let typographicWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+        var typographicWidth = CGFloat(CTLineGetTypographicBounds(rawLine, &ascent, &descent, &leading))
+        let line: CTLine
+        if (alignment == .left || alignment == .right),
+           typographicWidth > rect.width,
+           rect.width > 0,
+           let ellipsisAttr = CFAttributedStringCreate(nil, "…" as CFString, attrs as CFDictionary),
+           let truncated = CTLineCreateTruncatedLine(rawLine, Double(rect.width), .end, CTLineCreateWithAttributedString(ellipsisAttr))
+        {
+            line = truncated
+            typographicWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+        } else {
+            line = rawLine
+        }
         let glyphBounds = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
 
         let drawX: CGFloat
@@ -685,10 +843,13 @@ public enum SpeakOffscreenRenderer {
         case .left:
             drawX = rect.minX
             baselineY = rect.midY + (ascent - descent) / 2.0
+        case .right:
+            drawX = max(rect.minX, rect.maxX - typographicWidth)
+            baselineY = rect.midY + (ascent - descent) / 2.0
         }
 
         ctx.saveGState()
-        if alignment == .left {
+        if alignment == .left || alignment == .right {
             ctx.clip(to: rect.insetBy(dx: 0, dy: -2.0))
         }
         // Flip locally so CoreText glyphs render upright in our top-left flipped CGContext.

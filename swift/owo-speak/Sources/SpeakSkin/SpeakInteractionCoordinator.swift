@@ -1146,7 +1146,7 @@ public final class LiveHotkeyMonitor {
 // MARK: - Unified Interaction Events, Commands & Coordinator
 
 /// Unified interaction event seam feeding OS hotkeys (`LiveHotkeyMonitor`), Pill (`SpeakPanelHost`),
-/// Studio (`SpeakStudioViewModel`), Menu Bar (`SpeakStatusItemController`), and `SpeakInputInjector`.
+/// Studio (`SpeakStudioStore`), Menu Bar (`SpeakStatusItemController`), and `SpeakInputInjector`.
 public enum SpeakInteractionEvent: Sendable, Equatable {
     case hotkeyFlagsChanged(keyCode: UInt16, modifiers: NSEvent.ModifierFlags)
     case hotkeyKeyDown(keyCode: UInt16, modifiers: NSEvent.ModifierFlags, isRepeat: Bool)
