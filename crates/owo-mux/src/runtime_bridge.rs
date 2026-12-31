@@ -49,16 +49,19 @@ use crate::left_rail::{SessionLinkState, SessionStatus};
 use crate::live_data::{
     build_dr_blocked_unlock_guide, build_fallback_folder_unlock_guide,
     build_perm_guide_error_state, current_unix_ms, extract_artifact_refs,
-    extract_installed_commits, format_tcc_paused_status, is_placeholder_cwd,
-    map_auth_list_to_providers, map_ptyd_folders, map_ptyd_sessions, map_speak_dictations,
-    parse_perm_guide_response, parse_permissions_state_entry, parse_ptyd_link_state,
-    reconcile_daemon_versions, validate_system_settings_url, verify_unlock_dr_audit,
-    workspace_has_ticket_source_with_probe, workspace_name_from_cwd, ComponentHealthMeta,
-    IssuesRefresh, LiveDataPoller, LiveDataUpdate, SessionPollTarget, DEFAULT_MAX_ARTIFACTS,
+    extract_installed_commits, is_placeholder_cwd, map_auth_list_to_providers, map_ptyd_folders,
+    map_ptyd_sessions, map_speak_dictations, parse_perm_guide_response,
+    parse_permissions_state_entry, parse_ptyd_link_state, reconcile_daemon_versions,
+    validate_system_settings_url, verify_unlock_dr_audit, workspace_name_from_cwd,
+    ComponentHealthMeta, IssuesRefresh, LiveDataPoller, LiveDataUpdate, SessionPollTarget,
 };
 use crate::workspace_data_engine::{
-    resolve_allowed_workspace_root_with_probe, CachedWorkspaceTickets, ProcessCwdProbe,
-    TicketSessionDescriptor, WorkspaceDataEngine, MAX_TICKET_ROOTS, MULTI_ROOT_STATUS_INTERVAL,
+    resolve_allowed_workspace_root_with_probe, resolve_auto_prime_key_off_lock,
+    resolve_session_cwds_off_lock, PanelProjectionContext, PanelProjectionRequest,
+    PanelProjectionScope, ProcessCwdProbe, RemotePollErrorInput, RemotePollReplyInput,
+    RemotePollStepInput, ResolvedSessionCwd, RootTicketsIngestInput, WorkspaceDataEngine,
+    WorkspacePanelProjection, WorkspacePollAction, WorkspaceStatusIngestInput,
+    WorkspaceStatusIngestOutcome,
 };
 pub use crate::workspace_data_engine::TccFolderProbe;
 use crate::monitor_wire::{
@@ -89,11 +92,11 @@ use crate::pty_pool::PtyWorkerPool;
 use crate::render_target::{
     MuxRenderTarget, RenderError, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
 };
-use crate::right_panel::{ArtifactEntry, RightPanelTccCard, TicketEntry};
+use crate::right_panel::ArtifactEntry;
 use crate::screensaver::{ScreensaverState, ScreensaverStopReason, ScreensaverTrigger};
 use crate::session_ledger::{
-    is_valid_session_id, is_workspace_uri, CwdSlot, CwdUpdate, ExplicitUsageOutcome, LayerBOutcome,
-    LayerBProbe, PtydCwdSync, TelemetrySlot,
+    is_valid_session_id, is_workspace_uri, lexical_paths_equal, CwdSlot, CwdUpdate,
+    ExplicitUsageOutcome, LayerBOutcome, LayerBProbe, PtydCwdSync, TelemetrySlot,
 };
 use crate::session_presets::{parse_presets_json, CustomSessionPreset};
 use crate::shell::{
@@ -614,12 +617,6 @@ impl<C: Clock> Clock for ArcClock<C> {
 pub type LinkOpener = Arc<dyn Fn(&str) -> io::Result<()> + Send + Sync>;
 pub type LinkRequest = Box<dyn FnOnce() -> Result<Map<String, Value>, CtlError> + Send>;
 
-/// Empty-state hint shown when an `ExternalApp` tab has no repo CWD and no prior PTY workspace.
-const EXTERNAL_APP_NO_REPO_TICKETS_MSG: &str = "Select a repo shell to view tickets.";
-
-/// Empty-state hint shown when the active folder has neither a git repository nor local tickets.
-const NON_GIT_NO_TICKETS_MSG: &str = "No git repository or local tickets in this folder.";
-
 /// Complete display-layer coordinator shared identically by windowed (`--window`) and
 /// headless (`--headless`, `--headless-capture`) `owo-mux` modes.
 pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
@@ -697,7 +694,6 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     in_flight_rpcs: u64,
     last_health_at_ms: Option<u64>,
     rpc_timeout_kinds: Vec<String>,
-    last_ticket_projection_fp: u64,
 }
 
 impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
@@ -1052,7 +1048,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             in_flight_rpcs: 0,
             last_health_at_ms: None,
             rpc_timeout_kinds: Vec::new(),
-            last_ticket_projection_fp: 0,
         };
         runtime.sync_helper_agent_badge();
         Ok(runtime)
@@ -2683,291 +2678,109 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
     }
 
-    fn derive_session_scope_label(&self, session_id: &str, cwd: &Path) -> Option<String> {
-        let session_name = self
-            .shell
-            .left_rail()
-            .sessions()
-            .iter()
-            .find(|s| s.id == session_id)
-            .map(|s| s.name.trim())
-            .filter(|s| !s.is_empty());
-        if let Some(name) = session_name {
-            return Some(name.to_owned());
-        }
-        if cwd != Path::new(".") {
-            if let Some(root) = self.workspace.resolve_allowed_workspace_root(cwd) {
-                return Some(workspace_name_from_cwd(&root));
-            }
-            return Some(workspace_name_from_cwd(cwd));
-        }
-        None
-    }
-
-    fn scope_label_for_tickets(
-        &self,
-        session_id: &str,
-        cwd: &Path,
-        tickets: &[TicketEntry],
-    ) -> Option<String> {
-        if let Some(repo) = tickets
-            .iter()
-            .map(|t| t.repo.trim())
-            .find(|r| !r.is_empty())
-        {
-            let short = repo.rsplit('/').next().unwrap_or(repo).trim();
-            if !short.is_empty() {
-                return Some(short.to_owned());
-            }
-        }
-        self.derive_session_scope_label(session_id, cwd)
-    }
-
-    fn ticket_session_descriptors(&self) -> Vec<TicketSessionDescriptor> {
-        let active_sid = self.shell.left_rail().active_session_id();
-        let active_cwd = self.shell.active_session_cwd();
-        let registry = self.shell.agent_registry();
-        self.shell
-            .left_rail()
-            .sessions()
-            .iter()
-            .map(|sess| {
-                let accepts_pty_input = !matches!(
-                    sess.kind,
-                    crate::left_rail::SessionKind::ExternalApp(_)
-                        | crate::left_rail::SessionKind::Print
-                        | crate::left_rail::SessionKind::RegisteredSurface(_)
-                );
-                let cwd = if accepts_pty_input && sess.id == active_sid {
-                    Some(active_cwd.to_path_buf())
-                } else {
-                    self.shell.session_cwd(&sess.id).map(Path::to_path_buf)
-                };
-                TicketSessionDescriptor {
-                    session_id: sess.id.clone(),
-                    title: self.shell.left_rail().effective_session_title(sess).to_owned(),
-                    monogram: sess.monogram_with_registry(registry),
-                    status: sess.status,
-                    cwd,
-                }
-            })
-            .collect()
-    }
-
-    fn compute_ticket_projection_fp(&self) -> u64 {
-        let mut h = 0xcbf2_9ce4_8422_2325_u64;
-        let mix_u64 = |state: &mut u64, v: u64| {
-            *state ^= v;
-            *state = state.wrapping_mul(0x0000_0100_0000_01b3);
-        };
-        let mix_bytes = |state: &mut u64, bs: &[u8]| {
-            mix_u64(state, bs.len() as u64);
-            for &b in bs {
-                mix_u64(state, u64::from(b));
-            }
-        };
-        mix_u64(&mut h, self.workspace.ticket_cache_revision());
-        let rail = self.shell.left_rail();
-        let active_sid = rail.active_session_id();
-        mix_bytes(&mut h, active_sid.as_bytes());
-        mix_u64(&mut h, rail.title_revision());
-        let sessions = rail.sessions();
-        mix_u64(&mut h, sessions.len() as u64);
-        let active_cwd = self.shell.active_session_cwd();
-        for sess in sessions {
-            mix_bytes(&mut h, sess.id.as_bytes());
-            mix_u64(&mut h, sess.status as u64);
-            let accepts_pty_input = !matches!(
-                sess.kind,
-                crate::left_rail::SessionKind::ExternalApp(_)
-                    | crate::left_rail::SessionKind::Print
-                    | crate::left_rail::SessionKind::RegisteredSurface(_)
-            );
-            let cwd = if accepts_pty_input && sess.id == active_sid {
-                Some(active_cwd)
-            } else {
-                self.shell.session_cwd(&sess.id)
-            };
-            if let Some(p) = cwd {
-                mix_u64(&mut h, 1);
-                mix_bytes(&mut h, p.as_os_str().as_encoded_bytes());
-            } else {
-                mix_u64(&mut h, 0);
-            }
-        }
-        h
-    }
-
-    fn first_paused_open_session(
-        &self,
-        descriptors: &[TicketSessionDescriptor],
-        active_sid: &str,
-    ) -> Option<(String, PathBuf, TccProtectedFolder, TccGateBlockReason)> {
-        let check_one = |sess: &TicketSessionDescriptor| {
-            let raw = sess.cwd.as_deref()?;
-            if is_placeholder_cwd(raw) || is_workspace_uri(raw) {
-                return None;
-            }
-            let (folder, reason) = self.workspace.effective_tcc_pause_for_path(raw)?;
-            Some((sess.session_id.clone(), raw.to_path_buf(), folder, reason))
-        };
-        if let Some(active) = descriptors.iter().find(|s| s.session_id == active_sid) {
-            if let Some(found) = check_one(active) {
-                return Some(found);
-            }
-        }
-        descriptors.iter().find_map(check_one)
-    }
-
-    fn any_open_session_has_ticket_source(
-        &self,
-        descriptors: &[TicketSessionDescriptor],
-        allowed_roots: &[PathBuf],
-    ) -> bool {
-        if self
-            .workspace
-            .workspace_tickets_cache()
-            .values()
-            .any(|c| !c.tickets.is_empty() || c.refreshing)
-        {
-            return true;
-        }
-        if allowed_roots
-            .iter()
-            .any(|root| self.workspace.cached_root_has_ticket_source(root))
-        {
-            return true;
-        }
-        descriptors.iter().any(|sess| {
-            sess.cwd.as_deref().is_some_and(|raw| {
-                !is_placeholder_cwd(raw)
-                    && !is_workspace_uri(raw)
-                    && !self.workspace.tcc_gate().check_path(raw).is_allowed()
-            })
-        })
-    }
-
-    fn eligible_ticket_poll_roots(&mut self) -> Vec<(String, PathBuf)> {
-        let descriptors = self.ticket_session_descriptors();
-        let active_sid = self.shell.left_rail().active_session_id().to_owned();
-        let allowed_roots = self
-            .workspace
-            .sync_session_workspace_roots(&descriptors, &active_sid);
-        let mut out = Vec::with_capacity(allowed_roots.len());
-        for root in allowed_roots.into_iter().take(MAX_TICKET_ROOTS) {
-            let rep_sid = if self
-                .workspace
-                .session_workspace_root(&active_sid)
-                .is_some_and(|r| r == root.as_path())
-            {
-                active_sid.clone()
-            } else {
-                descriptors
-                    .iter()
-                    .find(|s| {
-                        self.workspace
-                            .session_workspace_root(&s.session_id)
-                            .is_some_and(|r| r == root.as_path())
-                    })
-                    .map_or_else(|| active_sid.clone(), |s| s.session_id.clone())
-            };
-            out.push((rep_sid, root));
-        }
-        out
-    }
-
-    fn reproject_aggregated_tickets(&mut self, force_fallback_empty: bool) -> bool {
-        let descriptors = self.ticket_session_descriptors();
-        self.reproject_aggregated_tickets_with_descriptors(&descriptors, force_fallback_empty)
-    }
-
-    fn reproject_aggregated_tickets_with_descriptors(
+    fn apply_workspace_projection(
         &mut self,
-        descriptors: &[TicketSessionDescriptor],
-        force_fallback_empty: bool,
+        projection: WorkspacePanelProjection,
+        scope: PanelProjectionScope,
     ) -> bool {
         let is_live = self.shell.is_live_workspace();
-        let active_sid = self.shell.left_rail().active_session_id().to_owned();
-        let active_cwd = self.effective_tickets_cwd();
-        let allowed_roots = self
-            .workspace
-            .sync_session_workspace_roots(descriptors, &active_sid);
-        let proj = self
-            .workspace
-            .build_aggregated_tickets(descriptors, &active_sid);
-        let has_any_source = !proj.tickets.is_empty()
-            || self.any_open_session_has_ticket_source(descriptors, &allowed_roots);
-        let active_is_non_pty_no_repo =
-            !self.shell.active_accepts_pty_input() && active_cwd.is_none();
-
-        let next_empty_reason = if !proj.tickets.is_empty() {
-            proj.empty_reason
-        } else if descriptors.is_empty() {
-            Some("No open issues".to_owned())
-        } else if let Some(reason) = proj.empty_reason {
-            if !has_any_source && active_is_non_pty_no_repo {
-                Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG.to_owned())
-            } else {
-                Some(reason)
-            }
-        } else if !has_any_source && active_is_non_pty_no_repo {
-            Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG.to_owned())
-        } else if force_fallback_empty {
-            Some(if self.workspace.has_live_poller() && has_any_source {
-                "Refreshing issues…".to_owned()
-            } else {
-                "No open issues".to_owned()
-            })
-        } else {
-            self.shell.right_panel().tickets_empty_reason.clone()
-        };
-
-        let next_scope_label = if is_live {
-            proj.scope_label.or_else(|| {
-                active_cwd
-                    .as_deref()
-                    .and_then(|cwd| self.derive_session_scope_label(&active_sid, cwd))
-            })
-        } else {
-            self.shell.right_panel().active_workspace_label.clone()
-        };
-
+        let unlock_target = projection.unlock_refresh_target.clone();
         let rp = self.shell.right_panel_mut();
-        let prev_focus = rp.focused_ticket_identity();
-        let prev_open_key = rp
-            .open_ticket_idx
-            .and_then(|i| rp.tickets.get(i))
-            .map(|t| t.stable_key().into_owned());
-        let changed = rp.tickets != proj.tickets
-            || rp.tickets_updated_unix_ms != proj.updated_unix_ms
-            || rp.tickets_empty_reason != next_empty_reason
-            || rp.active_workspace_label != next_scope_label;
-        rp.tickets = proj.tickets;
-        rp.tickets_updated_unix_ms = proj.updated_unix_ms;
-        rp.tickets_empty_reason = next_empty_reason;
-        rp.active_workspace_label = next_scope_label;
-        if !rp.tickets.is_empty() {
-            let live_keys: std::collections::HashSet<String> = rp
-                .tickets
-                .iter()
-                .map(|t| t.stable_key().into_owned())
-                .collect();
-            rp.expanded_tickets.retain(|k| live_keys.contains(k));
-        } else if rp.tickets_empty_reason.as_deref() != Some("Refreshing issues…") {
-            rp.expanded_tickets.clear();
-        }
-        rp.open_ticket_idx = prev_open_key.and_then(|k| {
-            rp.tickets
-                .iter()
-                .position(|t| t.stable_key().as_ref() == k.as_str())
-        });
-        rp.restore_focused_ticket_identity(prev_focus);
+        let changed = rp.apply_workspace_projection(projection, scope);
         if changed {
             let label = rp.tickets_updated_label();
             self.workspace.set_last_tickets_updated_label(Some(label));
         }
-        self.last_ticket_projection_fp = self.compute_ticket_projection_fp();
+        if is_live {
+            if let Some(target) = unlock_target {
+                self.workspace_refresh = Some(target);
+                self.workspace_refresh_all = true;
+                self.trigger_live_refresh();
+            }
+        }
         changed
+    }
+
+    fn capture_panel_projection_inputs(
+        &self,
+    ) -> (
+        Vec<crate::workspace_data_engine::TicketSessionDescriptor>,
+        String,
+        u64,
+        Option<String>,
+        bool,
+    ) {
+        let descriptors = self.shell.workspace_session_descriptors();
+        let active_sid = self.shell.left_rail().active_session_id().to_owned();
+        let title_revision = self.shell.left_rail().title_revision();
+        let prev_empty = self.shell.right_panel().tickets_empty_reason.clone();
+        let was_showing_tcc = self.shell.right_panel().is_showing_tcc_card();
+        (
+            descriptors,
+            active_sid,
+            title_revision,
+            prev_empty,
+            was_showing_tcc,
+        )
+    }
+
+    fn project_and_apply_workspace_panel(
+        &mut self,
+        newly_unlocked_folders: Option<&BTreeSet<TccProtectedFolder>>,
+        reconcile_active_tcc: bool,
+        force_fallback_empty: bool,
+        reset_artifact_preview: bool,
+        scope: PanelProjectionScope,
+    ) -> bool {
+        let (descriptors, active_sid, title_revision, prev_empty, was_showing_tcc) =
+            self.capture_panel_projection_inputs();
+        let proj = self.workspace.project_panel(PanelProjectionRequest {
+            ctx: PanelProjectionContext {
+                sessions: &descriptors,
+                active_session_id: &active_sid,
+                title_revision,
+                prev_tickets_empty_reason: prev_empty.as_deref(),
+                was_showing_tcc_card: was_showing_tcc,
+            },
+            newly_unlocked_folders,
+            reconcile_active_tcc,
+            force_fallback_empty,
+            reset_artifact_preview,
+        });
+        self.apply_workspace_projection(proj, scope)
+    }
+
+    fn apply_workspace_status_outcome(&mut self, outcome: WorkspaceStatusIngestOutcome) {
+        if !outcome.accepted {
+            return;
+        }
+        if outcome.auth_providers_updated {
+            self.sync_live_auth_providers();
+        }
+        for reading in outcome.quotas {
+            let _ = self.shell.set_provider_quota(reading, false);
+        }
+        let is_live = self.shell.is_live_workspace();
+        if outcome.tcc_state_changed {
+            self.refresh_monitor_health_and_surfaces();
+            if !is_live {
+                if let Some(proj) = outcome.projection {
+                    let _ =
+                        self.apply_workspace_projection(proj, PanelProjectionScope::TicketsOnly);
+                }
+            }
+        } else if let Some(proj) = outcome.projection {
+            let scope = if is_live {
+                PanelProjectionScope::Full
+            } else {
+                PanelProjectionScope::TicketsOnly
+            };
+            let _ = self.apply_workspace_projection(proj, scope);
+        }
+        if let Some(note) = outcome.ticket_notification {
+            self.shell
+                .notify_ticket_update(note.completed, &note.title, self.clock.now_ms());
+        }
     }
 
     fn is_local_connected_session(&self, session_id: &str) -> bool {
@@ -3030,18 +2843,52 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     fn sync_active_session_scope(&mut self) -> bool {
-        let active_sid = self.shell.left_rail().active_session_id().to_owned();
-        if let Some(replay) = self.replay_bytes.remove(&active_sid) {
+        if let Some(replay) = self
+            .replay_bytes
+            .remove(self.shell.left_rail().active_session_id())
+        {
             self.shell.terminal_mut().feed_replay_bytes(&replay);
             let _ = self.shell.sync_terminal_titles();
-            if let Some(act) = self.session_activity.get_mut(&active_sid) {
+            let sid = self.shell.left_rail().active_session_id();
+            if let Some(act) = self.session_activity.get_mut(sid) {
                 act.telemetry_scan_dirty = true;
             }
             self.terminal_dirty = true;
             self.session_status_dirty = true;
         }
+        let session_changed =
+            self.workspace.active_panel_session_id() != self.shell.left_rail().active_session_id();
+        if !session_changed {
+            let (accepts_pty, active_ws_cwd) = self.shell.active_session_workspace_input();
+            let tickets_cwd = self
+                .workspace
+                .effective_tickets_cwd_for_session_cached(accepts_pty, active_ws_cwd);
+            let effective_panel_cwd = tickets_cwd.unwrap_or_else(|| self.shell.active_session_cwd());
+            if self.workspace.active_panel_cwd() == effective_panel_cwd {
+                if !self.shell.is_live_workspace() {
+                    return false;
+                }
+                let title_rev = self.shell.left_rail().title_revision();
+                let active_sid = self.shell.left_rail().active_session_id();
+                if !self.workspace.is_projection_dirty(
+                    active_sid,
+                    title_rev,
+                    self.shell.workspace_session_fp_iter(),
+                ) {
+                    return false;
+                }
+                return self.project_and_apply_workspace_panel(
+                    None,
+                    false,
+                    false,
+                    false,
+                    PanelProjectionScope::Full,
+                );
+            }
+        }
+
+        let active_sid = self.shell.left_rail().active_session_id().to_owned();
         let mut active_cwd = self.shell.active_session_cwd().to_path_buf();
-        let session_changed = self.workspace.active_panel_session_id() != active_sid;
         if session_changed {
             let is_local_connected = self.is_local_connected_session(&active_sid);
             let osc7_owned = self
@@ -3056,7 +2903,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     .iter()
                     .find(|t| t.session_id == active_sid)
                     .and_then(|t| t.child_pid);
-                if let Some(probed) = child_pid.and_then(|pid| self.workspace.probe_process_cwd(pid)) {
+                if let Some(probed) = child_pid.and_then(|pid| self.workspace.probe_process_cwd(pid))
+                {
                     let _ = self.shell.session_ledger_mut().mark_tracked(&active_sid);
                     if let CwdUpdate::Changed {
                         cwd,
@@ -3077,29 +2925,19 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 }
             }
         }
-        let tickets_cwd = self.effective_tickets_cwd();
-        let effective_panel_cwd = tickets_cwd.clone().unwrap_or_else(|| active_cwd.clone());
-        let same_session_cwd_changed =
-            !session_changed && self.workspace.active_panel_cwd() != effective_panel_cwd;
-        if !session_changed && !same_session_cwd_changed {
-            if !self.shell.is_live_workspace() {
-                return false;
-            }
-            let fp = self.compute_ticket_projection_fp();
-            if fp == self.last_ticket_projection_fp {
-                return false;
-            }
-            let changed = self.reproject_aggregated_tickets(false);
-            self.reconcile_sibling_tickets_tcc_card();
-            return changed;
-        }
+        let (accepts_pty, active_ws_cwd) = self.shell.active_session_workspace_input();
+        let tickets_cwd = self
+            .workspace
+            .effective_tickets_cwd_for_session_cached(accepts_pty, active_ws_cwd)
+            .map(Path::to_path_buf);
+        let effective_panel_cwd = tickets_cwd.clone().unwrap_or(active_cwd);
 
         if let Some(ref eff_cwd) = tickets_cwd {
             self.workspace
-                .set_active_workspace(active_sid.clone(), eff_cwd.clone());
+                .set_active_workspace(active_sid, eff_cwd.clone());
         } else {
             self.workspace
-                .set_active_panel_scope_only(active_sid.clone(), effective_panel_cwd.clone());
+                .set_active_panel_scope_only(active_sid, effective_panel_cwd);
         }
         let live_ids: std::collections::HashSet<&str> = self
             .shell
@@ -3114,49 +2952,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             return false;
         }
 
-        let _ = self.reproject_aggregated_tickets(true);
-        self.sync_live_artifacts_for_active_session(true);
-        self.reconcile_right_panel_tcc_state(&BTreeSet::new());
+        let _ = self.project_and_apply_workspace_panel(
+            None,
+            true,
+            true,
+            true,
+            PanelProjectionScope::Full,
+        );
         true
-    }
-
-    fn sync_live_artifacts(&mut self) {
-        self.sync_live_artifacts_for_active_session(false);
-    }
-
-    fn sync_live_artifacts_for_active_session(&mut self, reset_preview: bool) {
-        let active_sid = self.shell.left_rail().active_session_id().to_owned();
-        let merged = self.workspace.merged_artifacts_for_session(&active_sid);
-
-        let rp = self.shell.right_panel_mut();
-        let prev_path = if reset_preview {
-            rp.preview_artifact_idx = None;
-            rp.artifact_list_error = None;
-            None
-        } else {
-            rp.preview_artifact_idx
-                .and_then(|i| rp.artifacts.get(i))
-                .and_then(|a| a.path.clone())
-        };
-        let previous_preview = rp
-            .preview_artifact_idx
-            .and_then(|idx| rp.artifacts.get(idx))
-            .map(|art| art.preview.clone());
-        rp.artifacts = merged;
-        if let Some(prev) = prev_path {
-            if let Some(new_idx) = rp
-                .artifacts
-                .iter()
-                .position(|a| a.path.as_ref() == Some(&prev))
-            {
-                if let Some(preview) = previous_preview {
-                    rp.artifacts[new_idx].preview = preview;
-                }
-                rp.refresh_selected_artifact_preview(new_idx);
-            } else {
-                rp.preview_artifact_idx = None;
-            }
-        }
     }
 
     /// Immediately wakes [`LiveDataPoller`] (non-blocking) and requests an immediate `owod`
@@ -3213,43 +3016,25 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         };
         if req == RefreshRequest::LiveRefresh {
             // Only an explicit user action may start the external probe.
-            self.workspace.invalidate_root_resolution_cache();
             let active_sid = self.shell.left_rail().active_session_id().to_owned();
-            let descriptors = self.ticket_session_descriptors();
-            let allowed_roots = self
+            let descriptors = self.shell.workspace_session_descriptors();
+            if let Some(target) = self
                 .workspace
-                .sync_session_workspace_roots(&descriptors, &active_sid);
-            if let Some((paused_sid, paused_cwd, _, _)) =
-                self.first_paused_open_session(&descriptors, &active_sid)
+                .plan_explicit_refresh(&descriptors, &active_sid)
             {
-                self.workspace_refresh =
-                    Some((paused_sid, paused_cwd.to_string_lossy().into_owned()));
-                self.workspace_refresh_all = true;
-            } else if let Some(eff_cwd) = self.effective_tickets_cwd() {
-                self.workspace_refresh =
-                    Some((active_sid, eff_cwd.to_string_lossy().into_owned()));
-                self.workspace_refresh_all = true;
-            } else if let Some(first_root) = allowed_roots
-                .iter()
-                .find(|r| self.workspace.cached_root_has_ticket_source(r))
-            {
-                let rep_sid = descriptors
-                    .iter()
-                    .find(|s| {
-                        self.workspace
-                            .session_workspace_root(&s.session_id)
-                            .is_some_and(|r| r == first_root.as_path())
-                    })
-                    .map_or_else(|| active_sid.clone(), |s| s.session_id.clone());
-                self.workspace_refresh =
-                    Some((rep_sid, first_root.to_string_lossy().into_owned()));
+                self.workspace_refresh = Some(target);
                 self.workspace_refresh_all = true;
             } else {
                 self.workspace_refresh = None;
                 self.workspace_refresh_all = false;
-                if self.shell.right_panel().tickets.is_empty() {
-                    self.shell.right_panel_mut().tickets_empty_reason =
-                        Some(EXTERNAL_APP_NO_REPO_TICKETS_MSG.to_owned());
+                if self.shell.is_live_workspace() {
+                    let _ = self.project_and_apply_workspace_panel(
+                        None,
+                        false,
+                        false,
+                        false,
+                        PanelProjectionScope::Full,
+                    );
                 }
             }
             self.trigger_live_refresh();
@@ -3359,74 +3144,40 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         changed
     }
 
-    fn apply_root_tickets_update(
+    fn apply_live_root_tickets(
         &mut self,
-        target_sid: &str,
+        session_id: Option<&str>,
         cwd: &Path,
         refresh: IssuesRefresh,
         updated_unix_ms: u64,
-        flags: (bool, bool),
-        descriptors_opt: Option<&[TicketSessionDescriptor]>,
     ) {
-        let (failed, refreshing) = flags;
-        let owned_descriptors;
-        let descriptors = match descriptors_opt {
-            Some(d) => d,
-            None => {
-                owned_descriptors = self.ticket_session_descriptors();
-                &owned_descriptors
-            }
+        let (descriptors, active_sid, title_revision, prev_empty, was_showing_tcc) =
+            self.capture_panel_projection_inputs();
+        let target_sid = session_id.unwrap_or(&active_sid);
+        let (proj, note) = self.workspace.ingest_root_tickets(RootTicketsIngestInput {
+            target_sid,
+            cwd,
+            refresh,
+            updated_unix_ms,
+            failed: false,
+            refreshing: false,
+            ctx: PanelProjectionContext {
+                sessions: &descriptors,
+                active_session_id: &active_sid,
+                title_revision,
+                prev_tickets_empty_reason: prev_empty.as_deref(),
+                was_showing_tcc_card: was_showing_tcc,
+            },
+        });
+        let scope = if self.shell.is_live_workspace() {
+            PanelProjectionScope::Full
+        } else {
+            PanelProjectionScope::TicketsOnly
         };
-        let active_sid = self.shell.left_rail().active_session_id().to_owned();
-        let _ = self
-            .workspace
-            .sync_session_workspace_roots(descriptors, &active_sid);
-        let Some(root) = self
-            .workspace
-            .resolve_allowed_workspace_root(cwd)
-            .or_else(|| (cwd == Path::new(".")).then(|| cwd.to_path_buf()))
-        else {
-            self.workspace.evict_blocked_workspace_path(cwd);
-            let _ = self.reproject_aggregated_tickets_with_descriptors(descriptors, false);
-            return;
-        };
-        self.workspace
-            .bind_resolved_session_root(target_sid, cwd, &root);
-        let prev_tickets = self
-            .workspace
-            .workspace_tickets_cache()
-            .get(&root)
-            .map(|c| c.tickets.clone());
-        let scope_label = self.scope_label_for_tickets(target_sid, &root, &refresh.tickets);
-        let cached = CachedWorkspaceTickets {
-            tickets: refresh.tickets,
-            empty_reason: (!refresh.empty_message.is_empty()).then_some(refresh.empty_message),
-            updated_unix_ms: Some(updated_unix_ms),
-            scope_label,
-            failed,
-            refreshing,
-        };
-        let next_tickets = cached.tickets.clone();
-        self.workspace.upsert_workspace_tickets(root, cached);
-        let _ = self.reproject_aggregated_tickets_with_descriptors(descriptors, false);
-        if let Some(prev) = prev_tickets {
-            let newly_done = next_tickets.iter().find(|next| {
-                matches!(next.status.as_str(), "done" | "closed")
-                    && prev
-                        .iter()
-                        .find(|p| p.id == next.id)
-                        .is_some_and(|p| !matches!(p.status.as_str(), "done" | "closed"))
-            });
-            let now_ms = self.clock.now_ms();
-            if let Some(done_ticket) = newly_done {
-                self.shell
-                    .notify_ticket_update(true, &done_ticket.title, now_ms);
-            } else if prev != next_tickets {
-                let title = next_tickets
-                    .first()
-                    .map_or("tickets updated", |t| t.title.as_str());
-                self.shell.notify_ticket_update(false, title, now_ms);
-            }
+        let _ = self.apply_workspace_projection(proj, scope);
+        if let Some(note) = note {
+            self.shell
+                .notify_ticket_update(note.completed, &note.title, self.clock.now_ms());
         }
     }
 
@@ -3440,56 +3191,40 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             } => self.apply_system_metrics(cpu, memory, volumes),
             LiveDataUpdate::WorkspaceFiles { files, .. } => {
                 let active_sid = self.shell.left_rail().active_session_id().to_owned();
-                self.workspace
-                    .artifacts_cache_mut()
-                    .entry(active_sid)
-                    .or_default()
-                    .workspace_files = files;
-                self.sync_live_artifacts();
+                self.workspace.set_session_workspace_files(active_sid, files);
+                let scope = if self.shell.is_live_workspace() {
+                    PanelProjectionScope::Full
+                } else {
+                    PanelProjectionScope::ArtifactsOnly
+                };
+                let _ = self.project_and_apply_workspace_panel(None, false, false, false, scope);
             }
             LiveDataUpdate::SessionArtifacts {
                 session_id, files, ..
             } => {
                 let is_active = session_id == self.shell.left_rail().active_session_id();
-                self.workspace
-                    .artifacts_cache_mut()
-                    .entry(session_id)
-                    .or_default()
-                    .workspace_files = files;
+                self.workspace.set_session_workspace_files(session_id, files);
                 if is_active {
-                    self.sync_live_artifacts();
+                    let scope = if self.shell.is_live_workspace() {
+                        PanelProjectionScope::Full
+                    } else {
+                        PanelProjectionScope::ArtifactsOnly
+                    };
+                    let _ =
+                        self.project_and_apply_workspace_panel(None, false, false, false, scope);
                 }
             }
             LiveDataUpdate::GithubIssues {
                 cwd,
                 refresh,
                 updated_unix_ms,
-            } => {
-                let active_sid = self.shell.left_rail().active_session_id().to_owned();
-                self.apply_root_tickets_update(
-                    &active_sid,
-                    &cwd,
-                    refresh,
-                    updated_unix_ms,
-                    (false, false),
-                    None,
-                );
-            }
+            } => self.apply_live_root_tickets(None, &cwd, refresh, updated_unix_ms),
             LiveDataUpdate::SessionGithubIssues {
                 session_id,
                 cwd,
                 refresh,
                 updated_unix_ms,
-            } => {
-                self.apply_root_tickets_update(
-                    &session_id,
-                    &cwd,
-                    refresh,
-                    updated_unix_ms,
-                    (false, false),
-                    None,
-                );
-            }
+            } => self.apply_live_root_tickets(Some(&session_id), &cwd, refresh, updated_unix_ms),
             LiveDataUpdate::CliAuthProviders(providers) => {
                 self.apply_cli_auth_providers(providers);
             }
@@ -3590,36 +3325,13 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.workspace.tcc_folder_probe_handle()
     }
 
-    /// Returns `true` if `cwd` can provide tickets (either TCC-paused protected folder that may
-    /// contain a repo once unlocked, or an accessible git repository / local ticket directory).
-    fn is_valid_workspace_cwd(&self, cwd: &Path) -> bool {
-        if is_placeholder_cwd(cwd) || is_workspace_uri(cwd) {
-            return false;
-        }
-        if !self.workspace.tcc_gate().check_path(cwd).is_allowed() {
-            return true;
-        }
-        let Some(root) = self.workspace.resolve_allowed_workspace_root(cwd) else {
-            return false;
-        };
-        self.workspace.cached_root_has_ticket_source(&root)
-            || self.workspace.workspace_has_ticket_source(&root)
-    }
-
     /// Resolves the active session's own workspace directory, returning `None` for non-PTY
     /// surfaces (`ExternalApp`, `Print`, `RegisteredSurface`) that do not own a repo CWD.
     pub(crate) fn effective_tickets_cwd(&self) -> Option<PathBuf> {
-        if !self.shell.active_accepts_pty_input() {
-            let active_sid = self.shell.left_rail().active_session_id();
-            return self
-                .shell
-                .session_cwd(active_sid)
-                .filter(|cwd| self.is_valid_workspace_cwd(cwd))
-                .map(Path::to_path_buf);
-        }
-        let active_cwd = self.shell.active_session_cwd();
-        (!is_placeholder_cwd(active_cwd) && !is_workspace_uri(active_cwd))
-            .then(|| active_cwd.to_path_buf())
+        let (accepts_pty, cwd) = self.shell.active_session_workspace_input();
+        self.workspace
+            .effective_tickets_cwd_for_session(accepts_pty, cwd)
+            .map(Path::to_path_buf)
     }
 
     /// Returns a read-only view of this runtime's macOS TCC scope circuit breaker.
@@ -3642,17 +3354,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.workspace.has_audited_mux_dr()
     }
 
-    /// Collects sorted display names of `dev.owo.mux` and bare daemons currently reporting unstable DR.
-    fn unstable_mux_or_daemon_bundle_names(&self) -> Vec<String> {
-        let mut names = BTreeSet::new();
-        for row in &self.shell.monitor_wire().snapshot().permissions {
-            if row.has_unstable_dr() && (row.bundle_id == "dev.owo.mux" || row.is_bare_daemon) {
-                names.insert(row.app_name.clone());
-            }
-        }
-        names.into_iter().collect()
-    }
-
     /// Updates single-owner consolidation flags on [`WorkspaceDataEngine`] and any background poller.
     pub(crate) fn set_single_owner_online(&mut self, auth_online: bool, ptyd_online: bool) {
         self.workspace
@@ -3664,44 +3365,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.workspace.gate_workspace_path(path)
     }
 
-    /// Parses and records a `tcc_paused: true` reply from `auth.workspace_*` or `ptyd.artifact_list`.
-    fn record_tcc_paused_reply(
-        &mut self,
-        session_id: &str,
-        cwd: &Path,
-        payload: &Map<String, Value>,
-    ) -> (TccProtectedFolder, TccGateBlockReason) {
-        let folder = payload
-            .get("tcc_folder")
-            .and_then(Value::as_str)
-            .and_then(TccProtectedFolder::from_permission_slug)
-            .unwrap_or_else(|| self.workspace.tcc_gate().classify_path(cwd));
-        let reason = TccGateBlockReason::parse(payload.get("tcc_reason").and_then(Value::as_str));
-        if folder.is_protected() {
-            self.workspace
-                .remote_tcc_paused_scopes_mut()
-                .insert(folder, reason);
-        }
-        self.record_tcc_scope_paused(session_id, cwd, folder, reason);
-        (folder, reason)
-    }
-
-    /// Clears any peer-reported TCC pause for `cwd`'s protected folder after a non-paused reply.
-    fn clear_remote_tcc_pause_for_path(&mut self, cwd: &Path) {
-        let folder = self.workspace.tcc_gate().classify_path(cwd);
-        if folder.is_protected()
-            && self
-                .workspace
-                .remote_tcc_paused_scopes_mut()
-                .remove(&folder)
-                .is_some()
-        {
-            self.reconcile_right_panel_tcc_state(&BTreeSet::new());
-        }
-    }
-
-    /// Surfaces a paused/latched TCC folder scope into the Right Panel empty reason and `⌘M`
-    /// System Health / Settings permissions list so `#451`'s UI can offer one-click Unlock.
+    /// Surfaces a paused/latched TCC folder scope into [`WorkspaceDataEngine`], Right Panel
+    /// projection, and `⌘M` System Health / Settings permissions list so `#451`'s UI can offer
+    /// one-click Unlock.
     pub fn record_tcc_scope_paused(
         &mut self,
         session_id: &str,
@@ -3712,44 +3378,17 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if !folder.is_protected() {
             return;
         }
-        if reason == TccGateBlockReason::EpermLatched {
-            self.workspace.tcc_gate_mut().latch_eperm(folder);
-        } else {
-            let _ = self.workspace.tcc_gate_mut().gate_path(cwd);
-        }
         let changed = self
             .workspace
-            .local_tcc_paused_scopes_mut()
-            .insert(folder, reason)
-            != Some(reason);
-        let msg = format_tcc_paused_status(folder, reason);
-        let matches_active_cwd = self.shell.active_session_cwd() == cwd
-            || self.effective_tickets_cwd().as_deref() == Some(cwd);
-        let unstable_bundles = if reason == TccGateBlockReason::DrUnstable {
-            self.unstable_mux_or_daemon_bundle_names()
-        } else {
-            Vec::new()
-        };
-        let next_card = RightPanelTccCard {
-            folder,
-            reason,
-            unstable_bundles,
-        };
-        let mut card_changed = false;
-        if session_id == self.shell.left_rail().active_session_id() && matches_active_cwd {
-            let rp = self.shell.right_panel_mut();
-            if rp.tcc_card.as_ref() != Some(&next_card) {
-                rp.tcc_card = Some(next_card);
-                card_changed = true;
-            }
-            if rp.tickets.is_empty() {
-                rp.tickets_empty_reason = Some(msg.clone());
-            }
-            if rp.artifacts.is_empty() {
-                rp.artifact_list_error = Some(msg);
-            }
-        }
-        if changed || card_changed {
+            .record_tcc_scope_paused(cwd, folder, reason, false);
+        let needs_active_card = self.shell.is_live_workspace()
+            && session_id == self.shell.left_rail().active_session_id()
+            && self.shell.right_panel().tcc_card().is_none()
+            && self
+                .effective_tickets_cwd()
+                .as_deref()
+                .is_some_and(|eff| lexical_paths_equal(eff, cwd));
+        if changed || needs_active_card {
             self.refresh_monitor_health_and_surfaces();
         }
     }
@@ -3984,150 +3623,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .active_permission_guide = Some(guide);
     }
 
-    /// Reconciles `RightPanelState::tcc_card` (strictly per-active-session),
-    /// `RightPanelState::tickets_tcc_card` (Tickets-tab sibling fallback), `tickets_empty_reason`,
-    /// and `artifact_list_error` against local and peer-daemon TCC state, auto-enqueuing one
-    /// workspace refresh whenever any protected folder genuinely transitioned `Paused -> Allowed`.
-    fn reconcile_right_panel_tcc_state(
-        &mut self,
-        newly_unlocked_folders: &BTreeSet<TccProtectedFolder>,
-    ) {
-        if !self.shell.is_live_workspace() {
-            return;
-        }
-        let active_sid = self.shell.left_rail().active_session_id().to_owned();
-        let descriptors = self.ticket_session_descriptors();
-        let active_cwd = self.effective_tickets_cwd();
-        let active_pause = active_cwd
-            .as_deref()
-            .and_then(|cwd| self.workspace.effective_tcc_pause_for_path(cwd));
-        let sibling_pause = if active_pause.is_none() && self.shell.right_panel().tickets.is_empty()
-        {
-            self.first_paused_open_session(&descriptors, &active_sid)
-                .map(|(_, _, folder, reason)| (folder, reason))
-        } else {
-            None
-        };
-
-        let active_unlocked = active_cwd
-            .as_deref()
-            .map(|c| self.workspace.tcc_gate().classify_path(c))
-            .is_some_and(|f| f.is_protected() && newly_unlocked_folders.contains(&f));
-        let any_unlocked = active_unlocked
-            || descriptors.iter().any(|s| {
-                s.cwd
-                    .as_deref()
-                    .map(|c| self.workspace.tcc_gate().classify_path(c))
-                    .is_some_and(|f| f.is_protected() && newly_unlocked_folders.contains(&f))
-            });
-
-        let make_card = |folder: TccProtectedFolder, reason: TccGateBlockReason| {
-            let unstable_bundles = if reason == TccGateBlockReason::DrUnstable {
-                self.unstable_mux_or_daemon_bundle_names()
-            } else {
-                Vec::new()
-            };
-            RightPanelTccCard {
-                folder,
-                reason,
-                unstable_bundles,
-            }
-        };
-
-        let next_active_card = active_pause.map(|(f, r)| make_card(f, r));
-        let next_tickets_card = sibling_pause.map(|(f, r)| make_card(f, r));
-        let was_showing_active = self.shell.right_panel().tcc_card.is_some();
-        let was_showing_tickets =
-            was_showing_active || self.shell.right_panel().tickets_tcc_card.is_some();
-        let effective_tickets_pause = active_pause.or(sibling_pause);
-
-        let mut need_reproject = false;
-        {
-            let rp = self.shell.right_panel_mut();
-            rp.tcc_card = next_active_card;
-            rp.tickets_tcc_card = next_tickets_card;
-
-            if let Some((folder, reason)) = active_pause {
-                if rp.artifacts.is_empty() {
-                    rp.artifact_list_error = Some(format_tcc_paused_status(folder, reason));
-                }
-            } else if was_showing_active {
-                rp.artifact_list_error = None;
-            }
-
-            if let Some((folder, reason)) = effective_tickets_pause {
-                if rp.tickets.is_empty() {
-                    rp.tickets_empty_reason = Some(format_tcc_paused_status(folder, reason));
-                }
-            } else if any_unlocked {
-                if rp.tickets.is_empty() {
-                    rp.tickets_empty_reason = Some("Refreshing issues…".to_owned());
-                }
-            } else if was_showing_tickets {
-                need_reproject = true;
-            }
-        }
-
-        if any_unlocked {
-            if let Some(cwd) = active_cwd.filter(|c| {
-                let f = self.workspace.tcc_gate().classify_path(c);
-                f.is_protected() && newly_unlocked_folders.contains(&f)
-            }) {
-                self.workspace_refresh = Some((active_sid, cwd.to_string_lossy().into_owned()));
-            } else if let Some((sid, cwd)) = descriptors.iter().find_map(|s| {
-                let c = s.cwd.as_deref()?;
-                let f = self.workspace.tcc_gate().classify_path(c);
-                (f.is_protected() && newly_unlocked_folders.contains(&f))
-                    .then(|| (s.session_id.clone(), c.to_string_lossy().into_owned()))
-            }) {
-                self.workspace_refresh = Some((sid, cwd));
-            }
-            self.workspace_refresh_all = true;
-            self.trigger_live_refresh();
-        } else if need_reproject {
-            let _ = self.reproject_aggregated_tickets_with_descriptors(&descriptors, false);
-        }
-    }
-
-    fn reconcile_sibling_tickets_tcc_card(&mut self) {
-        if !self.shell.is_live_workspace() {
-            return;
-        }
-        if self.shell.right_panel().tcc_card.is_some()
-            || !self.shell.right_panel().tickets.is_empty()
-        {
-            self.shell.right_panel_mut().tickets_tcc_card = None;
-            return;
-        }
-        let active_sid = self.shell.left_rail().active_session_id().to_owned();
-        let descriptors = self.ticket_session_descriptors();
-        let sibling_pause = self
-            .first_paused_open_session(&descriptors, &active_sid)
-            .map(|(_, _, folder, reason)| (folder, reason));
-        let was_showing_sibling = self.shell.right_panel().tickets_tcc_card.is_some();
-        if let Some((folder, reason)) = sibling_pause {
-            let unstable_bundles = if reason == TccGateBlockReason::DrUnstable {
-                self.unstable_mux_or_daemon_bundle_names()
-            } else {
-                Vec::new()
-            };
-            let rp = self.shell.right_panel_mut();
-            rp.tickets_tcc_card = Some(RightPanelTccCard {
-                folder,
-                reason,
-                unstable_bundles,
-            });
-            if rp.tickets.is_empty() {
-                rp.tickets_empty_reason = Some(format_tcc_paused_status(folder, reason));
-            }
-        } else {
-            self.shell.right_panel_mut().tickets_tcc_card = None;
-            if was_showing_sibling {
-                let _ = self.reproject_aggregated_tickets_with_descriptors(&descriptors, false);
-            }
-        }
-    }
-
     fn refresh_monitor_health_and_surfaces(&mut self) {
         let eff_cwd = self.effective_tickets_cwd();
         let (perms, newly_unlocked_folders) = self
@@ -4145,7 +3640,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             snap.dr_state = self.workspace.tcc_gate().dr_state();
             snap.permissions = perms;
         }
-        self.reconcile_right_panel_tcc_state(&newly_unlocked_folders);
+        if self.shell.is_live_workspace() {
+            let _ = self.project_and_apply_workspace_panel(
+                Some(&newly_unlocked_folders),
+                true,
+                false,
+                false,
+                PanelProjectionScope::Full,
+            );
+        }
         self.shell.sync_system_health_surfaces();
     }
 
@@ -4188,140 +3691,31 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         (auth_online, speak_online, ptyd_online)
     }
 
-    /// Applies a workspace status/refresh payload from `owo-authd` into the root-keyed ticket
-    /// cache, re-projects workspace-wide tickets across open sessions, and updates CLI auth
-    /// providers, quotas, and remote TCC pause state.
+    /// Feeds a workspace status/refresh payload from `owo-authd` into [`WorkspaceDataEngine`] and
+    /// applies the single projected Right Panel snapshot, CLI auth providers, quotas, and TCC state.
     pub fn apply_workspace_status(
         &mut self,
         sid: String,
         cwd: &str,
         result: Option<&Map<String, Value>>,
     ) {
-        let descriptors = self.ticket_session_descriptors();
-        let active_sid = self.shell.left_rail().active_session_id().to_owned();
-        let _ = self
+        let (descriptors, active_sid, title_revision, prev_empty, was_showing_tcc) =
+            self.capture_panel_projection_inputs();
+        let outcome = self
             .workspace
-            .sync_session_workspace_roots(&descriptors, &active_sid);
-        let reply_path = Path::new(cwd);
-        let resolved_reply_root = self.workspace.resolve_allowed_workspace_root(reply_path);
-
-        let belongs_to_live_session = descriptors.iter().any(|sess| {
-            if sess
-                .cwd
-                .as_deref()
-                .is_some_and(|raw| crate::session_ledger::lexical_paths_equal(raw, reply_path))
-            {
-                return true;
-            }
-            if let Some(ref reply_root) = resolved_reply_root {
-                if self
-                    .workspace
-                    .session_workspace_root(&sess.session_id)
-                    .is_some_and(|live_root| live_root == reply_root.as_path())
-                {
-                    return true;
-                }
-            }
-            false
-        });
-        if !belongs_to_live_session {
-            return;
-        }
-        let Some(data) = result else {
-            let Some(cache_root) = resolved_reply_root
-                .or_else(|| (reply_path == Path::new(".")).then(|| reply_path.to_path_buf()))
-            else {
-                return;
-            };
-            self.workspace.set_workspace_tickets_status(
-                cache_root,
-                true,
-                false,
-                Some("OwO Auth unavailable. Retry with ⌘R.".to_owned()),
-            );
-            let _ = self.reproject_aggregated_tickets_with_descriptors(&descriptors, false);
-            return;
-        };
-        let now_unix_ms = self.workspace.probe().unix_now_ms();
-        self.apply_cli_auth_providers(map_auth_list_to_providers(data, now_unix_ms));
-        if let Some(items) = data.get("quotas").and_then(Value::as_array) {
-            for value in items {
-                match serde_json::from_value::<ProviderQuotaReading>(value.clone()) {
-                    Ok(reading) => {
-                        let _ = self.shell.set_provider_quota(reading, false);
-                    }
-                    Err(err) => eprintln!("Invalid owner quota: {err}"),
-                }
-            }
-        }
-        if data.get("tcc_paused") == Some(&Value::Bool(true)) {
-            let _ = self.record_tcc_paused_reply(&sid, reply_path, data);
-            return;
-        }
-        self.clear_remote_tcc_pause_for_path(reply_path);
-        let Some(cache_root) = resolved_reply_root
-            .or_else(|| (reply_path == Path::new(".")).then(|| reply_path.to_path_buf()))
-        else {
-            self.workspace.evict_blocked_workspace_path(reply_path);
-            let _ = self.reproject_aggregated_tickets_with_descriptors(&descriptors, false);
-            return;
-        };
-        self.workspace
-            .bind_resolved_session_root(&sid, reply_path, &cache_root);
-        let missing_ticket_source = !self.workspace.cached_root_has_ticket_source(&cache_root)
-            && !self.workspace.workspace_has_ticket_source(&cache_root);
-        let failed = data.get("failed") == Some(&Value::Bool(true));
-        let refreshing = data.get("refreshing") == Some(&Value::Bool(true));
-        let Some(updated) = data.get("updated_unix_ms").and_then(Value::as_u64) else {
-            let message = if refreshing {
-                "Refreshing issues…"
-            } else if failed {
-                "Refresh failed. Check gh and retry with ⌘R."
-            } else if missing_ticket_source {
-                NON_GIT_NO_TICKETS_MSG
-            } else {
-                "Press ⌘R to refresh issues."
-            };
-            self.workspace.set_workspace_tickets_status(
-                cache_root,
-                failed,
-                refreshing,
-                Some(message.to_owned()),
-            );
-            let _ = self.reproject_aggregated_tickets_with_descriptors(&descriptors, false);
-            self.reconcile_sibling_tickets_tcc_card();
-            return;
-        };
-        if let Some(rows) = data.get("tickets") {
-            match crate::live_data::parse_gh_issues_json(&rows.to_string(), None) {
-                Ok(tickets) => {
-                    let empty_message = if failed {
-                        "Refresh failed. Showing cached issues."
-                    } else if tickets.is_empty() && missing_ticket_source {
-                        NON_GIT_NO_TICKETS_MSG
-                    } else if data.get("stale") == Some(&Value::Bool(true)) {
-                        "Cached issues. Refresh with ⌘R."
-                    } else if tickets.is_empty() {
-                        "No open issues"
-                    } else {
-                        ""
-                    };
-                    self.apply_root_tickets_update(
-                        &sid,
-                        &cache_root,
-                        IssuesRefresh {
-                            tickets,
-                            empty_message: empty_message.to_owned(),
-                        },
-                        updated,
-                        (failed, refreshing),
-                        Some(&descriptors),
-                    );
-                    self.reconcile_sibling_tickets_tcc_card();
-                }
-                Err(err) => eprintln!("Invalid ticket snapshot: {err}"),
-            }
-        }
+            .ingest_workspace_status(WorkspaceStatusIngestInput {
+                sid: &sid,
+                cwd: Path::new(cwd),
+                result,
+                ctx: PanelProjectionContext {
+                    sessions: &descriptors,
+                    active_session_id: &active_sid,
+                    title_revision,
+                    prev_tickets_empty_reason: prev_empty.as_deref(),
+                    was_showing_tcc_card: was_showing_tcc,
+                },
+            });
+        self.apply_workspace_status_outcome(outcome);
     }
 
     /// Applies owner-projected auth providers (`agy`, `gh`, `tailscale`) merged with
@@ -5642,8 +5036,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         };
         let local_path = PathBuf::from(local_str);
         self.workspace
-            .pulled_artifact_paths_mut()
-            .insert(artifact_id.to_owned(), local_path.clone());
+            .record_pulled_artifact_path(artifact_id.to_owned(), local_path.clone());
         let updated = self
             .shell
             .right_panel_mut()
@@ -6018,9 +5411,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if let Some(svc) = service_id.filter(|s| !s.is_empty()) {
             if svc == "auth" && key == "permissions.local" {
                 if removed {
-                    self.workspace.auth_permissions_local_mut().clear();
-                    self.workspace.set_auth_permissions_local_received(false);
-                    self.workspace.remote_tcc_paused_scopes_mut().clear();
+                    self.workspace.clear_auth_permissions_local();
                     self.refresh_monitor_health_and_surfaces();
                 } else if let Some(obj) = payload {
                     self.apply_auth_permissions_payload(obj);
@@ -6078,43 +5469,16 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if key == "artifacts" || key.starts_with("artifact.") || key.starts_with("artifacts.") {
             let state_key = format!("{}:{key}", service_id.unwrap_or(""));
             let active_sid = self.shell.left_rail().active_session_id().to_owned();
-            let explicit_sid = payload
-                .and_then(|obj| obj.get("session_id").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            if removed {
-                if let Some(ref target_sid) = explicit_sid {
-                    if let Some(entry) = self.workspace.artifacts_cache_mut().get_mut(target_sid) {
-                        entry.live_state_artifacts.remove(&state_key);
-                    }
+            if self
+                .workspace
+                .apply_state_artifacts_delta(state_key, &active_sid, removed, payload)
+            {
+                let scope = if self.shell.is_live_workspace() {
+                    PanelProjectionScope::Full
                 } else {
-                    for entry in self.workspace.artifacts_cache_mut().values_mut() {
-                        entry.live_state_artifacts.remove(&state_key);
-                    }
-                }
-                if explicit_sid.as_deref().is_none_or(|s| s == active_sid) {
-                    self.sync_live_artifacts();
-                }
-            } else if let Some(obj) = payload {
-                let target_sid = explicit_sid.unwrap_or_else(|| active_sid.clone());
-                let refs = extract_artifact_refs(obj);
-                if refs.is_empty() {
-                    if let Some(entry) = self.workspace.artifacts_cache_mut().get_mut(&target_sid) {
-                        entry.live_state_artifacts.remove(&state_key);
-                    }
-                } else {
-                    let ts = self.workspace.probe().unix_now_ms();
-                    self.workspace
-                        .artifacts_cache_mut()
-                        .entry(target_sid.clone())
-                        .or_default()
-                        .live_state_artifacts
-                        .insert(state_key, refs.into_iter().map(|r| (r, ts)).collect());
-                }
-                if target_sid == active_sid {
-                    self.sync_live_artifacts();
-                }
+                    PanelProjectionScope::ArtifactsOnly
+                };
+                let _ = self.project_and_apply_workspace_panel(None, false, false, false, scope);
             }
         }
     }
@@ -6362,21 +5726,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map_or_else(|| active_sid.clone(), ToOwned::to_owned);
-                let ts = self.workspace.probe().unix_now_ms();
-                let cache = self
-                    .workspace
-                    .artifacts_cache_mut()
-                    .entry(target_sid.clone())
-                    .or_default();
-                for art in refs {
-                    cache.live_event_artifacts.retain(|(existing, _)| {
-                        existing.artifact_id != art.artifact_id && existing.path != art.path
-                    });
-                    cache.live_event_artifacts.insert(0, (art, ts));
-                }
-                cache.live_event_artifacts.truncate(DEFAULT_MAX_ARTIFACTS);
+                self.workspace.ingest_event_artifacts(&target_sid, refs);
                 if target_sid == active_sid {
-                    self.sync_live_artifacts();
+                    let scope = if self.shell.is_live_workspace() {
+                        PanelProjectionScope::Full
+                    } else {
+                        PanelProjectionScope::ArtifactsOnly
+                    };
+                    let _ =
+                        self.project_and_apply_workspace_panel(None, false, false, false, scope);
                 }
             }
         }
@@ -6767,7 +6125,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     ) {
         self.shell.session_control = crate::shell::SessionControl::Connected(sender);
         self.set_hub_connected();
-        self.workspace_mut().remote_poll_mut().reset();
+        self.workspace.reset_remote_poll();
     }
 
     fn snapshot_persisted_config(
@@ -7016,24 +6374,136 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.record_print_shm_failure_if_active(&device_id, err_msg);
         }
         for (cwd, is_refresh) in sweep.workspace_timeouts {
-            self.workspace_mut()
-                .remote_poll_mut()
-                .record_workspace_poll_timeout(Path::new(&cwd), is_refresh);
+            self.workspace
+                .on_remote_poll_timeout(Path::new(&cwd), is_refresh);
         }
     }
 
-    fn eligible_and_paused_ticket_targets(
+    fn uncached_session_cwds_for_off_lock(&self) -> Option<OffLockSessionCwdBatch> {
+        if !self.shell.is_live_workspace() {
+            return None;
+        }
+        let (epoch, uncached) = self.workspace.collect_uncached_session_cwds(
+            self.shell
+                .workspace_session_fp_iter()
+                .filter_map(|(_, _, cwd)| cwd),
+        );
+        if uncached.is_empty() {
+            return None;
+        }
+        Some(OffLockSessionCwdBatch {
+            epoch,
+            probe: Arc::clone(self.workspace.probe()),
+            gate: self.tcc_gate().clone(),
+            cwds: uncached,
+        })
+    }
+
+    fn plan_remote_poll_step(
         &mut self,
-    ) -> (Vec<(String, PathBuf)>, Option<PausedTicketTarget>) {
-        let roots = self.eligible_ticket_poll_roots();
-        let descriptors = self.ticket_session_descriptors();
-        let active_id = self.shell.left_rail().active_session_id().to_owned();
-        let paused = self
-            .first_paused_open_session(&descriptors, &active_id)
-            .map(|(sid, path, folder, reason)| {
-                (sid, path.to_string_lossy().into_owned(), folder, reason)
-            });
-        (roots, paused)
+        resolved_session_cwds: Option<ResolvedSessionCwdBatch>,
+        urgent_refresh: Option<(String, PathBuf)>,
+        urgent_tcc_pause: Option<(String, String, TccProtectedFolder, TccGateBlockReason)>,
+        refresh_all_roots: bool,
+        auth_online: bool,
+        workspace_pending: bool,
+    ) -> Option<WorkspacePollAction> {
+        if let Some(batch) = resolved_session_cwds {
+            self.workspace
+                .commit_resolved_session_cwds(batch.epoch, batch.resolved);
+        }
+        let descriptors = self.shell.workspace_session_descriptors();
+        let active_sid = self.shell.left_rail().active_session_id().to_owned();
+        let is_live_workspace = self.shell.is_live_workspace();
+        let outcome = self.workspace.plan_remote_poll_step(RemotePollStepInput {
+            sessions: &descriptors,
+            active_session_id: &active_sid,
+            urgent_refresh,
+            urgent_tcc_pause,
+            refresh_all_roots,
+            is_live_workspace,
+            auth_online,
+            workspace_pending,
+        });
+        if outcome.tcc_state_changed {
+            self.refresh_monitor_health_and_surfaces();
+            self.notify_host_wake();
+        }
+        outcome.action
+    }
+
+    fn handle_workspace_poll_reply(
+        &mut self,
+        sid: &str,
+        cwd: &Path,
+        result: &Map<String, Value>,
+        auto_prime_key: Option<&Path>,
+    ) {
+        let (descriptors, active_sid, title_revision, prev_empty, was_showing_tcc) =
+            self.capture_panel_projection_inputs();
+        let outcome = self.workspace.on_remote_poll_reply(RemotePollReplyInput {
+            sid,
+            cwd,
+            result,
+            auto_prime_key,
+            ctx: PanelProjectionContext {
+                sessions: &descriptors,
+                active_session_id: &active_sid,
+                title_revision,
+                prev_tickets_empty_reason: prev_empty.as_deref(),
+                was_showing_tcc_card: was_showing_tcc,
+            },
+        });
+        self.apply_workspace_status_outcome(outcome);
+        self.notify_host_wake();
+    }
+
+    fn handle_workspace_poll_error(
+        &mut self,
+        sid: &str,
+        cwd: &Path,
+        is_refresh: bool,
+        is_explicit: bool,
+        is_conflict: bool,
+    ) {
+        let (descriptors, active_sid, title_revision, prev_empty, was_showing_tcc) =
+            self.capture_panel_projection_inputs();
+        let outcome = self.workspace.on_remote_poll_error(RemotePollErrorInput {
+            sid,
+            cwd,
+            is_refresh,
+            is_explicit,
+            is_conflict,
+            ctx: PanelProjectionContext {
+                sessions: &descriptors,
+                active_session_id: &active_sid,
+                title_revision,
+                prev_tickets_empty_reason: prev_empty.as_deref(),
+                was_showing_tcc_card: was_showing_tcc,
+            },
+        });
+        let accepted = outcome.accepted;
+        self.apply_workspace_status_outcome(outcome);
+        if accepted {
+            self.notify_host_wake();
+        }
+    }
+
+    fn has_live_session_matching_path(&self, sid: &str, cwd: &Path) -> bool {
+        let target_root = self.workspace.resolve_allowed_workspace_root(cwd);
+        self.shell
+            .workspace_session_fp_iter()
+            .any(|(sess_id, _, sess_cwd)| {
+                if sess_id != sid {
+                    return false;
+                }
+                if sess_cwd.is_some_and(|raw| lexical_paths_equal(raw, cwd)) {
+                    return true;
+                }
+                target_root.as_deref().is_some_and(|root| {
+                    self.workspace.session_workspace_root(sess_id) == Some(root)
+                })
+            })
     }
 
     fn pty_session_resize_meta(
@@ -7166,35 +6636,32 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         {
             return false;
         }
+        let scope = if self.shell.is_live_workspace() {
+            PanelProjectionScope::Full
+        } else {
+            PanelProjectionScope::ArtifactsOnly
+        };
         match outcome {
             Ok((result, files)) => {
                 if self.shell.active_session_cwd() != Path::new(cwd) {
                     return false;
                 }
-                let is_tcc_paused = result.get("tcc_paused") == Some(&Value::Bool(true));
-                let files_empty = files.is_empty();
-                self.workspace_mut()
-                    .artifacts_cache_mut()
-                    .entry(session.to_owned())
-                    .or_default()
-                    .owner_files = files;
-                if is_tcc_paused {
-                    let (folder, reason) =
-                        self.record_tcc_paused_reply(session, Path::new(cwd), result);
-                    if files_empty {
-                        self.shell.right_panel_mut().artifact_list_error =
-                            Some(format_tcc_paused_status(folder, reason));
-                    }
+                let tcc_changed =
+                    self.workspace
+                        .apply_owner_artifacts(session, Path::new(cwd), files, result);
+                if tcc_changed {
+                    self.refresh_monitor_health_and_surfaces();
                 } else {
-                    self.clear_remote_tcc_pause_for_path(Path::new(cwd));
-                    self.shell.right_panel_mut().artifact_list_error = None;
+                    let _ =
+                        self.project_and_apply_workspace_panel(None, false, false, false, scope);
                 }
-                self.sync_live_artifacts();
                 self.notify_host_wake();
                 true
             }
             Err(err) => {
-                self.shell.right_panel_mut().artifact_list_error = Some(err);
+                self.workspace
+                    .set_session_artifact_error(session, Some(err));
+                let _ = self.project_and_apply_workspace_panel(None, false, false, false, scope);
                 self.notify_host_wake();
                 true
             }
@@ -7373,7 +6840,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if !self.unlock_tcc_scope(unlock_target) {
             return None;
         }
-        self.workspace_mut().remote_poll_mut().clear_tcc_pause();
         unlock_target
             .permission_slug()
             .filter(|_| self.workspace().tcc_gate().classify_path(active_cwd) == unlock_target)
@@ -7431,12 +6897,22 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 }
 
-type PausedTicketTarget = (String, String, TccProtectedFolder, TccGateBlockReason);
-
 /// Atomic single-lock control turn drained by `ConnectedSessionState::poll_session_turn`.
 ///
 /// Captures `MuxEffects` together with all correlated active-session, PTY, SHM, and persisted
 /// config state under one lock so `dispatch_outbound` never reads stale IDs across socket I/O.
+struct OffLockSessionCwdBatch {
+    epoch: u64,
+    probe: Arc<dyn HostProbePort>,
+    gate: TccScopeGate,
+    cwds: Vec<PathBuf>,
+}
+
+struct ResolvedSessionCwdBatch {
+    epoch: u64,
+    resolved: Vec<ResolvedSessionCwd>,
+}
+
 struct OutboundTurn {
     effects: MuxEffects,
     is_live_ws: bool,
@@ -9229,30 +8705,6 @@ fn fail_closed_mux_gate_decision(cwd: &Path) -> TccGateDecision {
     }
 }
 
-fn canonical_workspace_key(probe: &dyn HostProbePort, cwd: &Path) -> PathBuf {
-    probe.canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
-}
-
-/// Evaluates whether a stale `auth.workspace_status` reply should trigger an automatic
-/// `workspace_refresh` prime, performing all [`HostProbePort`] filesystem checks strictly
-/// OUTSIDE `Mutex<MuxRuntime>`. Returns `Some(canonical_key)` when eligible.
-fn auto_prime_candidate_key(
-    probe: &dyn HostProbePort,
-    result: &Map<String, Value>,
-    cwd: &Path,
-) -> Option<PathBuf> {
-    if result.get("refreshing") == Some(&Value::Bool(true))
-        || result.get("failed") == Some(&Value::Bool(true))
-        || result.get("stale") != Some(&Value::Bool(true))
-    {
-        return None;
-    }
-    if !workspace_has_ticket_source_with_probe(probe, cwd) {
-        return None;
-    }
-    Some(canonical_workspace_key(probe, cwd))
-}
-
 struct ConnectedMuxHub {
     session: DaemonSession<UnixStream>,
     max_frame_bytes: usize,
@@ -9984,7 +9436,7 @@ impl ConnectedSessionState {
             match read_res {
                 Ok(()) => {
                     if guard.unlock_tcc_scope(folder) {
-                        guard.workspace_mut().tcc_gate_mut().observe_success(probe_path);
+                        guard.workspace_mut().observe_tcc_probe_success(probe_path);
                         guard.trigger_live_refresh();
                         let mut entries = guard.mux_tcc_report_entries();
                         entries.retain(|e| e.permission != slug);
@@ -9998,7 +9450,6 @@ impl ConnectedSessionState {
                     }
                 }
                 Err(err) if is_permission_denied_io_error(&err) => {
-                    guard.workspace_mut().tcc_gate_mut().latch_eperm(folder);
                     guard.record_tcc_scope_paused(
                         active_ui_id,
                         probe_path,
@@ -10031,20 +9482,13 @@ impl ConnectedSessionState {
                 eprintln!("owo-mux cmd+r auth.perm_report dispatch failed: {err}");
             }
             if granted {
-                if let Ok(mut ctrl) = controller.lock() {
-                    ctrl.runtime_mut()
-                        .workspace_mut()
-                        .remote_poll_mut()
-                        .clear_tcc_pause();
-                }
                 self.listed_session = None;
                 return TccGateDecision::Allowed;
             }
             if let Ok(mut ctrl) = controller.lock() {
                 ctrl.runtime_mut()
                     .workspace_mut()
-                    .remote_poll_mut()
-                    .set_tcc_pause_key(
+                    .record_remote_tcc_pause_key(
                         active_ui_id,
                         effective_ws_cwd,
                         folder,
@@ -10710,12 +10154,9 @@ impl ConnectedSessionState {
                 Err(err) => eprintln!("owo-mux service.health dispatch failed: {err}"),
             }
         }
-        let mut urgent_refresh: Option<(String, PathBuf)> = None;
         if is_live_ws {
-            let (mut eligible_roots, paused_ticket_target) =
-                controller.lock().ok().map_or((Vec::new(), None), |mut c| {
-                    c.runtime_mut().eligible_and_paused_ticket_targets()
-                });
+            let mut urgent_refresh: Option<(String, PathBuf)> = None;
+            let mut urgent_tcc_pause = None;
             if let Some((ref_sid, ref_cwd)) = workspace_refresh {
                 let mut ws_tcc_decision = controller
                     .lock()
@@ -10775,151 +10216,81 @@ impl ConnectedSessionState {
                                 &gate,
                                 Path::new(&ref_cwd),
                             ) {
-                                if !eligible_roots.iter().any(|(_, r)| r == &resolved_root) {
-                                    eligible_roots
-                                        .insert(0, (ref_sid.clone(), resolved_root.clone()));
-                                }
                                 urgent_refresh = Some((ref_sid, resolved_root));
                             }
                         }
                     }
                     TccGateDecision::Paused { folder, reason } => {
-                        if let Ok(mut ctrl) = controller.lock() {
-                            let guard = ctrl.runtime_mut();
-                            if guard
-                                .workspace_mut()
-                                .remote_poll_mut()
-                                .record_tcc_pause_if_changed(&ref_sid, &ref_cwd, folder, reason)
-                            {
-                                guard.record_tcc_scope_paused(
-                                    &ref_sid,
-                                    Path::new(&ref_cwd),
-                                    folder,
-                                    reason,
-                                );
-                                guard.notify_host_wake();
-                            }
-                        }
+                        urgent_tcc_pause = Some((ref_sid, ref_cwd, folder, reason));
                     }
                 }
-            }
-            if workspace_refresh_all && !eligible_roots.is_empty() {
-                if let Ok(mut ctrl) = controller.lock() {
-                    let guard = ctrl.runtime_mut();
-                    let sourced: Vec<(String, PathBuf)> = eligible_roots
-                        .iter()
-                        .filter(|(_, root)| guard.workspace().cached_root_has_ticket_source(root))
-                        .cloned()
-                        .collect();
-                    let refresh_targets = if sourced.is_empty() {
-                        eligible_roots.iter().take(1).cloned().collect()
-                    } else {
-                        sourced
-                    };
-                    guard
-                        .workspace_mut()
-                        .remote_poll_mut()
-                        .queue_explicit_refreshes(refresh_targets);
-                }
-            }
-            if let Some((paused_sid, paused_cwd, folder, reason)) = paused_ticket_target {
-                if let Ok(mut ctrl) = controller.lock() {
-                    let guard = ctrl.runtime_mut();
-                    if guard
-                        .workspace_mut()
-                        .remote_poll_mut()
-                        .record_tcc_pause_if_changed(&paused_sid, &paused_cwd, folder, reason)
-                    {
-                        guard.record_tcc_scope_paused(
-                            &paused_sid,
-                            Path::new(&paused_cwd),
-                            folder,
-                            reason,
-                        );
-                        guard.notify_host_wake();
-                    }
-                }
-            } else if let Ok(mut ctrl) = controller.lock() {
-                ctrl.runtime_mut()
-                    .workspace_mut()
-                    .remote_poll_mut()
-                    .clear_tcc_pause_key();
             }
 
-            if !eligible_roots.is_empty() || urgent_refresh.is_some() {
-                let dispatch_plan = if let Ok(mut ctrl) = controller.lock() {
-                    ctrl.runtime_mut()
-                        .workspace_mut()
-                        .remote_poll_mut()
-                        .next_workspace_poll_action(
-                            crate::workspace_data_engine::WorkspacePollContext {
-                                eligible_roots: &eligible_roots,
-                                workspace_refresh: urgent_refresh,
-                                is_live_ws,
-                                auth_online: self.auth_online,
-                                workspace_pending: self.flags.workspace_pending,
-                                now_ms: now_inst,
-                            },
-                        )
+            // Resolve any uncached session CWDs strictly OUTSIDE `controller.lock()` (CAS epoch-guarded).
+            let uncached_batch = controller
+                .lock()
+                .ok()
+                .and_then(|c| c.runtime().uncached_session_cwds_for_off_lock());
+            let resolved_session_cwds = uncached_batch.map(|batch| ResolvedSessionCwdBatch {
+                epoch: batch.epoch,
+                resolved: resolve_session_cwds_off_lock(
+                    batch.probe.as_ref(),
+                    &batch.gate,
+                    &batch.cwds,
+                ),
+            });
+
+            let dispatch_plan = controller.lock().ok().and_then(|mut ctrl| {
+                ctrl.runtime_mut().plan_remote_poll_step(
+                    resolved_session_cwds,
+                    urgent_refresh,
+                    urgent_tcc_pause,
+                    workspace_refresh_all,
+                    self.auth_online,
+                    self.flags.workspace_pending,
+                )
+            });
+            if let Some(plan) = dispatch_plan {
+                let action = if plan.is_refresh {
+                    "workspace_refresh"
                 } else {
-                    None
+                    "workspace_status"
                 };
-                if let Some(plan) = dispatch_plan {
-                    let root_path = PathBuf::from(&plan.cwd);
-                    if plan.is_refresh {
+                let mut params = Map::new();
+                params.insert("service_id".into(), json!("auth"));
+                params.insert("action".into(), json!(action));
+                params.insert("arguments".into(), json!({"cwd": plan.cwd}));
+                let req_sid = plan.sid.clone();
+                let req_cwd = PathBuf::from(&plan.cwd);
+                match send_req(
+                    stream,
+                    &mut self.next_req_id,
+                    &mut self.pending,
+                    self.max_frame_bytes,
+                    "service.call",
+                    params,
+                    PendingMuxReq::Workspace {
+                        sid: plan.sid,
+                        cwd: plan.cwd,
+                        is_refresh: plan.is_refresh,
+                        is_explicit: plan.is_explicit,
+                    },
+                    self.clock_now_ms,
+                ) {
+                    Ok(()) => self.flags.workspace_pending = true,
+                    Err(err) => {
+                        self.flags.workspace_pending = false;
                         if let Ok(mut ctrl) = controller.lock() {
                             ctrl.runtime_mut()
                                 .workspace_mut()
-                                .remote_poll_mut()
-                                .record_auto_primed(root_path.clone(), now_inst);
+                                .on_remote_poll_dispatch_failed(
+                                    req_sid,
+                                    req_cwd,
+                                    plan.is_refresh,
+                                    plan.is_explicit,
+                                );
                         }
-                    }
-                    let action = if plan.is_refresh {
-                        "workspace_refresh"
-                    } else {
-                        "workspace_status"
-                    };
-                    let mut params = Map::new();
-                    params.insert("service_id".into(), json!("auth"));
-                    params.insert("action".into(), json!(action));
-                    params.insert("arguments".into(), json!({"cwd": plan.cwd}));
-                    let req_sid = plan.sid.clone();
-                    let req_cwd = plan.cwd.clone();
-                    match send_req(
-                        stream,
-                        &mut self.next_req_id,
-                        &mut self.pending,
-                        self.max_frame_bytes,
-                        "service.call",
-                        params,
-                        PendingMuxReq::Workspace {
-                            sid: plan.sid,
-                            cwd: plan.cwd,
-                            is_refresh: plan.is_refresh,
-                            is_explicit: plan.is_explicit,
-                        },
-                        self.clock_now_ms,
-                    ) {
-                        Ok(()) => self.flags.workspace_pending = true,
-                        Err(err) => {
-                            self.flags.workspace_pending = false;
-                            if let Ok(mut ctrl) = controller.lock() {
-                                let guard = ctrl.runtime_mut();
-                                if plan.is_refresh {
-                                    guard
-                                        .workspace_mut()
-                                        .remote_poll_mut()
-                                        .rollback_auto_primed(&root_path);
-                                }
-                                if plan.is_explicit {
-                                    guard
-                                        .workspace_mut()
-                                        .remote_poll_mut()
-                                        .requeue_explicit_refresh(req_sid, PathBuf::from(req_cwd));
-                                }
-                            }
-                            eprintln!("owo-mux auth.{action} dispatch failed: {err}");
-                        }
+                        eprintln!("owo-mux auth.{action} dispatch failed: {err}");
                     }
                 }
             }
@@ -11573,17 +10944,13 @@ impl ConnectedSessionState {
                             let probe_path = Path::new(active_cwd);
                             match read_res {
                                 Ok(_) => {
-                                    guard
-                                        .workspace_mut()
-                                        .tcc_gate_mut()
-                                        .observe_success(probe_path);
+                                    guard.workspace_mut().observe_tcc_probe_success(probe_path);
                                     folder_recheck_entry = Some(MuxTccProbeEntry {
                                         permission: slug.to_owned(),
                                         status: "granted".to_owned(),
                                     });
                                 }
                                 Err(err) if is_permission_denied_io_error(&err) => {
-                                    guard.workspace_mut().tcc_gate_mut().latch_eperm(folder);
                                     guard.record_tcc_scope_paused(
                                         active_ui_id,
                                         probe_path,
@@ -12500,10 +11867,7 @@ impl ConnectedSessionState {
             if let Ok(mut ctrl) = controller.lock() {
                 let guard = ctrl.runtime_mut();
                 if invalidate_workspace_poll {
-                    guard
-                        .workspace_mut()
-                        .remote_poll_mut()
-                        .invalidate_for_refresh();
+                    guard.workspace_mut().invalidate_remote_poll();
                 }
                 if print_went_online {
                     guard.reset_print_shm_backoff();
@@ -12838,12 +12202,8 @@ impl ConnectedSessionState {
                 if let Ok(mut ctrl) = controller.lock() {
                     let guard = ctrl.runtime_mut();
                     guard.merge_auth_permissions_items(&result);
-                    let still_live = guard.ticket_session_descriptors().iter().any(|s| {
-                        s.session_id == sid
-                            && s.cwd.as_deref().is_some_and(|raw| {
-                                crate::session_ledger::lexical_paths_equal(raw, Path::new(&cwd))
-                            })
-                    });
+                    let still_live =
+                        guard.has_live_session_matching_path(&sid, Path::new(&cwd));
                     if dr_verified.is_ok()
                         && guard.workspace().tcc_gate().dr_state() == TccDrState::Stable
                         && still_live
@@ -13136,10 +12496,7 @@ impl ConnectedSessionState {
                     let prev_auth_online = self.auth_online;
                     self.auth_online = auth_on;
                     if auth_on && !prev_auth_online {
-                        guard
-                            .workspace_mut()
-                            .remote_poll_mut()
-                            .invalidate_for_refresh();
+                        guard.workspace_mut().invalidate_remote_poll();
                     }
                     self.speak_online = speak_on;
                     let prev_ptyd_online = self.ptyd_online;
@@ -13197,55 +12554,35 @@ impl ConnectedSessionState {
                 ..
             } => {
                 self.flags.workspace_pending = false;
-                let is_refreshing = result.get("refreshing") == Some(&Value::Bool(true));
-                let next_delay = if is_refreshing {
-                    Duration::from_millis(250)
-                } else {
-                    MULTI_ROOT_STATUS_INTERVAL
-                };
-                // Probe ticket-source / canonical path strictly OUTSIDE `controller.lock()`.
-                let maybe_probe_and_gate = if !is_refresh
+                let needs_auto_prime_probe = !is_refresh
                     && result.get("tcc_paused") != Some(&Value::Bool(true))
-                {
-                    controller.lock().ok().and_then(|ctrl| {
+                    && result.get("refreshing") != Some(&Value::Bool(true))
+                    && result.get("failed") != Some(&Value::Bool(true))
+                    && result.get("stale") == Some(&Value::Bool(true));
+                // Probe ticket-source / canonical path strictly OUTSIDE `controller.lock()`.
+                let maybe_probe_and_gate = if needs_auto_prime_probe {
+                    controller.lock().ok().map(|ctrl| {
                         let guard = ctrl.runtime();
-                        guard
-                            .tcc_gate()
-                            .check_path(Path::new(&cwd))
-                            .is_allowed()
-                            .then(|| {
-                                (
-                                    Arc::clone(guard.workspace().probe()),
-                                    guard.tcc_gate().clone(),
-                                )
-                            })
+                        (Arc::clone(guard.workspace().probe()), guard.tcc_gate().clone())
                     })
                 } else {
                     None
                 };
                 let auto_prime_key = maybe_probe_and_gate.and_then(|(probe, gate)| {
-                    let root = resolve_allowed_workspace_root_with_probe(
+                    resolve_auto_prime_key_off_lock(
                         probe.as_ref(),
                         &gate,
+                        &result,
                         Path::new(&cwd),
-                    )?;
-                    auto_prime_candidate_key(probe.as_ref(), &result, &root)
+                    )
                 });
                 if let Ok(mut ctrl) = controller.lock() {
-                    let guard = ctrl.runtime_mut();
-                    guard
-                        .workspace_mut()
-                        .remote_poll_mut()
-                        .record_workspace_poll_result(
-                            &sid,
-                            Path::new(&cwd),
-                            is_refreshing,
-                            next_delay,
-                            auto_prime_key.as_deref(),
-                            self.clock_now_ms,
-                        );
-                    guard.apply_workspace_status(sid, &cwd, Some(&result));
-                    guard.notify_host_wake();
+                    ctrl.runtime_mut().handle_workspace_poll_reply(
+                        &sid,
+                        Path::new(&cwd),
+                        &result,
+                        auto_prime_key.as_deref(),
+                    );
                 }
             }
             PendingMuxReq::AuthList => {
@@ -14015,26 +13352,14 @@ impl ConnectedSessionState {
                 is_explicit,
             } => {
                 self.flags.workspace_pending = false;
-                if is_refresh && error.code == ErrorCode::Conflict {
-                    if let Ok(mut ctrl) = controller.lock() {
-                        ctrl.runtime_mut()
-                            .workspace_mut()
-                            .remote_poll_mut()
-                            .record_workspace_poll_conflict(
-                                &sid,
-                                Path::new(&cwd),
-                                is_explicit,
-                                self.clock_now_ms,
-                            );
-                    }
-                } else if let Ok(mut ctrl) = controller.lock() {
-                    let guard = ctrl.runtime_mut();
-                    guard
-                        .workspace_mut()
-                        .remote_poll_mut()
-                        .record_workspace_poll_error(Path::new(&cwd));
-                    guard.apply_workspace_status(sid, &cwd, None);
-                    guard.notify_host_wake();
+                if let Ok(mut ctrl) = controller.lock() {
+                    ctrl.runtime_mut().handle_workspace_poll_error(
+                        &sid,
+                        Path::new(&cwd),
+                        is_refresh,
+                        is_explicit,
+                        error.code == ErrorCode::Conflict,
+                    );
                 }
             }
             PendingMuxReq::AuthList => {
@@ -15355,7 +14680,12 @@ mod tests {
     use crate::clock::ManualClock;
     use crate::raster::DEFAULT_TERMINAL_FONT_FAMILY;
     use crate::render_target::MetalOffscreenTarget;
+    use crate::right_panel::{ActiveTccCardUpdate, RightPanelTccCard, TicketEntry};
     use crate::shell::load_buddy_sprite_sheet;
+    use crate::workspace_data_engine::{
+        auto_prime_candidate_key, canonical_workspace_key, EXTERNAL_APP_NO_REPO_TICKETS_MSG,
+        NON_GIT_NO_TICKETS_MSG,
+    };
     use owo_ctl::ShmRegion;
     use serde_json::json;
 
@@ -21945,7 +21275,7 @@ mod tests {
         });
         rt.apply_auth_permissions_payload(granted.as_object().ok_or("obj")?);
         assert!(
-            rt.shell().right_panel().tcc_card.is_none(),
+            rt.shell().right_panel().tcc_card().is_none(),
             "TCC card must clear once Documents transitions Paused -> Allowed"
         );
         assert_eq!(
@@ -22086,7 +21416,7 @@ mod tests {
         let _ = rt.sync_active_session_scope();
         assert!(rt.shell().right_panel().ctx_agent.is_none());
         assert_eq!(rt.shell().right_panel().tickets.len(), 2);
-        assert!(rt.shell().right_panel().tcc_card.is_some());
+        assert!(rt.shell().right_panel().tcc_card().is_some());
         assert!(rt.shell().right_panel().artifacts.is_empty());
 
         let shrunk = json!({
@@ -22658,8 +21988,8 @@ mod tests {
             ]
         });
         assert!(rt.apply_live_ptyd_sessions(ptyd_list.as_object().ok_or("ptyd")?));
-        assert!(rt.shell().right_panel().tcc_card.is_none());
-        assert!(rt.shell().right_panel().tickets_tcc_card.is_some());
+        assert!(rt.shell().right_panel().tcc_card().is_none());
+        assert!(rt.shell().right_panel().tickets_tcc_card().is_some());
         rt.handle_shell_refresh_request(RefreshRequest::LiveRefresh);
         assert_eq!(
             rt.workspace_refresh.as_ref().map(|(s, _)| s.as_str()),
@@ -22687,7 +22017,7 @@ mod tests {
             ]
         });
         assert!(rt.apply_live_ptyd_sessions(ptyd_plain_only.as_object().ok_or("ptyd")?));
-        assert!(rt.shell().right_panel().tickets_tcc_card.is_none());
+        assert!(rt.shell().right_panel().tickets_tcc_card().is_none());
         assert_ne!(
             rt.shell().right_panel().tickets_empty_reason.as_deref(),
             Some("Refreshing issues…")
@@ -22888,11 +22218,17 @@ mod tests {
 
         rt.shell_mut().right_panel_mut().is_open = true;
         rt.shell_mut().right_panel_mut().active_tab = crate::right_panel::RightPanelTab::Tickets;
-        rt.shell_mut().right_panel_mut().tcc_card = Some(RightPanelTccCard {
-            folder: TccProtectedFolder::Documents,
-            reason: TccGateBlockReason::DrUnstable,
-            unstable_bundles: vec!["OwO Mux".to_owned()],
-        });
+        let _ = rt.shell_mut().right_panel_mut().apply_workspace_projection(
+            WorkspacePanelProjection::tcc_cards(
+                ActiveTccCardUpdate::Replace(Some(RightPanelTccCard {
+                    folder: TccProtectedFolder::Documents,
+                    reason: TccGateBlockReason::DrUnstable,
+                    unstable_bundles: vec!["OwO Mux".to_owned()],
+                })),
+                None,
+            ),
+            PanelProjectionScope::TccCardsOnly,
+        );
 
         rt.apply_workspace_status(
             sid,
@@ -22907,7 +22243,7 @@ mod tests {
         );
         let _ = rt.poll_live_data();
         assert!(
-            rt.shell().right_panel().tcc_card.is_some(),
+            rt.shell().right_panel().tcc_card().is_some(),
             "steady-state workspace_status/poll must not wipe active tcc_card"
         );
 
@@ -22931,6 +22267,178 @@ mod tests {
                 .any(|d| d.hit_target_id.as_deref() == Some("right_tickets_empty_audit")),
             "right_tickets_empty_audit must remain clickable in layout_rects: {:?}",
             outcome.dispatched
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_692_demo_mode_cmd_r_and_artifact_updates_preserve_seeded_tickets(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut demo_rt = MuxRuntime::new(
+            ManualClock::new(1_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::default(),
+        )?;
+        let seeded_ticket_ids: Vec<String> = demo_rt
+            .shell()
+            .right_panel()
+            .tickets
+            .iter()
+            .map(|t| t.id.clone())
+            .collect();
+        assert!(
+            !seeded_ticket_ids.is_empty(),
+            "demo runtime must start with seeded tickets"
+        );
+
+        demo_rt.handle_shell_refresh_request(RefreshRequest::LiveRefresh);
+        assert_eq!(
+            demo_rt
+                .shell()
+                .right_panel()
+                .tickets
+                .iter()
+                .map(|t| t.id.clone())
+                .collect::<Vec<_>>(),
+            seeded_ticket_ids,
+            "Cmd+R in demo mode must not wipe seeded demo tickets"
+        );
+
+        demo_rt.apply_live_data_update(LiveDataUpdate::WorkspaceFiles {
+            cwd: PathBuf::from("."),
+            files: vec![ArtifactEntry {
+                title: "demo-file.md".into(),
+                kind: "Plan".into(),
+                updated_label: "now".into(),
+                preview: "hello".into(),
+                path: Some(PathBuf::from("/tmp/demo-file.md")),
+                remote_ref: None,
+            }],
+        });
+        assert_eq!(demo_rt.shell().right_panel().artifacts.len(), 1);
+        assert_eq!(demo_rt.shell().right_panel().artifacts[0].title, "demo-file.md");
+        assert_eq!(
+            demo_rt
+                .shell()
+                .right_panel()
+                .tickets
+                .iter()
+                .map(|t| t.id.clone())
+                .collect::<Vec<_>>(),
+            seeded_ticket_ids,
+            "artifact updates in demo mode must not wipe seeded demo tickets"
+        );
+
+        let active_sid = demo_rt.shell().left_rail().active_session_id().to_owned();
+        demo_rt.apply_live_data_update(LiveDataUpdate::SessionArtifacts {
+            session_id: active_sid,
+            cwd: PathBuf::from("."),
+            files: vec![ArtifactEntry {
+                title: "session-demo.md".into(),
+                kind: "Spec".into(),
+                updated_label: "now".into(),
+                preview: "body".into(),
+                path: Some(PathBuf::from("/tmp/session-demo.md")),
+                remote_ref: None,
+            }],
+        });
+        assert_eq!(
+            demo_rt.shell().right_panel().artifacts[0].title,
+            "session-demo.md"
+        );
+        assert_eq!(
+            demo_rt
+                .shell()
+                .right_panel()
+                .tickets
+                .iter()
+                .map(|t| t.id.clone())
+                .collect::<Vec<_>>(),
+            seeded_ticket_ids,
+            "session artifact updates in demo mode must preserve seeded demo tickets"
+        );
+
+        demo_rt.apply_live_data_update(LiveDataUpdate::GithubIssues {
+            cwd: PathBuf::from("."),
+            refresh: IssuesRefresh {
+                tickets: vec![TicketEntry {
+                    id: "#692".into(),
+                    title: "Deepen WorkspaceDataEngine".into(),
+                    status: "open".into(),
+                    repo: "OwO-Workshop/owo-core".into(),
+                    ..TicketEntry::default()
+                }],
+                empty_message: String::new(),
+            },
+            updated_unix_ms: 2_000,
+        });
+        assert_eq!(demo_rt.shell().right_panel().tickets.len(), 1);
+        assert_eq!(demo_rt.shell().right_panel().tickets[0].id, "#692");
+        assert_eq!(
+            demo_rt.shell().right_panel().artifacts[0].title,
+            "session-demo.md",
+            "ticket updates in demo mode must preserve existing artifacts"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_692_steady_state_non_pty_session_with_plain_cwd_performs_zero_fs_probes(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let probe = crate::host_probe::FakeHostProbe::new();
+        let repo_dir = PathBuf::from("/sim/work/repo");
+        let plain_dir = PathBuf::from("/sim/work/plain-surface");
+        probe.add_dir(repo_dir.join(".git"));
+        probe.add_dir(&plain_dir);
+        probe.set_unix_now_ms(1_750_000_000_000);
+
+        let mut rt = MuxRuntime::new_live_with_probe(
+            ManualClock::new(10_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            Some(repo_dir.clone()),
+            Arc::new(probe.clone()),
+        )?;
+        let ptyd = json!({
+            "sessions": [
+                { "session_id": "sess-repo", "title": "repo", "cwd": repo_dir.to_string_lossy(), "live": true }
+            ]
+        });
+        assert!(rt.apply_live_ptyd_sessions(ptyd.as_object().ok_or("ptyd")?));
+        let tile = crate::surface_registry::external_tile_from_rail_args(
+            "osrs:main",
+            "osrs",
+            "OSRS",
+            "RuneLite",
+            "running",
+        );
+        let _ = rt.shell_mut().left_rail_mut().upsert_surface_tile(tile);
+        rt.shell_mut()
+            .apply_session_cwd("osrs:main", &plain_dir.to_string_lossy());
+        assert_eq!(rt.shell().session_cwd("osrs:main"), Some(plain_dir.as_path()));
+        assert!(rt.shell_mut().select_session("osrs:main"));
+
+        let _ = rt.poll_live_data();
+        // Force a cache invalidation (as triggered by Cmd+R) and verify that after a single
+        // cache-populating tick, steady-state 120 Hz ticks perform strictly 0 FS probes.
+        rt.workspace.trigger_refresh();
+        let _ = rt.poll_live_data();
+
+        let plain_before = probe.path_probe_count(&plain_dir);
+        let repo_before = probe.path_probe_count(&repo_dir);
+        for _ in 0..20 {
+            let _ = rt.poll_live_data();
+            let _ = rt.sync_active_session_scope();
+        }
+        assert_eq!(
+            probe.path_probe_count(&plain_dir),
+            plain_before,
+            "steady-state non-PTY session with plain CWD must perform zero FS probes"
+        );
+        assert_eq!(
+            probe.path_probe_count(&repo_dir),
+            repo_before,
+            "steady-state sibling repo must perform zero FS probes"
         );
         Ok(())
     }

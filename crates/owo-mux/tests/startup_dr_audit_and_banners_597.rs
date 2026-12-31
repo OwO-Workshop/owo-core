@@ -207,7 +207,13 @@ fn right_panel_and_monitor_health_wrap_tcc_banners_without_clipping_at_narrow_wi
     for (slug, tab, card, expected_ctas) in cases {
         let mut panel = RightPanelState::empty_live();
         panel.active_tab = tab;
-        panel.tcc_card = Some(card.clone());
+        let _ = panel.apply_workspace_projection(
+            owo_mux::right_panel::WorkspacePanelProjection::tcc_cards(
+                owo_mux::right_panel::ActiveTccCardUpdate::Replace(Some(card.clone())),
+                None,
+            ),
+            owo_mux::right_panel::PanelProjectionScope::TccCardsOnly,
+        );
         let panel_w = 220.0;
         let panel_h = 540.0;
         let mut scene = RenderScene::new(
@@ -514,7 +520,7 @@ fn fresh_db_startup_auto_audits_dr_and_right_panel_cta_unlocks_documents_tickets
             shared.lock().ok().is_some_and(|g| {
                 let g = g.runtime();
                 g.tcc_gate().dr_state() == TccDrState::Stable
-                    && g.shell().right_panel().tcc_card.as_ref().is_some_and(|c| {
+                    && g.shell().right_panel().tcc_card().is_some_and(|c| {
                         c.folder == TccProtectedFolder::Documents
                             && c.reason == TccGateBlockReason::PermissionUnapproved
                     })
@@ -540,7 +546,7 @@ fn fresh_db_startup_auto_audits_dr_and_right_panel_cta_unlocks_documents_tickets
         until(Duration::from_secs(5), || {
             shared.lock().ok().is_some_and(|g| {
                 let g = g.runtime();
-                g.shell().right_panel().tcc_card.is_none()
+                g.shell().right_panel().tcc_card().is_none()
                     && g.shell()
                         .right_panel()
                         .tickets
@@ -707,7 +713,7 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
                 shared.lock().ok().is_some_and(|g| {
                     let g = g.runtime();
                     g.tcc_gate().dr_state() == TccDrState::Unaudited
-                        && g.shell().right_panel().tcc_card.as_ref().is_some_and(|c| {
+                        && g.shell().right_panel().tcc_card().is_some_and(|c| {
                             c.folder == TccProtectedFolder::Documents
                                 && c.reason == TccGateBlockReason::DrUnaudited
                         })
@@ -722,7 +728,7 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
                 shared.lock().ok().is_some_and(|g| {
                     let g = g.runtime();
                     g.tcc_gate().dr_state() == TccDrState::Stable
-                        && g.shell().right_panel().tcc_card.is_none()
+                        && g.shell().right_panel().tcc_card().is_none()
                         && g.shell()
                             .right_panel()
                             .tickets
@@ -811,7 +817,7 @@ fn cmd_r_on_dr_unaudited_chains_audit_then_unlocks_while_adhoc_counterexample_st
                 shared.lock().ok().is_some_and(|g| {
                     let g = g.runtime();
                     g.tcc_gate().dr_state() == TccDrState::Unstable
-                        && g.shell().right_panel().tcc_card.as_ref().is_some_and(|c| {
+                        && g.shell().right_panel().tcc_card().is_some_and(|c| {
                             c.reason == TccGateBlockReason::DrUnstable
                                 && c.unstable_bundles.iter().any(|b| b == "OwO Mux")
                         })
@@ -886,7 +892,7 @@ fn split_brain_remote_tcc_pause_preserves_card_with_zero_refresh_spin_and_partia
     });
     rt.apply_auth_permissions_payload(local_allowed.as_object().ok_or("obj")?);
     assert!(rt.tcc_gate().check_path(&docs_repo).is_allowed());
-    assert!(rt.shell().right_panel().tcc_card.is_none());
+    assert!(rt.shell().right_panel().tcc_card().is_none());
 
     let remote_paused = json!({
         "refreshing": false,
@@ -905,8 +911,7 @@ fn split_brain_remote_tcc_pause_preserves_card_with_zero_refresh_spin_and_partia
     assert_eq!(
         rt.shell()
             .right_panel()
-            .tcc_card
-            .as_ref()
+            .tcc_card()
             .map(|c| c.reason),
         Some(TccGateBlockReason::DrUnaudited),
         "remote daemon pause must remain visible in Right Panel even when local mux gate is Allowed"
@@ -929,7 +934,7 @@ fn split_brain_remote_tcc_pause_preserves_card_with_zero_refresh_spin_and_partia
         &docs_repo.to_string_lossy(),
         remote_ok.as_object(),
     );
-    assert!(rt.shell().right_panel().tcc_card.is_none());
+    assert!(rt.shell().right_panel().tcc_card().is_none());
     assert_eq!(rt.shell().right_panel().tickets.len(), 1);
 
     // 2. Partial `auth.perm_audit` result containing ONLY stable `dev.owo.mux` must NOT erase an
@@ -969,11 +974,17 @@ fn right_panel_and_monitor_narrow_and_short_layout_boundaries_never_panic_or_ove
     for h in [0.0_f64, 36.0, 40.0, 44.0, 70.0, 95.0, 140.0, f64::NAN] {
         let mut panel = RightPanelState::empty_live();
         panel.tickets_empty_reason = Some("\n\n\n\n\n\n\n\n\n\n\n\n\n".into());
-        panel.tcc_card = Some(RightPanelTccCard {
-            folder: TccProtectedFolder::Documents,
-            reason: TccGateBlockReason::DrUnaudited,
-            unstable_bundles: Vec::new(),
-        });
+        let _ = panel.apply_workspace_projection(
+            owo_mux::right_panel::WorkspacePanelProjection::tcc_cards(
+                owo_mux::right_panel::ActiveTccCardUpdate::Replace(Some(RightPanelTccCard {
+                    folder: TccProtectedFolder::Documents,
+                    reason: TccGateBlockReason::DrUnaudited,
+                    unstable_bundles: Vec::new(),
+                })),
+                None,
+            ),
+            owo_mux::right_panel::PanelProjectionScope::TccCardsOnly,
+        );
         let mut scene = RenderScene::new(
             260,
             240,
@@ -1280,19 +1291,19 @@ fn fuzz_120_steps_permissions_transitions_and_rapid_cmd_r_keep_tcc_invariants() 
         let active_cwd = rt.shell().active_session_cwd().to_path_buf();
         if active_cwd == safe_repo {
             assert!(
-                rt.shell().right_panel().tcc_card.is_none(),
+                rt.shell().right_panel().tcc_card().is_none(),
                 "step {step}: unprotected CWD must never retain stale tcc_card"
             );
         } else if active_cwd == docs_repo {
             match gate_decision {
                 TccGateDecision::Allowed => {
                     assert!(
-                        rt.shell().right_panel().tcc_card.is_none(),
+                        rt.shell().right_panel().tcc_card().is_none(),
                         "step {step}: Allowed Documents scope must clear tcc_card"
                     );
                 }
                 TccGateDecision::Paused { reason, .. } => {
-                    if let Some(ref card) = rt.shell().right_panel().tcc_card {
+                    if let Some(card) = rt.shell().right_panel().tcc_card() {
                         assert_eq!(
                             card.reason, reason,
                             "step {step}: Right Panel tcc_card reason must match live gate"

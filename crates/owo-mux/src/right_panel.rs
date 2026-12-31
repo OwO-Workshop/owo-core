@@ -335,6 +335,78 @@ pub struct RightPanelTccCard {
     pub unstable_bundles: Vec<String>,
 }
 
+/// Update directive for [`RightPanelState::tcc_card`] emitted inside [`WorkspacePanelProjection`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveTccCardUpdate {
+    /// Authoritatively replace `RightPanelState::tcc_card` (active scope or TCC state changed).
+    Replace(Option<RightPanelTccCard>),
+    /// Keep any existing `RightPanelState::tcc_card` (steady-state ticket refresh with no scope
+    /// or TCC state transition, preserving an already-staged active TCC/audit CTA card).
+    PreserveExisting,
+}
+
+/// Which Right Panel slices [`RightPanelState::apply_workspace_projection`] updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelProjectionScope {
+    /// Atomically update tickets, scope label, active/sibling TCC cards, artifacts, and artifact error.
+    Full,
+    /// Update only tickets, timestamp, and empty reason (preserves demo artifacts and TCC cards).
+    TicketsOnly,
+    /// Update only artifacts, inline preview, and artifact error (preserves demo tickets).
+    ArtifactsOnly,
+    /// Update only active/sibling TCC cards (enforces active-over-sibling and non-empty-tickets invariants).
+    TccCardsOnly,
+}
+
+/// Unified Right Panel projection emitted by `WorkspaceDataEngine::project_panel` and applied
+/// atomically through [`RightPanelState::apply_workspace_projection`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspacePanelProjection {
+    /// Deduplicated workspace-wide tickets with linked open sessions in left-rail order.
+    pub tickets: Vec<TicketEntry>,
+    /// Truthful empty-state, stale-cache, or TCC pause notice for the Tickets tab.
+    pub tickets_empty_reason: Option<String>,
+    /// Most recent `updated_unix_ms` across contributing ticket roots.
+    pub tickets_updated_unix_ms: Option<u64>,
+    /// Aggregated workspace/repo scope label (`repo` or `N repos`), if available.
+    pub scope_label: Option<String>,
+    /// Merged artifacts strictly scoped to the active session (zero cross-session bleed).
+    pub artifacts: Vec<ArtifactEntry>,
+    /// Clears `preview_artifact_idx` when active session or CWD changed.
+    pub reset_artifact_preview: bool,
+    /// Truthful artifact-tab error or active-session TCC pause notice.
+    pub artifact_list_error: Option<String>,
+    /// Directive controlling the private active-session TCC pause card.
+    pub active_tcc_card: ActiveTccCardUpdate,
+    /// Sibling-session TCC pause card shown only in the Tickets tab when tickets are empty.
+    pub sibling_tickets_tcc_card: Option<RightPanelTccCard>,
+    /// Representative `(session_id, cwd)` to refresh immediately when a protected folder
+    /// transitioned `Paused -> Allowed` during this projection.
+    pub unlock_refresh_target: Option<(String, String)>,
+}
+
+impl WorkspacePanelProjection {
+    /// Constructs a TCC-card-only projection for [`PanelProjectionScope::TccCardsOnly`].
+    #[must_use]
+    pub const fn tcc_cards(
+        active_tcc_card: ActiveTccCardUpdate,
+        sibling_tickets_tcc_card: Option<RightPanelTccCard>,
+    ) -> Self {
+        Self {
+            tickets: Vec::new(),
+            tickets_empty_reason: None,
+            tickets_updated_unix_ms: None,
+            scope_label: None,
+            artifacts: Vec::new(),
+            reset_artifact_preview: false,
+            artifact_list_error: None,
+            active_tcc_card,
+            sibling_tickets_tcc_card,
+            unlock_refresh_target: None,
+        }
+    }
+}
+
 /// State for the `316px` Variant `#16` right panel.
 #[derive(Debug, Clone)]
 pub struct RightPanelState {
@@ -348,10 +420,12 @@ pub struct RightPanelState {
     /// Truthful empty-state or stale-cache notice shown in the Tickets tab or footer.
     pub tickets_empty_reason: Option<String>,
     /// Active-session structured TCC pause card rendered in Tickets and Artifacts empty states.
-    pub tcc_card: Option<RightPanelTccCard>,
+    /// Private so all mutations route atomically through [`Self::apply_workspace_projection`].
+    tcc_card: Option<RightPanelTccCard>,
     /// Sibling-session TCC pause card shown only in the Tickets tab when aggregated tickets are
-    /// empty (never bleeds onto an unrelated session's Artifacts tab).
-    pub tickets_tcc_card: Option<RightPanelTccCard>,
+    /// empty (never bleeds onto an unrelated session's Artifacts tab). Private so all mutations
+    /// route atomically through [`Self::apply_workspace_projection`].
+    tickets_tcc_card: Option<RightPanelTccCard>,
     /// Unix epoch milliseconds when live tickets were last refreshed (`None` if never polled).
     pub tickets_updated_unix_ms: Option<u64>,
     /// Aggregated workspace/repo scope label rendered in the Tickets footer (`repo` or `N repos`).
@@ -1268,6 +1342,168 @@ impl RightPanelState {
                 self.preview_artifact_idx = Some(idx);
             }
         }
+    }
+
+    /// Read-only view of the active-session macOS TCC pause card (Tickets and Artifacts tabs).
+    #[must_use]
+    pub const fn tcc_card(&self) -> Option<&RightPanelTccCard> {
+        self.tcc_card.as_ref()
+    }
+
+    /// Read-only view of the sibling-session macOS TCC pause card (Tickets tab only when empty).
+    #[must_use]
+    pub const fn tickets_tcc_card(&self) -> Option<&RightPanelTccCard> {
+        self.tickets_tcc_card.as_ref()
+    }
+
+    /// Returns `true` when either the active-session or sibling-session TCC pause card is displayed.
+    #[must_use]
+    pub const fn is_showing_tcc_card(&self) -> bool {
+        self.tcc_card.is_some() || self.tickets_tcc_card.is_some()
+    }
+
+    /// Applies a [`WorkspacePanelProjection`] produced by `WorkspaceDataEngine::project_panel`
+    /// atomically onto the panel slices selected by `scope`:
+    /// - [`PanelProjectionScope::Full`]: updates tickets, scope label, active/sibling TCC cards,
+    ///   artifacts, inline preview state, and artifact error notice (live workspace mode).
+    /// - [`PanelProjectionScope::TicketsOnly`]: updates only tickets, timestamp, and empty notice
+    ///   (demo mode ticket updates preserve seeded artifacts, scope label, and TCC cards).
+    /// - [`PanelProjectionScope::ArtifactsOnly`]: updates only artifacts, inline preview state,
+    ///   and artifact error notice (demo mode artifact updates preserve seeded tickets).
+    /// - [`PanelProjectionScope::TccCardsOnly`]: updates only active/sibling TCC cards while
+    ///   enforcing `tcc_card.is_some() || !tickets.is_empty() => tickets_tcc_card.is_none()`.
+    ///
+    /// Preserves ticket keyboard focus, expanded session fold-downs, open modal target, and
+    /// matching artifact inline preview text across steady-state refreshes; resets artifact preview
+    /// when `projection.reset_artifact_preview` is set. Returns `true` when any visible panel state
+    /// changed.
+    pub fn apply_workspace_projection(
+        &mut self,
+        projection: WorkspacePanelProjection,
+        scope: PanelProjectionScope,
+    ) -> bool {
+        let mut changed = false;
+
+        if matches!(
+            scope,
+            PanelProjectionScope::Full | PanelProjectionScope::TicketsOnly
+        ) {
+            let prev_focus = self.focused_ticket_identity();
+            let prev_open_key = self
+                .open_ticket_idx
+                .and_then(|i| self.tickets.get(i))
+                .map(|t| t.stable_key().into_owned());
+            let next_scope_label = if scope == PanelProjectionScope::Full {
+                projection.scope_label
+            } else {
+                self.active_workspace_label.clone()
+            };
+
+            if self.tickets != projection.tickets
+                || self.tickets_updated_unix_ms != projection.tickets_updated_unix_ms
+                || self.tickets_empty_reason != projection.tickets_empty_reason
+                || self.active_workspace_label != next_scope_label
+            {
+                changed = true;
+            }
+
+            self.tickets = projection.tickets;
+            self.tickets_updated_unix_ms = projection.tickets_updated_unix_ms;
+            self.tickets_empty_reason = projection.tickets_empty_reason;
+            self.active_workspace_label = next_scope_label;
+
+            if !self.tickets.is_empty() {
+                let live_keys: std::collections::HashSet<String> = self
+                    .tickets
+                    .iter()
+                    .map(|t| t.stable_key().into_owned())
+                    .collect();
+                self.expanded_tickets.retain(|k| live_keys.contains(k));
+            } else if self.tickets_empty_reason.as_deref() != Some("Refreshing issues…") {
+                self.expanded_tickets.clear();
+            }
+            self.open_ticket_idx = prev_open_key.and_then(|k| {
+                self.tickets
+                    .iter()
+                    .position(|t| t.stable_key().as_ref() == k.as_str())
+            });
+            self.restore_focused_ticket_identity(prev_focus);
+        }
+
+        if matches!(
+            scope,
+            PanelProjectionScope::Full | PanelProjectionScope::TccCardsOnly
+        ) {
+            match projection.active_tcc_card {
+                ActiveTccCardUpdate::Replace(next_card) => {
+                    if self.tcc_card != next_card {
+                        self.tcc_card = next_card;
+                        changed = true;
+                    }
+                }
+                ActiveTccCardUpdate::PreserveExisting => {}
+            }
+            let next_sibling_card = if self.tcc_card.is_some() || !self.tickets.is_empty() {
+                None
+            } else {
+                projection.sibling_tickets_tcc_card
+            };
+            if self.tickets_tcc_card != next_sibling_card {
+                self.tickets_tcc_card = next_sibling_card;
+                changed = true;
+            }
+        }
+
+        if matches!(
+            scope,
+            PanelProjectionScope::Full | PanelProjectionScope::ArtifactsOnly
+        ) {
+            let mut next_artifacts = projection.artifacts;
+            let next_preview_idx = if projection.reset_artifact_preview {
+                None
+            } else if let Some(prev) = self
+                .preview_artifact_idx
+                .and_then(|i| self.artifacts.get(i))
+                .and_then(|a| a.path.clone())
+            {
+                let previous_preview = self
+                    .preview_artifact_idx
+                    .and_then(|idx| self.artifacts.get(idx))
+                    .map(|art| art.preview.clone());
+                next_artifacts
+                    .iter()
+                    .position(|a| a.path.as_ref() == Some(&prev))
+                    .inspect(|&new_idx| {
+                        if let Some(preview) = previous_preview {
+                            next_artifacts[new_idx].preview = preview;
+                        }
+                        if next_artifacts[new_idx].remote_ref.is_none() {
+                            if let Some(ref path) = next_artifacts[new_idx].path {
+                                if crate::live_data::is_external_open_artifact(path) {
+                                    next_artifacts[new_idx].preview = format!(
+                                        "External {} artifact ({})",
+                                        next_artifacts[new_idx].kind,
+                                        next_artifacts[new_idx].title
+                                    );
+                                }
+                            }
+                        }
+                    })
+            } else {
+                None
+            };
+            if self.artifacts != next_artifacts || self.preview_artifact_idx != next_preview_idx {
+                changed = true;
+            }
+            self.artifacts = next_artifacts;
+            self.preview_artifact_idx = next_preview_idx;
+            if self.artifact_list_error != projection.artifact_list_error {
+                self.artifact_list_error = projection.artifact_list_error;
+                changed = true;
+            }
+        }
+
+        changed
     }
 
     /// Refreshes the selected artifact preview in place during background refreshes without
