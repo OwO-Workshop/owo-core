@@ -374,44 +374,15 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         )
 
         studioHost.setFactory {
-            let studioViewModel = SpeakStudioViewModel(
-                actions: actions,
-                skin: stack.skinRegistry.currentSkin,
-                config: dispatcher.latestConfig,
-                isNativeMinimalOnlyEnforced: stack.skinRegistry.isNativeMinimalOnlyEnforced,
-                permissionsProvider: {
-                    speakPermissions?.snapshot().permissions
-                        ?? SpeakPermissionsSnapshot.from(adapter: liveAdapter)
-                },
-                cameraExtensionStatusProvider: {
-                    cameraBridge.status().extensionStatus
-                },
-                onUIEvent: { event in
-                    coordinator.handle(event)
-                },
-                onUpdateSetting: { key, value in
-                    try dispatcher.applyLocalUserSetting(key: key, value: value)
-                },
-                onUpdateDisplayBiome: { biome in
-                    try dispatcher.applyGlobalDisplayBiome(biome)
-                },
-                onSetCameraOverlay: { enabled in
-                    if enabled, let speakPermissions, speakPermissions.snapshot().permissions.cameraGranted == false {
-                        _ = speakPermissions.ensureCameraAccessForOverlay(isExternalSubscriber: false) {
-                            SpeakDetachedDispatch.async(on: coordinator.actionQueue) {
-                                do {
-                                    _ = try actions.call("camera_overlay_set", ["enabled": .bool(true)])
-                                } catch {
-                                    logStderr("Warning: owo-speak failed to enable camera overlay after grant: \(error)")
-                                }
-                            }
-                        }
-                        return
-                    }
-                    _ = try actions.call("camera_overlay_set", ["enabled": .bool(enabled)])
-                }
+            let studioBackend = SpeakStudioControlBackend.live(
+                stack: stack,
+                permissions: speakPermissions,
+                cameraExtension: cameraBridge,
+                fallbackTccAdapter: liveAdapter,
+                onWarning: logStderr
             )
-            let created = SpeakStudioWindowController(viewModel: studioViewModel)
+            let studioStore = SpeakStudioStore(backend: studioBackend)
+            let created = SpeakStudioWindowController(store: studioStore)
             created.apply(state: controller.currentState, activeMeeting: controller.currentMeeting)
             return created
         }
@@ -534,9 +505,14 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             }
             studioHost?.apply(
                 config: latestConfig,
-                isNativeMinimalOnlyEnforced: stack.skinRegistry.isNativeMinimalOnlyEnforced
+                isNativeMinimalOnlyEnforced: stack.skinRegistry.isNativeMinimalOnlyEnforced,
+                isSyncedToOwod: !stack.isStandalone,
+                appliedConfigRev: stack.currentAppliedConfigRev
             )
             pushCameraOverlayState()
+        }
+        stack.onConnectionChanged = SpeakDetachedDispatch.bridgeToMainActorValue { [weak studioHost] isConnected in
+            studioHost?.applyConnection(isSyncedToOwod: isConnected)
         }
         dispatcher.onPanelOpen = SpeakDetachedDispatch.bridgeToMainActorValue { [weak studioHost] tab in
             studioHost?.open(tab: tab)
@@ -579,6 +555,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             dispatcher.permissions = nil
             coordinator.permissions = nil
             stack.onQuit = nil
+            stack.onConnectionChanged = nil
             NotificationCenter.default.removeObserver(recheck)
             DistributedNotificationCenter.default().removeObserver(axObserver)
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)

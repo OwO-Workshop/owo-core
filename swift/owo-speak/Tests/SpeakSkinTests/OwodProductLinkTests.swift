@@ -228,9 +228,12 @@ final class OwodProductLinkTests: XCTestCase {
 
         let sawState = expectation(description: "speak.state.changed emitted")
         sawState.assertForOverFulfill = false
+        let serverDone = expectation(description: "mock owod exited")
+        let runDone = expectation(description: "link.run exited")
         let sawSeq = LockedUInt64()
         let sawParams = LockedStringList()
         DispatchQueue.global().async {
+            defer { serverDone.fulfill() }
             do {
                 let conn = try server.acceptVerified(timeoutMs: 5_000)
                 defer { conn.close() }
@@ -281,6 +284,7 @@ final class OwodProductLinkTests: XCTestCase {
         defer { link.close() }
 
         DispatchQueue.global().async {
+            defer { runDone.fulfill() }
             link.run(modeLabel: "headless")
         }
         Thread.sleep(forTimeInterval: 0.2)
@@ -288,6 +292,10 @@ final class OwodProductLinkTests: XCTestCase {
         wait(for: [sawState], timeout: 3.0)
         XCTAssertGreaterThan(sawSeq.get(), 0, "emit params: \(sawParams.items)")
         link.signalStop()
+        wait(for: [runDone], timeout: 5.0)
+        link.close()
+        server.close()
+        wait(for: [serverDone], timeout: 5.0)
     }
 
     func testRunReconnectsAfterOutboundPoison() throws {
@@ -299,8 +307,10 @@ final class OwodProductLinkTests: XCTestCase {
 
         let firstHello = expectation(description: "first product session")
         let secondHello = expectation(description: "reconnected product session")
+        let serverDone = expectation(description: "mock owod exited")
         let poisonArmed = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {
+            defer { serverDone.fulfill() }
             do {
                 let first = try server.acceptVerified(timeoutMs: 5_000)
                 defer { first.close() }
@@ -354,6 +364,9 @@ final class OwodProductLinkTests: XCTestCase {
         wait(for: [secondHello], timeout: 5.0)
         link.signalStop()
         wait(for: [finished], timeout: 2.0)
+        link.close()
+        server.close()
+        wait(for: [serverDone], timeout: 5.0)
     }
 
     func testDirectoryWatcherWakesReconnectBeforeBackoffTimeout() throws {
@@ -383,7 +396,9 @@ final class OwodProductLinkTests: XCTestCase {
         let server = try UnixSocketListener.bind(path: sockPath)
         defer { server.close() }
         let connected = expectation(description: "watcher reconnect handshake")
+        let serverDone = expectation(description: "mock owod exited")
         DispatchQueue.global().async {
+            defer { serverDone.fulfill() }
             do {
                 let conn = try server.acceptVerified(timeoutMs: 3_000)
                 defer { conn.close() }
@@ -410,6 +425,9 @@ final class OwodProductLinkTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(t0), 2.0, "directory watcher must wake reconnect before the 4s backoff")
         link.signalStop()
         wait(for: [finished], timeout: 2.0)
+        link.close()
+        server.close()
+        wait(for: [serverDone], timeout: 5.0)
     }
 
     func testRunHaltsFailClosedOnSecurityHalted() throws {
@@ -420,8 +438,10 @@ final class OwodProductLinkTests: XCTestCase {
         defer { server.close() }
 
         let parked = expectation(description: "first session parked")
+        let serverDone = expectation(description: "mock owod exited")
         let closeFirst = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {
+            defer { serverDone.fulfill() }
             do {
                 let conn = try server.acceptVerified(timeoutMs: 5_000)
                 defer { conn.close() }
@@ -454,6 +474,9 @@ final class OwodProductLinkTests: XCTestCase {
         closeFirst.signal()
         wait(for: [finished], timeout: 3.0)
         XCTAssertNil(link.inboundSession)
+        link.close()
+        server.close()
+        wait(for: [serverDone], timeout: 5.0)
     }
 
     func testBackpressureBurstEmitsGapInsteadOfSilentDrop() throws {
@@ -464,11 +487,14 @@ final class OwodProductLinkTests: XCTestCase {
         defer { server.close() }
 
         let handshakeDone = expectation(description: "handshake complete")
+        let serverDone = expectation(description: "mock owod exited")
+        let runDone = expectation(description: "link.run exited")
         let releaseReads = DispatchSemaphore(value: 0)
         let sawGap = expectation(description: "gap publish observed")
         sawGap.assertForOverFulfill = false
         let gapSeen = LockedUInt64()
         DispatchQueue.global().async {
+            defer { serverDone.fulfill() }
             do {
                 let conn = try server.acceptVerified(timeoutMs: 5_000)
                 defer { conn.close() }
@@ -511,6 +537,7 @@ final class OwodProductLinkTests: XCTestCase {
         defer { link.close() }
 
         DispatchQueue.global().async {
+            defer { runDone.fulfill() }
             link.run(modeLabel: "headless")
         }
         wait(for: [handshakeDone], timeout: 3.0)
@@ -522,6 +549,10 @@ final class OwodProductLinkTests: XCTestCase {
         wait(for: [sawGap], timeout: 5.0)
         XCTAssertEqual(gapSeen.get(), 1, "overflow must emit an explicit gap publish")
         link.signalStop()
+        wait(for: [runDone], timeout: 5.0)
+        link.close()
+        server.close()
+        wait(for: [serverDone], timeout: 5.0)
     }
 
     func testDictationEmitsAudioMutedEvent() throws {
@@ -535,7 +566,10 @@ final class OwodProductLinkTests: XCTestCase {
         sawMuted.assertForOverFulfill = false
         let sawStartReply = expectation(description: "dictation_start replied")
         sawStartReply.assertForOverFulfill = false
+        let serverDone = expectation(description: "mock owod exited")
+        let runDone = expectation(description: "link.run exited")
         DispatchQueue.global().async {
+            defer { serverDone.fulfill() }
             do {
                 let conn = try server.acceptVerified(timeoutMs: 5_000)
                 defer { conn.close() }
@@ -593,10 +627,15 @@ final class OwodProductLinkTests: XCTestCase {
         defer { link.close() }
 
         DispatchQueue.global().async {
+            defer { runDone.fulfill() }
             link.run(modeLabel: "headless")
         }
         wait(for: [sawMuted, sawStartReply], timeout: 4.0)
         link.signalStop()
+        wait(for: [runDone], timeout: 5.0)
+        link.close()
+        server.close()
+        wait(for: [serverDone], timeout: 5.0)
     }
 
     func testGlobalDisplayBiomeWritesUseUIClientRole() throws {
@@ -609,17 +648,28 @@ final class OwodProductLinkTests: XCTestCase {
         let productWrites = LockedStringList()
         let clientWrites = LockedStringList()
         let serverErr = LockedStringBox()
+        let stopping = LockedUInt64()
         let handshakeDone = expectation(description: "product handshake complete")
         let clientWrote = expectation(description: "role=client wrote display.biome")
+        let productDone = expectation(description: "product server thread exited")
+        let clientDone = expectation(description: "client server thread exited")
+        let serveDone = expectation(description: "link.serve exited")
 
         DispatchQueue.global().async {
+            var spawnedClient = false
+            defer {
+                if !spawnedClient { clientDone.fulfill() }
+                productDone.fulfill()
+            }
             do {
                 let product = try server.acceptVerified(timeoutMs: 5_000)
                 defer { product.close() }
                 try Self.completeSpeakHandshake(on: product)
                 handshakeDone.fulfill()
 
+                spawnedClient = true
                 DispatchQueue.global().async {
+                    defer { clientDone.fulfill() }
                     do {
                         let client = try server.acceptVerified(timeoutMs: 5_000)
                         defer { client.close() }
@@ -652,7 +702,9 @@ final class OwodProductLinkTests: XCTestCase {
                             }
                         }
                     } catch {
-                        serverErr.set("client: \(error)")
+                        if stopping.get() == 0 {
+                            serverErr.set("client: \(error)")
+                        }
                     }
                 }
 
@@ -688,7 +740,9 @@ final class OwodProductLinkTests: XCTestCase {
                     }
                 }
             } catch {
-                serverErr.set("product: \(error)")
+                if stopping.get() == 0 {
+                    serverErr.set("product: \(error)")
+                }
             }
         }
 
@@ -704,6 +758,7 @@ final class OwodProductLinkTests: XCTestCase {
 
         wait(for: [handshakeDone], timeout: 5.0)
         DispatchQueue.global().async {
+            defer { serveDone.fulfill() }
             try? link.serve()
         }
         _ = try link.dispatcher.applyGlobalDisplayBiome("nord-clean")
@@ -712,7 +767,12 @@ final class OwodProductLinkTests: XCTestCase {
         XCTAssertFalse(productWrites.items.contains("display.biome"))
         XCTAssertTrue(clientWrites.items.contains("display.biome=minimal"))
         XCTAssertEqual(clientWrites.items.last, "display.color_scheme=nord-clean")
+        stopping.set(1)
         link.signalStop()
+        wait(for: [serveDone], timeout: 5.0)
+        link.close()
+        server.close()
+        wait(for: [productDone, clientDone], timeout: 5.0)
     }
 
     func testSpeakUIActionsSkinSetDoesNotDeadlockOnUIClient() throws {
@@ -725,79 +785,101 @@ final class OwodProductLinkTests: XCTestCase {
         let productWrites = LockedStringList()
         let clientWrites = LockedStringList()
         let serverErr = LockedStringBox()
+        let stopping = LockedUInt64()
         let handshakeDone = expectation(description: "product handshake complete")
         let skinReplied = expectation(description: "SpeakUIActions skin_set replied")
+        let productDone = expectation(description: "product server thread exited")
+        let acceptDone = expectation(description: "client accept loop exited")
+        let serveDone = expectation(description: "link.serve exited")
+        let clientGroup = DispatchGroup()
         let productLock = NSLock()
         let skinReply = LockedStringBox()
 
         DispatchQueue.global().async {
+            var spawnedAccept = false
+            defer {
+                if !spawnedAccept { acceptDone.fulfill() }
+                productDone.fulfill()
+            }
             do {
                 let product = StreamBox(try server.acceptVerified(timeoutMs: 5_000))
                 defer { product.stream.close() }
                 try Self.completeSpeakHandshake(on: product.stream)
                 handshakeDone.fulfill()
 
+                spawnedAccept = true
                 DispatchQueue.global().async {
-                    do {
-                        while true {
-                            let client = StreamBox(try server.acceptVerified(timeoutMs: 8_000))
-                            DispatchQueue.global().async {
-                                defer { client.stream.close() }
-                                do {
-                                    guard case .req(let helloID, "hello", let hello) = try Self.readEnvelope(from: client.stream),
-                                          hello["role"]?.stringValue == "client"
-                                    else {
-                                        throw OwoCtlError.invalidFrame("expected role=client hello")
-                                    }
-                                    try Self.writeEnvelope(.resOk(id: helloID, result: Self.helloResultPayload()), to: client.stream)
-                                    while true {
-                                        let env = try Self.readEnvelope(from: client.stream)
-                                        switch env {
-                                        case .req(let id, "service.call", let params):
-                                            productLock.lock()
-                                            do {
-                                                try Self.writeEnvelope(.req(id: 20, method: "service.call", params: params), to: product.stream)
-                                                productLock.unlock()
-                                            } catch {
-                                                productLock.unlock()
-                                                throw error
-                                            }
-                                            let deadline = Date().addingTimeInterval(3.0)
-                                            while skinReply.get() == nil, Date() < deadline {
-                                                Thread.sleep(forTimeInterval: 0.01)
-                                            }
-                                            guard skinReply.get() != nil else {
-                                                throw OwoCtlError.invalidFrame("product did not reply to forwarded skin_set")
-                                            }
-                                            try Self.writeEnvelope(.resOk(id: id, result: [
-                                                "skin": .string("graphite"),
-                                                "display_biome": .string("graphite"),
-                                            ]), to: client.stream)
-                                        case .req(let id, "config.set", let params):
-                                            if case .array(let entries)? = params["entries"] {
-                                                for item in entries {
-                                                    if let key = item.objectValue?["key"]?.stringValue,
-                                                       let val = item.objectValue?["value"]?.stringValue {
-                                                        clientWrites.append("\(key)=\(val)")
-                                                    }
+                    defer { acceptDone.fulfill() }
+                    while stopping.get() == 0 {
+                        let client: StreamBox
+                        do {
+                            // Short accept poll ensures teardown releases `dupFd` promptly without leaking FDs.
+                            client = StreamBox(try server.acceptVerified(timeoutMs: 50))
+                        } catch OwoCtlError.timeout {
+                            continue
+                        } catch {
+                            break
+                        }
+                        clientGroup.enter()
+                        DispatchQueue.global().async {
+                            defer {
+                                client.stream.close()
+                                clientGroup.leave()
+                            }
+                            do {
+                                guard case .req(let helloID, "hello", let hello) = try Self.readEnvelope(from: client.stream),
+                                      hello["role"]?.stringValue == "client"
+                                else {
+                                    throw OwoCtlError.invalidFrame("expected role=client hello")
+                                }
+                                try Self.writeEnvelope(.resOk(id: helloID, result: Self.helloResultPayload()), to: client.stream)
+                                while true {
+                                    let env = try Self.readEnvelope(from: client.stream)
+                                    switch env {
+                                    case .req(let id, "service.call", let params):
+                                        productLock.lock()
+                                        do {
+                                            try Self.writeEnvelope(.req(id: 20, method: "service.call", params: params), to: product.stream)
+                                            productLock.unlock()
+                                        } catch {
+                                            productLock.unlock()
+                                            throw error
+                                        }
+                                        let deadline = Date().addingTimeInterval(3.0)
+                                        while skinReply.get() == nil, Date() < deadline {
+                                            Thread.sleep(forTimeInterval: 0.01)
+                                        }
+                                        guard skinReply.get() != nil else {
+                                            throw OwoCtlError.invalidFrame("product did not reply to forwarded skin_set")
+                                        }
+                                        try Self.writeEnvelope(.resOk(id: id, result: [
+                                            "skin": .string("graphite"),
+                                            "display_biome": .string("graphite"),
+                                        ]), to: client.stream)
+                                    case .req(let id, "config.set", let params):
+                                        if case .array(let entries)? = params["entries"] {
+                                            for item in entries {
+                                                if let key = item.objectValue?["key"]?.stringValue,
+                                                   let val = item.objectValue?["value"]?.stringValue {
+                                                    clientWrites.append("\(key)=\(val)")
                                                 }
                                             }
-                                            try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: client.stream)
-                                        case .req(let id, _, _):
-                                            try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: client.stream)
-                                        case .ping(let ts):
-                                            try Self.writeEnvelope(.pong(tsMs: ts), to: client.stream)
-                                        default:
-                                            break
                                         }
+                                        try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: client.stream)
+                                    case .req(let id, _, _):
+                                        try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: client.stream)
+                                    case .ping(let ts):
+                                        try Self.writeEnvelope(.pong(tsMs: ts), to: client.stream)
+                                    default:
+                                        break
                                     }
-                                } catch {
+                                }
+                            } catch {
+                                if stopping.get() == 0 {
                                     serverErr.set("client: \(error)")
                                 }
                             }
                         }
-                    } catch {
-                        // Listener closed at test end.
                     }
                 }
 
@@ -843,7 +925,9 @@ final class OwodProductLinkTests: XCTestCase {
                     }
                 }
             } catch {
-                serverErr.set("product: \(error)")
+                if stopping.get() == 0 {
+                    serverErr.set("product: \(error)")
+                }
             }
         }
 
@@ -859,6 +943,7 @@ final class OwodProductLinkTests: XCTestCase {
 
         wait(for: [handshakeDone], timeout: 5.0)
         DispatchQueue.global().async {
+            defer { serveDone.fulfill() }
             try? link.serve()
         }
 
@@ -887,7 +972,13 @@ final class OwodProductLinkTests: XCTestCase {
         XCTAssertFalse(productWrites.items.contains("display.biome"))
         XCTAssertTrue(clientWrites.items.contains("display.biome=minimal"))
         XCTAssertTrue(clientWrites.items.contains("display.color_scheme=graphite"))
+        stopping.set(1)
         link.signalStop()
+        wait(for: [serveDone], timeout: 5.0)
+        link.close()
+        server.close()
+        wait(for: [productDone, acceptDone], timeout: 5.0)
+        XCTAssertEqual(clientGroup.wait(timeout: .now() + 5.0), .success)
     }
 
     func testIncomingStreamOpenVerifiesFstatKindAndLeaksZeroKernelFDs() throws {
@@ -911,6 +1002,8 @@ final class OwodProductLinkTests: XCTestCase {
             _ = Darwin.close(badSockPeerFD)
         }
 
+        // Snapshot open FDs before spawning `server.acceptVerified`, which holds a temporary `dupFd` while polling.
+        let fdsBefore = Self.countOpenFDs()
         let handshakeDone = expectation(description: "product connected")
         let serverDone = expectation(description: "server sent valid shm + wrong-kind socket stream.open notifies")
         let serverErr = LockedStringBox()
@@ -979,7 +1072,6 @@ final class OwodProductLinkTests: XCTestCase {
             }
         }
 
-        let fdsBefore = Self.countOpenFDs()
         var attachedCount = 0
         var secondServeErr: Error?
 
@@ -1084,6 +1176,217 @@ final class OwodProductLinkTests: XCTestCase {
             "features": .array([.string(FEATURE_INBAND_STREAMS), .string(FEATURE_RPC_CANCEL)]),
             "hub_epoch": .int(1),
         ]
+    }
+
+    func testLiveStudioBackendConfigSetAndConfigChangedAdvancesRevBeforeCallback() async throws {
+        let tmp = try makeTempDir("owo-studio-live-cfg")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let sockPath = tmp.appendingPathComponent("owod.sock").path
+        let server = try UnixSocketListener.bind(path: sockPath)
+        defer { server.close() }
+
+        let handshakeDone = expectation(description: "product connected")
+        let reloadApplied = expectation(description: "config.changed reloaded into store")
+        let productDone = expectation(description: "product server thread exited")
+        let clientDone = expectation(description: "client server thread exited")
+        let serveDone = expectation(description: "link.serve exited")
+        let serverErr = LockedStringBox()
+        let stopping = LockedUInt64()
+        let clientConfigWrites = LockedStringList()
+        final class MockConfigState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var autoPaste = true
+            private var rev: UInt64 = 1
+
+            func commit(autoPaste next: Bool) -> UInt64 {
+                lock.withLock {
+                    autoPaste = next
+                    rev += 1
+                    return rev
+                }
+            }
+
+            func snapshot() -> (autoPaste: Bool, rev: UInt64) {
+                lock.withLock { (autoPaste, rev) }
+            }
+        }
+        let mockState = MockConfigState()
+
+        SpeakDetachedDispatch.async(on: DispatchQueue.global()) {
+            var spawnedClient = false
+            defer {
+                if !spawnedClient { clientDone.fulfill() }
+                productDone.fulfill()
+            }
+            do {
+                let productConn = try server.acceptVerified(timeoutMs: 5_000)
+                let product = StreamBox(productConn)
+                defer { product.stream.close() }
+                let productLock = NSLock()
+                try Self.completeSpeakHandshake(on: product.stream)
+                handshakeDone.fulfill()
+
+                spawnedClient = true
+                SpeakDetachedDispatch.async(on: DispatchQueue.global()) {
+                    defer { clientDone.fulfill() }
+                    do {
+                        let clientConn = try server.acceptVerified(timeoutMs: 5_000)
+                        let client = StreamBox(clientConn)
+                        defer { client.stream.close() }
+                        while true {
+                            let env = try Self.readEnvelope(from: client.stream)
+                            switch env {
+                            case .req(let id, "hello", _):
+                                try Self.writeEnvelope(.resOk(id: id, result: Self.helloResultPayload()), to: client.stream)
+                            case .req(let id, "config.set", let params):
+                                var nextAutoPaste = true
+                                if case .array(let entries)? = params["entries"] {
+                                    for entry in entries {
+                                        if let k = entry.objectValue?["key"]?.stringValue {
+                                            clientConfigWrites.append(k)
+                                            if k == "speak.auto_paste", let b = entry.objectValue?["value"]?.boolValue {
+                                                nextAutoPaste = b
+                                            }
+                                        }
+                                    }
+                                }
+                                let newRev = mockState.commit(autoPaste: nextAutoPaste)
+                                try Self.writeEnvelope(.resOk(id: id, result: [
+                                    "ok": .bool(true),
+                                    "config_rev": .int(Int64(newRev)),
+                                ]), to: client.stream)
+                                // Broadcast authoritative config.changed to the product session.
+                                try productLock.withLock {
+                                    try Self.writeEnvelope(.notify(
+                                        method: "config.changed",
+                                        seq: newRev,
+                                        tsMs: 2_000,
+                                        params: [
+                                            "config_rev": .int(Int64(newRev)),
+                                            "changed_keys": .array([.string("speak.auto_paste")]),
+                                        ]
+                                    ), to: product.stream)
+                                }
+                            case .req(let id, _, _):
+                                try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: client.stream)
+                            case .ping(let ts):
+                                try Self.writeEnvelope(.pong(tsMs: ts), to: client.stream)
+                            default:
+                                break
+                            }
+                        }
+                    } catch {
+                        if stopping.get() == 0 {
+                            serverErr.set("client: \(error)")
+                        }
+                    }
+                }
+
+                while true {
+                    let env = try Self.readEnvelope(from: product.stream)
+                    switch env {
+                    case .req(let id, "config.get", _):
+                        let snap = mockState.snapshot()
+                        productLock.lock()
+                        defer { productLock.unlock() }
+                        try Self.writeEnvelope(.resOk(id: id, result: [
+                            "config_rev": .int(Int64(snap.rev)),
+                            "config": .object([
+                                "speak.auto_paste": .bool(snap.autoPaste),
+                                "display.biome": .string("minimal"),
+                                "display.color_scheme": .string("slate-dark"),
+                            ]),
+                        ]), to: product.stream)
+                    case .req(let id, _, _):
+                        productLock.lock()
+                        defer { productLock.unlock() }
+                        try Self.writeEnvelope(.resOk(id: id, result: ["ok": .bool(true)]), to: product.stream)
+                    case .ping(let ts):
+                        productLock.lock()
+                        defer { productLock.unlock() }
+                        try Self.writeEnvelope(.pong(tsMs: ts), to: product.stream)
+                    default:
+                        break
+                    }
+                }
+            } catch {
+                if stopping.get() == 0 {
+                    serverErr.set("product: \(error)")
+                }
+            }
+        }
+
+        let link = try OwodProductLink.assemble(
+            options: try SpeakCLIOptions.parse(["owo-speak", "--headless", "--fixture-audio"]),
+            socketPath: sockPath,
+            vaultRoot: tmp.appendingPathComponent("vault"),
+            lkgConfigURL: tmp.appendingPathComponent("lkg.json"),
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmp.path]
+        )
+        defer { link.close() }
+
+        await fulfillment(of: [handshakeDone], timeout: 5.0)
+
+        let store = await MainActor.run {
+            let liveBackend = SpeakStudioControlBackend.live(
+                stack: link,
+                permissions: nil,
+                cameraExtension: StaticCameraExtensionPort(),
+                fallbackTccAdapter: FakeTccOsAdapter(microphone: .granted, speech: .granted, camera: .granted)
+            )
+            return SpeakStudioStore(backend: liveBackend, catalogProvider: { .shared }, copiedFeedbackDurationNs: nil)
+        }
+        let observedRevOnCallback = LockedUInt64()
+
+        link.dispatcher.onConfigApplied = { [weak link, weak store] latestConfig in
+            guard let link else { return }
+            let revAtCallback = link.currentAppliedConfigRev
+            observedRevOnCallback.set(revAtCallback)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    store?.apply(
+                        config: latestConfig,
+                        isNativeMinimalOnlyEnforced: link.skinRegistry.isNativeMinimalOnlyEnforced,
+                        isSyncedToOwod: !link.isStandalone,
+                        appliedConfigRev: revAtCallback
+                    )
+                    if !latestConfig.autoPaste {
+                        reloadApplied.fulfill()
+                    }
+                }
+            }
+        }
+
+        SpeakDetachedDispatch.async(on: DispatchQueue.global()) {
+            defer { serveDone.fulfill() }
+            try? link.serve()
+        }
+
+        let initialSynced = await MainActor.run { store.isSyncedToOwod }
+        let initialAutoPaste = await MainActor.run { store.renderState.settingsTab.autoPaste }
+        XCTAssertTrue(initialSynced)
+        XCTAssertTrue(initialAutoPaste)
+        let ok = await store.updateSetting(key: "speak.auto_paste", value: .bool(false))
+        XCTAssertTrue(ok)
+        await fulfillment(of: [reloadApplied], timeout: 5.0)
+
+        XCTAssertNil(serverErr.get(), serverErr.get() ?? "")
+        XCTAssertEqual(clientConfigWrites.items, ["speak.auto_paste"])
+        XCTAssertEqual(observedRevOnCallback.get(), 2, "appliedConfigRev must advance strictly before onConfigApplied fires")
+        let finalAutoPaste = await MainActor.run { store.renderState.settingsTab.autoPaste }
+        let finalRev = await MainActor.run { store.appliedConfigRev }
+        let finalPending = await MainActor.run { store.hasPendingConfigApply }
+        XCTAssertFalse(finalAutoPaste)
+        XCTAssertEqual(finalRev, 2)
+        XCTAssertFalse(finalPending)
+        stopping.set(1)
+        link.dispatcher.onConfigApplied = nil
+        link.signalStop()
+        await fulfillment(of: [serveDone], timeout: 5.0)
+        link.close()
+        server.close()
+        await fulfillment(of: [productDone, clientDone], timeout: 5.0)
     }
 
     private static func readEnvelope(from stream: UnixSocketStream) throws -> WireEnvelope {

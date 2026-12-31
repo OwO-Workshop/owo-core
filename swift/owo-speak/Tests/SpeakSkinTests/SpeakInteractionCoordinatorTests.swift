@@ -406,13 +406,15 @@ final class SpeakInteractionCoordinatorTests: XCTestCase {
             skin: NativeMinimalSkin(),
             onUIEvent: { env.coordinator.handle($0) }
         )
-        let studioVM = SpeakStudioViewModel(
-            actions: uiActions,
-            skin: NativeMinimalSkin(),
-            config: dispatcher.latestConfig,
-            onUIEvent: { env.coordinator.handle($0) },
-            onUpdateSetting: { _, _ in dispatcher.latestConfig }
+        let studioBackend = SpeakStudioControlBackend(
+            initialSnapshot: SpeakStudioDaemonSnapshot(
+                config: dispatcher.latestConfig,
+                theme: .defaultMinimal
+            ),
+            serviceCall: { action, arguments in try uiActions.call(action, arguments) },
+            onUIEvent: { _ = env.coordinator.handle($0) }
         )
+        let studioStore = SpeakStudioStore(backend: studioBackend, copiedFeedbackDurationNs: nil)
         let statusItem = SpeakStatusItemController(
             skin: NativeMinimalSkin(),
             installStatusItem: false,
@@ -423,10 +425,10 @@ final class SpeakInteractionCoordinatorTests: XCTestCase {
         _ = try env.controller.startDictation(activeTarget: "cli:test")
         let listeningState = env.controller.currentState
         panelHost.apply(state: listeningState, isMeetingActive: false)
-        studioVM.apply(state: listeningState, activeMeeting: nil)
+        studioStore.apply(state: listeningState, activeMeeting: nil)
         statusItem.apply(state: listeningState, activeMeeting: nil)
         let staleDictMenu = statusItem.buildRescueMenu()
-        XCTAssertEqual(studioVM.dictationButtonTitle, "End Dictation")
+        XCTAssertEqual(studioStore.renderState.chrome.dictationButtonTitle, "End Dictation")
         XCTAssertEqual(staleDictMenu.items[0].title, "End Dictation (⌘⇧D)")
 
         // Concurrent CLI/MCP stops dictation BEFORE user's clicks reach the owner!
@@ -435,7 +437,7 @@ final class SpeakInteractionCoordinatorTests: XCTestCase {
         XCTAssertEqual(env.controller.currentState, .idle)
 
         // Clicking stale "End Dictation" on Studio, Menu Bar, and Pill MUST leave Speak .idle!
-        studioVM.toggleDictation()
+        studioStore.toggleDictation()
         _ = staleDictMenu.items[0].target?.perform(staleDictMenu.items[0].action, with: staleDictMenu.items[0])
         let badge = SpeakSkinLayout().rect(forTargetID: "status_badge")!
         _ = panelHost.handleClick(atCanvasPoint: CGPoint(x: badge.centerX, y: badge.centerY))
@@ -448,10 +450,10 @@ final class SpeakInteractionCoordinatorTests: XCTestCase {
         let mtg = try env.controller.startMeeting(title: "Sync")
         let mtgState = env.controller.currentState
         panelHost.apply(state: mtgState, isMeetingActive: true)
-        studioVM.apply(state: mtgState, activeMeeting: mtg)
+        studioStore.apply(state: mtgState, activeMeeting: mtg)
         statusItem.apply(state: mtgState, activeMeeting: mtg)
         let staleMtgMenu = statusItem.buildRescueMenu()
-        XCTAssertEqual(studioVM.meetingButtonTitle, "End Meeting")
+        XCTAssertEqual(studioStore.renderState.chrome.meetingButtonTitle, "End Meeting")
         XCTAssertEqual(staleMtgMenu.items[1].title, "End Meeting")
 
         // Concurrent CLI/MCP stops meeting BEFORE user's clicks reach the owner!
@@ -460,7 +462,7 @@ final class SpeakInteractionCoordinatorTests: XCTestCase {
         XCTAssertEqual(env.controller.currentState, .idle)
 
         // Clicking stale "End Meeting" on Studio, Menu Bar, and Pill MUST leave Speak .idle!
-        studioVM.toggleMeeting()
+        studioStore.toggleMeeting()
         _ = staleMtgMenu.items[1].target?.perform(staleMtgMenu.items[1].action, with: staleMtgMenu.items[1])
         _ = panelHost.handleClick(atCanvasPoint: CGPoint(x: badge.centerX, y: badge.centerY))
         env.coordinator.drainPendingActions()

@@ -298,6 +298,7 @@ public enum SpeakPanelPosition: String, Sendable, Equatable, Codable {
 public enum SpeakTextAlignment: Sendable, Equatable {
     case left
     case center
+    case right
 }
 
 /// Pure declarative render primitive produced by any `SpeakSkin` (zero side effects, zero arbitrary code).

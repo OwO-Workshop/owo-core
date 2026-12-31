@@ -267,6 +267,7 @@ public final class OwodProductLink: @unchecked Sendable {
     private var appliedConfigRev: UInt64 = 0
     private var pendingFetchedConfigRev: UInt64?
     private var _onQuit: (@Sendable () -> Void)?
+    private var _onConnectionChanged: (@Sendable (Bool) -> Void)?
 
     public let resolvedSocketPath: String
     public let initialConfig: SpeakRuntimeConfig
@@ -282,12 +283,20 @@ public final class OwodProductLink: @unchecked Sendable {
     public var registration: RegisterResult? { lock.withLock { registerResult } }
     public var inboundSession: OwoDaemonHost? { lifecycle.activeHost }
     public var isStandalone: Bool { inboundSession == nil }
+    /// Latest `owod` configuration revision applied locally on this product session (`0` before sync).
+    public var currentAppliedConfigRev: UInt64 { lock.withLock { appliedConfigRev } }
 
     /// Invoked cleanly AFTER `replyOk(["quitting": true])` flushes on connected `lifecycle.quit`,
     /// on hub `notify("lifecycle.quit")`, or immediately on standalone `quit`.
     public var onQuit: (@Sendable () -> Void)? {
         get { lock.withLock { _onQuit } }
         set { lock.withLock { _onQuit = newValue } }
+    }
+
+    /// Invoked outside `lock` whenever `OwodProductLink` transitions between connected (`true`) and disconnected (`false`).
+    public var onConnectionChanged: (@Sendable (Bool) -> Void)? {
+        get { lock.withLock { _onConnectionChanged } }
+        set { lock.withLock { _onConnectionChanged = newValue } }
     }
 
     fileprivate init(
@@ -358,9 +367,11 @@ public final class OwodProductLink: @unchecked Sendable {
         dynamicBroker.setLiveBroker(nil)
         rpcTransport.bind(nil)
         let detachedHost = disconnectLifecycle ? nil : lifecycle.detachActiveHost()
-        lock.withLock {
+        let connectionHandler: (@Sendable (Bool) -> Void)? = lock.withLock {
+            let wasConnected = (helloResult != nil)
             helloResult = nil
             registerResult = nil
+            return wasConnected ? _onConnectionChanged : nil
         }
         roleClientPool.invalidateAll(
             preservingSlots: preserveUIClient ? ["ui"] : [],
@@ -371,6 +382,7 @@ public final class OwodProductLink: @unchecked Sendable {
         if disconnectLifecycle {
             _ = lifecycle.disconnect(host: activeHost)
         }
+        connectionHandler?(false)
         return detachedHost
     }
 
@@ -396,6 +408,31 @@ public final class OwodProductLink: @unchecked Sendable {
             request,
             idempotencyPrefix: "speak-ui",
             timeoutMs: request.timeoutMs ?? 5_000
+        )
+    }
+
+    /// Validates `entries` via `SpeakRuntimeConfig.validateGlobalConfigEntries` and sends an atomic
+    /// `config.set` RPC over the pooled `role=client` `"config"` slot.
+    ///
+    /// Fails closed with `OwoCtlError.ioError(..., code: ENOTCONN, ...)` when disconnected, never retries on
+    /// timeout, and never optimistically mutates local dispatcher state or `appliedConfigRev` (authoritative
+    /// `config.changed` -> `refreshRuntimeConfig()` applies committed updates on the product session).
+    @discardableResult
+    public func setConfigAsUIClient(
+        entries: [ConfigSetEntry],
+        expectedRev: UInt64? = nil,
+        timeoutMs: UInt64 = 5_000
+    ) throws -> [String: JSONValue] {
+        try SpeakRuntimeConfig.validateGlobalConfigEntries(entries)
+        guard inboundSession != nil else {
+            throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod disconnected")
+        }
+        return try roleClientPool.setConfig(
+            slot: "config",
+            entries: entries,
+            expectedRev: expectedRev,
+            includeClientId: true,
+            timeoutMs: timeoutMs
         )
     }
 
@@ -485,15 +522,19 @@ public final class OwodProductLink: @unchecked Sendable {
                             }
                         },
                         onReload: { change in
-                            _ = try dispatcher.refreshRuntimeConfig()
-                            return lock.withLock {
-                                let nextRev = max(pendingFetchedConfigRev ?? 0, change?.configRev ?? 0)
-                                pendingFetchedConfigRev = nil
-                                if nextRev > 0 {
-                                    appliedConfigRev = max(appliedConfigRev, nextRev)
+                            var committedRev: UInt64 = 0
+                            _ = try dispatcher.refreshRuntimeConfig { [self] in
+                                // Advance `appliedConfigRev` strictly before `onConfigApplied` notifies Studio UI.
+                                committedRev = self.lock.withLock {
+                                    let nextRev = max(self.pendingFetchedConfigRev ?? 0, change?.configRev ?? 0)
+                                    self.pendingFetchedConfigRev = nil
+                                    if nextRev > 0 {
+                                        self.appliedConfigRev = max(self.appliedConfigRev, nextRev)
+                                    }
+                                    return self.appliedConfigRev
                                 }
-                                return appliedConfigRev
                             }
+                            return committedRev
                         },
                         resolveAttemptedRevOnError: {
                             lock.withLock { pendingFetchedConfigRev }
@@ -1057,10 +1098,11 @@ public final class OwodProductLink: @unchecked Sendable {
     private func attach(_ connected: ConnectedProduct) {
         connected.host.setStreamOpenFDHandler(makeStreamOpenFDHandler())
         lifecycle.adoptConnectedHost(connected.host)
-        lock.withLock {
+        let connectionHandler: (@Sendable (Bool) -> Void)? = lock.withLock {
             helloResult = connected.hello
             registerResult = connected.registration
             appliedConfigRev = connected.configRev
+            return _onConnectionChanged
         }
         rpcTransport.bind(connected.host)
         publishQueue.setHostProvider { [weak self] in self?.inboundSession }
@@ -1070,6 +1112,7 @@ public final class OwodProductLink: @unchecked Sendable {
             onFallbackWarning: onStartupWarning
         )
         dynamicBroker.setLiveBroker(liveBroker)
+        connectionHandler?(true)
     }
 
     private func emitTransitionEvents(params: StatePublishParams, sequence: UInt64, gap: SpeakPublishGap?) {

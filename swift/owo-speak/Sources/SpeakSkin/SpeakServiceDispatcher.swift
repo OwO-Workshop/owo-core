@@ -490,8 +490,9 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
 
     /// Re-fetches `config.get` via the wired refresher, self-heals stale `speak.skin` if present,
     /// updates `0600` LKG on disk, and hot-applies live.
+    /// Runs `beforeCallbacks` after local config + LKG commit and strictly before `onSkinChange`/`onConfigApplied` fire.
     @discardableResult
-    public func refreshRuntimeConfig() throws -> SpeakRuntimeConfig {
+    public func refreshRuntimeConfig(beforeCallbacks: (() -> Void)? = nil) throws -> SpeakRuntimeConfig {
         let (fresh, callbacks) = try configMutationLock.withLock {
             () throws -> (SpeakRuntimeConfig, AppliedConfigCallbacks) in
             guard let refresher = callbackLock.withLock({ _controlPlane }) else {
@@ -504,6 +505,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             }
             return (healed, applyRuntimeConfigLocked(healed))
         }
+        beforeCallbacks?()
         callbacks.fire()
         return fresh
     }
@@ -578,35 +580,41 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         switch commandName {
         case "speak.capture":
             let req = try decodeFromJSONObject(CaptureRequest.self, from: arguments)
-            let studioSnapshot: SpeakStudioCaptureSnapshot?
+            let activeSkin = skinRegistry.currentSkin
+            let studioRenderState: SpeakStudioRenderState?
             if req.surface == SpeakOffscreenRenderer.studioPanelSurface {
                 let (tab, cfg) = callbackLock.withLock { (_lastPanelTab, _latestConfig) }
                 let dictations = (try? controller.vault.listRecords(kind: .dictation)) ?? []
                 let meetings = (try? controller.vault.listRecords(kind: .meeting)) ?? []
                 let snippets = (try? controller.vault.listSnippets()) ?? []
                 let setupStatus = permissions?.snapshot()
-                studioSnapshot = SpeakStudioCaptureSnapshot(
-                    selectedTab: tab,
-                    isPinned: false,
-                    state: controller.currentState,
+                let snapshot = SpeakStudioDaemonSnapshot(
+                    speakState: controller.currentState,
                     activeMeeting: controller.currentMeeting,
-                    dictations: dictations.sorted { $0.createdAtMs > $1.createdAtMs },
-                    meetings: meetings.sorted { $0.createdAtMs > $1.createdAtMs },
-                    snippets: snippets.sorted { $0.updated_at_ms > $1.updated_at_ms },
+                    dictations: dictations.sorted { ($0.createdAtMs, $0.id) > ($1.createdAtMs, $1.id) },
+                    meetings: meetings.sorted { ($0.createdAtMs, $0.id) > ($1.createdAtMs, $1.id) },
+                    snippets: snippets.sorted { ($0.updated_at_ms, $0.id) > ($1.updated_at_ms, $1.id) },
                     config: cfg,
+                    theme: SpeakStudioThemeState(from: activeSkin),
                     isNativeMinimalOnlyEnforced: skinRegistry.isNativeMinimalOnlyEnforced,
+                    isSyncedToOwod: !isStandalone,
                     permissions: setupStatus?.permissions ?? SpeakPermissionsSnapshot.from(adapter: LiveMacTccOsAdapter()),
-                    cameraExtensionStatus: setupStatus?.extensionStatus ?? .devBuildNoExtension
+                    cameraExtensionStatus: setupStatus?.extensionStatus ?? .devBuildNoExtension,
+                    vaultDisplayPath: SpeakStudioDaemonSnapshot.formatDisplayPath(controller.vault.rootDirectory.path)
+                )
+                studioRenderState = SpeakStudioRenderState.project(
+                    snapshot: snapshot,
+                    ui: SpeakStudioUIState(selectedTab: tab)
                 )
             } else {
-                studioSnapshot = nil
+                studioRenderState = nil
             }
             let res = try SpeakOffscreenRenderer.capture(
                 request: req,
-                skin: skinRegistry.currentSkin,
+                skin: activeSkin,
                 state: controller.currentState,
                 capturesRoot: capturesRoot,
-                studioSnapshot: studioSnapshot
+                studioRenderState: studioRenderState
             )
             return try encodeToJSONObject(res)
 

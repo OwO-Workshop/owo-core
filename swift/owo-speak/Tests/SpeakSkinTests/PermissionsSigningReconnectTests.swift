@@ -278,26 +278,28 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertEqual(controller.currentState, .idle)
         XCTAssertFalse(controller.resetErrorToIdleIfNeeded())
 
-        // Studio ViewModel preserves state-driven .error message across selectTab(.settings) + refreshVault() and clears on .idle.
+        // Studio Store preserves state-driven .error message across selectTab(.settings) + refreshVault() and clears on .idle.
         let reg = SpeakSkinRegistry(initialSkin: "native-minimal")
         let disp = SpeakServiceDispatcher(
             controller: controller,
             skinRegistry: reg,
             injector: SpeakInputInjector(controller: controller, skinRegistry: reg)
         )
-        let vm = SpeakStudioViewModel(
-            actions: SpeakUIActions(dispatcher: disp) { _ in [:] },
-            skin: reg.currentSkin,
-            config: disp.latestConfig,
-            permissionsProvider: { SpeakPermissionsSnapshot(micGranted: false, speechGranted: true, accessibilityTrusted: false) },
-            onUpdateSetting: { key, val in try disp.applyLocalUserSetting(key: key, value: val) }
+        let studioBackend = SpeakStudioControlBackend(
+            initialSnapshot: SpeakStudioDaemonSnapshot(
+                config: disp.latestConfig,
+                theme: SpeakStudioThemeState(from: reg.currentSkin),
+                permissions: SpeakPermissionsSnapshot(micGranted: false, speechGranted: true, accessibilityTrusted: false)
+            ),
+            serviceCall: { _, _ in [:] }
         )
-        vm.apply(state: .error(code: .permissionDenied, plainMessage: "Microphone permission required — allow in Settings."), activeMeeting: nil)
-        XCTAssertEqual(vm.lastErrorMessage, "Microphone permission required — allow in Settings.")
-        vm.selectTab(.settings)
-        XCTAssertEqual(vm.lastErrorMessage, "Microphone permission required — allow in Settings.")
-        vm.apply(state: .idle, activeMeeting: nil)
-        XCTAssertNil(vm.lastErrorMessage)
+        let store = SpeakStudioStore(backend: studioBackend, copiedFeedbackDurationNs: nil)
+        store.apply(state: .error(code: .permissionDenied, plainMessage: "Microphone permission required — allow in Settings."), activeMeeting: nil)
+        XCTAssertEqual(store.renderState.chrome.headerFeedbackText, "Microphone permission required — allow in Settings.")
+        store.selectTab(.settings)
+        XCTAssertEqual(store.renderState.chrome.headerFeedbackText, "Microphone permission required — allow in Settings.")
+        store.apply(state: .idle, activeMeeting: nil)
+        XCTAssertEqual(store.renderState.chrome.headerFeedbackTone, .none)
     }
 
     // MARK: - 4. Unified StateTable `permissions` (schema_version: 1) + `speak.request_permission` + Alias
@@ -698,7 +700,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
     // MARK: - 6. Global Theme Sync (`display.biome`), `speak.skin = "auto"` Default & `speak.skin_set` Persistence
 
     @MainActor
-    func testStudioThemeUpdatesGlobalDisplayBiomeAndSkinSetPersistsViaConfigSet() throws {
+    func testStudioThemeUpdatesGlobalDisplayBiomeAndSkinSetPersistsViaConfigSet() async throws {
         let tmpDir = try makeTempDir("owo-appearance")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let vault = try SpeakVault(rootDirectory: tmpDir.appendingPathComponent("vault"), encrypt: false, keyStore: InMemoryKeyStore())
@@ -723,27 +725,36 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             lkgConfigURL: lkgURL,
             initialConfig: SpeakRuntimeConfig(skinOverride: "native-minimal", displayBiome: "slate-dark")
         )
-        SpeakTestPlanes.bind(dispatcher, SpeakFakeControlPlane(
+        // Studio Store Theme picker writes global `display.biome` (and resets stale `speak.skin` -> `"auto"`)
+        // strictly through Control plane `config.set` when connected.
+        let plane = SpeakFakeControlPlane(
             onWriteSpeak: { entries in
                 for e in entries { speakWrites.append(e) }
             },
             onWriteGlobal: { entries in
                 for e in entries { globalWrites.append(e) }
             }
-        ))
-
-        // Studio ViewModel Theme picker writes global `display.biome` (and resets stale `speak.skin` -> `"auto"`).
-        let vm = SpeakStudioViewModel(
-            actions: SpeakUIActions(dispatcher: dispatcher) { _ in [:] },
-            skin: registry.currentSkin,
-            config: dispatcher.latestConfig,
-            isNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced,
-            permissionsProvider: { SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true) },
-            onUpdateSetting: { key, val in try dispatcher.applyLocalUserSetting(key: key, value: val) },
-            onUpdateDisplayBiome: { biome in try dispatcher.applyGlobalDisplayBiome(biome) }
         )
+        SpeakTestPlanes.bind(dispatcher, plane)
+
+        let studioBackend = SpeakStudioControlBackend(
+            initialSnapshot: SpeakStudioDaemonSnapshot(
+                config: dispatcher.latestConfig,
+                theme: SpeakStudioThemeState(from: registry.currentSkin),
+                isNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced,
+                isSyncedToOwod: true,
+                appliedConfigRev: 1,
+                permissions: SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true)
+            ),
+            configSet: { entries, _ in
+                try plane.writeGlobalConfig(entries)
+                return ["config_rev": .int(2)]
+            }
+        )
+        let store = SpeakStudioStore(backend: studioBackend, copiedFeedbackDurationNs: nil)
         if SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
-            XCTAssertFalse(vm.updateDisplayBiome("cyber-arcade"))
+            let pxOk = await store.updateDisplayBiome("cyber-arcade")
+            XCTAssertFalse(pxOk)
             XCTAssertTrue(globalWrites.items.isEmpty)
             XCTAssertEqual(dispatcher.latestConfig.displayBiome, "slate-dark")
             // Direct applyGlobalDisplayBiome("cyber-arcade") enforces hard floor (heals stale speak.skin without writing pixel biome).
@@ -752,25 +763,39 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             XCTAssertTrue(globalWrites.items.isEmpty)
             XCTAssertEqual(dispatcher.latestConfig.displayBiome, "slate-dark")
             XCTAssertNil(dispatcher.latestConfig.skinOverride)
-            // Switching among Biome #1 color schemes remains allowed under -DNATIVE_MINIMAL_ONLY and writes canonical minimal + scheme.
-            XCTAssertTrue(vm.updateDisplayBiome("nord-clean"))
+            store.apply(config: dispatcher.latestConfig, isNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced, appliedConfigRev: 1)
+            // Switching among Biome #1 color schemes writes canonical minimal + scheme and waits for authoritative reload.
+            let nordOk = await store.updateDisplayBiome("nord-clean")
+            XCTAssertTrue(nordOk)
+            XCTAssertTrue(store.hasPendingConfigApply)
             XCTAssertEqual(globalWrites.items, [
                 ConfigSetEntry(key: "display.biome", value: .string("minimal")),
                 ConfigSetEntry(key: "display.color_scheme", value: .string("nord-clean")),
             ])
-            XCTAssertEqual(dispatcher.latestConfig.displayBiome, "minimal")
-            XCTAssertEqual(dispatcher.latestConfig.displayColorScheme, "nord-clean")
+            let reloadedMinimal = SpeakRuntimeConfig(displayBiome: "minimal", displayColorScheme: "nord-clean", catalog: .shared)
+            dispatcher.applyRuntimeConfig(reloadedMinimal)
+            store.apply(config: dispatcher.latestConfig, isNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced, appliedConfigRev: 2)
+            XCTAssertFalse(store.hasPendingConfigApply)
+            XCTAssertEqual(store.renderState.settingsTab.activeThemeSlug, "nord-clean")
             XCTAssertEqual(registry.currentSkin.id, .nativeMinimal)
             XCTAssertEqual(registry.currentPalette, .nordClean)
         } else {
-            XCTAssertTrue(vm.updateDisplayBiome("cyber-arcade"))
+            let pxOk = await store.updateDisplayBiome("cyber-arcade")
+            XCTAssertTrue(pxOk)
+            XCTAssertTrue(store.hasPendingConfigApply, "Connected theme edit must wait for authoritative reload")
+            XCTAssertEqual(store.renderState.settingsTab.activeThemeSlug, "slate-dark", "Must preserve LKG until config.changed reloads")
             XCTAssertEqual(globalWrites.items, [
                 ConfigSetEntry(key: "display.biome", value: .string("cyber-arcade")),
                 ConfigSetEntry(key: "speak.skin", value: .string("auto")),
             ])
-            XCTAssertEqual(dispatcher.latestConfig.displayBiome, "cyber-arcade")
-            XCTAssertNil(dispatcher.latestConfig.skinOverride)
             XCTAssertTrue(speakWrites.items.isEmpty)
+            // Authoritative config.changed reload commits cyber-arcade and clears pending apply.
+            let reloadedPixel = SpeakRuntimeConfig(displayBiome: "cyber-arcade", catalog: .shared)
+            dispatcher.applyRuntimeConfig(reloadedPixel)
+            store.apply(config: dispatcher.latestConfig, isNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced, appliedConfigRev: 2)
+            XCTAssertFalse(store.hasPendingConfigApply)
+            XCTAssertEqual(store.renderState.settingsTab.activeThemeSlug, "cyber-arcade")
+            XCTAssertNil(dispatcher.latestConfig.skinOverride)
         }
 
         // `speak.skin_set` with `"native-minimal"` writes global `display.biome = "minimal"` (Biome #1).

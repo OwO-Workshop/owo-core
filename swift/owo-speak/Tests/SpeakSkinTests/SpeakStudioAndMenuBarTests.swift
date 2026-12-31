@@ -53,6 +53,81 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
     }
 
     @MainActor
+    private func makeStudioStore(
+        dispatcher: SpeakServiceDispatcher,
+        actions: SpeakUIActions,
+        skin: (any SpeakSkin)? = nil,
+        config: SpeakRuntimeConfig? = nil,
+        isNativeMinimalOnlyEnforced: Bool? = nil,
+        permissionsProvider: (@MainActor () -> SpeakPermissionsSnapshot)? = nil,
+        cameraExtensionStatusProvider: (@MainActor () -> CameraExtensionStatus)? = nil,
+        copyToClipboard: @escaping @MainActor (String) -> Bool = SpeakStudioControlBackend.defaultCopyToClipboard,
+        onVaultMutated: @escaping @MainActor () -> Void = {},
+        onUIEvent: @escaping @MainActor (SpeakInteractionEvent) -> Void = { _ in },
+        onUpdateSetting: (@MainActor (String, JSONValue) throws -> SpeakRuntimeConfig)? = nil,
+        onUpdateDisplayBiome: (@MainActor (String) throws -> SpeakRuntimeConfig)? = nil
+    ) -> SpeakStudioStore {
+        let effectiveSkin = skin ?? dispatcher.skinRegistry.currentSkin
+        let effectiveConfig = config ?? dispatcher.latestConfig
+        let effectiveMinimal = isNativeMinimalOnlyEnforced ?? dispatcher.skinRegistry.isNativeMinimalOnlyEnforced
+        let perms = permissionsProvider?() ?? SpeakPermissionsSnapshot(
+            micGranted: true,
+            speechGranted: true,
+            accessibilityTrusted: true,
+            cameraGranted: true
+        )
+        let camExt = cameraExtensionStatusProvider?() ?? .devBuildNoExtension
+        let snapshot = SpeakStudioDaemonSnapshot(
+            config: effectiveConfig,
+            theme: SpeakStudioThemeState(from: effectiveSkin),
+            isNativeMinimalOnlyEnforced: effectiveMinimal,
+            isSyncedToOwod: !dispatcher.isStandalone,
+            permissions: perms,
+            cameraExtensionStatus: camExt,
+            vaultDisplayPath: SpeakStudioDaemonSnapshot.formatDisplayPath(dispatcher.controller.vault.rootDirectory.path)
+        )
+        let registry = dispatcher.skinRegistry
+        let backend = SpeakStudioControlBackend(
+            initialSnapshot: snapshot,
+            serviceCall: { action, arguments in
+                try actions.call(action, arguments)
+            },
+            standaloneUpdateSetting: { key, value in
+                let updated = try (onUpdateSetting ?? { k, v in
+                    try dispatcher.applyLocalUserSetting(key: k, value: v)
+                })(key, value)
+                return SpeakStudioSettingUpdateResult(
+                    appliedConfig: updated,
+                    appliedTheme: SpeakStudioThemeState(from: registry.currentSkin),
+                    appliedNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced
+                )
+            },
+            standaloneUpdateDisplayBiome: { biome in
+                let updated = try (onUpdateDisplayBiome ?? { b in
+                    try dispatcher.applyGlobalDisplayBiome(b)
+                })(biome)
+                return SpeakStudioSettingUpdateResult(
+                    appliedConfig: updated,
+                    appliedTheme: SpeakStudioThemeState(from: registry.currentSkin),
+                    appliedNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced
+                )
+            },
+            onUIEvent: onUIEvent,
+            liveStatusProvider: { current in
+                SpeakStudioLiveStatus(
+                    permissions: permissionsProvider?() ?? current.permissions,
+                    cameraExtensionStatus: cameraExtensionStatusProvider?() ?? current.cameraExtensionStatus,
+                    isSyncedToOwod: current.isSyncedToOwod,
+                    appliedConfigRev: current.appliedConfigRev
+                )
+            },
+            copyToClipboard: copyToClipboard,
+            onVaultMutated: onVaultMutated
+        )
+        return SpeakStudioStore(backend: backend, copiedFeedbackDurationNs: nil)
+    }
+
+    @MainActor
     func testConnectedHistoryPaginatesAndIsolatesCategoryFailures() async throws {
         let dir = try makeTempDir("speak-paging")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -69,13 +144,17 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
             XCTAssertLessThan(try JSONValue.object(reply).encodeUTF8().count, MAX_FRAME_BYTES)
             return reply
         }
-        let model = SpeakStudioViewModel(
-            actions: actions, skin: NativeMinimalSkin(), config: .defaultConfig,
+        let store = makeStudioStore(
+            dispatcher: stack.dispatcher,
+            actions: actions,
+            skin: NativeMinimalSkin(),
+            config: .defaultConfig,
             onUpdateSetting: { _, _ in .defaultConfig }
         )
-        await model.refreshVault()
-        XCTAssertEqual(model.dictations.map(\.id), ["row-3", "row-2", "row-1", "row-0"])
-        XCTAssertTrue(model.lastErrorMessage?.contains("Meetings") == true)
+        await store.refreshVault()
+        XCTAssertEqual(store.renderState.dictationsTab.rows.map(\.id), ["row-3", "row-2", "row-1", "row-0"])
+        XCTAssertEqual(store.renderState.chrome.headerFeedbackTone, .error)
+        XCTAssertTrue(store.renderState.chrome.headerFeedbackText.contains("Meetings"))
     }
 
     @MainActor
@@ -91,32 +170,37 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         let record = SpeakRecord(id: "one", kind: .dictation, text: "fixture", createdAtMs: 1, durationMs: 2)
         try local.vault.writeRecord(record)
         try owner.vault.writeRecord(record)
-        let vm = SpeakStudioViewModel(
-            actions: client, skin: NativeMinimalSkin(), config: .defaultConfig,
+        let store = makeStudioStore(
+            dispatcher: local.dispatcher,
+            actions: client,
+            skin: NativeMinimalSkin(),
+            config: .defaultConfig,
             onUpdateSetting: { _, _ in .defaultConfig }
         )
-        await vm.refreshVault()
-        XCTAssertEqual(vm.dictations, [record])
+        await store.refreshVault()
+        XCTAssertEqual(store.currentSnapshot.dictations, [record])
         XCTAssertEqual(route.calls, ["dictation_list", "meeting_list", "snippet_list"])
         route.failure = .rejected
-        let rejected = await vm.deleteDictation(id: record.id)
+        let rejected = await store.deleteDictation(id: record.id)
         XCTAssertFalse(rejected)
         XCTAssertTrue(try owner.vault.listRecords(kind: .dictation).contains(record))
         route.failure = .afterCommit
-        let timedOut = await vm.deleteDictation(id: record.id)
+        let timedOut = await store.deleteDictation(id: record.id)
         XCTAssertFalse(timedOut)
         XCTAssertTrue(try owner.vault.listRecords(kind: .dictation).isEmpty)
         XCTAssertEqual(try local.vault.listRecords(kind: .dictation), [record])
         XCTAssertEqual(route.calls.filter { $0 == "dictation_delete" }.count, 2)
-        XCTAssertNotNil(vm.lastErrorMessage)
+        XCTAssertEqual(store.renderState.chrome.headerFeedbackTone, .error)
 
         route.failure = nil
         route.offline = true
+        store.applyConnection(isSyncedToOwod: false)
         _ = try client.call("dictation_start")
         XCTAssertTrue(local.controller.currentState.isListening)
         _ = try client.call("dictation_cancel")
         XCTAssertFalse(local.controller.currentState.isListening)
         route.offline = false
+        store.applyConnection(isSyncedToOwod: true)
         _ = try client.call("dictation_start")
         XCTAssertTrue(owner.controller.currentState.isListening)
         XCTAssertFalse(local.controller.currentState.isListening)
@@ -124,11 +208,11 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         _ = try client.call("meeting_start")
         XCTAssertNotNil(owner.controller.currentMeeting)
         _ = try client.call("meeting_stop", ["override_text": .string("fixture")])
-        await vm.refreshVault()
-        let meeting = try XCTUnwrap(vm.meetings.first)
-        let deleted = await vm.deleteMeeting(id: meeting.id)
+        await store.refreshVault()
+        let meeting = try XCTUnwrap(store.currentSnapshot.meetings.first)
+        let deleted = await store.deleteMeeting(id: meeting.id)
         XCTAssertTrue(deleted)
-        XCTAssertTrue(vm.meetings.isEmpty)
+        XCTAssertTrue(store.currentSnapshot.meetings.isEmpty)
         XCTAssertEqual(route.calls.filter { $0 == "dictation_start" }.count, 1)
     }
 
@@ -168,7 +252,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
             ["dictations", "meetings", "snippets", "settings"]
         )
         XCTAssertEqual(
-            SpeakStudioViewModel.navigationOrder.map(\.rawValue),
+            SpeakStudioStore.navigationOrder.map(\.rawValue),
             ["dictations", "meetings", "snippets", "settings"]
         )
 
@@ -185,10 +269,13 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         for palette in SpeakBoringPaletteID.allCases {
             let boring = NativeMinimalSkin(palette: palette)
             XCTAssertEqual(boring.themeTokens, SpeakThemeTokens.boring(palette))
+            let state = SpeakStudioRenderState.project(
+                snapshot: SpeakStudioDaemonSnapshot(theme: SpeakStudioThemeState(from: boring)),
+                catalog: .shared
+            )
             let prims = SpeakOffscreenRenderer.renderStudioPanelPrimitives(
-                skin: boring,
                 layout: layout,
-                snapshot: SpeakStudioCaptureSnapshot()
+                renderState: state
             )
             let texts = prims.compactMap { prim -> String? in
                 if case .text(_, _, _, _, let content, _, _, _, _, _) = prim { return content }
@@ -203,17 +290,20 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         for biome in SpeakBiomeID.allCases {
             let fun = PixelBiomeSkin(biome: biome)
             XCTAssertEqual(fun.themeTokens, SpeakThemeTokens.fun(biome))
+            let state = SpeakStudioRenderState.project(
+                snapshot: SpeakStudioDaemonSnapshot(theme: SpeakStudioThemeState(from: fun)),
+                catalog: .shared
+            )
             let prims = SpeakOffscreenRenderer.renderStudioPanelPrimitives(
-                skin: fun,
                 layout: layout,
-                snapshot: SpeakStudioCaptureSnapshot()
+                renderState: state
             )
             XCTAssertFalse(prims.isEmpty)
         }
     }
 
     @MainActor
-    func testStudioViewModelCopyDeleteAndAddSnippet() async throws {
+    func testStudioStoreCopyDeleteAndAddSnippet() async throws {
         let tmpDir = try makeTempDir("owo-studio-vm")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let stack = try makeTestStack(tmpDir: tmpDir)
@@ -225,7 +315,8 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
 
         var copiedValues: [String] = []
         var mutations = 0
-        let vm = SpeakStudioViewModel(
+        let store = makeStudioStore(
+            dispatcher: stack.dispatcher,
             actions: SpeakUIActions(dispatcher: stack.dispatcher) { _ in throw OwoCtlError.invalidParams("unexpected RPC") },
             skin: NativeMinimalSkin(),
             config: stack.dispatcher.latestConfig,
@@ -234,52 +325,49 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
                 copiedValues.append(text)
                 return true
             },
-            onVaultMutated: { mutations += 1 },
-            onUpdateSetting: { key, value in
-                try stack.dispatcher.applyLocalUserSetting(key: key, value: value)
-            }
+            onVaultMutated: { mutations += 1 }
         )
 
-        await vm.refreshVault()
+        await store.refreshVault()
         // Newest-first ordering for dictations and meetings
-        XCTAssertEqual(vm.dictations.map(\.id), ["d-new", "d-old"])
-        XCTAssertEqual(vm.meetings.map(\.id), ["m-new", "m-old"])
+        XCTAssertEqual(store.renderState.dictationsTab.rows.map(\.id), ["d-new", "d-old"])
+        XCTAssertEqual(store.renderState.meetingsTab.rows.map(\.id), ["m-new", "m-old"])
 
         // Dictation Copy & Delete
-        XCTAssertTrue(vm.copyDictation(id: "d-new"))
+        XCTAssertTrue(store.copyDictation(id: "d-new"))
         XCTAssertEqual(copiedValues.last, "Newest dictation")
-        let removedDictation = await vm.deleteDictation(id: "d-old")
+        let removedDictation = await store.deleteDictation(id: "d-old")
         XCTAssertTrue(removedDictation)
-        XCTAssertEqual(vm.dictations.map(\.id), ["d-new"])
+        XCTAssertEqual(store.renderState.dictationsTab.rows.map(\.id), ["d-new"])
         XCTAssertEqual(mutations, 1)
 
         // Meeting Select, Copy & Delete
-        vm.toggleRecordSelection(id: "m-new")
-        XCTAssertEqual(vm.selectedRecordID, "m-new")
-        XCTAssertTrue(vm.copyMeeting(id: "m-new"))
+        store.toggleRecordSelection(id: "m-new")
+        XCTAssertEqual(store.currentUIState.selectedRecordID, "m-new")
+        XCTAssertTrue(store.copyMeeting(id: "m-new"))
         XCTAssertEqual(copiedValues.last, "Design review transcript")
-        let removedMeeting = await vm.deleteMeeting(id: "m-new")
+        let removedMeeting = await store.deleteMeeting(id: "m-new")
         XCTAssertTrue(removedMeeting)
-        XCTAssertEqual(vm.meetings.map(\.id), ["m-old"])
-        XCTAssertNil(vm.selectedRecordID)
+        XCTAssertEqual(store.renderState.meetingsTab.rows.map(\.id), ["m-old"])
+        XCTAssertNil(store.currentUIState.selectedRecordID)
         XCTAssertEqual(mutations, 2)
 
         // Snippets Add, Copy & Delete
-        let invalid = await vm.addSnippet(trigger: "   ", expansion: "ignored")
+        let invalid = await store.addSnippet(trigger: "   ", expansion: "ignored")
         XCTAssertNil(invalid)
-        XCTAssertNotNil(vm.lastErrorMessage)
+        XCTAssertEqual(store.renderState.chrome.headerFeedbackTone, .error)
 
-        let addedRecord = await vm.addSnippet(trigger: "my email", expansion: "hello@example.com")
+        let addedRecord = await store.addSnippet(trigger: "my email", expansion: "hello@example.com")
         let added = try XCTUnwrap(addedRecord)
-        XCTAssertEqual(vm.snippets.map(\.id), [added.id])
+        XCTAssertEqual(store.renderState.snippetsTab.rows.map(\.id), [added.id])
         XCTAssertEqual(mutations, 3)
 
-        XCTAssertTrue(vm.copySnippet(id: added.id))
+        XCTAssertTrue(store.copySnippet(id: added.id))
         XCTAssertEqual(copiedValues.last, "hello@example.com")
 
-        let removedSnippet = await vm.deleteSnippet(id: added.id)
+        let removedSnippet = await store.deleteSnippet(id: added.id)
         XCTAssertTrue(removedSnippet)
-        XCTAssertTrue(vm.snippets.isEmpty)
+        XCTAssertTrue(store.renderState.snippetsTab.rows.isEmpty)
         XCTAssertEqual(mutations, 4)
     }
 
@@ -291,69 +379,72 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
 
         var dictationToggles = 0
         var meetingToggles = 0
-        let vm = SpeakStudioViewModel(
+        let store = makeStudioStore(
+            dispatcher: stack.dispatcher,
             actions: SpeakUIActions(dispatcher: stack.dispatcher) { _ in throw OwoCtlError.invalidParams("unexpected RPC") },
             skin: NativeMinimalSkin(),
             config: stack.dispatcher.latestConfig,
             permissionsProvider: { SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true) },
             copyToClipboard: { _ in true },
-            onToggleDictation: { dictationToggles += 1 },
-            onToggleMeeting: { meetingToggles += 1 },
-            onUpdateSetting: { key, value in
-                try stack.dispatcher.applyLocalUserSetting(key: key, value: value)
+            onUIEvent: { event in
+                switch event {
+                case .uiStartDictation, .uiStopDictation: dictationToggles += 1
+                case .uiStartMeeting, .uiStopMeeting: meetingToggles += 1
+                default: break
+                }
             }
         )
-        let windowController = SpeakStudioWindowController(viewModel: vm)
+        let windowController = SpeakStudioWindowController(store: store)
 
         XCTAssertEqual(windowController.windowFrame.size, NSSize(width: 660, height: 462))
-        XCTAssertFalse(vm.isPinned)
+        XCTAssertFalse(store.renderState.chrome.isPinned)
         XCTAssertEqual(windowController.windowLevel, .normal)
 
         // Pin toggle: .normal -> .floating -> .normal
         XCTAssertEqual(windowController.togglePin(), .floating)
-        XCTAssertTrue(vm.isPinned)
+        XCTAssertTrue(store.renderState.chrome.isPinned)
         XCTAssertEqual(windowController.windowLevel, .floating)
 
         XCTAssertEqual(windowController.togglePin(), .normal)
-        XCTAssertFalse(vm.isPinned)
+        XCTAssertFalse(store.renderState.chrome.isPinned)
         XCTAssertEqual(windowController.windowLevel, .normal)
 
         // Idle -> Start Dictation allowed
-        XCTAssertEqual(vm.dictationButtonTitle, "Start Dictation (⌘⇧D)")
-        XCTAssertEqual(vm.meetingButtonTitle, "Start Meeting")
-        vm.toggleDictation()
+        XCTAssertEqual(store.renderState.chrome.dictationButtonTitle, "Start Dictation (⌘⇧D)")
+        XCTAssertEqual(store.renderState.chrome.meetingButtonTitle, "Start Meeting")
+        store.toggleDictation()
         XCTAssertEqual(dictationToggles, 1)
 
         // Listening (dictation): End Dictation shown, Start Meeting blocked
-        vm.apply(state: .listening(rmsBands: [0.3], elapsedMs: 1_500, activeTarget: "studio"), activeMeeting: nil)
-        XCTAssertTrue(vm.isDictating)
-        XCTAssertFalse(vm.isRecordingMeeting)
-        XCTAssertEqual(vm.dictationButtonTitle, "End Dictation")
-        XCTAssertFalse(vm.canToggleMeeting)
-        vm.toggleMeeting()
+        store.apply(state: .listening(rmsBands: [0.3], elapsedMs: 1_500, activeTarget: "studio"), activeMeeting: nil)
+        XCTAssertTrue(store.renderState.chrome.isDictating)
+        XCTAssertFalse(store.renderState.chrome.isRecordingMeeting)
+        XCTAssertEqual(store.renderState.chrome.dictationButtonTitle, "End Dictation")
+        XCTAssertFalse(store.renderState.chrome.canToggleMeeting)
+        store.toggleMeeting()
         XCTAssertEqual(meetingToggles, 0)
 
         // Transition to Done refreshes newly persisted vault record
         try stack.vault.writeRecord(SpeakRecord(id: "d-fresh", kind: .dictation, text: "Freshly saved", createdAtMs: 1_700_000_100_000, durationMs: 1_500))
         let loaded = expectation(description: "done reloads records")
-        vm.onDidChange = { if !vm.dictations.isEmpty { loaded.fulfill() } }
-        vm.apply(state: .done(charCount: 13, inserted: true), activeMeeting: nil)
+        store.onRenderStateChanged = { next in if !next.dictationsTab.rows.isEmpty { loaded.fulfill() } }
+        store.apply(state: .done(charCount: 13, inserted: true), activeMeeting: nil)
         await fulfillment(of: [loaded], timeout: 2)
-        vm.onDidChange = nil
-        XCTAssertEqual(vm.dictations.map(\.id), ["d-fresh"])
+        store.onRenderStateChanged = nil
+        XCTAssertEqual(store.renderState.dictationsTab.rows.map(\.id), ["d-fresh"])
 
         // Idle -> Meeting active: End Meeting shown with MM:SS, Start Dictation blocked
-        vm.apply(state: .idle, activeMeeting: nil)
-        vm.toggleMeeting()
+        store.apply(state: .idle, activeMeeting: nil)
+        store.toggleMeeting()
         XCTAssertEqual(meetingToggles, 1)
 
         let mtg = MeetingSession(id: "mtg-1", title: "Local Meeting", startedAtMs: 1_700_000_200_000)
-        vm.apply(state: .listening(rmsBands: [0.5], elapsedMs: 125_000, activeTarget: "meeting:Local Meeting"), activeMeeting: mtg)
-        XCTAssertTrue(vm.isRecordingMeeting)
-        XCTAssertEqual(vm.meetingButtonTitle, "End Meeting")
-        XCTAssertEqual(vm.meetingElapsedMMSS, "02:05")
-        XCTAssertFalse(vm.canToggleDictation)
-        vm.toggleDictation()
+        store.apply(state: .listening(rmsBands: [0.5], elapsedMs: 125_000, activeTarget: "meeting:Local Meeting"), activeMeeting: mtg)
+        XCTAssertTrue(store.renderState.chrome.isRecordingMeeting)
+        XCTAssertEqual(store.renderState.chrome.meetingButtonTitle, "End Meeting")
+        XCTAssertEqual(store.renderState.meetingsTab.recordingBannerText, "Recording 02:05")
+        XCTAssertFalse(store.renderState.chrome.canToggleDictation)
+        store.toggleDictation()
         XCTAssertEqual(dictationToggles, 1)
     }
 
@@ -369,28 +460,26 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
             var openRefreshCount = 0
         }
         let probe = ToggleProbe()
-        func makeVM() -> SpeakStudioViewModel {
-            SpeakStudioViewModel(
+        func makeStore() -> SpeakStudioStore {
+            makeStudioStore(
+                dispatcher: stack.dispatcher,
                 actions: SpeakUIActions(dispatcher: stack.dispatcher) { _ in throw OwoCtlError.invalidParams("unexpected RPC") },
                 skin: NativeMinimalSkin(),
                 config: stack.dispatcher.latestConfig,
                 permissionsProvider: {
                     probe.openRefreshCount += 1
                     return SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true)
-                },
-                onUpdateSetting: { key, value in
-                    try stack.dispatcher.applyLocalUserSetting(key: key, value: value)
                 }
             )
         }
 
-        // 1. Live NSPanel must not hide on app deactivation, and stale viewModel.isVisible == true
+        // 1. Live NSPanel must not hide on app deactivation, and stale isVisible == true
         // while real panel.isVisible == false must open on click 1 instead of closing.
-        let realVM = makeVM()
-        let realController = SpeakStudioWindowController(viewModel: realVM, isAppActive: { true })
+        let realStore = makeStore()
+        let realController = SpeakStudioWindowController(store: realStore, isAppActive: { true })
         XCTAssertFalse(realController.hidesOnDeactivate)
         XCTAssertFalse(realController.isPanelVisible)
-        realVM.setVisible(true)
+        realStore.setVisible(true)
         let refreshesBeforeRealToggle = probe.openRefreshCount
         realController.toggle(activateApp: false)
         XCTAssertTrue(realController.isVisible)
@@ -399,9 +488,9 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertFalse(realController.isVisible)
 
         // 2. Deterministic toggle state matrix with injectable visibility & app-active predicates.
-        let vm = makeVM()
+        let store = makeStore()
         let controller = SpeakStudioWindowController(
-            viewModel: vm,
+            store: store,
             isPanelVisible: { probe.panelVisible },
             isAppActive: { probe.appActive }
         )
@@ -413,7 +502,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertTrue(controller.isVisible)
         XCTAssertGreaterThan(probe.openRefreshCount, refreshesBeforeInitialOpen)
 
-        // Simulated OS hide (panel.isVisible == false despite stale viewModel.isVisible == true) -> click 1 opens.
+        // Simulated OS hide (panel.isVisible == false despite stale isVisible == true) -> click 1 opens.
         probe.panelVisible = false
         probe.appActive = true
         let refreshesBeforeRecovery = probe.openRefreshCount
@@ -424,7 +513,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         // Visible & unfocused (unpinned) -> click 1 raises via open(), does not close.
         probe.panelVisible = true
         probe.appActive = false
-        XCTAssertFalse(vm.isPinned)
+        XCTAssertFalse(store.renderState.chrome.isPinned)
         let refreshesBeforeRaise = probe.openRefreshCount
         controller.toggle(activateApp: false)
         XCTAssertTrue(controller.isVisible)
@@ -444,11 +533,11 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertTrue(controller.isVisible)
         probe.panelVisible = true
         _ = controller.togglePin()
-        XCTAssertTrue(vm.isPinned)
+        XCTAssertTrue(store.renderState.chrome.isPinned)
         controller.toggle(activateApp: false)
         XCTAssertFalse(controller.isVisible)
 
-        // OS windowWillClose syncs viewModel.isVisible back to false.
+        // OS windowWillClose syncs store.renderState.chrome.isVisible back to false.
         controller.open(activateApp: false)
         XCTAssertTrue(controller.isVisible)
         controller.windowWillClose(Notification(name: NSWindow.willCloseNotification))
@@ -456,37 +545,40 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
     }
 
     @MainActor
-    func testStudioSettingsSyncAndNativeMinimalOnlyGuard() throws {
+    func testStudioSettingsSyncAndNativeMinimalOnlyGuard() async throws {
         let tmpDir = try makeTempDir("owo-studio-settings")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let stack = try makeTestStack(tmpDir: tmpDir)
 
-        let vm = SpeakStudioViewModel(
+        let store = makeStudioStore(
+            dispatcher: stack.dispatcher,
             actions: SpeakUIActions(dispatcher: stack.dispatcher) { _ in throw OwoCtlError.invalidParams("unexpected RPC") },
             skin: stack.registry.currentSkin,
             config: stack.dispatcher.latestConfig,
             isNativeMinimalOnlyEnforced: stack.registry.isNativeMinimalOnlyEnforced,
-            permissionsProvider: { SpeakPermissionsSnapshot(micGranted: true, speechGranted: false, accessibilityTrusted: true) },
-            onUpdateSetting: { key, value in
-                try stack.dispatcher.applyLocalUserSetting(key: key, value: value)
-            },
-            onUpdateDisplayBiome: { biome in
-                try stack.dispatcher.applyGlobalDisplayBiome(biome)
-            }
+            permissionsProvider: { SpeakPermissionsSnapshot(micGranted: true, speechGranted: false, accessibilityTrusted: true) }
         )
 
-        XCTAssertTrue(vm.updateSetting(key: "speak.position", value: .string("top")))
-        XCTAssertTrue(vm.updateSetting(key: "speak.auto_paste", value: .bool(false)))
-        XCTAssertTrue(vm.updateSetting(key: "speak.encrypt", value: .bool(true)))
-        XCTAssertTrue(vm.updateSetting(key: "speak.compute_units", value: .string("cpuAndGPU")))
-        XCTAssertFalse(vm.updateSetting(key: "speak.skin", value: .string("pixel-biome")))
+        let pOk = await store.updateSetting(key: "speak.position", value: .string("top"))
+        let aOk = await store.updateSetting(key: "speak.auto_paste", value: .bool(false))
+        let eOk = await store.updateSetting(key: "speak.encrypt", value: .bool(true))
+        let cOk = await store.updateSetting(key: "speak.compute_units", value: .string("cpuAndGPU"))
+        let sOk = await store.updateSetting(key: "speak.skin", value: .string("pixel-biome"))
+        XCTAssertTrue(pOk)
+        XCTAssertTrue(aOk)
+        XCTAssertTrue(eOk)
+        XCTAssertTrue(cOk)
+        XCTAssertFalse(sOk)
         if SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
-            XCTAssertEqual(vm.availableDisplayBiomes, BiomeCatalog.canonicalColorSchemeIDs)
-            XCTAssertFalse(vm.updateDisplayBiome("cyber-arcade"))
-            XCTAssertTrue(vm.updateDisplayBiome("graphite"))
+            XCTAssertEqual(store.renderState.settingsTab.availableThemeOptions.map(\.slug), BiomeCatalog.canonicalColorSchemeIDs)
+            let pxOk = await store.updateDisplayBiome("cyber-arcade")
+            let grOk = await store.updateDisplayBiome("graphite")
+            XCTAssertFalse(pxOk)
+            XCTAssertTrue(grOk)
         } else {
-            XCTAssertEqual(vm.availableDisplayBiomes.count, 15)
-            XCTAssertTrue(vm.updateDisplayBiome("cyber-arcade"))
+            XCTAssertEqual(store.renderState.settingsTab.availableThemeOptions.count, 15)
+            let pxOk = await store.updateDisplayBiome("cyber-arcade")
+            XCTAssertTrue(pxOk)
         }
 
         let lkg = try XCTUnwrap(SpeakRuntimeConfig.loadLKG(from: stack.lkgURL))
@@ -509,26 +601,28 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertEqual(stack.registry.currentSkin.id, expectedSkin)
 
         // Runtime native_minimal_only restricts available themes to the 5 canonical Biome #1 color schemes, forces minimal skin, and blocks pixel biomes.
-        XCTAssertTrue(vm.updateSetting(key: "speak.native_minimal_only", value: .bool(true)))
-        vm.apply(config: stack.dispatcher.latestConfig, isNativeMinimalOnlyEnforced: stack.registry.isNativeMinimalOnlyEnforced)
+        let minOn = await store.updateSetting(key: "speak.native_minimal_only", value: .bool(true))
+        XCTAssertTrue(minOn)
         XCTAssertTrue(stack.registry.isNativeMinimalOnlyEnforced)
         XCTAssertEqual(stack.registry.currentSkin.id, .nativeMinimal)
-        XCTAssertEqual(vm.availableDisplayBiomes, BiomeCatalog.canonicalColorSchemeIDs)
-        XCTAssertTrue(vm.updateDisplayBiome("nord-clean"))
-        XCTAssertFalse(vm.updateDisplayBiome("cyber-arcade"))
+        XCTAssertEqual(store.renderState.settingsTab.availableThemeOptions.map(\.slug), BiomeCatalog.canonicalColorSchemeIDs)
+        let nordOk = await store.updateDisplayBiome("nord-clean")
+        let blockedPixel = await store.updateDisplayBiome("cyber-arcade")
+        XCTAssertTrue(nordOk)
+        XCTAssertFalse(blockedPixel)
         XCTAssertEqual(stack.dispatcher.latestConfig.displayBiome, "minimal")
         XCTAssertEqual(stack.dispatcher.latestConfig.displayColorScheme, "nord-clean")
         XCTAssertEqual(stack.registry.currentPalette, .nordClean)
 
         // Studio Settings Theme NSPopUpButton updates on same-family minimal biome switch (nord-clean -> paper-light)
-        // and reverts selection cleanly when onUpdateDisplayBiome throws.
-        let popupVM = SpeakStudioViewModel(
+        // and snaps back cleanly when display biome write fails.
+        let popupStore = makeStudioStore(
+            dispatcher: stack.dispatcher,
             actions: SpeakUIActions(dispatcher: stack.dispatcher) { _ in throw OwoCtlError.invalidParams("unexpected RPC") },
             skin: stack.registry.currentSkin,
             config: stack.dispatcher.latestConfig,
             isNativeMinimalOnlyEnforced: stack.registry.isNativeMinimalOnlyEnforced,
             permissionsProvider: { SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true) },
-            onUpdateSetting: { key, value in try stack.dispatcher.applyLocalUserSetting(key: key, value: value) },
             onUpdateDisplayBiome: { biome in
                 if biome == "graphite" {
                     throw OwoCtlError.ioError(context: "config.set", code: EPIPE, message: "simulated write error")
@@ -536,8 +630,8 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
                 return try stack.dispatcher.applyGlobalDisplayBiome(biome)
             }
         )
-        popupVM.selectTab(.settings)
-        let popupController = SpeakStudioWindowController(viewModel: popupVM)
+        popupStore.selectTab(.settings)
+        let popupController = SpeakStudioWindowController(store: popupStore)
         func findThemePopup(in root: NSView) -> NSPopUpButton? {
             if let popup = root as? NSPopUpButton { return popup }
             for sub in root.subviews {
@@ -549,19 +643,22 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         let initialPopup = try XCTUnwrap(findThemePopup(in: contentRoot))
         XCTAssertEqual(initialPopup.selectedItem?.representedObject as? String, "nord-clean")
 
-        XCTAssertTrue(popupVM.updateDisplayBiome("paper-light"))
+        let paperOk = await popupStore.updateDisplayBiome("paper-light")
+        XCTAssertTrue(paperOk)
         let updatedPopup = try XCTUnwrap(findThemePopup(in: contentRoot))
         XCTAssertEqual(updatedPopup.selectedItem?.representedObject as? String, "paper-light")
 
-        // Simulate user picking "graphite" when the write fails -> popup must revert to "paper-light".
-        let graphiteIdx = try XCTUnwrap(popupVM.availableDisplayBiomes.firstIndex(of: "graphite"))
+        // Simulate user picking "graphite" when the write fails -> popup must revert to "paper-light" and surface error.
+        let graphiteIdx = try XCTUnwrap(popupStore.renderState.settingsTab.availableThemeOptions.firstIndex(where: { $0.slug == "graphite" }))
         updatedPopup.selectItem(at: graphiteIdx)
         if let action = updatedPopup.action {
             _ = updatedPopup.target?.perform(action, with: updatedPopup)
         }
-        XCTAssertEqual(popupVM.config.displayBiome, "minimal")
-        XCTAssertEqual(popupVM.config.displayColorScheme, "paper-light")
+        await popupStore.waitForPendingCommand()
+        XCTAssertEqual(popupStore.currentSnapshot.config.displayBiome, "minimal")
+        XCTAssertEqual(popupStore.currentSnapshot.config.displayColorScheme, "paper-light")
         XCTAssertEqual(updatedPopup.selectedItem?.representedObject as? String, "paper-light")
+        XCTAssertEqual(popupStore.renderState.chrome.headerFeedbackTone, .error)
     }
 
     @MainActor
@@ -722,16 +819,14 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
 
         try stack.vault.writeRecord(SpeakRecord(id: "d-1", kind: .dictation, text: "Hello from studio", createdAtMs: 1_700_000_000_000, durationMs: 900))
 
-        let vm = SpeakStudioViewModel(
+        let store = makeStudioStore(
+            dispatcher: stack.dispatcher,
             actions: SpeakUIActions(dispatcher: stack.dispatcher) { _ in throw OwoCtlError.invalidParams("unexpected RPC") },
             skin: stack.registry.currentSkin,
             config: stack.dispatcher.latestConfig,
-            permissionsProvider: { SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true) },
-            onUpdateSetting: { key, value in
-                try stack.dispatcher.applyLocalUserSetting(key: key, value: value)
-            }
+            permissionsProvider: { SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true) }
         )
-        let studioController = SpeakStudioWindowController(viewModel: vm)
+        let studioController = SpeakStudioWindowController(store: store)
 
         let openExp = expectation(description: "panel_open settings")
         stack.dispatcher.onPanelOpen = SpeakDetachedDispatch.bridgeToMainActorValue { [weak studioController] tab in
@@ -752,7 +847,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertEqual(openReply["tab"]?.stringValue, "settings")
         wait(for: [openExp], timeout: 2.0)
         XCTAssertTrue(studioController.isVisible)
-        XCTAssertEqual(vm.selectedTab, .settings)
+        XCTAssertEqual(store.renderState.chrome.selectedTab, .settings)
 
         let closeReply = try stack.dispatcher.dispatchRequest(method: "speak.panel_close", params: [:])
         XCTAssertEqual(closeReply["open"]?.boolValue, false)
@@ -761,14 +856,16 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
 
         // Offscreen PNG capture for `surface: "speak-panel"` (Boring vs Fun Strict Layout Invariant)
         let capturesDir = tmpDir.appendingPathComponent("panel-captures", isDirectory: true)
-        let snapshot = vm.makeCaptureSnapshot()
+        let boringSkin = NativeMinimalSkin(palette: .slateDark)
+        store.apply(skin: boringSkin)
+        let boringState = store.renderState
 
         let boringCap = try SpeakOffscreenRenderer.capture(
             request: CaptureRequest(surface: "speak-panel", includeLayoutRects: true),
-            skin: NativeMinimalSkin(palette: .slateDark),
+            skin: boringSkin,
             state: .idle,
             capturesRoot: capturesDir,
-            studioSnapshot: snapshot
+            studioRenderState: boringState
         )
         XCTAssertEqual(boringCap.width, 660)
         XCTAssertEqual(boringCap.height, 462)
@@ -783,12 +880,14 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertEqual(Darwin.lstat(boringCap.pngPath, &st), 0)
         XCTAssertEqual(st.st_mode & 0o777, 0o600)
 
+        let funSkin = PixelBiomeSkin(biome: .ancientTemple)
+        store.apply(skin: funSkin)
         let funCap = try SpeakOffscreenRenderer.capture(
             request: CaptureRequest(surface: "speak-panel", includeLayoutRects: true),
-            skin: PixelBiomeSkin(biome: .ancientTemple),
+            skin: funSkin,
             state: .idle,
             capturesRoot: capturesDir,
-            studioSnapshot: snapshot
+            studioRenderState: store.renderState
         )
         XCTAssertEqual(funCap.width, 660)
         XCTAssertEqual(funCap.height, 462)
@@ -835,13 +934,14 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         var createCount = 0
         let host = LazySpeakStudioWindowHost {
             createCount += 1
-            let vm = SpeakStudioViewModel(
+            let store = self.makeStudioStore(
+                dispatcher: stack.dispatcher,
                 actions: actions,
                 skin: liveSkin,
                 config: liveConfig,
                 onUpdateSetting: { _, _ in liveConfig }
             )
-            let created = SpeakStudioWindowController(viewModel: vm, isPanelVisible: { vm.isVisible }, isAppActive: { true })
+            let created = SpeakStudioWindowController(store: store, isPanelVisible: { store.renderState.chrome.isVisible }, isAppActive: { true })
             created.apply(state: liveState, activeMeeting: nil)
             return created
         }
@@ -865,15 +965,15 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertTrue(host.isInstantiated)
         XCTAssertEqual(createCount, 1)
         let created = try XCTUnwrap(host.currentController)
-        XCTAssertEqual(created.viewModel.selectedTab, .settings)
-        XCTAssertEqual(created.viewModel.skin.id, .pixelBiome)
-        XCTAssertEqual(created.viewModel.config, liveConfig)
-        XCTAssertEqual(created.viewModel.speakState, liveState)
+        XCTAssertEqual(created.store.renderState.chrome.selectedTab, .settings)
+        XCTAssertEqual(created.store.renderState.chrome.theme.skinID, .pixelBiome)
+        XCTAssertEqual(created.store.currentSnapshot.config, liveConfig)
+        XCTAssertEqual(created.store.currentSnapshot.speakState, liveState)
         XCTAssertTrue(created.isVisible)
 
         let postOpenState: SpeakState = .idle
         host.apply(state: postOpenState, activeMeeting: nil)
-        XCTAssertEqual(created.viewModel.speakState, postOpenState)
+        XCTAssertEqual(created.store.currentSnapshot.speakState, postOpenState)
 
         // Subsequent open/toggle/close reuse the single instance without re-instantiating.
         host.toggle(activateApp: false)
@@ -889,13 +989,14 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         var toggleCreateCount = 0
         let toggleHost = LazySpeakStudioWindowHost {
             toggleCreateCount += 1
-            let vm = SpeakStudioViewModel(
+            let store = self.makeStudioStore(
+                dispatcher: stack.dispatcher,
                 actions: actions,
                 skin: NativeMinimalSkin(),
                 config: .defaultConfig,
                 onUpdateSetting: { _, _ in .defaultConfig }
             )
-            return SpeakStudioWindowController(viewModel: vm, isPanelVisible: { vm.isVisible }, isAppActive: { true })
+            return SpeakStudioWindowController(store: store, isPanelVisible: { store.renderState.chrome.isVisible }, isAppActive: { true })
         }
         XCTAssertFalse(toggleHost.isInstantiated)
         toggleHost.toggle(activateApp: false)
