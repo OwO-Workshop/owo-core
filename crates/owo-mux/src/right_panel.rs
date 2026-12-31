@@ -25,7 +25,6 @@ use crate::render_target::{
     push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneQuad,
     SceneText, TextAlign, Z_MODAL, Z_MODAL_SCRIM, Z_PANEL, PIXEL_SCROLLBAR_WIDTH,
 };
-use crate::text_editor::{text_editor_point_to_visual, TextEditor};
 use crate::ChromeStyle;
 
 /// Standard workspace tabs when Monitor / Wire Inspector are inactive.
@@ -184,56 +183,33 @@ pub struct DictationEntry {
 
 pub use owo_ctl::artifacts::ArtifactEntry;
 
-/// Role/severity of a message card in the tab-less Contextual Agent right panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentLogKind {
-    Sys,
-    User,
-    Agent,
-    Err,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentLogLine {
-    pub kind: AgentLogKind,
-    pub text: String,
-}
-
 const CTX_AGENT_HDR_H: f64 = 40.0;
 const CTX_AGENT_SECTION_GAP: f64 = 10.0;
-const CTX_AGENT_LINE_HEIGHT: f64 = 15.0;
-const CTX_AGENT_CELL_WIDTH: f64 = 6.5;
-const CTX_AGENT_MAX_LINES: usize = 4;
-const CTX_AGENT_FOOTER_H: f64 = 24.0;
-const CTX_AGENT_MSG_LINE_H: f64 = 15.0;
-const CTX_AGENT_MSG_GAP: f64 = 8.0;
-const CTX_AGENT_MAX_LOG_LINES: usize = 12;
 
 /// Tab-less Contextual Agent panel state (`Figma 6:587` `RightPanel_ContextAgent (316px)`).
 ///
-/// Replaces the workspace `Tickets | Speak | Artifacts` tab strip for active `SessionKind::Print`
-/// sessions and hosts the embedded contextual PTY viewport plus live printer status.
+/// Replaces the workspace `Tickets | Speak | Artifacts` tab strip for active contextual surfaces
+/// (such as `SessionKind::Print`) and hosts live status above the embedded terminal slot owned by
+/// [`crate::terminal_workspace::TerminalWorkspace`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextualAgentState {
+    /// Device or surface identifier associated with this contextual panel.
     pub device_id: String,
+    /// Display name rendered in the contextual panel header and live-context card.
     pub session_name: String,
+    /// Short uppercase status badge displayed in the panel header.
     pub status_badge: String,
+    /// Primary live context status line.
     pub context_status_line: String,
+    /// Optional secondary telemetry line (e.g. nozzle/bed temperatures).
     pub context_temps_line: Option<String>,
+    /// Optional AMS filament swatches shown in the live context card.
     pub ams_slots: Vec<PrintAmsSlot>,
-    pub draft: TextEditor,
-    pub logs: Vec<AgentLogLine>,
-    /// Latest in-flight request ID for this printer (supersedes older responses).
-    pub latest_request_id: Option<u64>,
-    /// Vertical scroll offset in logical pixels retained for Contextual Agent layout helpers.
-    pub scroll_offset_px: f64,
-    /// When `true`, pins Contextual Agent layout helpers to the latest line.
-    pub follow_latest: bool,
-    /// Stable contextual surface key such as `print:<device_id>` or `buddy:workspace`.
+    /// Stable contextual surface key such as `print:<device_id>`.
     pub context_key: String,
-    /// Live `owo-ptyd` session backing the embedded terminal viewport.
+    /// Projected live `owo-ptyd` session id backing the embedded terminal slot.
     pub pty_session_id: Option<String>,
-    /// Compact agent+effort pill, e.g. `CLAUDE · LOW`.
+    /// Projected compact `AGENT · EFFORT` pill rendered while the embedded terminal attaches.
     pub agent_pill: String,
 }
 
@@ -253,49 +229,9 @@ impl ContextualAgentState {
             context_status_line: "Offline · waiting for owo-printd".to_owned(),
             context_temps_line: None,
             ams_slots: Vec::new(),
-            draft: TextEditor::new(),
-            logs: Vec::new(),
-            latest_request_id: None,
-            scroll_offset_px: 0.0,
-            follow_latest: true,
             pty_session_id: None,
             agent_pill: "AUTO · LOW".to_owned(),
         }
-    }
-
-    /// Creates a Buddy/workspace contextual agent state.
-    #[must_use]
-    pub fn for_buddy(session_name: impl Into<String>) -> Self {
-        let mut state = Self::for_print("workspace", session_name);
-        state.device_id = "workspace".to_owned();
-        state.context_key = "buddy:workspace".to_owned();
-        state.status_badge = "BUDDY".to_owned();
-        state.context_status_line = "Workspace helper".to_owned();
-        state
-    }
-
-    /// Removes any trailing `thinking_text` system status line before appending a new turn or reply.
-    pub fn strip_trailing_thinking(&mut self, thinking_text: &str) {
-        if self
-            .logs
-            .last()
-            .is_some_and(|l| l.kind == AgentLogKind::Sys && l.text == thinking_text)
-        {
-            self.logs.pop();
-        }
-    }
-
-    /// Appends a log card while enforcing `capacity` and pinning the feed to the latest message.
-    pub fn push_log(&mut self, kind: AgentLogKind, text: impl Into<String>, capacity: usize) {
-        self.logs.push(AgentLogLine {
-            kind,
-            text: text.into(),
-        });
-        if capacity > 0 && self.logs.len() > capacity {
-            let overflow = self.logs.len() - capacity;
-            self.logs.drain(0..overflow);
-        }
-        self.follow_latest = true;
     }
 
     fn context_card_height(&self, has_quip: bool) -> f64 {
@@ -314,117 +250,6 @@ impl ContextualAgentState {
             h += 17.0;
         }
         h
-    }
-
-    /// Computes the reserved lower band used to keep the live-context card above the PTY viewport.
-    fn input_geometry(&self, bounds: Rect) -> (Rect, Rect, f64, usize) {
-        let safe_w = if bounds.width.is_finite() {
-            bounds.width.max(24.0)
-        } else {
-            24.0
-        };
-        let safe_h = if bounds.height.is_finite() {
-            bounds.height.max(24.0)
-        } else {
-            24.0
-        };
-        let safe_x = if bounds.x.is_finite() { bounds.x } else { 0.0 };
-        let safe_y = if bounds.y.is_finite() { bounds.y } else { 0.0 };
-        let text_w = (safe_w - 20.0).max(16.0);
-        let max_cols = ((text_w / CTX_AGENT_CELL_WIDTH).floor() as usize).max(1);
-        let lines = self
-            .draft
-            .layout(max_cols)
-            .line_count()
-            .clamp(1, CTX_AGENT_MAX_LINES);
-        let desired_h = (lines as f64) * CTX_AGENT_LINE_HEIGHT + CTX_AGENT_FOOTER_H + 34.0;
-        let max_h = (safe_h - CTX_AGENT_HDR_H - 96.0).clamp(48.0, 140.0);
-        let min_h = 78.0_f64.min(max_h);
-        let composer_h = desired_h.clamp(min_h, max_h);
-        let composer_y = (safe_y + safe_h - composer_h).max(safe_y + CTX_AGENT_HDR_H + 8.0);
-        let composer_rect = Rect::new(safe_x, composer_y, safe_w, composer_h);
-        let rule_y = composer_rect.bottom() - CTX_AGENT_FOOTER_H;
-        let text_rect = Rect::new(
-            composer_rect.x + 10.0,
-            composer_rect.y + 10.0,
-            text_w,
-            (rule_y - (composer_rect.y + 10.0) - 6.0).max(CTX_AGENT_LINE_HEIGHT),
-        );
-        (composer_rect, text_rect, rule_y, max_cols)
-    }
-
-    fn empty_intro_text(&self) -> String {
-        format!(
-            "Ready for {}. Ask to check status, slice a model, pause/resume, or adjust temperatures.",
-            self.session_name
-        )
-    }
-
-    fn feed_message_height(text: &str, content_w: f64) -> f64 {
-        let max_chars = ((content_w - 20.0) / 6.3).floor().max(12.0) as usize;
-        let lines = wrap_multiline_text(text, max_chars, CTX_AGENT_MAX_LOG_LINES);
-        26.0 + (lines.len().max(1) as f64) * CTX_AGENT_MSG_LINE_H + 10.0
-    }
-
-    fn feed_content_height(&self, content_w: f64) -> f64 {
-        if self.logs.is_empty() {
-            let intro = self.empty_intro_text();
-            return Self::feed_message_height(&intro, content_w);
-        }
-        let mut virtual_y = 0.0;
-        let mut last_bottom = 0.0;
-        for entry in &self.logs {
-            let h = Self::feed_message_height(&entry.text, content_w);
-            last_bottom = virtual_y + h;
-            virtual_y += h + CTX_AGENT_MSG_GAP;
-        }
-        last_bottom
-    }
-
-    fn compute_feed_scroll_layout(
-        &self,
-        bounds: Rect,
-        composer_y: f64,
-        ctx_h: f64,
-    ) -> RightTabScrollLayout {
-        let ctx_y = bounds.y + CTX_AGENT_HDR_H + CTX_AGENT_SECTION_GAP;
-        let list_top = ctx_y + ctx_h + CTX_AGENT_SECTION_GAP;
-        let list_bottom = (composer_y - CTX_AGENT_SECTION_GAP).max(list_top);
-        let viewport_h = (list_bottom - list_top).max(0.0);
-        let raw_content_h = self.feed_content_height(bounds.width);
-        let scrollable = raw_content_h > viewport_h && viewport_h > 8.0;
-        let content_w = if scrollable {
-            (bounds.width - RIGHT_PANEL_SCROLLBAR_GUTTER).max(32.0)
-        } else {
-            bounds.width
-        };
-        let content_h = if scrollable {
-            self.feed_content_height(content_w)
-        } else {
-            raw_content_h
-        };
-        let max_scroll = (content_h - viewport_h).max(0.0);
-        let safe_offset = if self.scroll_offset_px.is_finite() {
-            self.scroll_offset_px.clamp(0.0, max_scroll)
-        } else {
-            0.0
-        };
-        let effective_scroll = if self.follow_latest {
-            max_scroll
-        } else {
-            safe_offset
-        };
-        RightTabScrollLayout {
-            content_w,
-            content_h,
-            viewport_h,
-            max_scroll,
-            scrollable,
-            effective_scroll,
-            list_top,
-            list_bottom,
-            preview_y: None,
-        }
     }
 }
 
@@ -757,39 +582,6 @@ impl RightPanelState {
         self.ctx_agent.is_some()
     }
 
-    /// Maps a logical viewport point inside `panel_rect` to the reserved lower-band coordinates,
-    /// if the contextual panel is active.
-    #[must_use]
-    pub fn ctx_agent_point_to_visual(
-        &self,
-        panel_rect: Rect,
-        pt: (f64, f64),
-    ) -> Option<(usize, usize, usize)> {
-        let agent = self.ctx_agent.as_ref()?;
-        let bounds = ctx_agent_inner_bounds(panel_rect)?;
-        let (_, text_rect, _, _) = agent.input_geometry(bounds);
-        Some(text_editor_point_to_visual(
-            &agent.draft,
-            text_rect,
-            CTX_AGENT_LINE_HEIGHT,
-            CTX_AGENT_CELL_WIDTH,
-            CTX_AGENT_MAX_LINES,
-            pt,
-        ))
-    }
-
-    /// Returns the monospace column budget for Contextual Agent layout helpers inside `panel_rect`.
-    #[must_use]
-    pub fn ctx_agent_max_cols(&self, panel_rect: Rect) -> usize {
-        let Some(agent) = self.ctx_agent.as_ref() else {
-            return 28;
-        };
-        let Some(bounds) = ctx_agent_inner_bounds(panel_rect) else {
-            return 28;
-        };
-        agent.input_geometry(bounds).3
-    }
-
     const fn tab_scroll_index(tab: RightPanelTab) -> usize {
         match tab {
             RightPanelTab::Tickets => 0,
@@ -798,12 +590,14 @@ impl RightPanelState {
         }
     }
 
-    /// Current vertical scroll offset in logical pixels for the active tab (or Contextual Agent layout helpers).
+    /// Current vertical scroll offset in logical pixels for the active tab (0 in contextual mode,
+    /// where scrolling is owned by the embedded terminal slot).
     #[must_use]
     pub const fn scroll_offset_px(&self) -> f64 {
-        match &self.ctx_agent {
-            Some(agent) => agent.scroll_offset_px,
-            None => self.scroll_offsets_px[Self::tab_scroll_index(self.active_tab)],
+        if self.ctx_agent.is_some() {
+            0.0
+        } else {
+            self.scroll_offsets_px[Self::tab_scroll_index(self.active_tab)]
         }
     }
 
@@ -813,40 +607,20 @@ impl RightPanelState {
         self.scroll_offsets_px[Self::tab_scroll_index(tab)]
     }
 
-    /// Sets vertical scroll offset in logical pixels for the active tab (or Contextual Agent layout helpers).
+    /// Sets vertical scroll offset in logical pixels for the active tab.
     pub fn set_scroll_offset_px(&mut self, offset_px: f64) {
-        if !offset_px.is_finite() {
+        if !offset_px.is_finite() || self.ctx_agent.is_some() {
             return;
         }
-        let clamped = offset_px.max(0.0);
-        if let Some(agent) = self.ctx_agent.as_mut() {
-            agent.scroll_offset_px = clamped;
-            agent.follow_latest = false;
-        } else {
-            self.scroll_offsets_px[Self::tab_scroll_index(self.active_tab)] = clamped;
-        }
+        self.scroll_offsets_px[Self::tab_scroll_index(self.active_tab)] = offset_px.max(0.0);
     }
 
-    /// Computes maximum vertical scroll offset in logical pixels for the active tab or
-    /// Contextual Agent layout helpers within `panel_bounds`.
+    /// Computes maximum vertical scroll offset in logical pixels for the active tab within
+    /// `panel_bounds` (`0.0` in contextual mode where the embedded terminal scrolls itself).
     #[must_use]
     pub fn max_scroll_px(&self, panel_bounds: Rect) -> f64 {
-        if let Some(agent) = self.ctx_agent.as_ref() {
-            if !self.is_open {
-                return 0.0;
-            }
-            let Some(bounds) = ctx_agent_inner_bounds(panel_bounds) else {
-                return 0.0;
-            };
-            let has_quip = self
-                .buddy_quip
-                .as_deref()
-                .is_some_and(|q| !q.trim().is_empty());
-            let (composer_rect, _, _, _) = agent.input_geometry(bounds);
-            let ctx_h = agent.context_card_height(has_quip);
-            return agent
-                .compute_feed_scroll_layout(bounds, composer_rect.y, ctx_h)
-                .max_scroll;
+        if self.ctx_agent.is_some() {
+            return 0.0;
         }
         let Some((_, list_top, inner_w, max_y)) =
             self.panel_list_region(self.active_tab, panel_bounds)
@@ -857,33 +631,10 @@ impl RightPanelState {
             .max_scroll
     }
 
-    /// Scrolls the active tab (or Contextual Agent layout helpers) vertically by `delta_px`
-    /// (positive scrolls down) clamped to `0..=max_scroll_px`.
+    /// Scrolls the active tab vertically by `delta_px` (positive scrolls down) clamped to
+    /// `0..=max_scroll_px`.
     pub fn scroll_by_px(&mut self, delta_px: f64, panel_bounds: Rect) -> f64 {
         if self.ctx_agent.is_some() {
-            if !delta_px.is_finite() {
-                return self.ctx_agent.as_ref().map_or(0.0, |a| {
-                    if a.scroll_offset_px.is_finite() {
-                        a.scroll_offset_px.max(0.0)
-                    } else {
-                        0.0
-                    }
-                });
-            }
-            let max_scroll = self.max_scroll_px(panel_bounds);
-            if let Some(agent) = self.ctx_agent.as_mut() {
-                let base = if agent.follow_latest {
-                    max_scroll
-                } else if agent.scroll_offset_px.is_finite() {
-                    agent.scroll_offset_px.clamp(0.0, max_scroll)
-                } else {
-                    0.0
-                };
-                let next = (base + delta_px).clamp(0.0, max_scroll);
-                agent.scroll_offset_px = next;
-                agent.follow_latest = max_scroll <= 0.5 || (max_scroll - next) <= 2.0;
-                return next;
-            }
             return 0.0;
         }
         let idx = Self::tab_scroll_index(self.active_tab);
@@ -3645,9 +3396,8 @@ impl RightPanelState {
             .filter(|q| !q.is_empty());
         let ctx_y = hdr_y + CTX_AGENT_HDR_H + CTX_AGENT_SECTION_GAP;
         let ctx_h = agent.context_card_height(quip_opt.is_some());
-        let (composer_rect, _text_rect, _rule_y, _max_cols) = agent.input_geometry(bounds);
 
-        if ctx_y + ctx_h <= composer_rect.y {
+        if ctx_y + ctx_h + 30.0 <= bounds.bottom() {
             sink.scene.push_quad(
                 SceneQuad::new(
                     "right_ctx_agent_context",
@@ -4208,8 +3958,8 @@ mod tests {
     }
 
     #[test]
-    fn contextual_agent_replaces_workspace_tabs_and_scrolls() {
-        use super::{AgentLogKind, AgentLogLine, ContextualAgentState, RightPanelState};
+    fn contextual_agent_replaces_workspace_tabs() {
+        use super::{ContextualAgentState, RightPanelState};
         use crate::print_view::PrintAmsSlot;
         use crate::render_target::{ColorRgba, Rect, RenderScene};
 
@@ -4236,16 +3986,6 @@ mod tests {
                 remaining_pct: None,
             },
         ];
-        for i in 0..10 {
-            agent.logs.push(AgentLogLine {
-                kind: if i % 2 == 0 {
-                    AgentLogKind::User
-                } else {
-                    AgentLogKind::Agent
-                },
-                text: format!("Turn {i}: inspect nozzle temperature and AMS slot status."),
-            });
-        }
         panel.ctx_agent = Some(agent);
 
         let bounds = Rect::new(8.0, 8.0, 316.0, 760.0);
@@ -4327,7 +4067,7 @@ mod tests {
                 &mut compact_hits,
             );
             let _ = panel.max_scroll_px(Rect::new(8.0, 8.0, 316.0, h));
-            let _ = panel.ctx_agent_point_to_visual(Rect::new(8.0, 8.0, 316.0, h), (40.0, 40.0));
+            let _ = panel.ctx_agent_terminal_rect(Rect::new(8.0, 8.0, 316.0, h));
         }
     }
 

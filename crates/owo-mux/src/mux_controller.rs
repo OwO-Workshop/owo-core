@@ -141,16 +141,6 @@ pub enum InputWakeAction {
     NoOp,
 }
 
-fn is_pure_pty_key_action(action: &str) -> bool {
-    matches!(
-        action,
-        "text:pty_stream" | "text:ctx_agent_terminal" | "text:helper_terminal"
-    ) || action.ends_with("->pty")
-        || action.ends_with("->pty_kill_line")
-        || action.ends_with("->ctx_agent_terminal")
-        || action.ends_with("->helper_terminal")
-}
-
 /// Classifies the AppKit wake action for an input batch by comparing pre/post local UI snapshots.
 #[must_use]
 fn classify_input_wake_action(
@@ -190,16 +180,7 @@ fn classify_input_wake_action(
             InjectEvent::Text { .. } | InjectEvent::KeyTap { .. } | InjectEvent::KeyDown { .. }
         )
     });
-    if all_key_down_or_text
-        && outcome
-            .dispatched
-            .iter()
-            .all(|d| is_pure_pty_key_action(&d.action) || d.action == "key_down:escape")
-        && outcome
-            .dispatched
-            .iter()
-            .any(|d| is_pure_pty_key_action(&d.action))
-    {
+    if all_key_down_or_text && outcome.pure_pty_key_batch {
         return InputWakeAction::RecordPtyActivityOnly;
     }
     InputWakeAction::MarkDirty
@@ -424,11 +405,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxController<T, C, B>
     fn capture_local_ui_snapshot(&self) -> LocalUiInputSnapshot {
         let now_ms = self.runtime.now_ms();
         let shell = self.runtime.shell();
-        let term = shell.terminal();
-        let (scroll_offset, term_generation) =
-            term.with_vt(|vt| (vt.scroll_offset(), vt.generation()));
+        let (scroll_offset, term_generation) = shell.focused_terminal_vt_snapshot();
         LocalUiInputSnapshot {
-            attached: shell.any_pty_input_active() || term.is_attached(),
+            attached: shell.any_pty_input_active() || shell.terminal().is_attached(),
             scroll_offset,
             overlay_fp: shell.terminal_overlay_fingerprint(),
             focused_panel: shell.focused_panel(),
@@ -1908,7 +1887,7 @@ mod tests {
             display_awake_active: false,
             screensaver_phase: ScreensaverPhase::Inactive,
         };
-        let make_outcome = |actions: &[&str]| ShellInjectOutcome {
+        let make_outcome = |actions: &[&str], pure_pty_key_batch: bool| ShellInjectOutcome {
             dispatched: actions
                 .iter()
                 .map(|a| DispatchedInput {
@@ -1930,52 +1909,37 @@ mod tests {
             auth_popover_open: false,
             right_panel_open: false,
             hold_delete_triggered: false,
+            pure_pty_key_batch,
         };
 
         let text_ev = [InjectEvent::Text {
             text: "a".to_owned(),
         }];
-        for action in [
-            "text:pty_stream",
-            "text:ctx_agent_terminal",
-            "text:helper_terminal",
-        ] {
-            assert_eq!(
-                classify_input_wake_action(
-                    &text_ev,
-                    &make_outcome(&[action]),
-                    base_snap,
-                    base_snap,
-                    false,
-                ),
-                InputWakeAction::RecordPtyActivityOnly
-            );
-        }
+        assert_eq!(
+            classify_input_wake_action(
+                &text_ev,
+                &make_outcome(&["text:pty_stream"], true),
+                base_snap,
+                base_snap,
+                false,
+            ),
+            InputWakeAction::RecordPtyActivityOnly
+        );
         let tap_ev = [InjectEvent::KeyTap {
             key: "Enter".to_owned(),
             modifiers: Vec::new(),
             count: 1,
         }];
-        for action in [
-            "key_tap:enter->pty",
-            "key_tap:backspace->pty",
-            "ctrl:c->pty",
-            "alt:b->pty",
-            "chord:cmd+backspace->pty_kill_line",
-            "key_tap:enter->ctx_agent_terminal",
-            "ctrl:c->helper_terminal",
-        ] {
-            assert_eq!(
-                classify_input_wake_action(
-                    &tap_ev,
-                    &make_outcome(&[action]),
-                    base_snap,
-                    base_snap,
-                    false,
-                ),
-                InputWakeAction::RecordPtyActivityOnly
-            );
-        }
+        assert_eq!(
+            classify_input_wake_action(
+                &tap_ev,
+                &make_outcome(&["key_tap:enter->pty"], true),
+                base_snap,
+                base_snap,
+                false,
+            ),
+            InputWakeAction::RecordPtyActivityOnly
+        );
         let esc_ev = [
             InjectEvent::KeyDown {
                 key: "Escape".to_owned(),
@@ -1990,7 +1954,7 @@ mod tests {
         assert_eq!(
             classify_input_wake_action(
                 &esc_ev,
-                &make_outcome(&["key_down:escape", "key_tap:escape->pty"]),
+                &make_outcome(&["key_down:escape", "key_tap:escape->pty"], true),
                 base_snap,
                 base_snap,
                 false,
@@ -2004,7 +1968,7 @@ mod tests {
         assert_eq!(
             classify_input_wake_action(
                 &key_up_ev,
-                &make_outcome(&["key_up:a"]),
+                &make_outcome(&["key_up:a"], false),
                 base_snap,
                 base_snap,
                 true,
@@ -2014,7 +1978,7 @@ mod tests {
         assert_eq!(
             classify_input_wake_action(
                 &key_up_ev,
-                &make_outcome(&["key_up:a"]),
+                &make_outcome(&["key_up:a"], false),
                 base_snap,
                 base_snap,
                 false,
@@ -2028,7 +1992,7 @@ mod tests {
         assert_eq!(
             classify_input_wake_action(
                 &cmd_key_up_ev,
-                &make_outcome(&["key_up:k"]),
+                &make_outcome(&["key_up:k"], false),
                 base_snap,
                 base_snap,
                 true,
@@ -2049,7 +2013,7 @@ mod tests {
             assert_eq!(
                 classify_input_wake_action(
                     &text_ev,
-                    &make_outcome(&["text:pty_stream"]),
+                    &make_outcome(&["text:pty_stream"], true),
                     base_snap,
                     changed,
                     false,
@@ -2061,7 +2025,7 @@ mod tests {
         assert_eq!(
             classify_input_wake_action(
                 &text_ev,
-                &make_outcome(&["text:command_palette"]),
+                &make_outcome(&["text:command_palette"], false),
                 base_snap,
                 base_snap,
                 false,
@@ -2071,7 +2035,7 @@ mod tests {
         assert_eq!(
             classify_input_wake_action(
                 &tap_ev,
-                &make_outcome(&["key_tap:pageup->scroll"]),
+                &make_outcome(&["key_tap:pageup->scroll"], false),
                 base_snap,
                 base_snap,
                 false,
@@ -2089,13 +2053,210 @@ mod tests {
         assert_eq!(
             classify_input_wake_action(
                 &click_ev,
-                &make_outcome(&["text:pty_stream"]),
+                &make_outcome(&["text:pty_stream"], true),
                 base_snap,
                 base_snap,
                 false,
             ),
             InputWakeAction::MarkDirty
         );
+    }
+
+    #[test]
+    fn handle_input_defers_pre_echo_uniformly_for_primary_and_contextual_terminal_slots()
+    -> TestResult {
+        use std::os::unix::net::UnixStream;
+
+        let mut controller = demo_controller()?;
+        let (p_client, _p_peer) = UnixStream::pair()?;
+        controller
+            .runtime_mut()
+            .shell_mut()
+            .attach_active_pty_stream(p_client)?;
+        controller.runtime_mut().build_scene(1_440, 900, 1.0)?;
+
+        let mut sink = RecordingHostEffectExecutor::new();
+        let text_batch = InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::Text { text: "a".into() }],
+            ..InjectBatchParams::default()
+        };
+        let primary_out = controller.handle_input(&text_batch, 1_440, 900, false, &mut sink);
+        assert!(primary_out.result?.pure_pty_key_batch);
+        assert_eq!(
+            primary_out.wake_action,
+            InputWakeAction::RecordPtyActivityOnly,
+            "attached primary PTY typing must defer pre-echo repaint"
+        );
+
+        // Mount and focus a Print contextual PTY slot and verify identical wake classification.
+        let pv_payload = serde_json::json!({
+            "device_id": "h2c",
+            "device_name": "Bambu H2C",
+            "state": "printing",
+            "stage": "Printing",
+            "progress_pct": 50
+        });
+        let pv = crate::print_view::PrintViewState::from_state_payload(
+            pv_payload.as_object().ok_or("pv obj")?,
+        )
+        .ok_or("valid pv")?;
+        let (c_client, mut c_peer) = UnixStream::pair()?;
+        let (mut p_peer, c_client) = (_p_peer, c_client);
+        {
+            let shell = controller.runtime_mut().shell_mut();
+            shell.surfaces_mut().insert_print_view(pv);
+            shell.left_rail_mut().upsert_surface_tile(
+                crate::surface_registry::print_tile_from_rail_args(
+                    "print:h2c",
+                    "Bambu H2C",
+                    "printing",
+                ),
+            );
+            assert!(shell.select_session("print:h2c"));
+            shell.bind_contextual_pty_session("print:h2c", "ctx-h2c", Some("CLAUDE · LOW"));
+            shell.attach_pty_stream_for_session("ctx-h2c", c_client)?;
+            shell.right_panel_mut().ctx_agent_focused = true;
+        }
+        controller.runtime_mut().build_scene(1_440, 900, 1.0)?;
+        let ctx_out = controller.handle_input(&text_batch, 1_440, 900, false, &mut sink);
+        assert!(ctx_out.result?.pure_pty_key_batch);
+        assert_eq!(
+            ctx_out.wake_action,
+            InputWakeAction::RecordPtyActivityOnly,
+            "attached contextual PTY typing must defer pre-echo repaint via structured slot dispatch"
+        );
+
+        // Positive contextual KeyTap chords: Enter, Ctrl+C, and [KeyDown(Escape), KeyTap(Escape)].
+        let key_enter = InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "Enter".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            }],
+            ..InjectBatchParams::default()
+        };
+        let enter_out = controller.handle_input(&key_enter, 1_440, 900, false, &mut sink);
+        assert!(enter_out.result?.pure_pty_key_batch);
+        assert_eq!(enter_out.wake_action, InputWakeAction::RecordPtyActivityOnly);
+
+        let key_ctrl_c = InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "c".into(),
+                modifiers: vec!["ctrl".into()],
+                count: 1,
+            }],
+            ..InjectBatchParams::default()
+        };
+        let ctrl_c_out = controller.handle_input(&key_ctrl_c, 1_440, 900, false, &mut sink);
+        assert!(ctrl_c_out.result?.pure_pty_key_batch);
+        assert_eq!(ctrl_c_out.wake_action, InputWakeAction::RecordPtyActivityOnly);
+
+        let esc_pair = InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyDown {
+                    key: "Escape".into(),
+                    modifiers: Vec::new(),
+                },
+                InjectEvent::KeyTap {
+                    key: "Escape".into(),
+                    modifiers: Vec::new(),
+                    count: 1,
+                },
+            ],
+            ..InjectBatchParams::default()
+        };
+        let esc_out = controller.handle_input(&esc_pair, 1_440, 900, false, &mut sink);
+        assert!(esc_out.result?.pure_pty_key_batch);
+        assert_eq!(esc_out.wake_action, InputWakeAction::RecordPtyActivityOnly);
+
+        // Negative counterexamples on contextual slot: PageUp scrollback, Cmd+F open search,
+        // and typing into search MUST produce pure_pty_key_batch=false and MarkDirty.
+        let page_up = InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "PageUp".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            }],
+            ..InjectBatchParams::default()
+        };
+        let page_out = controller.handle_input(&page_up, 1_440, 900, false, &mut sink);
+        assert!(!page_out.result?.pure_pty_key_batch);
+        assert_eq!(page_out.wake_action, InputWakeAction::MarkDirty);
+
+        let cmd_f = InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "f".into(),
+                modifiers: vec!["cmd".into()],
+                count: 1,
+            }],
+            ..InjectBatchParams::default()
+        };
+        let search_open_out = controller.handle_input(&cmd_f, 1_440, 900, false, &mut sink);
+        assert!(!search_open_out.result?.pure_pty_key_batch);
+        assert_eq!(search_open_out.wake_action, InputWakeAction::MarkDirty);
+
+        let search_type_out = controller.handle_input(&text_batch, 1_440, 900, false, &mut sink);
+        assert!(!search_type_out.result?.pure_pty_key_batch);
+        assert_eq!(search_type_out.wake_action, InputWakeAction::MarkDirty);
+
+        // Close search, then verify BuddyModalContext attached vs detached pre-echo parity.
+        let esc_close = InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "Escape".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            }],
+            ..InjectBatchParams::default()
+        };
+        let _ = controller.handle_input(&esc_close, 1_440, 900, false, &mut sink);
+
+        let (b_client, mut b_peer) = UnixStream::pair()?;
+        let open_buddy = InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "k".into(),
+                modifiers: vec!["cmd".into()],
+                count: 2,
+            }],
+            ..InjectBatchParams::default()
+        };
+        let _ = controller.handle_input(&open_buddy, 1_440, 900, false, &mut sink).result?;
+        {
+            let shell = controller.runtime_mut().shell_mut();
+            shell.bind_contextual_pty_session("buddy:workspace", "ctx-buddy", Some("CODEX · LOW"));
+            shell.attach_pty_stream_for_session("ctx-buddy", b_client)?;
+        }
+        controller.runtime_mut().build_scene(1_440, 900, 1.0)?;
+        let buddy_out = controller.handle_input(&text_batch, 1_440, 900, false, &mut sink);
+        assert!(buddy_out.result?.pure_pty_key_batch);
+        assert_eq!(buddy_out.wake_action, InputWakeAction::RecordPtyActivityOnly);
+
+        // Detached contextual slot must NOT defer repaint (pure_pty_key_batch == false).
+        {
+            let shell = controller.runtime_mut().shell_mut();
+            if let Some(term) = shell.terminal_for_session_mut("ctx-buddy") {
+                term.detach_stream();
+            }
+        }
+        let buddy_detached = controller.handle_input(&text_batch, 1_440, 900, false, &mut sink);
+        assert!(!buddy_detached.result?.pure_pty_key_batch);
+        assert_eq!(buddy_detached.wake_action, InputWakeAction::MarkDirty);
+
+        let mut buf = [0u8; 16];
+        let n_p = std::io::Read::read(&mut p_peer, &mut buf)?;
+        assert_eq!(&buf[..n_p], b"a");
+        let n_c = std::io::Read::read(&mut c_peer, &mut buf)?;
+        assert_eq!(&buf[..n_c], b"a\r\x03\x1b");
+        let n_b = std::io::Read::read(&mut b_peer, &mut buf)?;
+        assert_eq!(&buf[..n_b], b"a");
+        Ok(())
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! Connects directly to a local `AF_UNIX` `socketpair` FD handed off by `owod` `stream.open`
 //! (`0%` hub CPU on the data path, strictly zero IP networking for Zone B1 compliance).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -24,10 +24,14 @@ use crate::render_target::{
     ColorRgba, PIXEL_SCROLLBAR_WIDTH, PixelScrollbarParams, Rect, RenderScene, SceneQuad,
     SceneText, TextAlign, Z_PANEL, push_pixel_scrollbar,
 };
+use crate::terminal_input::{
+    TerminalKey, TerminalKeyEventKind, encode_focus_event, encode_key_event, is_appkit_function_pua,
+};
 pub use crate::terminal_input::{TerminalModifiers, TerminalMouseAction, TerminalMouseButton};
 use crate::terminal_link::{link_at_slot, same_link_target_slot};
 use crate::terminal_surface::{
-    OwOMetalSurface, main_frame_rect, sanitize_pane, telemetry_frame_rect,
+    OwOMetalSurface, SurfaceScrollAction, grid_dims_for_content_rect, main_frame_rect,
+    sanitize_pane, telemetry_frame_rect,
 };
 use crate::terminal_vt::{
     CellView, FeedMode, GhosttyVt, TermModes, UnderlineStyle, VtEvent, sanitize_terminal_title,
@@ -331,7 +335,7 @@ impl TerminalSession {
     /// Attaches `stream` + `decoder` to a [`PtyWorkerPool`] shard, feeding `initial_bytes`
     /// either through `decoder` (`initial_is_raw_replay == false`) or directly in
     /// `FeedMode::Replay` (`initial_is_raw_replay == true`) atomically before shard registration.
-    pub fn attach_stream_pooled_with_initial(
+    fn attach_stream_pooled_with_initial(
         &mut self,
         pool: &Arc<PtyWorkerPool>,
         stream: UnixStream,
@@ -380,7 +384,7 @@ impl TerminalSession {
     }
     /// Drains queued [`VtEvent`]s emitted by a [`PtyWorkerPool`] shard, refreshes cached metadata,
     /// and reconciles viewport selection/search state.
-    pub fn sync_from_slot(&mut self) {
+    fn sync_from_slot(&mut self) {
         let mut events = Vec::new();
         self.surface.slot().drain_events(&mut events);
         if !events.is_empty() {
@@ -453,12 +457,12 @@ impl TerminalSession {
         self.pending_clipboard_store.take()
     }
     /// Drains the latest OSC 7 `(path, host)` working-directory change emitted by the terminal, if any.
-    pub fn take_pending_cwd_change(&mut self) -> Option<(String, String)> {
+    fn take_pending_cwd_change(&mut self) -> Option<(String, String)> {
         self.pending_cwd_change.take()
     }
     /// Returns `true` (and clears the flag) when an OSC 0/2 title, OSC 7501 status, or OSC 133
     /// command event updated this screen since the previous sync (zero-alloc steady state).
-    pub fn take_pending_title_signal_dirty(&mut self) -> bool {
+    fn take_pending_title_signal_dirty(&mut self) -> bool {
         std::mem::replace(&mut self.title_signal_dirty, false)
     }
     /// Latest active command string reported via `OSC 133;B/C`, cleared on `OSC 133;A/D` or reset.
@@ -468,7 +472,7 @@ impl TerminalSession {
     }
     /// Active `OSC 7501` / `OSC 21337` program status title when non-Clear and non-empty.
     #[must_use]
-    pub fn active_program_title(&self) -> Option<&str> {
+    fn active_program_title(&self) -> Option<&str> {
         let ps = self.last_program_status()?;
         if ps.state == ProgramStatusState::Clear {
             return None;
@@ -741,8 +745,8 @@ impl TerminalSession {
     pub fn set_session_name(&mut self, name: impl Into<String>) {
         self.session_name = name.into();
     }
-    /// Updates whether this terminal's [`SessionSlot`] is currently the visible active tab.
-    pub fn set_pool_active(&mut self, active: bool) {
+    /// Updates whether this terminal's [`SessionSlot`] is currently visible in a workspace slot.
+    fn set_pool_active(&mut self, active: bool) {
         self.slot().set_active(active);
     }
     /// Returns `true` when this terminal's PTY stream is owned by a [`PtyWorkerPool`] shard.
@@ -892,7 +896,7 @@ impl TerminalSession {
     /// any socket reads or VT parsing on Thread 1.
     ///
     /// Returns `(active_bytes, bg_bytes, status_changed)`.
-    pub fn sync_pooled_output(&mut self) -> Result<(usize, usize, bool), TerminalError> {
+    fn sync_pooled_output(&mut self) -> Result<(usize, usize, bool), TerminalError> {
         if self.pool_handle.is_none() {
             return Ok((0, 0, false));
         }
@@ -1736,22 +1740,415 @@ fn telemetry_gauge_color(pct: u8, base_tone: TelemetryTone, theme: &ResolvedThem
     }
 }
 
-/// Owns every live and parked terminal session for one mux shell.
+/// Default dimensions for a newly created embedded contextual terminal before its viewport is known.
+const CONTEXTUAL_DEFAULT_DIMS: (u16, u16) = (40, 16);
+
+/// Inner border inset applied around embedded contextual terminal surfaces.
+const EMBEDDED_SURFACE_INSET: f64 = 2.0;
+
+fn embedded_terminal_content_rect(outer: Rect) -> Rect {
+    let p = sanitize_pane(outer);
+    Rect::new(
+        p.x + EMBEDDED_SURFACE_INSET,
+        p.y + EMBEDDED_SURFACE_INSET,
+        (p.width - EMBEDDED_SURFACE_INSET * 2.0).max(0.0),
+        (p.height - EMBEDDED_SURFACE_INSET * 2.0).max(0.0),
+    )
+}
+
+fn embedded_grid_dims(outer: Rect, metrics: TerminalCellMetrics) -> (u16, u16) {
+    let (cols, rows) = grid_dims_for_content_rect(embedded_terminal_content_rect(outer), metrics);
+    (cols.max(8), rows.max(4))
+}
+
+fn point_in_rect(rect: Rect, pt: (f64, f64), strict: bool) -> bool {
+    if strict {
+        pt.0 >= rect.x
+            && pt.0 < rect.x + rect.width
+            && pt.1 >= rect.y
+            && pt.1 < rect.y + rect.height
+    } else {
+        pt.0 >= rect.x
+            && pt.0 <= rect.x + rect.width
+            && pt.1 >= rect.y
+            && pt.1 <= rect.y + rect.height
+    }
+}
+
+/// Placement slot hosting a visible or interactive terminal inside [`TerminalWorkspace`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TerminalSlotId {
+    /// Center primary session viewport (`terminal_viewport` / `terminal_pane`).
+    Primary,
+    /// Right-panel embedded contextual agent viewport (`ctx_agent_terminal`).
+    RightPanelContext,
+    /// Buddy modal embedded contextual agent viewport (`helper_terminal`).
+    BuddyModalContext,
+}
+
+/// Visibility and viewport geometry specification for one slot in [`TerminalWorkspace::sync_slots`].
+#[derive(Debug, Clone, Copy)]
+pub struct SlotViewSpec<'a> {
+    /// Target placement slot.
+    pub slot: TerminalSlotId,
+    /// Contextual surface key bound to an embedded slot (`None` hides the slot; ignored for `Primary`).
+    pub context_key: Option<&'a str>,
+    /// Outer logical rect of the slot viewport when visible.
+    pub outer_rect: Option<Rect>,
+    /// Whether this slot's local VT grid should synchronize to `outer_rect` and report resize needs.
+    pub sync_grid: bool,
+}
+
+/// Result of synchronizing slot visibility and geometry in [`TerminalWorkspace::sync_slots`].
+#[derive(Debug, Clone, Default)]
+pub struct SlotSyncOutcome {
+    /// True when any visible embedded slot resized its local VT grid.
+    pub any_local_resize: bool,
+    /// Attached contextual slots whose grid dims should be synchronized with `owo-ptyd`.
+    pub resized: Vec<ResizeRequest>,
+}
+
+/// Immutable read snapshot of one placement slot inside [`TerminalWorkspace`].
+pub struct SlotSnapshot<'a> {
+    /// Placement slot identifier.
+    pub slot: TerminalSlotId,
+    /// Live session id currently mounted in this slot, if any.
+    pub session_id: Option<&'a str>,
+    /// Borrowed [`TerminalSession`] mounted in this slot, if present.
+    pub session: Option<&'a TerminalSession>,
+    /// Last synced outer logical viewport rect of this slot.
+    pub outer_rect: Option<Rect>,
+    /// Last synced inner grid content rect of this slot.
+    pub content_rect: Option<Rect>,
+    /// Whether this slot is currently visible on screen.
+    pub visible: bool,
+}
+
+impl SlotSnapshot<'_> {
+    /// Computes the logical cursor rectangle inside `content_rect` lazily on demand so hot-path
+    /// slot lookups never acquire the `GhosttyVt` mutex unnecessarily.
+    #[must_use]
+    pub fn cursor_viewport_rect(&self) -> Option<Rect> {
+        let term = self.session?;
+        let rect = self.content_rect?;
+        term.surface().cursor_viewport_rect_in_rect(rect)
+    }
+}
+
+/// Transient UI reset scope executed uniformly across all sessions by [`WorkspaceConfig::ResetTransient`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceTransientReset {
+    /// Clears hovered hyperlink state across primary and contextual sessions.
+    ClearHover,
+    /// Ends active pointer selection drags across primary and contextual sessions.
+    PointerUp,
+    /// Closes open `⌘F` search bars across primary and contextual sessions.
+    CloseAllSearches,
+    /// Clears active inline IME preedit text across primary and contextual sessions.
+    ClearImePreedit,
+    /// Clears hover, IME preedit, and transient pointer gestures across all sessions on window blur.
+    WindowBlur,
+}
+
+/// Workspace-wide broadcast configuration or lifecycle operation for [`TerminalWorkspace::apply_config`].
+pub enum WorkspaceConfig<'a> {
+    /// Broadcasts resolved theme palette colors to every session and future sessions.
+    Theme(&'a ResolvedTheme),
+    /// Broadcasts measured cell metrics to every session and future sessions.
+    CellMetrics(TerminalCellMetrics),
+    /// Broadcasts host CPU/RAM/SSD telemetry to every session and future sessions.
+    HostTelemetry(TelemetryStripData),
+    /// Installs the sharded [`PtyWorkerPool`] used for newly attached streams.
+    PtyPool(Arc<PtyWorkerPool>),
+    /// Updates default `context_agent.agent` and `context_agent.effort` preferences.
+    ContextAgent {
+        /// Configured agent preference (`"auto"`, `"off"`, `"claude"`, etc.).
+        agent: &'a str,
+        /// Configured reasoning/speed effort (`"low"`, `"medium"`, `"high"`).
+        effort: &'a str,
+    },
+    /// Detaches every attached PTY stream across primary and contextual sessions.
+    DetachAll,
+    /// Resets transient pointer/hover/search/IME state across every session.
+    ResetTransient(WorkspaceTransientReset),
+    /// Syncs pooled [`SessionSlot`] VT state for every currently visible slot before rendering.
+    SyncVisibleFromSlots,
+}
+
+/// Stream attachment descriptor for [`TerminalWorkspace::attach_stream`].
+pub struct AttachStreamSpec<'a> {
+    /// Target session id (`""` targets the active primary session).
+    pub session_id: &'a str,
+    /// Display name seeded when creating a fresh session entry.
+    pub session_name: &'a str,
+    /// Framed or live replay decoder for the stream.
+    pub decoder: ReplayFrameDecoder,
+    /// Pre-drained initial replay/framed bytes fed atomically before shard registration.
+    pub initial_bytes: &'a [u8],
+    /// Whether `initial_bytes` are raw replay bytes (vs `OWOR` framed bytes).
+    pub initial_is_raw_replay: bool,
+}
+
+/// Contextual binding and ensure-gating mutation for [`TerminalWorkspace::mutate_contextual`].
+#[derive(Debug, Clone, Copy)]
+pub enum ContextualOp<'a> {
+    /// Checks whether `context_key` should emit a new idempotent `EnsureContextual` RPC right now.
+    TryBeginEnsure {
+        /// Stable contextual surface key (`print:<device_id>`, `buddy:workspace`, etc.).
+        context_key: &'a str,
+        /// Current monotonic shell clock in milliseconds for retry-backoff gating.
+        now_ms: u64,
+        /// Optional current outer viewport rect to compute initial `(cols, rows)`.
+        pane_rect: Option<Rect>,
+    },
+    /// Clears the in-flight ensure marker so a manual reset can re-ensure immediately.
+    AllowReensure(&'a str),
+    /// Binds `context_key` to live `session_id` with optional explicit `agent_pill`.
+    Bind {
+        /// Stable contextual surface key.
+        context_key: &'a str,
+        /// Live `owo-ptyd` session id.
+        session_id: &'a str,
+        /// Optional resolved `AGENT · EFFORT` pill string.
+        agent_pill: Option<&'a str>,
+    },
+    /// Clears the contextual binding for `context_key`, removing and detaching its session.
+    ClearKey(&'a str),
+    /// Clears whichever contextual binding maps to `session_id`, removing and detaching its session.
+    ClearSession(&'a str),
+    /// Records a failed `session_create` ensure for `context_key` with retry backoff deadline.
+    FailEnsure {
+        /// Stable contextual surface key.
+        context_key: &'a str,
+        /// Monotonic clock deadline before retrying ensure.
+        retry_after_ms: u64,
+    },
+}
+
+/// Result returned by [`TerminalWorkspace::mutate_contextual`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextualOpResult {
+    /// Mutation completed with no additional payload.
+    Done,
+    /// Ensure was suppressed (`agent == "off"`, already bound, in-flight, or in backoff).
+    EnsureSkipped,
+    /// Ensure was admitted and marked in-flight with computed geometry and agent preferences.
+    EnsureAllowed {
+        /// Computed initial column count for `session_create`.
+        cols: u16,
+        /// Computed initial row count for `session_create`.
+        rows: u16,
+        /// Configured contextual agent preference.
+        agent: String,
+        /// Configured contextual effort preference.
+        effort: String,
+    },
+    /// A contextual binding was cleared, returning the removed `session_id` if one existed.
+    ClearedSession(Option<String>),
+}
+
+/// Combined drain result returned by [`TerminalWorkspace::poll`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspacePollOutcome {
+    /// Bytes drained from visible slots (primary + visible contextual slots).
+    pub active_bytes: usize,
+    /// Bytes drained from hidden primary or hidden contextual sessions.
+    pub bg_bytes: usize,
+    /// Whether any session changed link/attach/event status.
+    pub status_changed: bool,
+    /// Pending OSC 52 clipboard store from the active/focused slot, if any.
+    pub clipboard_copy: Option<String>,
+}
+
+/// Operations on a terminal slot's in-terminal `⌘F` search bar.
+#[derive(Debug, Clone, Copy)]
+pub enum TerminalSearchOp<'a> {
+    /// Opens the search bar.
+    Open,
+    /// Closes the search bar.
+    Close,
+    /// Appends text to the current search query.
+    Append(&'a str),
+    /// Deletes the trailing Unicode scalar character from the search query.
+    PopChar,
+    /// Clears the search query while leaving the bar open.
+    Clear,
+    /// Advances to the next match.
+    Next,
+    /// Moves to the previous match.
+    Prev,
+}
+
+/// Unified input command routed to any terminal slot via [`TerminalWorkspace::dispatch_slot_input`].
+#[derive(Debug)]
+pub enum TerminalSlotInput<'a> {
+    /// Typed text or pasted clipboard/dropped text.
+    Text {
+        /// Raw UTF-8 payload.
+        text: &'a str,
+        /// When `true`, applies bracketed paste framing (`?2004h`).
+        is_paste: bool,
+        /// Whether Shift is currently held (used by Kitty keyboard encoding).
+        shift_held: bool,
+        /// Press vs Repeat event kind.
+        key_event_kind: TerminalKeyEventKind,
+    },
+    /// Encoded terminal key event (`Press`, `Repeat`, or `Release`).
+    Key {
+        /// Canonical terminal key identifier.
+        key: TerminalKey,
+        /// Active modifier flags.
+        mods: TerminalModifiers,
+        /// Press, Repeat, or Release event kind.
+        kind: TerminalKeyEventKind,
+    },
+    /// Raw bytes written directly to the PTY after scrolling to bottom and clearing selection.
+    RawBytes(&'a [u8]),
+    /// `PageUp` / `PageDown`: forwards encoded key in alt-screen or with modifiers, else scrolls viewport.
+    PageScroll {
+        /// `true` for PageUp, `false` for PageDown.
+        is_up: bool,
+        /// Active modifier flags.
+        mods: TerminalModifiers,
+        /// Press or Repeat event kind.
+        kind: TerminalKeyEventKind,
+        /// Viewport scrollback delta lines when handled locally.
+        lines: isize,
+    },
+    /// Mouse wheel / trackpad scroll at logical coordinate `pt`.
+    Scroll {
+        /// Pointer coordinates in logical window points.
+        pt: (f64, f64),
+        /// Horizontal scroll delta.
+        dx: f64,
+        /// Vertical scroll delta.
+        dy: f64,
+        /// Active modifier flags.
+        mods: TerminalModifiers,
+    },
+    /// Primary pointer press starting selection capture inside the slot.
+    PointerDown {
+        /// Pointer coordinates in logical window points.
+        pt: (f64, f64),
+        /// Active modifier flags.
+        mods: TerminalModifiers,
+        /// Whether Shift is held to extend an existing selection.
+        shift_held: bool,
+    },
+    /// Pointer drag movement while the slot is selecting.
+    PointerDrag {
+        /// Pointer coordinates in logical window points.
+        pt: (f64, f64),
+        /// Active modifier flags.
+        mods: TerminalModifiers,
+    },
+    /// Pointer click (`count >= 1`) updating multi-click or shift-extended selection.
+    PointerClick {
+        /// Pointer coordinates in logical window points.
+        pt: (f64, f64),
+        /// Click count (`1`, `2`, `3`).
+        count: u8,
+        /// Active modifier flags.
+        mods: TerminalModifiers,
+        /// Whether Shift is held.
+        shift_held: bool,
+    },
+    /// Pointer hover movement updating link highlight (and clearing hover on other slots).
+    PointerHover {
+        /// Pointer coordinates in logical window points.
+        pt: (f64, f64),
+    },
+    /// Window focus-in (`true`) or focus-out (`false`) `?1004` notification.
+    WindowFocus(bool),
+    /// In-terminal `⌘F` search bar mutation.
+    Search(TerminalSearchOp<'a>),
+    /// Selects all visible terminal text.
+    SelectAll,
+    /// Clears any active selection, reporting [`TerminalSlotInputOutcome::SelectionCleared`] when non-empty.
+    ClearSelection,
+    /// Clears terminal scrollback (`Cmd+Alt+K`).
+    ClearScrollback,
+    /// Sets or clears inline IME composition preedit text (`None` clears across every slot).
+    SetImePreedit(Option<String>),
+}
+
+/// Structured outcome returned by [`TerminalWorkspace::dispatch_slot_input`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalSlotInputOutcome {
+    /// Target slot had no bound/attached session or the operation was a no-op.
+    NoOp,
+    /// Interactive bytes were written directly to an attached PTY.
+    PtyWritten {
+        /// Number of bytes accepted by the PTY write queue.
+        bytes: usize,
+    },
+    /// Local viewport UI state changed (search, selection, scrollback, hover, IME, etc.).
+    LocalChanged,
+    /// Pointer scroll resulted in local scrollback, sub-line accumulation, or PTY mouse wheel bytes.
+    Scrolled {
+        /// New scrollback offset when scrolled locally (`None` on sub-line accumulation or PTY bytes).
+        offset: Option<usize>,
+        /// `true` when scroll bytes were forwarded to the PTY.
+        pty_bytes: bool,
+    },
+    /// An active non-empty selection was cleared.
+    SelectionCleared,
+    /// Pointer click completed with optional multi-click count or shift-extend state.
+    Clicked {
+        /// Multi-click count (`Some(2)` / `Some(3)`) when a word/line selection occurred.
+        multi_count: Option<u8>,
+        /// `true` when Shift+Click extended an existing selection.
+        shift_extended: bool,
+    },
+    /// Attached PTY write returned an I/O error.
+    WriteError(String),
+}
+
+/// Rendering descriptor for [`TerminalWorkspace::append_embedded_slot_scene`].
+pub struct EmbeddedSlotRender<'a> {
+    /// Embedded contextual slot to render (`RightPanelContext` or `BuddyModalContext`).
+    pub slot: TerminalSlotId,
+    /// Quad ID emitted for the embedded terminal background surface.
+    pub bg_id: &'a str,
+    /// Base z-layer for the embedded surface (`Z_PANEL` or `Z_MODAL + 1`).
+    pub base_z: u8,
+    /// Focus, blink, and placeholder options.
+    pub opts: TerminalRenderOptions<'a>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SlotRecord {
+    context_key: Option<String>,
+    outer_rect: Option<Rect>,
+    content_rect: Option<Rect>,
+}
+
+/// Owns every live and parked terminal session (primary and contextual) behind one uniform
+/// slot visibility, focus, geometry, pool-wakeup, polling, and input interface.
 pub struct TerminalWorkspace {
-    sessions: std::collections::HashMap<String, TerminalSession>,
+    sessions: HashMap<String, TerminalSession>,
     active_session_id: String,
     missing_active_fallback: TerminalSession,
-    cell_metrics: crate::raster::TerminalCellMetrics,
-    theme_palette: Option<crate::palette::ResolvedTheme>,
+    primary_slot: SlotRecord,
+    right_panel_slot: SlotRecord,
+    buddy_modal_slot: SlotRecord,
+    context_agent_pref: String,
+    context_agent_effort: String,
+    contextual_ensure_keys: HashSet<String>,
+    contextual_pty_by_key: BTreeMap<String, String>,
+    contextual_pill_by_key: BTreeMap<String, String>,
+    contextual_ensure_backoff_until: HashMap<String, u64>,
+    cell_metrics: TerminalCellMetrics,
+    theme_palette: Option<ResolvedTheme>,
     host_telemetry: TelemetryStripData,
     dims: (u16, u16),
     live_workspace: bool,
     clock: crate::clock::MuxClock,
-    pty_pool: Option<std::sync::Arc<crate::pty_pool::PtyWorkerPool>>,
+    pty_pool: Option<Arc<PtyWorkerPool>>,
 }
 
 impl TerminalWorkspace {
-    /// Creates a workspace with one blank or demo session as the active tab.
+    /// Creates a workspace with one blank or demo session mounted in [`TerminalSlotId::Primary`].
     #[must_use]
     pub fn new(active_session_id: impl Into<String>, live_workspace: bool) -> Self {
         let active_session_id = active_session_id.into();
@@ -1760,14 +2157,23 @@ impl TerminalWorkspace {
         } else {
             TerminalSession::default_80x24(active_session_id.clone())
         };
-        let mut sessions = std::collections::HashMap::new();
-        session.set_pool_active(true);
+        let mut sessions = HashMap::new();
+        session.set_pool_active(!active_session_id.is_empty());
         sessions.insert(active_session_id.clone(), session);
         Self {
             sessions,
             active_session_id,
             missing_active_fallback: TerminalSession::default_empty_80x24(""),
-            cell_metrics: crate::raster::TerminalCellMetrics::default(),
+            primary_slot: SlotRecord::default(),
+            right_panel_slot: SlotRecord::default(),
+            buddy_modal_slot: SlotRecord::default(),
+            context_agent_pref: "auto".to_owned(),
+            context_agent_effort: "low".to_owned(),
+            contextual_ensure_keys: HashSet::new(),
+            contextual_pty_by_key: BTreeMap::new(),
+            contextual_pill_by_key: BTreeMap::new(),
+            contextual_ensure_backoff_until: HashMap::new(),
+            cell_metrics: TerminalCellMetrics::default(),
             theme_palette: None,
             host_telemetry: TelemetryStripData::default(),
             dims: (80, 24),
@@ -1778,8 +2184,103 @@ impl TerminalWorkspace {
     }
 
     #[must_use]
-    pub fn active_session_id(&self) -> &str {
+    #[cfg(test)]
+    fn active_session_id(&self) -> &str {
         &self.active_session_id
+    }
+
+    fn slot_record(&self, slot: TerminalSlotId) -> &SlotRecord {
+        match slot {
+            TerminalSlotId::Primary => &self.primary_slot,
+            TerminalSlotId::RightPanelContext => &self.right_panel_slot,
+            TerminalSlotId::BuddyModalContext => &self.buddy_modal_slot,
+        }
+    }
+
+    fn slot_record_mut(&mut self, slot: TerminalSlotId) -> &mut SlotRecord {
+        match slot {
+            TerminalSlotId::Primary => &mut self.primary_slot,
+            TerminalSlotId::RightPanelContext => &mut self.right_panel_slot,
+            TerminalSlotId::BuddyModalContext => &mut self.buddy_modal_slot,
+        }
+    }
+
+    fn primary_slot_is_live(&self) -> bool {
+        !self.active_session_id.is_empty()
+            || self
+                .sessions
+                .get("")
+                .is_some_and(TerminalSession::is_attached)
+    }
+
+    fn slot_session_id(&self, slot: TerminalSlotId) -> Option<&str> {
+        match slot {
+            TerminalSlotId::Primary => self
+                .primary_slot_is_live()
+                .then_some(self.active_session_id.as_str()),
+            TerminalSlotId::RightPanelContext => self
+                .right_panel_slot
+                .context_key
+                .as_deref()
+                .and_then(|key| self.contextual_pty_by_key.get(key))
+                .map(String::as_str),
+            TerminalSlotId::BuddyModalContext => self
+                .buddy_modal_slot
+                .context_key
+                .as_deref()
+                .and_then(|key| self.contextual_pty_by_key.get(key))
+                .map(String::as_str),
+        }
+    }
+
+    fn visible_session_ids(&self) -> [Option<&str>; 3] {
+        [
+            self.slot_session_id(TerminalSlotId::Primary),
+            self.slot_session_id(TerminalSlotId::RightPanelContext),
+            self.slot_session_id(TerminalSlotId::BuddyModalContext),
+        ]
+    }
+
+    fn is_session_visible(&self, session_id: &str) -> bool {
+        if session_id.is_empty() && !self.primary_slot_is_live() {
+            return false;
+        }
+        self.visible_session_ids()
+            .into_iter()
+            .flatten()
+            .any(|vis| vis == session_id)
+    }
+
+    fn is_contextual_session_id(&self, session_id: &str) -> bool {
+        self.contextual_pty_by_key
+            .values()
+            .any(|sid| sid == session_id)
+    }
+
+    fn default_agent_pill(&self) -> String {
+        format!(
+            "{} · {}",
+            self.context_agent_pref.to_ascii_uppercase(),
+            self.context_agent_effort.to_ascii_uppercase()
+        )
+    }
+
+    fn reconcile_pool_activity(&mut self) {
+        let primary = self
+            .primary_slot_is_live()
+            .then(|| self.active_session_id.clone());
+        let right = self
+            .slot_session_id(TerminalSlotId::RightPanelContext)
+            .map(str::to_owned);
+        let buddy = self
+            .slot_session_id(TerminalSlotId::BuddyModalContext)
+            .map(str::to_owned);
+        for (id, session) in &mut self.sessions {
+            let active = primary.as_deref() == Some(id.as_str())
+                || right.as_deref() == Some(id.as_str())
+                || buddy.as_deref() == Some(id.as_str());
+            session.set_pool_active(active);
+        }
     }
 
     fn restore_active_session(&mut self) {
@@ -1789,9 +2290,11 @@ impl TerminalWorkspace {
         let id = self.active_session_id.clone();
         let mut fresh = self.fresh_session(&id);
         self.apply_shared_defaults(&mut fresh);
+        fresh.set_pool_active(!id.is_empty());
         self.sessions.insert(id, fresh);
     }
 
+    /// Borrows the active primary [`TerminalSession`].
     #[must_use]
     pub fn active_session(&self) -> &TerminalSession {
         match self.sessions.get(&self.active_session_id) {
@@ -1800,6 +2303,7 @@ impl TerminalWorkspace {
         }
     }
 
+    /// Mutably borrows the active primary [`TerminalSession`], restoring it if evicted.
     pub fn active_session_mut(&mut self) -> &mut TerminalSession {
         self.restore_active_session();
         let id = self.active_session_id.clone();
@@ -1811,36 +2315,24 @@ impl TerminalWorkspace {
         &mut self.missing_active_fallback
     }
 
+    /// Borrows any primary or contextual [`TerminalSession`] by `session_id`.
     #[must_use]
     pub fn session(&self, session_id: &str) -> Option<&TerminalSession> {
         self.sessions.get(session_id)
     }
 
+    /// Mutably borrows any primary or contextual [`TerminalSession`] by `session_id`.
     pub fn session_mut(&mut self, session_id: &str) -> Option<&mut TerminalSession> {
         self.sessions.get_mut(session_id)
     }
 
-    pub fn insert_session(&mut self, session: TerminalSession) {
-        self.insert_session_owned(session);
-    }
-
-    fn apply_shared_defaults(&mut self, session: &mut TerminalSession) {
+    fn apply_shared_defaults(&self, session: &mut TerminalSession) {
         session.set_cell_metrics(self.cell_metrics);
         if let Some(theme) = self.theme_palette.as_ref() {
             session.set_theme_colors(theme);
         }
         session.set_telemetry(self.host_telemetry);
         session.with_vt_mut(|vt| vt.set_clock(self.clock.clone()));
-    }
-
-    fn insert_session_owned(&mut self, mut session: TerminalSession) {
-        self.apply_shared_defaults(&mut session);
-        let id = session.session_id().to_owned();
-        session.set_pool_active(id == self.active_session_id);
-        if let Some(prev) = self.sessions.insert(id, session) {
-            let mut prev = prev;
-            prev.detach_stream();
-        }
     }
 
     fn fresh_session(&self, session_id: &str) -> TerminalSession {
@@ -1861,30 +2353,11 @@ impl TerminalWorkspace {
         }
     }
 
-    /// Selects `session_id` as the sole pool-active session, creating it when missing.
-    pub fn select_active(&mut self, session_id: &str) -> &mut TerminalSession {
-        if let Some(prev) = self.sessions.get_mut(&self.active_session_id) {
-            prev.set_pool_active(false);
-        }
+    fn ensure_session(&mut self, session_id: &str) -> &mut TerminalSession {
         if !self.sessions.contains_key(session_id) {
             let mut fresh = self.fresh_session(session_id);
             self.apply_shared_defaults(&mut fresh);
-            self.sessions.insert(session_id.to_owned(), fresh);
-        }
-        self.active_session_id = session_id.to_owned();
-        if let Some(active) = self.sessions.get_mut(session_id) {
-            active.set_pool_active(true);
-            let _ = active.sync_pooled_output();
-        }
-        self.enforce_pool_active_exclusivity();
-        self.active_session_mut()
-    }
-
-    pub fn ensure_session(&mut self, session_id: &str) -> &mut TerminalSession {
-        if !self.sessions.contains_key(session_id) {
-            let mut fresh = self.fresh_session(session_id);
-            self.apply_shared_defaults(&mut fresh);
-            fresh.set_pool_active(session_id == self.active_session_id);
+            fresh.set_pool_active(self.is_session_visible(session_id));
             self.sessions.insert(session_id.to_owned(), fresh);
         }
         if let Some(session) = self.sessions.get_mut(session_id) {
@@ -1893,52 +2366,1095 @@ impl TerminalWorkspace {
         &mut self.missing_active_fallback
     }
 
-    fn enforce_pool_active_exclusivity(&mut self) {
-        let active = self.active_session_id.clone();
-        for (id, session) in self.sessions.iter_mut() {
-            session.set_pool_active(id == &active);
+    /// Selects `session_id` into [`TerminalSlotId::Primary`] while preserving pool activity
+    /// on every visible contextual slot.
+    pub fn select_active(&mut self, session_id: &str) -> &mut TerminalSession {
+        if !self.sessions.contains_key(session_id) {
+            let mut fresh = self.fresh_session(session_id);
+            self.apply_shared_defaults(&mut fresh);
+            self.sessions.insert(session_id.to_owned(), fresh);
         }
+        self.active_session_id = session_id.to_owned();
+        self.reconcile_pool_activity();
+        if let Some(active) = self.sessions.get_mut(session_id) {
+            if let Err(err) = active.sync_pooled_output() {
+                eprintln!("owo-mux select_active pooled sync error ({session_id}): {err}");
+            }
+        }
+        self.active_session_mut()
     }
 
-    pub fn set_theme_colors(&mut self, theme: &crate::palette::ResolvedTheme) {
-        self.theme_palette = Some(theme.clone());
-        for session in self.sessions.values_mut() {
-            session.set_theme_colors(theme);
+    /// Attaches a live `UnixStream` to a primary or contextual session, sizing contextual
+    /// sessions to their slot geometry and activating the [`PtyWorkerPool`] slot automatically
+    /// whenever the session occupies any visible slot.
+    pub fn attach_stream(
+        &mut self,
+        stream: UnixStream,
+        spec: AttachStreamSpec<'_>,
+    ) -> Result<(), TerminalError> {
+        let target_id = if spec.session_id.is_empty() {
+            self.active_session_id.clone()
+        } else {
+            spec.session_id.to_owned()
+        };
+        let is_primary_active = target_id == self.active_session_id;
+        let is_contextual = !is_primary_active && self.is_contextual_session_id(&target_id);
+        let contextual_outer = if is_contextual {
+            self.contextual_outer_rect_for_session(&target_id)
+        } else {
+            None
+        };
+        let is_active = is_primary_active || self.is_session_visible(&target_id);
+        let pool_opt = self.pty_pool.clone();
+        let theme_opt = self.theme_palette.clone();
+        let metrics = self.cell_metrics;
+        let host_tele = self.host_telemetry;
+        let (target_cols, target_rows) = if let Some(outer) = contextual_outer {
+            embedded_grid_dims(outer, metrics)
+        } else if is_contextual {
+            CONTEXTUAL_DEFAULT_DIMS
+        } else {
+            let active = self.active_session();
+            (active.cols(), active.rows())
+        };
+
+        let existed = self.sessions.contains_key(&target_id);
+        let entry = if is_primary_active {
+            self.active_session_mut()
+        } else {
+            self.ensure_session(&target_id)
+        };
+        if !existed {
+            if !spec.session_name.is_empty() {
+                entry.set_session_name(spec.session_name);
+            }
+            entry.set_telemetry(TelemetryStripData {
+                ctx_pct: None,
+                five_h_pct: None,
+                seven_d_pct: None,
+                pace_delta_pct: None,
+                cpu_pct: host_tele.cpu_pct,
+                ram_pct: host_tele.ram_pct,
+                ssd_pct: host_tele.ssd_pct,
+                link_offline: false,
+            });
         }
+        if (!existed && !is_primary_active) || is_contextual {
+            if let Err(err) = entry.resize(target_cols, target_rows) {
+                eprintln!("owo-mux attach_stream initial resize error ({target_id}): {err}");
+            }
+            entry.surface_mut().set_cell_metrics(metrics);
+            if let Some(outer) = contextual_outer {
+                entry
+                    .surface_mut()
+                    .set_grid_content_rect(embedded_terminal_content_rect(outer));
+            }
+        }
+        if let Some(pool) = pool_opt.as_ref() {
+            entry.attach_stream_pooled_with_initial(
+                pool,
+                stream,
+                spec.decoder,
+                spec.initial_bytes,
+                spec.initial_is_raw_replay,
+                is_active,
+            )?;
+        } else {
+            entry.attach_stream_with_decoder(stream, spec.decoder)?;
+            if !spec.initial_bytes.is_empty() {
+                if spec.initial_is_raw_replay {
+                    entry.feed_replay_bytes(spec.initial_bytes);
+                } else if let Err(err) = entry.feed_framed_bytes(spec.initial_bytes) {
+                    entry.detach_stream();
+                    return Err(err);
+                }
+            }
+        }
+        if let Some(theme) = theme_opt.as_ref() {
+            entry.set_theme_colors(theme);
+        }
+        let mut tele = *entry.telemetry();
+        tele.link_offline = false;
+        entry.set_telemetry(tele);
+        self.reconcile_pool_activity();
+        Ok(())
     }
 
-    pub fn set_cell_metrics(&mut self, metrics: crate::raster::TerminalCellMetrics) {
-        self.cell_metrics = metrics;
-        for session in self.sessions.values_mut() {
-            session.set_cell_metrics(metrics);
+    fn contextual_outer_rect_for_session(&self, session_id: &str) -> Option<Rect> {
+        for slot in [
+            TerminalSlotId::BuddyModalContext,
+            TerminalSlotId::RightPanelContext,
+        ] {
+            if self.slot_session_id(slot) == Some(session_id) {
+                return self.slot_record(slot).outer_rect;
+            }
         }
+        None
     }
 
-    pub fn set_host_telemetry(&mut self, telemetry: TelemetryStripData) {
-        self.host_telemetry = telemetry;
-        for session in self.sessions.values_mut() {
-            let mut next = *session.telemetry();
-            next.cpu_pct = telemetry.cpu_pct;
-            next.ram_pct = telemetry.ram_pct;
-            next.ssd_pct = telemetry.ssd_pct;
-            session.set_telemetry(next);
+    fn contextual_outer_rect_for_key(&self, context_key: &str) -> Option<Rect> {
+        for slot in [
+            TerminalSlotId::BuddyModalContext,
+            TerminalSlotId::RightPanelContext,
+        ] {
+            let rec = self.slot_record(slot);
+            if rec.context_key.as_deref() == Some(context_key) {
+                return rec.outer_rect;
+            }
         }
+        None
     }
 
-    /// Updates the default grid `(cols, rows)` for future sessions and resizes every existing
-    /// session accepted by `pred`, ignoring individual per-session resize errors.
-    pub fn resize_sessions_where(
+    /// Synchronizes visibility, context-key mounts, and per-slot viewport geometry across
+    /// primary and embedded contextual slots, automatically reconciling [`PtyWorkerPool`] activity.
+    ///
+    /// When `force_resize` is `true`, attached contextual slots with `sync_grid == true` report
+    /// a [`ResizeRequest`] even if their local grid dims already match (used on initial attach
+    /// and explicit `Cmd+R` refresh); steady-state calls allocate zero `ResizeRequest`s when dims
+    /// are unchanged.
+    pub fn sync_slots(&mut self, specs: &[SlotViewSpec<'_>], force_resize: bool) -> SlotSyncOutcome {
+        let mut outcome = SlotSyncOutcome::default();
+        let metrics = self.cell_metrics;
+        for spec in specs {
+            match spec.slot {
+                TerminalSlotId::Primary => {
+                    self.primary_slot.outer_rect = spec.outer_rect;
+                    let content = spec
+                        .outer_rect
+                        .map(|outer| self.active_session().grid_content_rect(outer));
+                    self.primary_slot.content_rect = content;
+                    if let Some(rect) = content {
+                        if let Some(term) = self.sessions.get_mut(&self.active_session_id) {
+                            term.surface_mut().set_grid_content_rect(rect);
+                        }
+                    }
+                }
+                TerminalSlotId::RightPanelContext | TerminalSlotId::BuddyModalContext => {
+                    let content = spec.outer_rect.map(embedded_terminal_content_rect);
+                    {
+                        let rec = self.slot_record_mut(spec.slot);
+                        rec.context_key = spec.context_key.map(str::to_owned);
+                        rec.outer_rect = spec.outer_rect;
+                        rec.content_rect = content;
+                    }
+                    let sid = spec
+                        .context_key
+                        .and_then(|key| self.contextual_pty_by_key.get(key))
+                        .cloned();
+                    if let (Some(sid), Some(outer), Some(content)) = (sid, spec.outer_rect, content)
+                    {
+                        if let Some(term) = self.sessions.get_mut(&sid) {
+                            term.surface_mut().set_cell_metrics(metrics);
+                            term.surface_mut().set_grid_content_rect(content);
+                            if spec.sync_grid {
+                                let (cols, rows) = embedded_grid_dims(outer, metrics);
+                                let cur = (term.cols(), term.rows());
+                                if cur != (cols, rows) {
+                                    match term.resize(cols, rows) {
+                                        Ok(req) => {
+                                            outcome.any_local_resize = true;
+                                            if term.is_attached() {
+                                                outcome.resized.push(req);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            eprintln!(
+                                                "owo-mux contextual slot resize error ({sid}): {err}"
+                                            );
+                                        }
+                                    }
+                                } else if force_resize && term.is_attached() {
+                                    let (xpixel, ypixel) =
+                                        terminal_pixel_dims_with_metrics(cols, rows, metrics);
+                                    outcome.resized.push(ResizeRequest {
+                                        session_id: sid,
+                                        cols,
+                                        rows,
+                                        xpixel,
+                                        ypixel,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.reconcile_pool_activity();
+        outcome
+    }
+
+    /// Resizes the active primary session (and all non-contextual primary sessions when
+    /// `sync_all_primary` is `true`) without ever mutating embedded contextual slot dimensions.
+    pub fn resize_primary(
         &mut self,
         cols: u16,
         rows: u16,
-        mut pred: impl FnMut(&str) -> bool,
-    ) {
-        self.dims = (cols, rows);
-        for (id, session) in &mut self.sessions {
-            if pred(id) {
-                let _ = session.resize(cols, rows);
+        sync_all_primary: bool,
+    ) -> Result<ResizeRequest, TerminalError> {
+        let req = self.active_session_mut().resize(cols, rows)?;
+        if sync_all_primary {
+            self.dims = (cols, rows);
+            let ctx_ids: HashSet<String> = self.contextual_pty_by_key.values().cloned().collect();
+            let active_id = self.active_session_id.clone();
+            for (id, session) in &mut self.sessions {
+                if id != &active_id && !ctx_ids.contains(id) {
+                    if let Err(err) = session.resize(cols, rows) {
+                        eprintln!("owo-mux background primary resize error ({id}): {err}");
+                    }
+                }
             }
         }
+        Ok(req)
+    }
+
+    /// Applies workspace-wide broadcast configuration, pool installation, or transient UI reset.
+    pub fn apply_config(&mut self, cfg: WorkspaceConfig<'_>) {
+        match cfg {
+            WorkspaceConfig::Theme(theme) => {
+                self.theme_palette = Some(theme.clone());
+                for session in self.sessions.values_mut() {
+                    session.set_theme_colors(theme);
+                }
+            }
+            WorkspaceConfig::CellMetrics(metrics) => {
+                self.cell_metrics = metrics;
+                for session in self.sessions.values_mut() {
+                    session.set_cell_metrics(metrics);
+                }
+            }
+            WorkspaceConfig::HostTelemetry(telemetry) => {
+                self.host_telemetry = telemetry;
+                for session in self.sessions.values_mut() {
+                    let mut next = *session.telemetry();
+                    next.cpu_pct = telemetry.cpu_pct;
+                    next.ram_pct = telemetry.ram_pct;
+                    next.ssd_pct = telemetry.ssd_pct;
+                    session.set_telemetry(next);
+                }
+            }
+            WorkspaceConfig::PtyPool(pool) => {
+                self.pty_pool = Some(pool);
+            }
+            WorkspaceConfig::ContextAgent { agent, effort } => {
+                self.context_agent_pref = agent.to_owned();
+                self.context_agent_effort = effort.to_owned();
+            }
+            WorkspaceConfig::DetachAll => {
+                for session in self.sessions.values_mut() {
+                    session.detach_stream();
+                }
+            }
+            WorkspaceConfig::ResetTransient(kind) => {
+                for session in self.sessions.values_mut() {
+                    match kind {
+                        WorkspaceTransientReset::ClearHover => {
+                            session.surface_mut().clear_hover();
+                        }
+                        WorkspaceTransientReset::PointerUp => {
+                            session.surface_mut().handle_pointer_up();
+                        }
+                        WorkspaceTransientReset::CloseAllSearches => {
+                            session.surface_mut().close_search();
+                        }
+                        WorkspaceTransientReset::ClearImePreedit => {
+                            session.surface_mut().set_ime_preedit(None);
+                        }
+                        WorkspaceTransientReset::WindowBlur => {
+                            session.surface_mut().clear_hover();
+                            session.surface_mut().set_ime_preedit(None);
+                            session.surface_mut().reset_transient_gestures();
+                        }
+                    }
+                }
+            }
+            WorkspaceConfig::SyncVisibleFromSlots => {
+                let ids: [Option<String>; 3] = [
+                    self.slot_session_id(TerminalSlotId::Primary)
+                        .map(str::to_owned),
+                    self.slot_session_id(TerminalSlotId::RightPanelContext)
+                        .map(str::to_owned),
+                    self.slot_session_id(TerminalSlotId::BuddyModalContext)
+                        .map(str::to_owned),
+                ];
+                for sid in ids.into_iter().flatten() {
+                    if let Some(session) = self.sessions.get_mut(&sid) {
+                        if session.is_pooled() {
+                            session.sync_from_slot();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Applies a contextual binding or ensure-gating mutation and reconciles pool activity.
+    pub fn mutate_contextual(&mut self, op: ContextualOp<'_>) -> ContextualOpResult {
+        match op {
+            ContextualOp::TryBeginEnsure {
+                context_key,
+                now_ms,
+                pane_rect,
+            } => {
+                if self.context_agent_pref.eq_ignore_ascii_case("off")
+                    || self.contextual_pty_by_key.contains_key(context_key)
+                    || self
+                        .contextual_ensure_backoff_until
+                        .get(context_key)
+                        .is_some_and(|&until| now_ms < until)
+                    || !self.contextual_ensure_keys.insert(context_key.to_owned())
+                {
+                    return ContextualOpResult::EnsureSkipped;
+                }
+                let outer = pane_rect.or_else(|| self.contextual_outer_rect_for_key(context_key));
+                let (cols, rows) = outer.map_or(CONTEXTUAL_DEFAULT_DIMS, |rect| {
+                    embedded_grid_dims(rect, self.cell_metrics)
+                });
+                ContextualOpResult::EnsureAllowed {
+                    cols,
+                    rows,
+                    agent: self.context_agent_pref.clone(),
+                    effort: self.context_agent_effort.clone(),
+                }
+            }
+            ContextualOp::AllowReensure(context_key) => {
+                self.contextual_ensure_keys.remove(context_key);
+                ContextualOpResult::Done
+            }
+            ContextualOp::Bind {
+                context_key,
+                session_id,
+                agent_pill,
+            } => {
+                self.contextual_ensure_keys.remove(context_key);
+                self.contextual_ensure_backoff_until.remove(context_key);
+                self.contextual_pty_by_key
+                    .insert(context_key.to_owned(), session_id.to_owned());
+                if let Some(explicit) = agent_pill.map(str::trim).filter(|s| !s.is_empty()) {
+                    self.contextual_pill_by_key
+                        .insert(context_key.to_owned(), explicit.to_owned());
+                }
+                self.reconcile_pool_activity();
+                ContextualOpResult::Done
+            }
+            ContextualOp::ClearKey(context_key) => {
+                let removed = self.contextual_pty_by_key.remove(context_key);
+                if let Some(ref sid) = removed {
+                    // Preserve a promoted session that has already been selected into Primary.
+                    if self.active_session_id != *sid {
+                        let _ = self.remove_session(sid);
+                    }
+                }
+                self.contextual_ensure_keys.remove(context_key);
+                self.contextual_ensure_backoff_until.remove(context_key);
+                self.contextual_pill_by_key.remove(context_key);
+                self.reconcile_pool_activity();
+                ContextualOpResult::ClearedSession(removed)
+            }
+            ContextualOp::ClearSession(session_id) => {
+                let key = self
+                    .contextual_pty_by_key
+                    .iter()
+                    .find_map(|(k, v)| (v == session_id).then(|| k.clone()));
+                if let Some(key) = key {
+                    self.mutate_contextual(ContextualOp::ClearKey(&key))
+                } else {
+                    ContextualOpResult::ClearedSession(None)
+                }
+            }
+            ContextualOp::FailEnsure {
+                context_key,
+                retry_after_ms,
+            } => {
+                let res = self.mutate_contextual(ContextualOp::ClearKey(context_key));
+                self.contextual_ensure_backoff_until
+                    .insert(context_key.to_owned(), retry_after_ms);
+                res
+            }
+        }
+    }
+
+    /// Returns `(bound_session_id, effective_agent_pill)` for `context_key`.
+    #[must_use]
+    pub fn contextual_binding(&self, context_key: &str) -> (Option<&str>, String) {
+        let sid = self
+            .contextual_pty_by_key
+            .get(context_key)
+            .map(String::as_str);
+        let pill = self
+            .contextual_pill_by_key
+            .get(context_key)
+            .cloned()
+            .unwrap_or_else(|| self.default_agent_pill());
+        (sid, pill)
+    }
+
+    /// Iterates every live `(context_key, session_id)` contextual binding.
+    pub fn contextual_bindings(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.contextual_pty_by_key
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
+    fn slot_content_rect(&self, id: TerminalSlotId) -> Option<Rect> {
+        let rec = self.slot_record(id);
+        rec.content_rect.or_else(|| match id {
+            TerminalSlotId::Primary => rec
+                .outer_rect
+                .map(|outer| self.active_session().grid_content_rect(outer)),
+            TerminalSlotId::RightPanelContext | TerminalSlotId::BuddyModalContext => {
+                rec.outer_rect.map(embedded_terminal_content_rect)
+            }
+        })
+    }
+
+    /// Returns a read-only snapshot of placement `slot` (primary or embedded contextual)
+    /// without acquiring any `GhosttyVt` mutex.
+    #[must_use]
+    pub fn slot(&self, id: TerminalSlotId) -> SlotSnapshot<'_> {
+        let rec = self.slot_record(id);
+        let session_id = self.slot_session_id(id);
+        let session = match id {
+            TerminalSlotId::Primary => Some(self.active_session()),
+            TerminalSlotId::RightPanelContext | TerminalSlotId::BuddyModalContext => {
+                session_id.and_then(|sid| self.sessions.get(sid))
+            }
+        };
+        let visible = match id {
+            TerminalSlotId::Primary => self.primary_slot_is_live(),
+            TerminalSlotId::RightPanelContext | TerminalSlotId::BuddyModalContext => {
+                rec.context_key.is_some()
+            }
+        };
+        SlotSnapshot {
+            slot: id,
+            session_id,
+            session,
+            outer_rect: rec.outer_rect,
+            content_rect: self.slot_content_rect(id),
+            visible,
+        }
+    }
+
+    /// Hit-tests `pt` against visible slots in z-order (`BuddyModalContext` -> `RightPanelContext` -> `Primary`).
+    #[must_use]
+    pub fn slot_at_point(&self, pt: (f64, f64), content_only: bool) -> Option<SlotSnapshot<'_>> {
+        for id in [
+            TerminalSlotId::BuddyModalContext,
+            TerminalSlotId::RightPanelContext,
+            TerminalSlotId::Primary,
+        ] {
+            let visible = match id {
+                TerminalSlotId::Primary => self.primary_slot_is_live(),
+                TerminalSlotId::RightPanelContext | TerminalSlotId::BuddyModalContext => {
+                    self.slot_record(id).context_key.is_some()
+                }
+            };
+            if !visible || self.slot_session_id(id).is_none() {
+                continue;
+            }
+            let rect = if content_only {
+                self.slot_content_rect(id)
+            } else {
+                self.slot_record(id).outer_rect
+            };
+            if rect.is_some_and(|r| point_in_rect(r, pt, content_only)) {
+                return Some(self.slot(id));
+            }
+        }
+        None
+    }
+
+    /// Computes a combined overlay fingerprint covering the primary terminal surface,
+    /// optional empty placeholder, right-panel contextual focus state, and every visible
+    /// contextual slot's overlay fingerprint, VT generation, and scrollback offset.
+    #[must_use]
+    pub fn overlay_fingerprint(
+        &self,
+        empty_placeholder: Option<&str>,
+        right_panel_ctx_focused: bool,
+    ) -> u64 {
+        let mut h = self.active_session().surface().overlay_fingerprint();
+        if let Some(placeholder) = empty_placeholder {
+            for &b in placeholder.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h ^= u64::from(right_panel_ctx_focused);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        for slot_id in [
+            TerminalSlotId::BuddyModalContext,
+            TerminalSlotId::RightPanelContext,
+        ] {
+            if let Some(term) = self.slot(slot_id).session {
+                h ^= term.surface().overlay_fingerprint();
+                h = h.wrapping_mul(0x0100_0000_01b3);
+                h ^= term.with_vt(GhosttyVt::generation);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+                h ^= term.with_vt(GhosttyVt::scroll_offset) as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    /// Drains output across visible and hidden sessions (`background_only == false`) or syncs
+    /// only hidden pooled sessions (`background_only == true`), routing all visible primary and
+    /// contextual slot bytes into `active_bytes`, forwarding OSC 52 clipboard stores strictly
+    /// from `focused` (draining and discarding unfocused slots), and isolating hidden slots
+    /// into `bg_bytes`.
+    pub fn poll(
+        &mut self,
+        background_only: bool,
+        focused: Option<TerminalSlotId>,
+    ) -> Result<WorkspacePollOutcome, TerminalError> {
+        let active_sid = self.active_session_id.clone();
+        let right_sid = self
+            .slot_session_id(TerminalSlotId::RightPanelContext)
+            .map(str::to_owned);
+        let buddy_sid = self
+            .slot_session_id(TerminalSlotId::BuddyModalContext)
+            .map(str::to_owned);
+        let focused_sid = focused
+            .and_then(|slot| self.slot_session_id(slot))
+            .map(str::to_owned);
+
+        if background_only {
+            let mut bg_bytes = 0usize;
+            let mut status_changed = false;
+            for (sid, term) in &mut self.sessions {
+                if sid == &active_sid
+                    || right_sid.as_deref() == Some(sid.as_str())
+                    || buddy_sid.as_deref() == Some(sid.as_str())
+                {
+                    continue;
+                }
+                if term.is_pooled() {
+                    match term.sync_pooled_output() {
+                        Ok((a, b, sc)) => {
+                            bg_bytes = bg_bytes.saturating_add(a).saturating_add(b);
+                            status_changed |= sc;
+                        }
+                        Err(err) => {
+                            eprintln!("owo-mux background pooled sync error ({sid}): {err}");
+                            status_changed = true;
+                        }
+                    }
+                    let _ = term.take_pending_clipboard_store();
+                }
+            }
+            return Ok(WorkspacePollOutcome {
+                active_bytes: 0,
+                bg_bytes,
+                status_changed,
+                clipboard_copy: None,
+            });
+        }
+
+        let active_res = if self.active_session().is_pooled() {
+            self.active_session_mut().sync_pooled_output()
+        } else {
+            self.active_session_mut()
+                .poll_output()
+                .map(|n| (n, 0usize, false))
+        };
+        let active_clip = self.active_session_mut().take_pending_clipboard_store();
+        let mut clipboard_copy = if focused_sid.as_deref() == Some(active_sid.as_str()) {
+            active_clip
+        } else {
+            None
+        };
+        let mut visible_ctx_bytes = 0usize;
+        let mut bg_total = 0usize;
+        let mut other_status_changed = false;
+
+        for (sid, term) in &mut self.sessions {
+            if sid == &active_sid {
+                continue;
+            }
+            let is_visible_ctx = right_sid.as_deref() == Some(sid.as_str())
+                || buddy_sid.as_deref() == Some(sid.as_str());
+            let drained = if term.is_pooled() {
+                match term.sync_pooled_output() {
+                    Ok((a, b, sc)) => {
+                        other_status_changed |= sc;
+                        Some(a.saturating_add(b))
+                    }
+                    Err(err) => {
+                        eprintln!("owo-mux pooled terminal sync error ({sid}): {err}");
+                        other_status_changed = true;
+                        None
+                    }
+                }
+            } else if term.is_attached() {
+                match term.poll_output() {
+                    Ok(n) => Some(n),
+                    Err(err) => {
+                        eprintln!("owo-mux terminal poll error ({sid}): {err}");
+                        other_status_changed = true;
+                        None
+                    }
+                }
+            } else {
+                continue;
+            };
+            if let Some(n) = drained {
+                if is_visible_ctx {
+                    visible_ctx_bytes = visible_ctx_bytes.saturating_add(n);
+                } else {
+                    bg_total = bg_total.saturating_add(n);
+                }
+            }
+            let clip = term.take_pending_clipboard_store();
+            if focused_sid.as_deref() == Some(sid.as_str()) && clip.is_some() {
+                clipboard_copy = clip;
+            }
+        }
+
+        active_res.map(|(active_bytes, extra_bg, active_sc)| WorkspacePollOutcome {
+            active_bytes: active_bytes.saturating_add(visible_ctx_bytes),
+            bg_bytes: bg_total.saturating_add(extra_bg),
+            status_changed: active_sc || other_status_changed,
+            clipboard_copy,
+        })
+    }
+
+    /// Routes keyboard, text/paste, pointer, scroll, search, selection, focus, or IME operations
+    /// uniformly onto `slot` (primary or contextual).
+    pub fn dispatch_slot_input(
+        &mut self,
+        slot: TerminalSlotId,
+        input: TerminalSlotInput<'_>,
+    ) -> TerminalSlotInputOutcome {
+        let target_sid = match slot {
+            TerminalSlotId::Primary => {
+                self.restore_active_session();
+                self.active_session_id.clone()
+            }
+            TerminalSlotId::RightPanelContext | TerminalSlotId::BuddyModalContext => {
+                let Some(sid) = self.slot_session_id(slot).map(str::to_owned) else {
+                    return TerminalSlotInputOutcome::NoOp;
+                };
+                sid
+            }
+        };
+
+        if let TerminalSlotInput::SetImePreedit(preedit) = input {
+            if preedit.is_some() {
+                for (sid, session) in &mut self.sessions {
+                    if sid != &target_sid {
+                        session.surface_mut().set_ime_preedit(None);
+                    }
+                }
+            }
+            if let Some(term) = self.sessions.get_mut(&target_sid) {
+                term.surface_mut().set_ime_preedit(preedit);
+                return TerminalSlotInputOutcome::LocalChanged;
+            }
+            return TerminalSlotInputOutcome::NoOp;
+        }
+
+        let content_rect = self.slot_content_rect(slot);
+
+        if matches!(input, TerminalSlotInput::PointerHover { .. }) {
+            for (sid, session) in &mut self.sessions {
+                if sid != &target_sid {
+                    session.surface_mut().clear_hover();
+                }
+            }
+        }
+
+        let Some(term) = self.sessions.get_mut(&target_sid) else {
+            return TerminalSlotInputOutcome::NoOp;
+        };
+
+        match input {
+            TerminalSlotInput::Text {
+                text,
+                is_paste,
+                shift_held,
+                key_event_kind,
+            } => {
+                if !term.is_attached() {
+                    return TerminalSlotInputOutcome::NoOp;
+                }
+                term.surface_mut().clear_selection();
+                term.with_vt_mut(GhosttyVt::scroll_to_bottom);
+                let res = if is_paste {
+                    term.send_paste(text)
+                } else {
+                    let filtered: String = text
+                        .chars()
+                        .filter(|&c| !is_appkit_function_pua(c))
+                        .collect();
+                    if filtered.is_empty() {
+                        return TerminalSlotInputOutcome::PtyWritten { bytes: 0 };
+                    }
+                    let mode = term.with_vt(GhosttyVt::modes);
+                    let mut chars = filtered.chars();
+                    let kitty_text_key = mode.contains(TermModes::REPORT_ALL_KEYS_AS_ESC)
+                        || (key_event_kind == TerminalKeyEventKind::Repeat
+                            && mode.contains(TermModes::REPORT_EVENT_TYPES));
+                    if kitty_text_key {
+                        if let (Some(ch), None) = (chars.next(), chars.next()) {
+                            let base = if ch.is_ascii_uppercase() {
+                                ch.to_ascii_lowercase()
+                            } else {
+                                ch
+                            };
+                            let shifted = (ch != base).then_some(ch);
+                            let mods = TerminalModifiers {
+                                shift: shift_held || ch.is_ascii_uppercase(),
+                                ..Default::default()
+                            };
+                            if let Some(seq) = encode_key_event(
+                                TerminalKey::Char {
+                                    base,
+                                    shifted,
+                                    text: Some(ch),
+                                },
+                                mods,
+                                key_event_kind,
+                                mode,
+                            ) {
+                                return match term.send_input(&seq) {
+                                    Ok(bytes) => TerminalSlotInputOutcome::PtyWritten { bytes },
+                                    Err(err) => {
+                                        TerminalSlotInputOutcome::WriteError(err.to_string())
+                                    }
+                                };
+                            }
+                        }
+                    }
+                    term.send_input(filtered.as_bytes())
+                };
+                match res {
+                    Ok(bytes) => TerminalSlotInputOutcome::PtyWritten { bytes },
+                    Err(err) => TerminalSlotInputOutcome::WriteError(err.to_string()),
+                }
+            }
+            TerminalSlotInput::Key { key, mods, kind } => {
+                if !term.is_attached() {
+                    return TerminalSlotInputOutcome::NoOp;
+                }
+                let mode = term.with_vt(GhosttyVt::modes);
+                let Some(seq) = encode_key_event(key, mods, kind, mode) else {
+                    return TerminalSlotInputOutcome::NoOp;
+                };
+                if kind != TerminalKeyEventKind::Release && key != TerminalKey::Escape {
+                    term.surface_mut().clear_selection();
+                    term.with_vt_mut(GhosttyVt::scroll_to_bottom);
+                }
+                match term.send_input(&seq) {
+                    Ok(bytes) => TerminalSlotInputOutcome::PtyWritten { bytes },
+                    Err(err) => TerminalSlotInputOutcome::WriteError(err.to_string()),
+                }
+            }
+            TerminalSlotInput::RawBytes(bytes) => {
+                if !term.is_attached() {
+                    return TerminalSlotInputOutcome::NoOp;
+                }
+                term.surface_mut().clear_selection();
+                term.with_vt_mut(GhosttyVt::scroll_to_bottom);
+                match term.send_input(bytes) {
+                    Ok(n) => TerminalSlotInputOutcome::PtyWritten { bytes: n },
+                    Err(err) => TerminalSlotInputOutcome::WriteError(err.to_string()),
+                }
+            }
+            TerminalSlotInput::PageScroll {
+                is_up,
+                mods,
+                kind,
+                lines,
+            } => {
+                let in_alt = term.is_attached()
+                    && term.with_vt(GhosttyVt::modes).contains(TermModes::ALT_SCREEN);
+                if term.is_attached() && (in_alt || mods.any()) {
+                    let tkey = if is_up {
+                        TerminalKey::PageUp
+                    } else {
+                        TerminalKey::PageDown
+                    };
+                    let mode = term.with_vt(GhosttyVt::modes);
+                    if let Some(seq) = encode_key_event(tkey, mods, kind, mode) {
+                        return match term.send_input(&seq) {
+                            Ok(bytes) => TerminalSlotInputOutcome::PtyWritten { bytes },
+                            Err(err) => TerminalSlotInputOutcome::WriteError(err.to_string()),
+                        };
+                    }
+                }
+                term.with_vt_mut(|vt| vt.scroll_lines(lines));
+                TerminalSlotInputOutcome::LocalChanged
+            }
+            TerminalSlotInput::Scroll { pt, dx, dy, mods } => {
+                if let Some(rect) = content_rect {
+                    term.surface_mut().set_grid_content_rect(rect);
+                }
+                let attached = term.is_attached();
+                match term
+                    .surface_mut()
+                    .handle_scroll_precise(pt, dx, dy, mods, attached)
+                {
+                    SurfaceScrollAction::None => TerminalSlotInputOutcome::NoOp,
+                    SurfaceScrollAction::Accumulated => TerminalSlotInputOutcome::Scrolled {
+                        offset: None,
+                        pty_bytes: false,
+                    },
+                    SurfaceScrollAction::Scrollback { offset } => {
+                        TerminalSlotInputOutcome::Scrolled {
+                            offset: Some(offset),
+                            pty_bytes: false,
+                        }
+                    }
+                    SurfaceScrollAction::PtyBytes(bytes) => match term.send_input(&bytes) {
+                        Ok(_) => TerminalSlotInputOutcome::Scrolled {
+                            offset: None,
+                            pty_bytes: true,
+                        },
+                        Err(err) => TerminalSlotInputOutcome::WriteError(err.to_string()),
+                    },
+                }
+            }
+            TerminalSlotInput::PointerDown {
+                pt,
+                mods,
+                shift_held,
+            } => {
+                if let Some(rect) = content_rect {
+                    term.surface_mut().set_grid_content_rect(rect);
+                }
+                if !(shift_held && term.surface().selection().is_some()) {
+                    term.surface_mut().clear_selection();
+                }
+                let _ = term.surface_mut().handle_click_count(pt, 1, mods);
+                TerminalSlotInputOutcome::LocalChanged
+            }
+            TerminalSlotInput::PointerDrag { pt, mods } => {
+                if let Some(rect) = content_rect {
+                    term.surface_mut().set_grid_content_rect(rect);
+                }
+                if term.surface_mut().handle_drag(pt, mods) {
+                    TerminalSlotInputOutcome::LocalChanged
+                } else {
+                    TerminalSlotInputOutcome::NoOp
+                }
+            }
+            TerminalSlotInput::PointerClick {
+                pt,
+                count,
+                mods,
+                shift_held,
+            } => {
+                if let Some(rect) = content_rect {
+                    term.surface_mut().set_grid_content_rect(rect);
+                }
+                let was_selecting = term.surface().is_selecting();
+                if count >= 2 {
+                    let _ = term
+                        .surface_mut()
+                        .handle_click_count(pt, u32::from(count), mods);
+                    if !was_selecting {
+                        term.surface_mut().handle_pointer_up();
+                    }
+                    return TerminalSlotInputOutcome::Clicked {
+                        multi_count: Some(count),
+                        shift_extended: false,
+                    };
+                }
+                if shift_held && term.surface().selection().is_some() {
+                    let _ = term.surface_mut().handle_click_count(pt, 1, mods);
+                    if !was_selecting {
+                        term.surface_mut().handle_pointer_up();
+                    }
+                    return TerminalSlotInputOutcome::Clicked {
+                        multi_count: None,
+                        shift_extended: true,
+                    };
+                }
+                if !was_selecting {
+                    term.surface_mut().clear_selection();
+                }
+                TerminalSlotInputOutcome::Clicked {
+                    multi_count: None,
+                    shift_extended: false,
+                }
+            }
+            TerminalSlotInput::PointerHover { pt } => {
+                if let Some(rect) = content_rect {
+                    term.surface_mut().set_grid_content_rect(rect);
+                }
+                let _ = term.surface_mut().handle_hover(pt);
+                TerminalSlotInputOutcome::LocalChanged
+            }
+            TerminalSlotInput::WindowFocus(focused) => {
+                if !term.is_attached() {
+                    return TerminalSlotInputOutcome::NoOp;
+                }
+                if let Some(seq) = encode_focus_event(focused, term.with_vt(GhosttyVt::modes)) {
+                    match term.send_input(seq) {
+                        Ok(bytes) => TerminalSlotInputOutcome::PtyWritten { bytes },
+                        Err(err) => TerminalSlotInputOutcome::WriteError(err.to_string()),
+                    }
+                } else {
+                    TerminalSlotInputOutcome::NoOp
+                }
+            }
+            TerminalSlotInput::Search(op) => {
+                match op {
+                    TerminalSearchOp::Open => term.surface_mut().open_search(),
+                    TerminalSearchOp::Close => term.surface_mut().close_search(),
+                    TerminalSearchOp::Append(text) => {
+                        let mut next = term.surface().search_state().query.clone();
+                        next.push_str(text);
+                        term.surface_mut().set_search_query(next);
+                    }
+                    TerminalSearchOp::PopChar => {
+                        let mut next = term.surface().search_state().query.clone();
+                        next.pop();
+                        term.surface_mut().set_search_query(next);
+                    }
+                    TerminalSearchOp::Clear => {
+                        term.surface_mut().set_search_query(String::new());
+                    }
+                    TerminalSearchOp::Next => {
+                        let _ = term.surface_mut().search_next();
+                    }
+                    TerminalSearchOp::Prev => {
+                        let _ = term.surface_mut().search_prev();
+                    }
+                }
+                TerminalSlotInputOutcome::LocalChanged
+            }
+            TerminalSlotInput::SelectAll => {
+                let _ = term.surface_mut().select_all();
+                TerminalSlotInputOutcome::LocalChanged
+            }
+            TerminalSlotInput::ClearSelection => {
+                if term.surface().selected_text().is_some() || term.surface().selection().is_some()
+                {
+                    term.surface_mut().clear_selection();
+                    TerminalSlotInputOutcome::SelectionCleared
+                } else {
+                    TerminalSlotInputOutcome::NoOp
+                }
+            }
+            TerminalSlotInput::ClearScrollback => {
+                term.surface_mut().clear_scrollback();
+                TerminalSlotInputOutcome::LocalChanged
+            }
+            TerminalSlotInput::SetImePreedit(_) => TerminalSlotInputOutcome::NoOp,
+        }
+    }
+
+    /// Renders an embedded contextual slot (`RightPanelContext` or `BuddyModalContext`) into
+    /// `scene` using its synced slot rect, returning `true` when the mounted session is attached.
+    pub fn append_embedded_slot_scene(
+        &self,
+        render: EmbeddedSlotRender<'_>,
+        theme: &ResolvedTheme,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) -> bool {
+        let snap = self.slot(render.slot);
+        let (Some(term), Some(content)) = (snap.session, snap.content_rect) else {
+            return false;
+        };
+        if content.width <= 0.0 || content.height <= 0.0 {
+            return term.is_attached();
+        }
+        let glow_start = scene.glows.len();
+        let quad_start = scene.quads.len();
+        let sprite_start = scene.sprites.len();
+        let text_start = scene.texts.len();
+        scene.push_quad(
+            SceneQuad::new(
+                render.bg_id,
+                "terminal_surface_bg",
+                content.x,
+                content.y,
+                content.width,
+                content.height,
+                theme.tokens.term_bg,
+            )
+            .with_z_layer(Z_PANEL),
+        );
+        term.surface().append_surface_scene_in_rect_with_options(
+            content,
+            render.opts,
+            theme,
+            scene,
+            hit_rects,
+        );
+        if render.base_z != Z_PANEL {
+            let delta = render.base_z.saturating_sub(Z_PANEL);
+            for g in &mut scene.glows[glow_start..] {
+                g.z_layer = g.z_layer.saturating_add(delta);
+            }
+            for q in &mut scene.quads[quad_start..] {
+                q.z_layer = q.z_layer.saturating_add(delta);
+            }
+            for s in &mut scene.sprites[sprite_start..] {
+                s.z_layer = s.z_layer.saturating_add(delta);
+            }
+            for t in &mut scene.texts[text_start..] {
+                t.z_layer = t.z_layer.saturating_add(delta);
+            }
+        }
+        term.is_attached()
+    }
+
+    /// Drains pending OSC 7 `(session_id, path, host)` changes across primary and contextual sessions.
+    pub fn drain_pending_cwds(&mut self) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        let active_sid = self.active_session_id.clone();
+        if let Some((path, host)) = self.active_session_mut().take_pending_cwd_change() {
+            out.push((active_sid.clone(), path, host));
+        }
+        for (sid, term) in &mut self.sessions {
+            if sid == &active_sid {
+                continue;
+            }
+            if let Some((path, host)) = term.take_pending_cwd_change() {
+                out.push((sid.clone(), path, host));
+            }
+        }
+        out
+    }
+
+    /// Drains dirty OSC title/status/command candidate triples `[program_title, surface_title, active_command]`
+    /// across all sessions (zero allocations when no session signaled a title change).
+    pub fn drain_dirty_title_candidates(&mut self) -> Vec<(String, [Option<String>; 3])> {
+        let mut out = Vec::new();
+        let active_sid = self.active_session_id.clone();
+        if let Some(active) = self.sessions.get_mut(&active_sid) {
+            if active.take_pending_title_signal_dirty() {
+                out.push((
+                    active_sid.clone(),
+                    [
+                        active.active_program_title().map(str::to_owned),
+                        active.surface().title().map(str::to_owned),
+                        active.active_command().map(str::to_owned),
+                    ],
+                ));
+            }
+        }
+        for (sid, term) in &mut self.sessions {
+            if sid == &active_sid {
+                continue;
+            }
+            if term.take_pending_title_signal_dirty() {
+                out.push((
+                    sid.clone(),
+                    [
+                        term.active_program_title().map(str::to_owned),
+                        term.surface().title().map(str::to_owned),
+                        term.active_command().map(str::to_owned),
+                    ],
+                ));
+            }
+        }
+        out
     }
 
     #[cfg(test)]
@@ -1949,6 +3465,8 @@ impl TerminalWorkspace {
         }
     }
 
+    /// Renames a session key across the session map, primary pointer, and contextual bindings,
+    /// preserving stream FD, VT scrollback, selection, and multi-slot pool activity.
     pub fn rekey_session(&mut self, old_id: &str, new_id: &str) -> bool {
         if old_id == new_id || self.sessions.contains_key(new_id) {
             return false;
@@ -1961,37 +3479,46 @@ impl TerminalWorkspace {
         if self.active_session_id == old_id {
             self.active_session_id = new_id.to_owned();
         }
+        for bound_sid in self.contextual_pty_by_key.values_mut() {
+            if bound_sid == old_id {
+                *bound_sid = new_id.to_owned();
+            }
+        }
+        self.reconcile_pool_activity();
         true
     }
 
+    /// Removes and detaches `session_id`, scrubbing any matching contextual bindings and
+    /// reconciling multi-slot pool activity.
     pub fn remove_session(&mut self, session_id: &str) -> Option<TerminalSession> {
         let mut session = self.sessions.remove(session_id)?;
         session.detach_stream();
         if self.active_session_id == session_id {
             self.active_session_id.clear();
         }
+        self.contextual_pty_by_key.retain(|_, v| v != session_id);
+        self.contextual_pill_by_key
+            .retain(|k, _| self.contextual_pty_by_key.contains_key(k));
+        self.reconcile_pool_activity();
         Some(session)
     }
 
-    pub fn retain_sessions(&mut self, keep: impl Fn(&str) -> bool) {
+    /// Retains primary sessions accepted by `keep_primary` while always preserving live
+    /// bound contextual PTY sessions and reconciling multi-slot pool activity.
+    pub fn retain_sessions(&mut self, keep_primary: impl Fn(&str) -> bool) {
         let drop_ids: Vec<String> = self
             .sessions
             .keys()
-            .filter(|id| !keep(id))
+            .filter(|id| !keep_primary(id) && !self.is_contextual_session_id(id))
             .cloned()
             .collect();
         for id in drop_ids {
             let _ = self.remove_session(&id);
         }
-        self.enforce_pool_active_exclusivity();
+        self.reconcile_pool_activity();
     }
 
-    pub fn detach_all(&mut self) {
-        for session in self.sessions.values_mut() {
-            session.detach_stream();
-        }
-    }
-
+    /// Returns `(session_id, raw_fd)` for every currently attached PTY stream.
     #[must_use]
     pub fn attached_pty_fds(&self) -> Vec<(String, i32)> {
         self.sessions
@@ -2000,12 +3527,9 @@ impl TerminalWorkspace {
             .collect()
     }
 
-    pub fn set_pty_pool(&mut self, pool: std::sync::Arc<crate::pty_pool::PtyWorkerPool>) {
-        self.pty_pool = Some(pool);
-    }
-
+    /// Returns the installed [`PtyWorkerPool`], if any.
     #[must_use]
-    pub fn pty_pool(&self) -> Option<&std::sync::Arc<crate::pty_pool::PtyWorkerPool>> {
+    pub fn pty_pool(&self) -> Option<&Arc<PtyWorkerPool>> {
         self.pty_pool.as_ref()
     }
 
@@ -2016,10 +3540,6 @@ impl TerminalWorkspace {
             .values()
             .filter(|session| session.slot().is_active())
             .count()
-    }
-
-    pub fn sessions_mut(&mut self) -> impl Iterator<Item = (&String, &mut TerminalSession)> {
-        self.sessions.iter_mut()
     }
 }
 
@@ -2605,9 +4125,9 @@ mod tests {
         );
 
         // (b) Broadcast theme, metrics, and host telemetry to every session.
-        workspace.set_theme_colors(&theme);
-        workspace.set_cell_metrics(metrics);
-        workspace.set_host_telemetry(host);
+        workspace.apply_config(WorkspaceConfig::Theme(&theme));
+        workspace.apply_config(WorkspaceConfig::CellMetrics(metrics));
+        workspace.apply_config(WorkspaceConfig::HostTelemetry(host));
         for id in ["s1", "s2", "s3"] {
             let session = workspace.session(id).ok_or(TerminalError::NotAttached)?;
             assert_eq!(session.cell_metrics(), metrics);
@@ -2885,7 +4405,11 @@ mod tests {
         );
         let workspace =
             std::fs::read_to_string(root.join("terminal_workspace.rs")).unwrap_or_default();
-        let pub_methods = workspace
+        let workspace_prod = workspace
+            .split("\n#[cfg(test)]\nmod ")
+            .next()
+            .unwrap_or(workspace.as_str());
+        let pub_methods = workspace_prod
             .lines()
             .filter(|line| {
                 let trimmed = line.trim_start();
@@ -2896,9 +4420,1081 @@ mod tests {
             })
             .count();
         assert!(
-            pub_methods <= 68,
-            "terminal_workspace.rs pub/pub(crate) methods={pub_methods} exceeds 68"
+            pub_methods <= 67,
+            "terminal_workspace.rs prod pub/pub(crate) methods={pub_methods} exceeds 67"
         );
         let _ = files;
+    }
+
+    fn is_ident_continue(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    fn strip_rust_comments(src: &str, strip_strings: bool) -> String {
+        let bytes = src.as_bytes();
+        let mut out = String::with_capacity(src.len());
+        let mut i = 0usize;
+        let mut block_depth = 0usize;
+        let mut in_line_comment = false;
+        let mut in_string = false;
+        while i < bytes.len() {
+            if in_line_comment {
+                if bytes[i] == b'\n' {
+                    in_line_comment = false;
+                    out.push('\n');
+                }
+                i += 1;
+                continue;
+            }
+            if block_depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    block_depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if in_string {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    let next_len = src[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    if !strip_strings {
+                        out.push_str(&src[i..i + 1 + next_len]);
+                    } else if bytes[i + 1] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1 + next_len;
+                } else if bytes[i] == b'"' {
+                    in_string = false;
+                    out.push('"');
+                    i += 1;
+                } else {
+                    let ch_len = src[i..].chars().next().map_or(1, char::len_utf8);
+                    if !strip_strings {
+                        out.push_str(&src[i..i + ch_len]);
+                    } else if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += ch_len;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                in_line_comment = true;
+                i += 2;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth = 1;
+                i += 2;
+                continue;
+            }
+            // Raw string literals: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`.
+            if bytes[i] == b'r' {
+                let valid_prefix = if i == 0 || !is_ident_continue(bytes[i - 1]) {
+                    true
+                } else {
+                    matches!(bytes[i - 1], b'b' | b'c')
+                        && (i < 2 || !is_ident_continue(bytes[i - 2]))
+                };
+                if valid_prefix {
+                    let mut hashes = 0usize;
+                    let mut j = i + 1;
+                    while j < bytes.len() && bytes[j] == b'#' {
+                        hashes += 1;
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        if !strip_strings {
+                            out.push_str(&src[i..=j]);
+                        } else {
+                            out.push_str("\"\"");
+                        }
+                        j += 1;
+                        while j < bytes.len() {
+                            if bytes[j] == b'"' {
+                                let mut closing = 0usize;
+                                while closing < hashes
+                                    && j + 1 + closing < bytes.len()
+                                    && bytes[j + 1 + closing] == b'#'
+                                {
+                                    closing += 1;
+                                }
+                                if closing == hashes {
+                                    if !strip_strings {
+                                        out.push_str(&src[j..=j + hashes]);
+                                    }
+                                    j += 1 + hashes;
+                                    break;
+                                }
+                            }
+                            let ch_len = src[j..].chars().next().map_or(1, char::len_utf8);
+                            if !strip_strings {
+                                out.push_str(&src[j..j + ch_len]);
+                            } else if bytes[j] == b'\n' {
+                                out.push('\n');
+                            }
+                            j += ch_len;
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            // Char and byte-char literals (`'"'`, `b'"'`, `'\''`, `'\u{...}'`) vs Rust lifetimes (`'a`).
+            if bytes[i] == b'\'' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'\\' {
+                    let mut j = i + 2;
+                    if j < bytes.len() {
+                        j += src[j..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                        j += src[j..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    if j < bytes.len() && bytes[j] == b'\'' {
+                        if !strip_strings {
+                            out.push_str(&src[i..=j]);
+                        } else {
+                            out.push_str("''");
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                } else if bytes[i + 1] != b'\'' && bytes[i + 1] != b'\n' {
+                    let ch_len = src[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    if i + 1 + ch_len < bytes.len() && bytes[i + 1 + ch_len] == b'\'' {
+                        if !strip_strings {
+                            out.push_str(&src[i..=i + 1 + ch_len]);
+                        } else {
+                            out.push_str("''");
+                        }
+                        i += 2 + ch_len;
+                        continue;
+                    }
+                }
+            }
+            if bytes[i] == b'"' {
+                in_string = true;
+                out.push('"');
+                i += 1;
+                continue;
+            }
+            let ch_len = src[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&src[i..i + ch_len]);
+            i += ch_len;
+        }
+        out
+    }
+
+    #[test]
+    fn strip_rust_comments_handles_char_literals_raw_strings_utf8_and_nested_comments() {
+        let sample = concat!(
+            "fn f<'a>(c: char) -> &'a str {\n",
+            "    let q = '\"';\n",
+            "    let bq = b'\"';\n",
+            "    let sq = '\\'';\n",
+            "    let u = '\\u{2318}';\n",
+            "    let real_after_char = sync_contextual_pool_activity();\n",
+            "    /* outer /* nested \"comment\" */ still comment */\n",
+            "    let s = \"CLAUDE · LOW\";\n",
+            "    let raw = r#\"text:ctx_agent_terminal\"#;\n",
+            "    let braw = br#\"->helper_terminal\"#;\n",
+            "    let ident_r = bar\"not_raw\";\n",
+            "    s\n",
+            "}\n",
+        );
+        let stripped = strip_rust_comments(sample, true);
+        assert!(
+            stripped.contains("sync_contextual_pool_activity"),
+            "char literal `'\"'` must never desync string state and hide following code:\n{stripped}"
+        );
+        assert!(
+            stripped.contains("fn f<'a>(c: char) -> &'a str"),
+            "lifetimes must remain intact:\n{stripped}"
+        );
+        assert!(!stripped.contains("still comment"));
+        assert!(!stripped.contains("CLAUDE"));
+        assert!(!stripped.contains("text:ctx_agent_terminal"));
+        assert!(!stripped.contains("->helper_terminal"));
+        assert!(!stripped.contains("not_raw"));
+
+        let keep_strings = strip_rust_comments(sample, false);
+        assert!(
+            keep_strings.contains("\"CLAUDE · LOW\""),
+            "multi-byte UTF-8 inside preserved strings must not corrupt:\n{keep_strings}"
+        );
+        assert!(keep_strings.contains("text:ctx_agent_terminal"));
+        assert!(keep_strings.contains("->helper_terminal"));
+        assert!(!keep_strings.contains("still comment"));
+    }
+
+    #[test]
+    fn contextual_terminals_route_through_terminal_workspace_with_zero_parallel_duplication()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let load_prod = |file: &str| -> Result<String, Box<dyn std::error::Error>> {
+            let raw = std::fs::read_to_string(root.join(file))?;
+            Ok(raw
+                .split("\n#[cfg(test)]\nmod ")
+                .next()
+                .ok_or("missing prod section")?
+                .to_owned())
+        };
+
+        let shell_code = strip_rust_comments(&load_prod("shell.rs")?, true);
+        let rp_code = strip_rust_comments(&load_prod("right_panel.rs")?, true);
+        let rb_code = strip_rust_comments(&load_prod("runtime_bridge.rs")?, true);
+        let mc_raw_prod = load_prod("mux_controller.rs")?;
+        let mc_code = strip_rust_comments(&mc_raw_prod, true);
+        let mc_no_comments = strip_rust_comments(&mc_raw_prod, false);
+        let main_no_comments = strip_rust_comments(&load_prod("main.rs")?, false);
+        let ws_code = strip_rust_comments(&load_prod("terminal_workspace.rs")?, true);
+
+        for deleted in [
+            "sync_contextual_pool_activity",
+            "contextual_pty_by_key",
+            "contextual_pill_by_key",
+            "contextual_ensure_keys",
+            "contextual_ensure_backoff_until",
+            "context_agent_pref",
+            "context_agent_effort",
+            "print_ctx_agents",
+            "buddy_ctx_agent",
+            "ctx_agent_selecting",
+            "ctx_agent_request_ids",
+            "send_key_to_contextual_pty",
+            "write_contextual_pty_or_mark_offline",
+            "send_text_or_paste_to_contextual_pty",
+            "scroll_contextual_terminal",
+            "handle_contextual_terminal_click",
+            "begin_contextual_pointer_select",
+            "clear_contextual_pointer_captures",
+            "sync_contextual_terminal_surface_rect",
+            "sync_visible_contextual_terminal_grid",
+            "resize_visible_contextual_local_grid",
+            "focused_contextual_pty_target",
+            "visible_contextual_terminal_pane_rect",
+            "point_in_visible_contextual_terminal",
+            "embedded_terminal_content_rect",
+            "append_embedded_terminal_surface",
+            "paste_pty_or_mark_offline",
+        ] {
+            assert!(
+                !shell_code.contains(deleted),
+                "shell.rs must delete parallel contextual symbol `{deleted}`"
+            );
+        }
+
+        for deleted in [
+            "AgentLogKind",
+            "AgentLogLine",
+            "for_buddy",
+            "ctx_agent_point_to_visual",
+        ] {
+            assert!(
+                !rp_code.contains(deleted),
+                "right_panel.rs must delete dead contextual composer symbol `{deleted}`"
+            );
+        }
+
+        assert!(
+            !rb_code.contains(".sync_from_slot("),
+            "runtime_bridge.rs must sync visible slots through shell/TerminalWorkspace, not .sync_from_slot()"
+        );
+
+        for required in [
+            ".sync_slots(",
+            ".mutate_contextual(",
+            ".dispatch_slot_input(",
+            ".attach_stream(",
+            ".poll(",
+        ] {
+            assert!(
+                shell_code.contains(required),
+                "shell.rs must route primary and contextual terminals through TerminalWorkspace::{required}"
+            );
+        }
+
+        assert!(
+            !mc_code.contains("is_pure_pty_key_action"),
+            "mux_controller.rs must delete string-based is_pure_pty_key_action classifier"
+        );
+        for (file, src) in [
+            ("mux_controller.rs", mc_no_comments.as_str()),
+            ("main.rs", main_no_comments.as_str()),
+        ] {
+            for needle in [
+                "text:ctx_agent_terminal",
+                "text:helper_terminal",
+                "->ctx_agent_terminal",
+                "->helper_terminal",
+            ] {
+                assert!(
+                    !src.contains(needle),
+                    "{file} must not match contextual terminal action string {needle}"
+                );
+            }
+        }
+
+        assert!(
+            !ws_code.contains("enforce_pool_active_exclusivity"),
+            "terminal_workspace.rs must replace single-active enforce_pool_active_exclusivity with multi-visible slot reconciliation"
+        );
+        assert!(
+            !ws_code.contains("pub fn set_pool_active")
+                && !ws_code.contains("pub(crate) fn set_pool_active"),
+            "TerminalSession::set_pool_active must stay private to TerminalWorkspace"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn multi_visible_slots_keep_primary_and_contextual_pool_active_and_isolate_hidden()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let pool = PtyWorkerPool::new(
+            2,
+            Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        )?;
+
+        let mut ws = TerminalWorkspace::new("p1", true);
+        ws.apply_config(WorkspaceConfig::PtyPool(Arc::clone(&pool)));
+        let primary_rect = Rect::new(304.0, 68.0, 784.0, 820.0);
+        let right_rect = Rect::new(1_100.0, 220.0, 316.0, 640.0);
+        let buddy_rect = Rect::new(420.0, 160.0, 596.0, 360.0);
+
+        // Mount primary + visible print:h2c contextual slot before attach.
+        let _ = ws.sync_slots(
+            &[
+                SlotViewSpec {
+                    slot: TerminalSlotId::Primary,
+                    context_key: None,
+                    outer_rect: Some(primary_rect),
+                    sync_grid: false,
+                },
+                SlotViewSpec {
+                    slot: TerminalSlotId::RightPanelContext,
+                    context_key: Some("print:h2c"),
+                    outer_rect: Some(right_rect),
+                    sync_grid: true,
+                },
+            ],
+            false,
+        );
+
+        let _ = ws.mutate_contextual(ContextualOp::Bind {
+            context_key: "print:h2c",
+            session_id: "ctx-h2c",
+            agent_pill: Some("CLAUDE · LOW"),
+        });
+        let _ = ws.mutate_contextual(ContextualOp::Bind {
+            context_key: "print:x1c",
+            session_id: "ctx-x1c",
+            agent_pill: None,
+        });
+
+        let (p1_client, mut p1_peer) = UnixStream::pair()?;
+        let (p2_client, _p2_peer) = UnixStream::pair()?;
+        let (vis_client, mut vis_peer) = UnixStream::pair()?;
+        let (hid_client, mut hid_peer) = UnixStream::pair()?;
+
+        ws.attach_stream(
+            p1_client,
+            AttachStreamSpec {
+                session_id: "p1",
+                session_name: "p1",
+                decoder: ReplayFrameDecoder::Live,
+                initial_bytes: &[],
+                initial_is_raw_replay: false,
+            },
+        )?;
+        ws.attach_stream(
+            p2_client,
+            AttachStreamSpec {
+                session_id: "p2",
+                session_name: "p2",
+                decoder: ReplayFrameDecoder::Live,
+                initial_bytes: &[],
+                initial_is_raw_replay: false,
+            },
+        )?;
+        ws.attach_stream(
+            vis_client,
+            AttachStreamSpec {
+                session_id: "ctx-h2c",
+                session_name: "ctx-h2c",
+                decoder: ReplayFrameDecoder::Live,
+                initial_bytes: &[],
+                initial_is_raw_replay: false,
+            },
+        )?;
+        ws.attach_stream(
+            hid_client,
+            AttachStreamSpec {
+                session_id: "ctx-x1c",
+                session_name: "ctx-x1c",
+                decoder: ReplayFrameDecoder::Live,
+                initial_bytes: &[],
+                initial_is_raw_replay: false,
+            },
+        )?;
+
+        assert_eq!(ws.pool_active_count(), 2);
+        assert!(ws.session("p1").is_some_and(|s| s.slot().is_active()));
+        assert!(ws.session("ctx-h2c").is_some_and(|s| s.slot().is_active()));
+        assert!(!ws.session("p2").is_some_and(|s| s.slot().is_active()));
+        assert!(!ws.session("ctx-x1c").is_some_and(|s| s.slot().is_active()));
+
+        // Steady-state sync_slots with force_resize=false must not allocate ResizeRequests
+        // when dims already match; force_resize=true must emit them.
+        let steady = ws.sync_slots(
+            &[SlotViewSpec {
+                slot: TerminalSlotId::RightPanelContext,
+                context_key: Some("print:h2c"),
+                outer_rect: Some(right_rect),
+                sync_grid: true,
+            }],
+            false,
+        );
+        assert!(steady.resized.is_empty());
+        let forced = ws.sync_slots(
+            &[SlotViewSpec {
+                slot: TerminalSlotId::RightPanelContext,
+                context_key: Some("print:h2c"),
+                outer_rect: Some(right_rect),
+                sync_grid: true,
+            }],
+            true,
+        );
+        assert_eq!(forced.resized.len(), 1);
+        assert_eq!(forced.resized[0].session_id, "ctx-h2c");
+
+        // Primary tab switch p1 -> p2 must preserve visible contextual slot activity automatically.
+        let _ = ws.select_active("p2");
+        assert_eq!(ws.pool_active_count(), 2);
+        assert!(!ws.session("p1").is_some_and(|s| s.slot().is_active()));
+        assert!(ws.session("p2").is_some_and(|s| s.slot().is_active()));
+        assert!(ws.session("ctx-h2c").is_some_and(|s| s.slot().is_active()));
+        let _ = ws.select_active("p1");
+
+        // Primary session_list retention must retain bound contextual sessions & keep active state.
+        ws.retain_sessions(|id| id == "p1");
+        assert!(ws.session("p2").is_none());
+        assert!(ws.session("ctx-h2c").is_some_and(|s| s.is_attached()));
+        assert!(ws.session("ctx-x1c").is_some_and(|s| s.is_attached()));
+        assert!(ws.session("ctx-h2c").is_some_and(|s| s.slot().is_active()));
+        assert!(!ws.session("ctx-x1c").is_some_and(|s| s.slot().is_active()));
+
+        // Primary resize must never clobber contextual slot dims.
+        let ctx_dims_before = ws
+            .session("ctx-h2c")
+            .map(|s| (s.cols(), s.rows()))
+            .ok_or("missing ctx-h2c")?;
+        assert_ne!(ctx_dims_before, CONTEXTUAL_DEFAULT_DIMS);
+        let _ = ws.resize_primary(132, 42, true)?;
+        assert_eq!(
+            ws.session("ctx-h2c").map(|s| (s.cols(), s.rows())),
+            Some(ctx_dims_before)
+        );
+        assert_eq!(ws.active_session().cols(), 132);
+        assert_eq!(ws.active_session().rows(), 42);
+
+        // Live output on BOTH primary and visible contextual wakes pool and routes into active_bytes;
+        // hidden contextual output routes ONLY into bg_bytes with ZERO host wakes, and
+        // background-only poll skips all visible slots.
+        let ctx_msg = b"VISIBLE_CTX_WAKE\r\n";
+        let pri_msg = b"VISIBLE_PRIMARY_WAKE\r\n";
+        let wakes_before = wakes.load(Ordering::SeqCst);
+        vis_peer.write_all(ctx_msg)?;
+        p1_peer.write_all(pri_msg)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut active_total = 0usize;
+        while Instant::now() < deadline {
+            let bg_only = ws.poll(true, None)?;
+            assert_eq!(bg_only.bg_bytes, 0, "background-only poll must skip visible slots");
+            let drained = ws.poll(false, Some(TerminalSlotId::Primary))?;
+            active_total += drained.active_bytes;
+            if active_total >= ctx_msg.len() + pri_msg.len()
+                && ws
+                    .session("ctx-h2c")
+                    .is_some_and(|s| s.visible_lines().iter().any(|l| l.contains("VISIBLE_CTX_WAKE")))
+                && ws
+                    .session("p1")
+                    .is_some_and(|s| s.visible_lines().iter().any(|l| l.contains("VISIBLE_PRIMARY_WAKE")))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(wakes.load(Ordering::SeqCst) > wakes_before);
+        assert_eq!(active_total, ctx_msg.len() + pri_msg.len());
+
+        let wakes_before_hidden = wakes.load(Ordering::SeqCst);
+        hid_peer.write_all(b"HIDDEN_CTX_BG\r\n")?;
+        let deadline_hid = Instant::now() + Duration::from_secs(2);
+        let mut hid_active = 0usize;
+        let mut hid_bg = 0usize;
+        while Instant::now() < deadline_hid {
+            let drained = ws.poll(false, Some(TerminalSlotId::Primary))?;
+            hid_active += drained.active_bytes;
+            hid_bg += drained.bg_bytes;
+            if hid_bg > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(hid_active, 0);
+        assert!(hid_bg > 0);
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            wakes_before_hidden,
+            "hidden contextual output must emit zero host wakes"
+        );
+
+        // OSC 52 clipboard isolation: only the explicitly focused slot may emit clipboard_copy;
+        // unfocused slots are drained and discarded.
+        p1_peer.write_all(b"\x1b]52;c;cHJpbWFyeQ==\x07")?;
+        vis_peer.write_all(b"\x1b]52;c;Y29udGV4dHVhbA==\x07")?;
+        let deadline_osc = Instant::now() + Duration::from_secs(2);
+        let mut got_clip = None;
+        while Instant::now() < deadline_osc {
+            let drained = ws.poll(false, Some(TerminalSlotId::RightPanelContext))?;
+            if drained.clipboard_copy.is_some() {
+                got_clip = drained.clipboard_copy;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            got_clip.as_deref(),
+            Some("contextual"),
+            "when RightPanelContext is focused, only its OSC 52 store may surface"
+        );
+        vis_peer.write_all(b"\x1b]52;c;c3RhbGU=\x07")?;
+        let deadline_osc2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline_osc2 {
+            let drained = ws.poll(false, None)?;
+            assert_eq!(
+                drained.clipboard_copy, None,
+                "unfocused poll (focused=None) must never emit OSC 52 clipboard_copy"
+            );
+            if drained.active_bytes > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Buddy modal slot mounts and unmounts cleanly with automatic pool deactivation.
+        let _ = ws.mutate_contextual(ContextualOp::Bind {
+            context_key: "buddy:workspace",
+            session_id: "ctx-buddy",
+            agent_pill: Some("CODEX · LOW"),
+        });
+        let (buddy_client, _buddy_peer) = UnixStream::pair()?;
+        let _ = ws.sync_slots(
+            &[SlotViewSpec {
+                slot: TerminalSlotId::BuddyModalContext,
+                context_key: Some("buddy:workspace"),
+                outer_rect: Some(buddy_rect),
+                sync_grid: true,
+            }],
+            false,
+        );
+        ws.attach_stream(
+            buddy_client,
+            AttachStreamSpec {
+                session_id: "ctx-buddy",
+                session_name: "ctx-buddy",
+                decoder: ReplayFrameDecoder::Live,
+                initial_bytes: &[],
+                initial_is_raw_replay: false,
+            },
+        )?;
+        assert!(ws.session("ctx-buddy").is_some_and(|s| s.slot().is_active()));
+        // Closing Buddy modal deactivates ctx-buddy immediately.
+        let _ = ws.sync_slots(
+            &[SlotViewSpec {
+                slot: TerminalSlotId::BuddyModalContext,
+                context_key: None,
+                outer_rect: None,
+                sync_grid: false,
+            }],
+            false,
+        );
+        assert!(!ws.session("ctx-buddy").is_some_and(|s| s.slot().is_active()));
+
+        // Rekeying a contextual session updates contextual_pty_by_key and keeps live pool output flowing.
+        assert!(ws.rekey_session("ctx-h2c", "ctx-h2c-v2"));
+        assert_eq!(ws.contextual_binding("print:h2c").0, Some("ctx-h2c-v2"));
+        assert_eq!(
+            ws.slot(TerminalSlotId::RightPanelContext).session_id,
+            Some("ctx-h2c-v2")
+        );
+        assert!(ws.session("ctx-h2c-v2").is_some_and(|s| s.slot().is_active()));
+        vis_peer.write_all(b"POST_REKEY_CTX_LIVE\r\n")?;
+        let deadline_rekey = Instant::now() + Duration::from_secs(2);
+        let mut rekey_active = 0usize;
+        while Instant::now() < deadline_rekey {
+            let drained = ws.poll(false, Some(TerminalSlotId::RightPanelContext))?;
+            rekey_active += drained.active_bytes;
+            if rekey_active > 0
+                && ws.session("ctx-h2c-v2").is_some_and(|s| {
+                    s.visible_lines()
+                        .iter()
+                        .any(|l| l.contains("POST_REKEY_CTX_LIVE"))
+                })
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(rekey_active > 0);
+
+        // Retaining zero primary sessions prunes dead active primary while keeping bound contextual active.
+        ws.retain_sessions(|_| false);
+        assert!(ws.session("p1").is_none());
+        assert!(ws.session("ctx-h2c-v2").is_some_and(|s| s.slot().is_active()));
+        assert_eq!(ws.pool_active_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn uniform_slot_dispatch_covers_input_paste_search_selection_ime_hover_and_ensure_gating()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Read;
+        use std::time::Duration;
+
+        let mut ws = TerminalWorkspace::new("p1", true);
+        let primary_rect = Rect::new(304.0, 68.0, 784.0, 820.0);
+        let right_rect = Rect::new(1_100.0, 220.0, 316.0, 640.0);
+        let buddy_rect = Rect::new(340.0, 120.0, 520.0, 360.0);
+
+        // Ensure gating: idempotent, respects backoff and "off" preference.
+        let first = ws.mutate_contextual(ContextualOp::TryBeginEnsure {
+            context_key: "print:h2c",
+            now_ms: 1_000,
+            pane_rect: Some(right_rect),
+        });
+        assert!(matches!(first, ContextualOpResult::EnsureAllowed { cols, rows, .. } if (cols, rows) != CONTEXTUAL_DEFAULT_DIMS));
+        assert_eq!(
+            ws.mutate_contextual(ContextualOp::TryBeginEnsure {
+                context_key: "print:h2c",
+                now_ms: 1_050,
+                pane_rect: Some(right_rect),
+            }),
+            ContextualOpResult::EnsureSkipped
+        );
+        let _ = ws.mutate_contextual(ContextualOp::FailEnsure {
+            context_key: "print:h2c",
+            retry_after_ms: 6_000,
+        });
+        assert_eq!(
+            ws.mutate_contextual(ContextualOp::TryBeginEnsure {
+                context_key: "print:h2c",
+                now_ms: 5_999,
+                pane_rect: Some(right_rect),
+            }),
+            ContextualOpResult::EnsureSkipped
+        );
+        assert!(matches!(
+            ws.mutate_contextual(ContextualOp::TryBeginEnsure {
+                context_key: "print:h2c",
+                now_ms: 6_000,
+                pane_rect: Some(right_rect),
+            }),
+            ContextualOpResult::EnsureAllowed { .. }
+        ));
+
+        ws.apply_config(WorkspaceConfig::ContextAgent {
+            agent: "off",
+            effort: "low",
+        });
+        assert_eq!(
+            ws.mutate_contextual(ContextualOp::TryBeginEnsure {
+                context_key: "buddy:workspace",
+                now_ms: 6_000,
+                pane_rect: None,
+            }),
+            ContextualOpResult::EnsureSkipped
+        );
+        ws.apply_config(WorkspaceConfig::ContextAgent {
+            agent: "auto",
+            effort: "low",
+        });
+
+        let _ = ws.mutate_contextual(ContextualOp::Bind {
+            context_key: "print:h2c",
+            session_id: "ctx-h2c",
+            agent_pill: Some("CLAUDE · LOW"),
+        });
+        let _ = ws.mutate_contextual(ContextualOp::Bind {
+            context_key: "buddy:workspace",
+            session_id: "ctx-buddy",
+            agent_pill: Some("CODEX · LOW"),
+        });
+        let _ = ws.sync_slots(
+            &[
+                SlotViewSpec {
+                    slot: TerminalSlotId::Primary,
+                    context_key: None,
+                    outer_rect: Some(primary_rect),
+                    sync_grid: false,
+                },
+                SlotViewSpec {
+                    slot: TerminalSlotId::RightPanelContext,
+                    context_key: Some("print:h2c"),
+                    outer_rect: Some(right_rect),
+                    sync_grid: true,
+                },
+                SlotViewSpec {
+                    slot: TerminalSlotId::BuddyModalContext,
+                    context_key: Some("buddy:workspace"),
+                    outer_rect: Some(buddy_rect),
+                    sync_grid: true,
+                },
+            ],
+            false,
+        );
+
+        let (p_client, mut p_peer) = UnixStream::pair()?;
+        let (c_client, mut c_peer) = UnixStream::pair()?;
+        let (b_client, _b_peer) = UnixStream::pair()?;
+        p_peer.set_read_timeout(Some(Duration::from_millis(250)))?;
+        c_peer.set_read_timeout(Some(Duration::from_millis(250)))?;
+        ws.attach_stream(
+            p_client,
+            AttachStreamSpec {
+                session_id: "p1",
+                session_name: "p1",
+                decoder: ReplayFrameDecoder::Live,
+                initial_bytes: &[],
+                initial_is_raw_replay: false,
+            },
+        )?;
+        ws.attach_stream(
+            c_client,
+            AttachStreamSpec {
+                session_id: "ctx-h2c",
+                session_name: "ctx-h2c",
+                decoder: ReplayFrameDecoder::Live,
+                initial_bytes: &[],
+                initial_is_raw_replay: false,
+            },
+        )?;
+        ws.attach_stream(
+            b_client,
+            AttachStreamSpec {
+                session_id: "ctx-buddy",
+                session_name: "ctx-buddy",
+                decoder: ReplayFrameDecoder::Live,
+                initial_bytes: &[],
+                initial_is_raw_replay: false,
+            },
+        )?;
+
+        // Seed both slots with bracketed paste + focus reporting + scrollable output + links.
+        // Keep lines <= 32 chars so neither wide Primary nor narrow RightPanelContext wraps them.
+        let mut seed = String::new();
+        for i in 0..50 {
+            seed.push_str(&format!("id-{i:02} needle https://owo.sh/{i}\r\n"));
+        }
+        seed.push_str("\x1b[?2004h\x1b[?1004h");
+        p_peer.write_all(seed.as_bytes())?;
+        c_peer.write_all(seed.as_bytes())?;
+        let _ = ws.poll(false, Some(TerminalSlotId::Primary))?;
+
+        // Hit-testing honors z-order: BuddyModalContext wins over overlapping Primary.
+        assert_eq!(
+            ws.slot_at_point((buddy_rect.x + 20.0, buddy_rect.y + 20.0), false)
+                .map(|s| s.slot),
+            Some(TerminalSlotId::BuddyModalContext)
+        );
+        assert_eq!(
+            ws.slot_at_point((right_rect.x + 20.0, right_rect.y + 20.0), false)
+                .map(|s| s.slot),
+            Some(TerminalSlotId::RightPanelContext)
+        );
+        assert_eq!(
+            ws.slot_at_point((primary_rect.x + 10.0, primary_rect.y + 600.0), false)
+                .map(|s| s.slot),
+            Some(TerminalSlotId::Primary)
+        );
+
+        // Shared key, text, paste, ?1004 focus, search, selection, pointer drag/click, scroll,
+        // PageScroll, and hover routing across BOTH Primary and RightPanelContext.
+        for (slot, peer) in [
+            (TerminalSlotId::Primary, &mut p_peer),
+            (TerminalSlotId::RightPanelContext, &mut c_peer),
+        ] {
+            let out_text = ws.dispatch_slot_input(
+                slot,
+                TerminalSlotInput::Text {
+                    text: "ok",
+                    is_paste: false,
+                    shift_held: false,
+                    key_event_kind: TerminalKeyEventKind::Press,
+                },
+            );
+            assert!(matches!(out_text, TerminalSlotInputOutcome::PtyWritten { bytes: 2 }));
+            let out_key = ws.dispatch_slot_input(
+                slot,
+                TerminalSlotInput::Key {
+                    key: TerminalKey::Char {
+                        base: 'c',
+                        shifted: None,
+                        text: None,
+                    },
+                    mods: TerminalModifiers {
+                        ctrl: true,
+                        ..Default::default()
+                    },
+                    kind: TerminalKeyEventKind::Press,
+                },
+            );
+            assert!(matches!(out_key, TerminalSlotInputOutcome::PtyWritten { bytes: 1 }));
+            let out_paste = ws.dispatch_slot_input(
+                slot,
+                TerminalSlotInput::Text {
+                    text: "hi\x1b[201~there",
+                    is_paste: true,
+                    shift_held: false,
+                    key_event_kind: TerminalKeyEventKind::Press,
+                },
+            );
+            assert!(matches!(out_paste, TerminalSlotInputOutcome::PtyWritten { .. }));
+            let out_focus = ws.dispatch_slot_input(slot, TerminalSlotInput::WindowFocus(true));
+            assert!(matches!(out_focus, TerminalSlotInputOutcome::PtyWritten { .. }));
+            let mut buf = [0u8; 64];
+            let n = peer.read(&mut buf)?;
+            assert_eq!(&buf[..n], b"ok\x03\x1b[200~hithere\x1b[201~\x1b[I");
+
+            // Shared search & selection.
+            let _ = ws.dispatch_slot_input(slot, TerminalSlotInput::Search(TerminalSearchOp::Open));
+            let _ = ws.dispatch_slot_input(
+                slot,
+                TerminalSlotInput::Search(TerminalSearchOp::Append("needlex")),
+            );
+            let _ = ws.dispatch_slot_input(slot, TerminalSlotInput::Search(TerminalSearchOp::PopChar));
+            let snap = ws.slot(slot);
+            let term = snap.session.ok_or("missing slot session")?;
+            assert!(term.surface().search_state().open);
+            assert_eq!(term.surface().search_state().query, "needle");
+            assert!(term.surface().search_state().match_summary().1 > 0);
+            let _ = ws.dispatch_slot_input(slot, TerminalSlotInput::Search(TerminalSearchOp::Close));
+            let _ = ws.dispatch_slot_input(slot, TerminalSlotInput::SelectAll);
+            assert_eq!(
+                ws.dispatch_slot_input(slot, TerminalSlotInput::ClearSelection),
+                TerminalSlotInputOutcome::SelectionCleared
+            );
+
+            // PointerDown/Drag/Click + Scroll + PageScroll.
+            let content = ws.slot(slot).content_rect.ok_or("missing content_rect")?;
+            let pt_a = (content.x + 8.0, content.y + 8.0);
+            let pt_b = (content.x + 72.0, content.y + 8.0);
+            let _ = ws.dispatch_slot_input(
+                slot,
+                TerminalSlotInput::PointerDown {
+                    pt: pt_a,
+                    mods: TerminalModifiers::default(),
+                    shift_held: false,
+                },
+            );
+            let _ = ws.dispatch_slot_input(
+                slot,
+                TerminalSlotInput::PointerDrag {
+                    pt: pt_b,
+                    mods: TerminalModifiers::default(),
+                },
+            );
+            ws.apply_config(WorkspaceConfig::ResetTransient(
+                WorkspaceTransientReset::PointerUp,
+            ));
+            assert!(
+                ws.slot(slot)
+                    .session
+                    .and_then(|t| t.surface().selected_text())
+                    .is_some()
+            );
+            assert_eq!(
+                ws.dispatch_slot_input(
+                    slot,
+                    TerminalSlotInput::PointerClick {
+                        pt: pt_a,
+                        count: 2,
+                        mods: TerminalModifiers::default(),
+                        shift_held: false,
+                    },
+                ),
+                TerminalSlotInputOutcome::Clicked {
+                    multi_count: Some(2),
+                    shift_extended: false,
+                }
+            );
+            assert_eq!(
+                ws.dispatch_slot_input(
+                    slot,
+                    TerminalSlotInput::PointerClick {
+                        pt: pt_b,
+                        count: 1,
+                        mods: TerminalModifiers::default(),
+                        shift_held: true,
+                    },
+                ),
+                TerminalSlotInputOutcome::Clicked {
+                    multi_count: None,
+                    shift_extended: true,
+                }
+            );
+            let _ = ws.dispatch_slot_input(slot, TerminalSlotInput::ClearSelection);
+
+            let scroll_out = ws.dispatch_slot_input(
+                slot,
+                TerminalSlotInput::Scroll {
+                    pt: pt_a,
+                    dx: 0.0,
+                    dy: 4.0,
+                    mods: TerminalModifiers::default(),
+                },
+            );
+            assert!(matches!(
+                scroll_out,
+                TerminalSlotInputOutcome::Scrolled {
+                    offset: Some(o),
+                    pty_bytes: false,
+                } if o > 0
+            ));
+            let page_down = ws.dispatch_slot_input(
+                slot,
+                TerminalSlotInput::PageScroll {
+                    is_up: false,
+                    mods: TerminalModifiers::default(),
+                    kind: TerminalKeyEventKind::Press,
+                    lines: -100,
+                },
+            );
+            assert_eq!(page_down, TerminalSlotInputOutcome::LocalChanged);
+            assert_eq!(
+                ws.slot(slot)
+                    .session
+                    .map(|t| t.with_vt(GhosttyVt::scroll_offset)),
+                Some(0)
+            );
+        }
+
+        // PointerHover detects links on a slot and clears stale hover on other slots.
+        let p_content = ws
+            .slot(TerminalSlotId::Primary)
+            .content_rect
+            .ok_or("missing primary content_rect")?;
+        let r_content = ws
+            .slot(TerminalSlotId::RightPanelContext)
+            .content_rect
+            .ok_or("missing right content_rect")?;
+        let metrics = ws.active_session().surface().cell_metrics();
+        let link_col = "id-00 needle ".len() as f64 + 2.0;
+        let p_link_pt = (
+            p_content.x + link_col * metrics.cell_width,
+            p_content.y + metrics.line_height * 0.5,
+        );
+        let r_link_pt = (
+            r_content.x + link_col * metrics.cell_width,
+            r_content.y + metrics.line_height * 0.5,
+        );
+        let _ = ws.dispatch_slot_input(
+            TerminalSlotId::Primary,
+            TerminalSlotInput::PointerHover { pt: p_link_pt },
+        );
+        assert!(
+            ws.active_session()
+                .surface()
+                .hovered_link()
+                .is_some_and(|l| l.target.starts_with("https://owo.sh/"))
+        );
+        let _ = ws.dispatch_slot_input(
+            TerminalSlotId::RightPanelContext,
+            TerminalSlotInput::PointerHover { pt: r_link_pt },
+        );
+        assert!(
+            ws.active_session().surface().hovered_link().is_none(),
+            "hovering contextual slot must clear stale hover on primary slot"
+        );
+        assert!(
+            ws.slot(TerminalSlotId::RightPanelContext)
+                .session
+                .and_then(|s| s.surface().hovered_link())
+                .is_some_and(|l| l.target.starts_with("https://owo.sh/"))
+        );
+
+        // IME preedit scoping: clearing RightPanelContext must NOT wipe Primary IME preedit,
+        // and ClearImePreedit clears globally.
+        let _ = ws.dispatch_slot_input(
+            TerminalSlotId::Primary,
+            TerminalSlotInput::SetImePreedit(Some("東京".into())),
+        );
+        assert_eq!(ws.active_session().surface().ime_preedit(), Some("東京"));
+        let _ = ws.dispatch_slot_input(
+            TerminalSlotId::RightPanelContext,
+            TerminalSlotInput::SetImePreedit(None),
+        );
+        assert_eq!(
+            ws.active_session().surface().ime_preedit(),
+            Some("東京"),
+            "scoped SetImePreedit(None) on RightPanelContext must not wipe Primary IME preedit"
+        );
+        let _ = ws.dispatch_slot_input(
+            TerminalSlotId::RightPanelContext,
+            TerminalSlotInput::SetImePreedit(Some("かな".into())),
+        );
+        assert_eq!(
+            ws.slot(TerminalSlotId::RightPanelContext)
+                .session
+                .and_then(|s| s.surface().ime_preedit()),
+            Some("かな")
+        );
+        assert_eq!(ws.active_session().surface().ime_preedit(), None);
+        let ctx_cur = ws
+            .slot(TerminalSlotId::RightPanelContext)
+            .cursor_viewport_rect()
+            .ok_or("missing ctx cursor_viewport_rect")?;
+        assert!(ctx_cur.x >= right_rect.x && ctx_cur.x <= right_rect.x + right_rect.width);
+        ws.apply_config(WorkspaceConfig::ResetTransient(
+            WorkspaceTransientReset::ClearImePreedit,
+        ));
+        assert_eq!(
+            ws.slot(TerminalSlotId::RightPanelContext)
+                .session
+                .and_then(|s| s.surface().ime_preedit()),
+            None
+        );
+
+        // Promotion safety: ClearKey must NOT detach or remove a session already active in Primary.
+        let _ = ws.select_active("ctx-h2c");
+        assert_eq!(
+            ws.mutate_contextual(ContextualOp::ClearKey("print:h2c")),
+            ContextualOpResult::ClearedSession(Some("ctx-h2c".to_owned()))
+        );
+        assert!(
+            ws.session("ctx-h2c").is_some_and(TerminalSession::is_attached),
+            "ClearKey must keep promoted active Primary session attached"
+        );
+        assert_eq!(ws.slot(TerminalSlotId::RightPanelContext).session_id, None);
+
+        // Direct remove_session must scrub dangling contextual_pty_by_key entry.
+        assert!(ws.remove_session("ctx-buddy").is_some());
+        assert_eq!(ws.contextual_binding("buddy:workspace").0, None);
+        assert_eq!(ws.slot(TerminalSlotId::BuddyModalContext).session_id, None);
+        Ok(())
     }
 }
