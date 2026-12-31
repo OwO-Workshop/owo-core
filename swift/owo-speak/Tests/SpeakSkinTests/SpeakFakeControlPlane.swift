@@ -11,16 +11,16 @@ final class SpeakFakeControlPlane: SpeakControlPlanePort, @unchecked Sendable {
 
     var standaloneProvider: () -> Bool
     var onFetch: () throws -> SpeakRuntimeConfig
-    var onWriteSpeak: ([SpeakConfigEntry]) throws -> Void
-    var onWriteGlobal: ([SpeakConfigEntry]) throws -> Void
+    var onWriteSpeak: ([ConfigSetEntry]) throws -> Void
+    var onWriteGlobal: ([ConfigSetEntry]) throws -> Void
     var onReport: ([String: JSONValue]) throws -> Void
 
     init(
         standalone: Bool = false,
         standaloneProvider: (() -> Bool)? = nil,
         onFetch: @escaping () throws -> SpeakRuntimeConfig = { .defaultConfig },
-        onWriteSpeak: @escaping ([SpeakConfigEntry]) throws -> Void = { _ in },
-        onWriteGlobal: @escaping ([SpeakConfigEntry]) throws -> Void = { _ in },
+        onWriteSpeak: @escaping ([ConfigSetEntry]) throws -> Void = { _ in },
+        onWriteGlobal: @escaping ([ConfigSetEntry]) throws -> Void = { _ in },
         onReport: @escaping ([String: JSONValue]) throws -> Void = { _ in }
     ) {
         self.standaloneProvider = standaloneProvider ?? { standalone }
@@ -36,11 +36,11 @@ final class SpeakFakeControlPlane: SpeakControlPlanePort, @unchecked Sendable {
         try onFetch()
     }
 
-    func writeSpeakConfig(_ entries: [SpeakConfigEntry]) throws {
+    func writeSpeakConfig(_ entries: [ConfigSetEntry]) throws {
         try onWriteSpeak(entries)
     }
 
-    func writeGlobalConfig(_ entries: [SpeakConfigEntry]) throws {
+    func writeGlobalConfig(_ entries: [ConfigSetEntry]) throws {
         try onWriteGlobal(entries)
     }
 

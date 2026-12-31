@@ -1500,7 +1500,17 @@ public final class MacroDispatcher: @unchecked Sendable {
         callStack: [String] = [],
         reactionDepth: Int = 0
     ) throws -> [DispatchOutcome] {
-        try batch.validate()
+        try batch.validate(expectedSurface: "macros")
+        // Reject unsupported variants up front so mixed batches never apply partial mutations.
+        for ev in batch.events {
+            switch ev {
+            case .keyDown, .keyUp, .keyTap, .keyHold, .hardwareKey, .advanceMs:
+                break
+            case .text, .pointerClick, .pointerDown, .pointerMove, .pointerUp,
+                 .pointerHold, .scroll, .dropFiles, .audioFixture:
+                throw OwoCtlError.invalidParams("unsupported macros.inject event '\(ev)'")
+            }
+        }
         var outcomes: [DispatchOutcome] = []
         let manualClock = clock as? ManualClock
         var virtualOffsetMs: UInt64 = 0
@@ -1629,6 +1639,10 @@ public final class MacroDispatcher: @unchecked Sendable {
                         reactionDepth: reactionDepth
                     )
                 )
+
+            case .text, .pointerClick, .pointerDown, .pointerMove, .pointerUp,
+                 .pointerHold, .scroll, .dropFiles, .audioFixture:
+                throw OwoCtlError.invalidParams("unsupported macros.inject event '\(ev)'")
             }
         }
         return outcomes

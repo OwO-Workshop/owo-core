@@ -326,7 +326,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
 
         // AbilityManifest advertises both canonical speak.request_permission and backward-compatible speak.setup_request.
         let manifest = SpeakController.buildAbilityManifest()
-        try manifest.validate(forServiceID: OwoCtlConstants.speakServiceID)
+        try manifest.validate(forServiceID: SpeakConstants.serviceID)
         let commandNames = Set(manifest.commands.map(\.name))
         XCTAssertTrue(commandNames.contains("speak.request_permission"))
         XCTAssertTrue(commandNames.contains("speak.setup_request"))
@@ -365,7 +365,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         let itemIDs = items.compactMap { $0.objectValue?["id"]?.stringValue }
         XCTAssertEqual(itemIDs, ["microphone", "speech", "accessibility", "camera", "camera_extension"])
         let encodedSize = try JSONValue.object(permPublish.payload).encodeUTF8().count
-        XCTAssertLessThan(encodedSize, OwoCtlConstants.maxStatePayloadBytes)
+        XCTAssertLessThan(encodedSize, MAX_STATE_PAYLOAD_BYTES)
 
         // Canonical `speak.request_permission` prompts microphone and returns structured output.
         let micReply = try dispatcher.dispatchRequest(
@@ -442,7 +442,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         let tmpDir = try makeTempDir("owo-flock")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let lockURL = InstanceLock.defaultLockURL(
-            serviceId: OwoCtlConstants.speakServiceID,
+            serviceId: SpeakConstants.serviceID,
             environment: ["OWO_HOME": tmpDir.path]
         )
         XCTAssertEqual(lockURL.lastPathComponent, "speak.lock")
@@ -668,7 +668,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             serverDone.fulfill()
         }
 
-        let stack = try SpeakDaemonBootstrap.build(
+        let stack = try OwodProductLink.assemble(
             options: try SpeakCLIOptions.parse(["owo-speak", "--headless"]),
             socketPath: sockPath,
             vaultRoot: tmpDir.appendingPathComponent("vault"),
@@ -714,8 +714,8 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         let registry = SpeakSkinRegistry(initialSkin: "native-minimal")
         let injector = SpeakInputInjector(controller: controller, skinRegistry: registry)
 
-        let speakWrites = LockedArray<SpeakConfigEntry>()
-        let globalWrites = LockedArray<SpeakConfigEntry>()
+        let speakWrites = LockedArray<ConfigSetEntry>()
+        let globalWrites = LockedArray<ConfigSetEntry>()
         let dispatcher = SpeakServiceDispatcher(
             controller: controller,
             skinRegistry: registry,
@@ -748,15 +748,15 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             XCTAssertEqual(dispatcher.latestConfig.displayBiome, "slate-dark")
             // Direct applyGlobalDisplayBiome("cyber-arcade") enforces hard floor (heals stale speak.skin without writing pixel biome).
             _ = try dispatcher.applyGlobalDisplayBiome("cyber-arcade")
-            XCTAssertEqual(speakWrites.items, [SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
+            XCTAssertEqual(speakWrites.items, [ConfigSetEntry(key: "speak.skin", value: .string("auto"))])
             XCTAssertTrue(globalWrites.items.isEmpty)
             XCTAssertEqual(dispatcher.latestConfig.displayBiome, "slate-dark")
             XCTAssertNil(dispatcher.latestConfig.skinOverride)
             // Switching among Biome #1 color schemes remains allowed under -DNATIVE_MINIMAL_ONLY and writes canonical minimal + scheme.
             XCTAssertTrue(vm.updateDisplayBiome("nord-clean"))
             XCTAssertEqual(globalWrites.items, [
-                SpeakConfigEntry(key: "display.biome", value: .string("minimal")),
-                SpeakConfigEntry(key: "display.color_scheme", value: .string("nord-clean")),
+                ConfigSetEntry(key: "display.biome", value: .string("minimal")),
+                ConfigSetEntry(key: "display.color_scheme", value: .string("nord-clean")),
             ])
             XCTAssertEqual(dispatcher.latestConfig.displayBiome, "minimal")
             XCTAssertEqual(dispatcher.latestConfig.displayColorScheme, "nord-clean")
@@ -765,8 +765,8 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         } else {
             XCTAssertTrue(vm.updateDisplayBiome("cyber-arcade"))
             XCTAssertEqual(globalWrites.items, [
-                SpeakConfigEntry(key: "display.biome", value: .string("cyber-arcade")),
-                SpeakConfigEntry(key: "speak.skin", value: .string("auto")),
+                ConfigSetEntry(key: "display.biome", value: .string("cyber-arcade")),
+                ConfigSetEntry(key: "speak.skin", value: .string("auto")),
             ])
             XCTAssertEqual(dispatcher.latestConfig.displayBiome, "cyber-arcade")
             XCTAssertNil(dispatcher.latestConfig.skinOverride)
@@ -780,7 +780,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         )
         XCTAssertEqual(setMinimalReply["skin"]?.stringValue, "native-minimal")
         XCTAssertEqual(setMinimalReply["display_biome"]?.stringValue, "minimal")
-        XCTAssertEqual(globalWrites.items.last, SpeakConfigEntry(key: "display.biome", value: .string("minimal")))
+        XCTAssertEqual(globalWrites.items.last, ConfigSetEntry(key: "display.biome", value: .string("minimal")))
         XCTAssertEqual(dispatcher.latestConfig.displayBiome, "minimal")
         if !SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
             XCTAssertTrue(speakWrites.items.isEmpty)
@@ -797,8 +797,8 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertEqual(
             Array(globalWrites.items.suffix(2)),
             [
-                SpeakConfigEntry(key: "display.biome", value: .string("minimal")),
-                SpeakConfigEntry(key: "display.color_scheme", value: .string("paper-light")),
+                ConfigSetEntry(key: "display.biome", value: .string("minimal")),
+                ConfigSetEntry(key: "display.color_scheme", value: .string("paper-light")),
             ]
         )
         XCTAssertEqual(dispatcher.latestConfig.displayBiome, "minimal")
@@ -817,7 +817,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         } else {
             XCTAssertEqual(setPixelReply["skin"]?.stringValue, "pixel-biome")
             XCTAssertEqual(setPixelReply["display_biome"]?.stringValue, "sakura-shrine")
-            XCTAssertEqual(globalWrites.items.last, SpeakConfigEntry(key: "display.biome", value: .string("sakura-shrine")))
+            XCTAssertEqual(globalWrites.items.last, ConfigSetEntry(key: "display.biome", value: .string("sakura-shrine")))
             XCTAssertEqual(dispatcher.latestConfig.displayBiome, "sakura-shrine")
             XCTAssertEqual(registry.currentBiome, .sakuraShrine)
         }
@@ -845,12 +845,12 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         )
         XCTAssertEqual(autoReply["skin"]?.stringValue, "native-minimal")
         XCTAssertEqual(autoReply["display_biome"]?.stringValue, "graphite")
-        XCTAssertEqual(speakWrites.items.last, SpeakConfigEntry(key: "speak.skin", value: .string("auto")))
+        XCTAssertEqual(speakWrites.items.last, ConfigSetEntry(key: "speak.skin", value: .string("auto")))
         XCTAssertEqual(globalWrites.items.count, globalCountBeforeAuto, "auto must not mutate global display.biome")
         XCTAssertNil(staleDispatcher.latestConfig.skinOverride)
 
         // Runtime `nativeMinimalOnly` blocks pixel biomes while allowing switching among all 4 minimal packs.
-        let enforcedWrites = LockedArray<SpeakConfigEntry>()
+        let enforcedWrites = LockedArray<ConfigSetEntry>()
         let enforcedRegistry = SpeakSkinRegistry(
             initialSkin: "native-minimal",
             skinGuard: SpeakSkinGuard(runtimeNativeMinimalOnly: true, environment: [:])
@@ -886,15 +886,15 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertEqual(enforcedMinimalReply["display_biome"]?.stringValue, "minimal")
         XCTAssertEqual(enforcedMinimalReply["display_color_scheme"]?.stringValue, "nord-clean")
         XCTAssertEqual(enforcedWrites.items, [
-            SpeakConfigEntry(key: "display.biome", value: .string("minimal")),
-            SpeakConfigEntry(key: "display.color_scheme", value: .string("nord-clean")),
+            ConfigSetEntry(key: "display.biome", value: .string("minimal")),
+            ConfigSetEntry(key: "display.color_scheme", value: .string("nord-clean")),
         ])
         XCTAssertEqual(enforcedDispatcher.latestConfig.displayBiome, "minimal")
         XCTAssertEqual(enforcedDispatcher.latestConfig.displayColorScheme, "nord-clean")
         XCTAssertEqual(enforcedRegistry.currentPalette, .nordClean)
 
         // Direct `applyGlobalDisplayBiome("cyber-arcade")` also respects `nativeMinimalOnly` (and init syncs `initialConfig.nativeMinimalOnly`).
-        let configOnlyEnforcedWrites = LockedArray<SpeakConfigEntry>()
+        let configOnlyEnforcedWrites = LockedArray<ConfigSetEntry>()
         let configOnlyEnforcedDispatcher = SpeakServiceDispatcher(
             controller: controller,
             skinRegistry: SpeakSkinRegistry(initialSkin: "pixel-biome"),
@@ -914,7 +914,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertTrue(configOnlyEnforcedWrites.items.isEmpty, "direct applyGlobalDisplayBiome must never write pixel biome under nativeMinimalOnly")
 
         // `applyLocalUserSetting(key: "speak.skin", value: "AUTO")` sends normalized `"auto"` on the wire.
-        let normalizedWrites = LockedArray<SpeakConfigEntry>()
+        let normalizedWrites = LockedArray<ConfigSetEntry>()
         let normDispatcher = SpeakServiceDispatcher(
             controller: controller,
             skinRegistry: SpeakSkinRegistry(initialSkin: "native-minimal"),
@@ -928,7 +928,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             }
         ))
         _ = try normDispatcher.applyLocalUserSetting(key: "speak.skin", value: .string("AUTO"))
-        XCTAssertEqual(normalizedWrites.items, [SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
+        XCTAssertEqual(normalizedWrites.items, [ConfigSetEntry(key: "speak.skin", value: .string("auto"))])
 
         // Writer failure rolls back cleanly without mutating live skin or config (PROG-019 exact error).
         let failingDispatcher = SpeakServiceDispatcher(
@@ -1038,7 +1038,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             skinOverride: "pixel-biome",
             displayBiome: "nord-clean"
         ))
-        let healedWrites = LockedArray<SpeakConfigEntry>()
+        let healedWrites = LockedArray<ConfigSetEntry>()
         let skinHistory = LockedArray<SpeakSkinID>()
 
         let dispatcher = SpeakServiceDispatcher(
@@ -1069,7 +1069,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertNil(refreshed1.skinOverride)
         XCTAssertEqual(registry.currentSkin.id, .nativeMinimal)
         XCTAssertEqual(registry.currentPalette, .nordClean)
-        XCTAssertEqual(healedWrites.items, [SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
+        XCTAssertEqual(healedWrites.items, [ConfigSetEntry(key: "speak.skin", value: .string("auto"))])
 
         // 2. Switch display.biome -> "space" via config.changed notification -> hot-reloads cleanly with no extra heal writes.
         remoteState.set(SpeakRuntimeConfig(
@@ -1077,12 +1077,11 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             displayBiome: "space",
             displayPalette: "nord-clean"
         ))
-        _ = dispatcher.handleEnvelope(.notify(
+        XCTAssertTrue(SpeakServiceDispatcher.isConfigChangedNotification(
             method: "config.changed",
-            seq: 1,
-            tsMs: 2_000,
             params: ["changed_keys": .array([.string("display.biome")])]
         ))
+        _ = try dispatcher.refreshRuntimeConfig()
         let expectedFunSkin: SpeakSkinID = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? .nativeMinimal : .pixelBiome
         XCTAssertEqual(registry.currentSkin.id, expectedFunSkin)
         XCTAssertEqual(registry.currentBiome, .space)
@@ -1093,18 +1092,13 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             skinOverride: nil,
             displayBiome: "paper-light"
         ))
-        _ = dispatcher.handleEnvelope(.notify(
-            method: "config.changed",
-            seq: 2,
-            tsMs: 3_000,
-            params: ["changed_keys": .array([.string("display.biome")])]
-        ))
+        _ = try dispatcher.refreshRuntimeConfig()
         XCTAssertEqual(registry.currentSkin.id, .nativeMinimal)
         XCTAssertEqual(registry.currentPalette, .paperLight)
         XCTAssertEqual(skinHistory.items, [.nativeMinimal, expectedFunSkin, .nativeMinimal])
 
         // 4. Auto-heal error recovery (RULE-025): writer failure logs error, still applies minimal display.biome, and avoids write loops.
-        let healAttempts = LockedArray<SpeakConfigEntry>()
+        let healAttempts = LockedArray<ConfigSetEntry>()
         let refreshErrors = LockedArray<String>()
         let errDispatcher = SpeakServiceDispatcher(
             controller: controller,
@@ -1140,7 +1134,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertEqual(healAttempts.items.count, 1, "must not retry-loop stale speak.skin heal on repeated refresh")
 
         // 5. Loop guard when writer SUCCEEDS but remote still returns stale speak.skin (e.g., higher-precedence layer or race).
-        let persistentHealWrites = LockedArray<SpeakConfigEntry>()
+        let persistentHealWrites = LockedArray<ConfigSetEntry>()
         let persistentStaleDispatcher = SpeakServiceDispatcher(
             controller: controller,
             skinRegistry: SpeakSkinRegistry(initialSkin: "pixel-biome"),
@@ -1275,7 +1269,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertTrue(releasePlan.contains("1.2.840.113635.100.6.2.1"), releasePlan)
         XCTAssertTrue(releasePlan.contains("1.2.840.113635.100.6.1.2"), releasePlan)
 
-        // 4. OwoCtlConstants.resolveRuntimeVersion reads Bundle Info.plist version and falls back cleanly.
+        // 4. SpeakConstants.resolveRuntimeVersion reads Bundle Info.plist version and falls back cleanly.
         let tmpDir = try makeTempDir("owo-ver-bundle")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let bundleURL = tmpDir.appendingPathComponent("Test.bundle", isDirectory: true)
@@ -1288,7 +1282,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
         try plistData.write(to: contentsDir.appendingPathComponent("Info.plist"))
         let testBundle = try XCTUnwrap(Bundle(url: bundleURL))
-        XCTAssertEqual(OwoCtlConstants.resolveRuntimeVersion(bundle: testBundle), "2.4.9")
+        XCTAssertEqual(SpeakConstants.resolveRuntimeVersion(bundle: testBundle), "2.4.9")
 
         // 5. --doctor report formats all 5 permission/extension states.
         let docStatus = SpeakSetupStatus(
@@ -1594,16 +1588,24 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         )
         dispatcher.permissions = guardEngine
 
-        func sendServiceCall(id: UInt64, action: String, arguments: [String: JSONValue] = [:]) -> WireEnvelope? {
-            dispatcher.handleEnvelope(.req(
-                id: id,
-                method: "service.call",
-                params: [
-                    "service_id": .string("speak"),
-                    "action": .string(action),
-                    "arguments": .object(arguments),
-                ]
-            ))
+        func sendServiceCall(id: UInt64, action: String, arguments: [String: JSONValue] = [:]) -> WireEnvelope {
+            do {
+                let result = try dispatcher.dispatchRequest(
+                    method: "service.call",
+                    params: [
+                        "service_id": .string("speak"),
+                        "action": .string(action),
+                        "arguments": .object(arguments),
+                    ]
+                )
+                return .resOk(id: id, result: result)
+            } catch let permErr as SpeakPermissionDeniedError {
+                return .resErr(id: id, error: permErr.errorObject)
+            } catch let ctlErr as OwoCtlError {
+                return .resErr(id: id, error: ErrorObject(code: ctlErr.errorCode, message: ctlErr.description, retryable: false))
+            } catch {
+                return .resErr(id: id, error: ErrorObject(code: .internalError, message: String(describing: error), retryable: false))
+            }
         }
 
         // 1. dictation_start, dictation_toggle (idle), and meeting_start fail closed with structured ErrorCode.forbidden & zero prompts.
@@ -1752,19 +1754,19 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertTrue(backend.openedSettingsURLs.isEmpty)
 
         // 2. Non-interactive owod speak.camera_overlay_set(enabled: true) fails closed without prompting or opening Settings.
-        let camReply = dispatcher.handleEnvelope(.req(
-            id: 1,
+        XCTAssertThrowsError(try dispatcher.dispatchRequest(
             method: "service.call",
             params: [
                 "service_id": .string("speak"),
                 "action": .string("camera_overlay_set"),
                 "arguments": .object(["enabled": .bool(true)]),
             ]
-        ))
-        guard case .resErr(1, let err) = camReply else {
-            return XCTFail("expected forbidden error for camera_overlay_set, got \(String(describing: camReply))")
+        )) { error in
+            guard let permErr = error as? SpeakPermissionDeniedError else {
+                return XCTFail("expected SpeakPermissionDeniedError for camera_overlay_set, got \(error)")
+            }
+            XCTAssertEqual(permErr.errorObject.code, .forbidden)
         }
-        XCTAssertEqual(err.code, .forbidden)
         XCTAssertEqual(settingsOpened.value, 0)
         XCTAssertEqual(backend.cameraPromptCount, 0)
         XCTAssertTrue(backend.openedSettingsURLs.isEmpty)
@@ -1873,6 +1875,12 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         )
         SpeakTestPlanes.bind(dispatcher, reportPlane)
         dispatcher.onAuthPermReportError = { err in reportErrors.append(String(describing: err)) }
+        dispatcher.permissions = dispatcher.makePermissions(
+            adapter: MockPermissionBackend(microphone: .granted, speech: .notDetermined, accessibility: .denied, camera: .restricted),
+            cameraExtension: StaticCameraExtensionPort(),
+            guiCapable: true,
+            clock: clock
+        )
 
         let status1 = SpeakSetupStatus(permissions: snap, extensionStatus: .devBuildNoExtension)
         dispatcher.publishPermissionsSnapshot(status: status1, guiCapable: true)
@@ -1934,7 +1942,14 @@ final class PermissionsSigningReconnectTests: XCTestCase {
                 _ = proceedAfterReset.wait(timeout: .now() + .seconds(5))
             }
         }
-        retryDispatcher.authPermRetryDelaysSec = [0.04]
+        let retryPermissions = retryDispatcher.makePermissions(
+            adapter: MockPermissionBackend(microphone: .granted, speech: .notDetermined, accessibility: .denied, camera: .restricted),
+            cameraExtension: StaticCameraExtensionPort(),
+            guiCapable: true,
+            clock: clock
+        )
+        retryPermissions.authPermRetryDelaysSec = [0.04]
+        retryDispatcher.permissions = retryPermissions
         retryDispatcher.publishPermissionsSnapshot(status: status1, guiCapable: true)
         wait(for: [firstFailSeen], timeout: 5.0)
         XCTAssertEqual(retryAttempts.value, 1)
@@ -2076,7 +2091,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             }
         }
 
-        let stack = try SpeakDaemonBootstrap.build(
+        let stack = try OwodProductLink.assemble(
             options: try SpeakCLIOptions.parse(["owo-speak", "--headless"]),
             socketPath: sockPath,
             vaultRoot: tmpDir.appendingPathComponent("live-vault"),

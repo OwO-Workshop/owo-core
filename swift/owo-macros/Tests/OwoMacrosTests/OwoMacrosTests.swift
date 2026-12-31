@@ -689,6 +689,48 @@ final class OwoMacrosTests: XCTestCase {
         XCTAssertTrue(layers.activeLayers().isEmpty)
     }
 
+    func testMacrosInjectMixedBatchWithUnsupportedEventFailsClosedWithZeroMutations() throws {
+        let clock = ManualClock(initialMs: 100)
+        let sink = SpyControlPlaneSink(clientId: "cli_inject_atomic")
+        let layers = MacroLayerManager(clock: clock)
+        let dispatcher = MacroDispatcher(
+            clock: clock,
+            layerManager: layers,
+            baseBindings: [
+                MacroBinding(id: "tap-k", key: "k", modifiers: ["cmd"], gesture: .singleTap, action: .serviceCall(serviceId: "mux", action: "close", arguments: [:])),
+            ],
+            sink: sink
+        )
+
+        // Mixed batch ending in a non-Macros InjectEvent must fail BEFORE executing event 0.
+        XCTAssertThrowsError(try dispatcher.handleInjectBatch(InjectBatchParams(
+            surface: "macros",
+            events: [
+                .keyTap(key: "k", modifiers: ["cmd"], count: 1),
+                .advanceMs(ms: 400),
+                .pointerClick(x: 10, y: 20, button: "left", count: 1, targetId: nil),
+            ]
+        ))) { err in
+            guard case OwoCtlError.invalidParams = err else {
+                return XCTFail("Expected invalidParams, got \(err)")
+            }
+        }
+        XCTAssertEqual(clock.nowMs(), 100, "rejected mixed batch must not advance clock")
+        XCTAssertTrue(sink.serviceCalls.isEmpty, "rejected mixed batch must fire zero service calls")
+
+        // Foreign surface must also fail atomically with zero mutations.
+        XCTAssertThrowsError(try dispatcher.handleInjectBatch(InjectBatchParams(
+            surface: "speak",
+            events: [.keyTap(key: "k", modifiers: ["cmd"], count: 1)]
+        ))) { err in
+            guard case OwoCtlError.invalidParams = err else {
+                return XCTFail("Expected invalidParams on foreign surface, got \(err)")
+            }
+        }
+        XCTAssertEqual(clock.nowMs(), 100)
+        XCTAssertTrue(sink.serviceCalls.isEmpty)
+    }
+
     func testEndToEndMacroDispatcherOverRealUnixSocket() throws {
         let baseDir = "/tmp/owo-e2e-macros-\(UUID().uuidString.prefix(8))"
         let sockPath = "\(baseDir)/owod.sock"

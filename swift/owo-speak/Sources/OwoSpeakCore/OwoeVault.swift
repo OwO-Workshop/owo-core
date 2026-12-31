@@ -396,10 +396,10 @@ public final class SpeakVault: @unchecked Sendable {
         encrypt: Bool = false,
         keyStore: any KeyStore = DataProtectionKeychainKeyStore()
     ) throws {
-        let resolvedRoot = rootDirectory ?? SpeakPathPolicy.resolveOWOHome()
+        let resolvedRoot = rootDirectory ?? SafePathPolicy.resolveOWOHome()
             .appendingPathComponent("products", isDirectory: true)
             .appendingPathComponent("speak", isDirectory: true)
-        try SpeakPathPolicy.ensureSecureDirectory(resolvedRoot.path)
+        try SafePathPolicy.ensureSecureDirectory(resolvedRoot.path)
         self.rootDirectory = resolvedRoot
         self.encryptEnabled = encrypt
         self.keyStore = keyStore
@@ -658,19 +658,19 @@ public final class SpeakVault: @unchecked Sendable {
     private func subdirectory(for kind: SpeakRecord.Kind) throws -> URL {
         let name = kind == .dictation ? "dictations" : "meetings"
         let dir = rootDirectory.appendingPathComponent(name, isDirectory: true)
-        try SpeakPathPolicy.ensureSecureDirectory(dir.path)
+        try SafePathPolicy.ensureSecureDirectory(dir.path)
         return dir
     }
 
     private func snippetsDirectory() throws -> URL {
         let dir = rootDirectory.appendingPathComponent("snippets", isDirectory: true)
-        try SpeakPathPolicy.ensureSecureDirectory(dir.path)
+        try SafePathPolicy.ensureSecureDirectory(dir.path)
         return dir
     }
 
     private func recoveryDirectory() throws -> URL {
         let dir = rootDirectory.appendingPathComponent("recovery", isDirectory: true)
-        try SpeakPathPolicy.ensureSecureDirectory(dir.path)
+        try SafePathPolicy.ensureSecureDirectory(dir.path)
         return dir
     }
 

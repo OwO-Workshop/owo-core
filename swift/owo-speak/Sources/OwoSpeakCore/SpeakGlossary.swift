@@ -80,7 +80,7 @@ public enum SpeakGlossary {
     public static func defaultGlossaryURL(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> URL {
-        SpeakPathPolicy.resolveOWOHome(environment: environment)
+        SafePathPolicy.resolveOWOHome(environment: environment)
             .appendingPathComponent("products", isDirectory: true)
             .appendingPathComponent("speak", isDirectory: true)
             .appendingPathComponent(glossaryFileName, isDirectory: false)
@@ -151,7 +151,7 @@ public enum SpeakGlossary {
                 maxBytes: maxGlossaryBytes,
                 requirePrivateOwnerOnly: true
             )
-            try SpeakPathPolicy.verifySecureDirectory(url.deletingLastPathComponent().path)
+            try SafePathPolicy.verifySecureDirectory(url.deletingLastPathComponent().path)
             let userTerms = try parseTerms(from: data)
             return mergedTerms(defaults: defaultTerms, userTerms: userTerms)
         } catch OwoeVaultError.ioError(_, let code) where code == ENOENT || code == ENOTDIR {

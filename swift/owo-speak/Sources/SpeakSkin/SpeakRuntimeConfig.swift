@@ -7,10 +7,10 @@ import SpeakCameraContract
 
 /// Deterministic plan produced when reconciling standalone `lkg-config.json` edits against `owod` `config.get`.
 public struct StandaloneReconciliationPlan: Sendable, Equatable {
-    public let entriesToSeed: [SpeakConfigEntry]
+    public let entriesToSeed: [ConfigSetEntry]
     public let mergedConfig: SpeakRuntimeConfig
 
-    public init(entriesToSeed: [SpeakConfigEntry], mergedConfig: SpeakRuntimeConfig) {
+    public init(entriesToSeed: [ConfigSetEntry], mergedConfig: SpeakRuntimeConfig) {
         self.entriesToSeed = entriesToSeed
         self.mergedConfig = mergedConfig
     }
@@ -87,7 +87,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         reduceMotion: Bool = false,
         encrypt: Bool = false,
         computeUnits: String = CoreMLANEASREngine.ComputeMode.cpuAndNeuralEngine.rawValue,
-        overlayTTLMs: UInt64 = OwoCtlConstants.defaultOverlayTTLMs,
+        overlayTTLMs: UInt64 = SpeakConstants.defaultOverlayTTLMs,
         nativeMinimalOnly: Bool = false,
         panelPosition: String = SpeakRuntimeConfig.defaultPanelPosition,
         autoPaste: Bool = SpeakRuntimeConfig.defaultAutoPaste,
@@ -183,7 +183,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         skin: String,
         encrypt: Bool = false,
         computeUnits: String = CoreMLANEASREngine.ComputeMode.cpuAndNeuralEngine.rawValue,
-        overlayTTLMs: UInt64 = OwoCtlConstants.defaultOverlayTTLMs,
+        overlayTTLMs: UInt64 = SpeakConstants.defaultOverlayTTLMs,
         nativeMinimalOnly: Bool = false,
         panelPosition: String = SpeakRuntimeConfig.defaultPanelPosition,
         autoPaste: Bool = SpeakRuntimeConfig.defaultAutoPaste,
@@ -537,7 +537,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     ) -> StandaloneReconciliationPlan {
         let remoteExplicit = explicitSpeakKeys(inConfigResult: remoteConfigResult)
         var merged = parse(fromConfigResult: remoteConfigResult)
-        var entriesToSeed: [SpeakConfigEntry] = []
+        var entriesToSeed: [ConfigSetEntry] = []
 
         for key in localLKG.standaloneDirtyKeys where key.hasPrefix("speak.") {
             guard !remoteExplicit.contains(key), let localVal = localLKG.jsonValue(forSpeakKey: key) else {
@@ -545,7 +545,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             }
             do {
                 merged = try merged.updatingSpeakSetting(key: key, value: localVal, markStandaloneDirty: false)
-                entriesToSeed.append(SpeakConfigEntry(key: key, value: localVal))
+                entriesToSeed.append(ConfigSetEntry(key: key, value: localVal))
             } catch {
                 FileHandle.standardError.write(
                     Data("Warning: skipped invalid standalone LKG setting '\(key)' during reconcile: \(error)\n".utf8)
@@ -641,34 +641,51 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         let allowed = Set(knownSpeakKeys.map(\.dotted))
         return Array(Set(raw.filter { allowed.contains($0) })).sorted()
     }
-}
-
-public extension OwoSpeakRPCTransport {
-    /// Fetches full display + core runtime config from `owod` via `config.get`.
-    func fetchConfig(file: String? = "config") throws -> SpeakRuntimeConfig {
-        let result = try fetchRawConfig(file: file)
-        return SpeakRuntimeConfig.parse(fromConfigResult: result)
-    }
-
-    /// Writes `speak.*` or global `display.biome` / `display.color_scheme` / `display.custom_palette`
-    /// config entries via `config.set` on a `role=client` session.
-    @discardableResult
-    func setGlobalConfigEntries(_ entries: [SpeakConfigEntry]) throws -> [String: JSONValue] {
+    /// Validates a `role=product` `speak.*` `config.set` batch against the closed Speak key/value schema.
+    public static func validateSpeakConfigEntries(_ entries: [ConfigSetEntry]) throws {
         guard !entries.isEmpty else {
             throw OwoCtlError.invalidParams("config.set requires at least one entry")
         }
+        var probe = SpeakRuntimeConfig.defaultConfig
         for entry in entries {
-            guard entry.key.hasPrefix("speak.")
-                || entry.key == "display.biome"
-                || entry.key == "display.color_scheme"
-                || entry.key == "display.custom_palette"
-            else {
+            try entry.validate()
+            probe = try probe.updatingSpeakSetting(
+                key: entry.key,
+                value: entry.value,
+                markStandaloneDirty: false
+            )
+        }
+    }
+
+    /// Allowlists and validates `speak.*` and canonical global `display.*` entries before `role=client` `config.set`.
+    public static func validateGlobalConfigEntries(_ entries: [ConfigSetEntry]) throws {
+        guard !entries.isEmpty else {
+            throw OwoCtlError.invalidParams("config.set requires at least one entry")
+        }
+        var probe = SpeakRuntimeConfig.defaultConfig
+        for entry in entries {
+            try entry.validate()
+            if entry.key.hasPrefix("speak.") {
+                probe = try probe.updatingSpeakSetting(
+                    key: entry.key,
+                    value: entry.value,
+                    markStandaloneDirty: false
+                )
+            } else if entry.key == "display.biome" || entry.key == "display.color_scheme" {
+                guard let str = entry.value.stringValue else {
+                    throw OwoCtlError.invalidParams("\(entry.key) requires a string value")
+                }
+                try validatePrintableField(str, field: entry.key, maxLen: 64)
+            } else if entry.key == "display.custom_palette" {
+                switch entry.value {
+                case .object, .null:
+                    break
+                default:
+                    throw OwoCtlError.invalidParams("display.custom_palette requires an object or null value")
+                }
+            } else {
                 throw OwoCtlError.invalidParams("unsupported global config.set key '\(entry.key)'")
             }
         }
-        let wireEntries: [JSONValue] = entries.map {
-            .object(["key": .string($0.key), "value": $0.value])
-        }
-        return try sendRequest(method: "config.set", params: ["entries": .array(wireEntries)])
     }
 }

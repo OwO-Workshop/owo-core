@@ -1,5 +1,11 @@
 import Foundation
 
+/// Injectable RPC seam for `owod.sock` control calls (`service.call`, `state.publish`).
+public protocol OwoSpeakRPCTransport: Sendable {
+    /// Sends a single `owo-ctl` request and returns the decoded JSON result object, throwing on transport or remote error.
+    func sendRequest(method: String, params: [String: JSONValue]) throws -> [String: JSONValue]
+}
+
 /// Configuration for the Tier 3 `overlay` OLED lease (`CHARTER.md` §6, `ttl_ms <= 60_000`, `audio_policy: "mute"`).
 public struct OverlayLeaseConfig: Sendable, Equatable {
     public let tier: UInt8
@@ -10,14 +16,14 @@ public struct OverlayLeaseConfig: Sendable, Equatable {
     public let renewAheadMs: UInt64
 
     public init(
-        ttlMs: UInt64 = OwoCtlConstants.defaultOverlayTTLMs,
-        owner: String = OwoCtlConstants.speakServiceID,
+        ttlMs: UInt64 = SpeakConstants.defaultOverlayTTLMs,
+        owner: String = SpeakConstants.serviceID,
         renewAheadMs: UInt64 = 5_000
     ) throws {
-        guard (1...OwoCtlConstants.maxOverlayTTLMs).contains(ttlMs) else {
+        guard (1...SpeakConstants.maxOverlayTTLMs).contains(ttlMs) else {
             throw HardMuteError.invalidTTL(ttlMs)
         }
-        guard OwoCtlValidators.isValidServiceID(owner) else {
+        guard isValidServiceId(owner) else {
             throw HardMuteError.invalidOwner(owner)
         }
         self.tier = 3
@@ -62,7 +68,7 @@ public struct ActiveOverlayLease: Sendable, Equatable {
             && tier == 3
             && layer == "overlay"
             && audioPolicy == "mute"
-            && (1...OwoCtlConstants.maxOverlayTTLMs).contains(ttlMs)
+            && (1...SpeakConstants.maxOverlayTTLMs).contains(ttlMs)
     }
 }
 
@@ -76,7 +82,7 @@ public enum HardMuteError: Error, Sendable, Equatable, CustomStringConvertible {
     public var description: String {
         switch self {
         case .invalidTTL(let ttl):
-            return "Tier 3 overlay lease ttl_ms \(ttl) must be in 1..=\(OwoCtlConstants.maxOverlayTTLMs)"
+            return "Tier 3 overlay lease ttl_ms \(ttl) must be in 1..=\(SpeakConstants.maxOverlayTTLMs)"
         case .invalidOwner(let owner):
             return "Invalid Tier 3 overlay lease owner '\(owner)'"
         case .leaseAcquisitionFailed(let reason):
@@ -293,7 +299,7 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
             "owner_id": .string(config.owner),
             "owner_pid": .int(Int64(ProcessInfo.processInfo.processIdentifier)),
             "pidversion": .int(0),
-            "ttl_ms": JSONValue.fromUInt64(config.ttlMs),
+            "ttl_ms": .uint(config.ttlMs),
             "audio_policy": .string(config.audioPolicy),
         ]
         let call = ServiceCallParams(
@@ -306,7 +312,7 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
         ).withAutoIdempotencyKey(prefix: "speak-hw")
         let result: [String: JSONValue]
         do {
-            result = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
+            result = try transport.sendRequest(method: "service.call", params: try encodeToJSONObject(call))
         } catch {
             if Self.isHardwareServiceUnavailable(error) {
                 onFallbackWarning?(
@@ -350,7 +356,7 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
                 "owner_id": .string(config.owner),
                 "owner_pid": .int(Int64(ProcessInfo.processInfo.processIdentifier)),
                 "pidversion": .int(0),
-                "ttl_ms": JSONValue.fromUInt64(config.ttlMs),
+                "ttl_ms": .uint(config.ttlMs),
                 "audio_policy": .string(config.audioPolicy),
             ],
             timeoutMs: Self.hardwareRPCTimeoutMs,
@@ -359,7 +365,7 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
         ).withAutoIdempotencyKey(prefix: "speak-hw")
         let result: [String: JSONValue]
         do {
-            result = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
+            result = try transport.sendRequest(method: "service.call", params: try encodeToJSONObject(call))
         } catch {
             if Self.isTransientTransportDisconnect(error) || Self.isHardwareServiceUnavailable(error) {
                 onFallbackWarning?(
@@ -400,7 +406,7 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
         // Fail closed on negative or out-of-range ttl_ms (never trap with unchecked UInt64(Int64)).
         let grantedTTL: UInt64
         if let rawTTL = result["ttl_ms"] {
-            guard let unsigned = rawTTL.uint64Value, (1...OwoCtlConstants.maxOverlayTTLMs).contains(unsigned) else {
+            guard let unsigned = rawTTL.uintValue, (1...SpeakConstants.maxOverlayTTLMs).contains(unsigned) else {
                 throw HardMuteError.leaseAcquisitionFailed("broker returned invalid ttl_ms '\(rawTTL)'")
             }
             grantedTTL = unsigned
@@ -410,7 +416,7 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
 
         let grantedTier: UInt8
         if let rawTier = result["tier"] {
-            guard let t = rawTier.uint64Value, t == 3 else {
+            guard let t = rawTier.uintValue, t == 3 else {
                 throw HardMuteError.leaseAcquisitionFailed("broker returned non-Tier-3 lease")
             }
             grantedTier = 3
@@ -452,7 +458,7 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
             ],
             timeoutMs: Self.hardwareRPCTimeoutMs
         ).withAutoIdempotencyKey(prefix: "speak-hw")
-        _ = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
+        _ = try transport.sendRequest(method: "service.call", params: try encodeToJSONObject(call))
     }
 
     public func drawOverlay(leaseId: String, commands: [[String: JSONValue]]) throws {
@@ -468,7 +474,7 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
             ],
             timeoutMs: Self.hardwareRPCTimeoutMs
         ).withAutoIdempotencyKey(prefix: "speak-hw")
-        _ = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
+        _ = try transport.sendRequest(method: "service.call", params: try encodeToJSONObject(call))
     }
 
     public func setMuxHardMute(muted: Bool, reason: String, context: CallContext? = nil) throws {
@@ -493,16 +499,16 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
             payload["overlay_lease_id"] = .string(leaseId)
         }
         let state = StatePublishParams(
-            serviceId: OwoCtlConstants.speakServiceID,
+            serviceId: SpeakConstants.serviceID,
             key: "speak.audio_mute",
             summaryState: muted ? .working : .idle,
             payload: payload,
             hostId: "local"
         )
         try state.validate()
-        try OwoCtlValidators.validateOptionalConcreteHostID(state.hostId)
+        try validateOptionalConcreteHostId(state.hostId)
         // Fail closed when connected so `HardMuteCoordinator.enterListening` rolls back lease + mute on StateTable failure.
-        _ = try stateTransport.sendRequest(method: "state.publish", params: try JSONValue.fromEncodable(state))
+        _ = try stateTransport.sendRequest(method: "state.publish", params: try encodeToJSONObject(state))
     }
 }
 

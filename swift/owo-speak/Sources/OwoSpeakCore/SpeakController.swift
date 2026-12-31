@@ -185,7 +185,7 @@ public final class SpeakController: @unchecked Sendable {
     public func publishPermissionsState(_ payload: [String: JSONValue], allRequiredGranted: Bool) {
         guard let statePublisher else { return }
         let params = StatePublishParams(
-            serviceId: OwoCtlConstants.speakServiceID,
+            serviceId: SpeakConstants.serviceID,
             key: "permissions",
             summaryState: allRequiredGranted ? .idle : .alert,
             payload: payload,
@@ -595,7 +595,7 @@ public final class SpeakController: @unchecked Sendable {
             MacroLayerSpec(
                 layerId: "speak.listening",
                 whenState: MacroLayerTrigger(serviceId: "speak", key: "speak.status", summaryState: .working),
-                ttlMs: OwoCtlConstants.maxOverlayTTLMs
+                ttlMs: SpeakConstants.maxOverlayTTLMs
             ),
         ]
 
@@ -877,10 +877,10 @@ public final class SpeakController: @unchecked Sendable {
             throw OwoCtlError.invalidParams("offset must be a nonnegative integer")
         }
         // Reserve room for the wire envelope, result key and continuation.
-        var remaining = OwoCtlConstants.maxFrameBytes - 1024
+        var remaining = MAX_FRAME_BYTES - 1024
         var page: [JSONValue] = []
         for item in items.dropFirst(start) {
-            let value = JSONValue.object(try JSONValue.fromEncodable(item))
+            let value = JSONValue.object(try encodeToJSONObject(item))
             let size = try value.encodeUTF8().count + 1
             if size > remaining {
                 guard !page.isEmpty else {
@@ -909,12 +909,12 @@ public final class SpeakController: @unchecked Sendable {
             return [
                 "state": .string(currentState.kindName),
                 "lease_id": .string(lease.leaseId),
-                "ttl_ms": JSONValue.fromUInt64(lease.ttlMs),
+                "ttl_ms": .uint(lease.ttlMs),
                 "audio_policy": .string(lease.audioPolicy),
             ]
         case "speak.dictation_stop", "dictation.stop":
             let rec = try stopDictation(overrideText: arguments["override_text"]?.stringValue)
-            return try JSONValue.fromEncodable(rec)
+            return try encodeToJSONObject(rec)
         case "speak.dictation_cancel", "dictation.cancel":
             cancelDictation()
             return ["state": .string(currentState.kindName)]
@@ -931,11 +931,11 @@ public final class SpeakController: @unchecked Sendable {
                     "toggled_to": .string("listening"),
                     "state": .string(currentState.kindName),
                     "lease_id": .string(lease.leaseId),
-                    "ttl_ms": JSONValue.fromUInt64(lease.ttlMs),
+                    "ttl_ms": .uint(lease.ttlMs),
                     "audio_policy": .string(lease.audioPolicy),
                 ]
             case .stopped(let rec):
-                var payload = try JSONValue.fromEncodable(rec)
+                var payload = try encodeToJSONObject(rec)
                 payload["toggled_to"] = .string("done")
                 payload["state"] = .string(currentState.kindName)
                 return payload
@@ -948,7 +948,7 @@ public final class SpeakController: @unchecked Sendable {
                 throw OwoCtlError.invalidParams("dictation.read requires string 'id'")
             }
             let rec = try vault.readRecord(id: id, kind: .dictation)
-            return try JSONValue.fromEncodable(rec)
+            return try encodeToJSONObject(rec)
         case "speak.dictation_write", "dictation.write":
             guard let id = arguments["id"]?.stringValue, let text = arguments["text"]?.stringValue else {
                 throw OwoCtlError.invalidParams("dictation.write requires string 'id' and 'text'")
@@ -963,7 +963,7 @@ public final class SpeakController: @unchecked Sendable {
             )
             try vault.writeRecord(rec)
             republishCurrentState()
-            return try JSONValue.fromEncodable(rec)
+            return try encodeToJSONObject(rec)
         case "speak.dictation_delete", "dictation.delete":
             guard let id = arguments["id"]?.stringValue else {
                 throw OwoCtlError.invalidParams("dictation.delete requires string 'id'")
@@ -987,10 +987,10 @@ public final class SpeakController: @unchecked Sendable {
                 promoteFromDictation: promoteFromDictation,
                 context: context
             )
-            return try JSONValue.fromEncodable(session)
+            return try encodeToJSONObject(session)
         case "speak.meeting_stop", "meeting.stop":
             let rec = try stopMeeting(overrideText: arguments["override_text"]?.stringValue)
-            return try JSONValue.fromEncodable(rec)
+            return try encodeToJSONObject(rec)
         case "speak.meeting_status", "meeting.status":
             let active = currentMeeting
             return [
@@ -1006,7 +1006,7 @@ public final class SpeakController: @unchecked Sendable {
                 throw OwoCtlError.invalidParams("meeting.read requires string 'id'")
             }
             let rec = try vault.readRecord(id: id, kind: .meeting)
-            return try JSONValue.fromEncodable(rec)
+            return try encodeToJSONObject(rec)
         case "speak.meeting_delete", "meeting.delete":
             guard let id = arguments["id"]?.stringValue else {
                 throw OwoCtlError.invalidParams("meeting.delete requires string 'id'")
@@ -1022,7 +1022,7 @@ public final class SpeakController: @unchecked Sendable {
                 throw OwoCtlError.invalidParams("snippet.read requires string 'id'")
             }
             let snippet = try vault.readSnippet(id: id)
-            return try JSONValue.fromEncodable(snippet)
+            return try encodeToJSONObject(snippet)
         case "speak.snippet_upsert", "snippet.upsert":
             guard let trigger = arguments["trigger"]?.stringValue,
                   !trigger.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -1064,7 +1064,7 @@ public final class SpeakController: @unchecked Sendable {
             )
             try vault.upsertSnippet(snippet)
             republishCurrentState()
-            return try JSONValue.fromEncodable(snippet)
+            return try encodeToJSONObject(snippet)
         case "speak.snippet_delete", "snippet.delete":
             guard let id = arguments["id"]?.stringValue else {
                 throw OwoCtlError.invalidParams("snippet.delete requires string 'id'")
@@ -1490,7 +1490,7 @@ public final class SpeakController: @unchecked Sendable {
     ) {
         if let statePublisher {
             let params = StatePublishParams(
-                serviceId: OwoCtlConstants.speakServiceID,
+                serviceId: SpeakConstants.serviceID,
                 key: "speak.status",
                 summaryState: SummaryState(rawValue: nextState.summaryState),
                 payload: nextState.toStatePayload(

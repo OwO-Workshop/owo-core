@@ -1587,6 +1587,90 @@ final class OwoCtlSwiftTests: XCTestCase {
         XCTAssertEqual(cCap.abandonedRequestCount, 0)
     }
 
+    func testFull15VariantInjectEventRoundTripAndFailClosedValidation() throws {
+        let events: [InjectEvent] = [
+            .keyDown(key: "fn", modifiers: ["cmd"]),
+            .keyUp(key: "fn", modifiers: []),
+            .keyTap(key: "o", modifiers: ["cmd"], count: 2),
+            .keyHold(key: "fn", modifiers: [], durationMs: 500),
+            .text("hello"),
+            .pointerClick(x: -120, y: 20, button: "left", count: 1, targetId: "cancel_button", meta: true),
+            .pointerDown(x: 10, y: 20, button: "left", targetId: nil),
+            .pointerMove(x: 12, y: 22),
+            .pointerUp(x: 12, y: 22, button: "left"),
+            .pointerHold(x: 10, y: 20, durationMs: 600, button: "left", targetId: "cancel_button"),
+            .scroll(x: 10, y: 20, dx: 0, dy: -5),
+            .dropFiles(x: 10, y: 20, paths: ["/tmp/sample.wav"], targetId: nil),
+            .audioFixture(path: "/tmp/sample.wav"),
+            .hardwareKey(keyId: "k1", pressed: true),
+            .advanceMs(ms: 250),
+        ]
+        let batch = InjectBatchParams(surface: "speak", events: events)
+        try batch.validate(expectedSurface: "speak")
+        let encoded = try JSONEncoder().encode(batch)
+        let decoded = try JSONDecoder().decode(InjectBatchParams.self, from: encoded)
+        XCTAssertEqual(decoded, batch)
+
+        // Verify meta omits when false and emits when true (matching Rust skip_serializing_if = Not::not).
+        let clickFalse = try JSONEncoder().encode(InjectEvent.pointerClick(x: 1, y: 2, button: "left", count: 1, targetId: nil, meta: false))
+        XCTAssertFalse(String(decoding: clickFalse, as: UTF8.self).contains("\"meta\""))
+        let clickTrue = try JSONEncoder().encode(InjectEvent.pointerClick(x: 1, y: 2, button: "left", count: 1, targetId: nil, meta: true))
+        XCTAssertTrue(String(decoding: clickTrue, as: UTF8.self).contains("\"meta\":true"))
+
+        // Missing required numeric coordinates/deltas fail decode (no silent 0.0 default).
+        XCTAssertThrowsError(try JSONDecoder().decode(InjectEvent.self, from: Data(#"{"kind":"pointer_click","target_id":"btn"}"#.utf8)))
+        XCTAssertThrowsError(try JSONDecoder().decode(InjectEvent.self, from: Data(#"{"kind":"scroll","x":1,"y":2}"#.utf8)))
+
+        // Negative validation counterexamples fail closed.
+        XCTAssertThrowsError(try batch.validate(expectedSurface: "macros"))
+        XCTAssertThrowsError(try InjectBatchParams(surface: "BAD SURFACE!", events: [.advanceMs(ms: 1)]).validate())
+        XCTAssertThrowsError(try InjectEvent.text("a\0b").validate())
+        XCTAssertThrowsError(try InjectEvent.pointerClick(x: .infinity, y: 0, button: "left", count: 1, targetId: nil).validate())
+        XCTAssertThrowsError(try InjectEvent.pointerClick(x: 0, y: 0, button: "extra", count: 1, targetId: nil).validate())
+        XCTAssertThrowsError(try InjectEvent.pointerClick(x: 0, y: 0, button: "left", count: 0, targetId: nil).validate())
+        XCTAssertThrowsError(try InjectEvent.audioFixture(path: "https://evil.example/a.wav").validate())
+        XCTAssertThrowsError(try InjectEvent.audioFixture(path: "relative.wav").validate())
+        XCTAssertThrowsError(try InjectEvent.audioFixture(path: "/").validate())
+        XCTAssertThrowsError(try InjectEvent.dropFiles(x: 0, y: 0, paths: ["/tmp/../etc/passwd"], targetId: nil).validate())
+        XCTAssertThrowsError(try InjectEvent.dropFiles(x: 0, y: 0, paths: ["/tmp/dir/"], targetId: nil).validate())
+        XCTAssertThrowsError(try InjectEvent.scroll(x: 0, y: 0, dx: .nan, dy: 0).validate())
+
+        // Config key & ConfigSetParams parity with crates/owo-ctl/src/model.rs.
+        XCTAssertTrue(isValidConfigKey("display.biome"))
+        XCTAssertFalse(isValidConfigKey("display..biome"))
+        XCTAssertFalse(isValidConfigKey("display.biome."))
+        XCTAssertFalse(isValidConfigKey("speak."))
+        try ConfigSetParams(
+            entries: [ConfigSetEntry(key: "speak.language", value: .string("en-US"))],
+            clientId: "cli_valid",
+            batchId: "batch-01_ok"
+        ).validate()
+        XCTAssertThrowsError(try ConfigSetParams(
+            entries: [ConfigSetEntry(key: "speak.language", value: .string("en-US"))],
+            clientId: "bad\nclient"
+        ).validate())
+        XCTAssertThrowsError(try ConfigSetParams(
+            entries: [ConfigSetEntry(key: "speak.language", value: .string("en-US"))],
+            batchId: "BAD.BATCH"
+        ).validate())
+
+        // Promoted shared validators + constants paired positive & negative checks.
+        XCTAssertEqual(FEATURE_SCM_RIGHTS, "scm_rights")
+        XCTAssertTrue(isValidSHA256Hex(String(repeating: "a", count: 64)))
+        XCTAssertFalse(isValidSHA256Hex(String(repeating: "A", count: 64)))
+        XCTAssertFalse(isValidSHA256Hex("abcd"))
+        try validatePrintableField("speak-ok", field: "f", maxLen: 16)
+        XCTAssertThrowsError(try validatePrintableField("", field: "f", maxLen: 16))
+        XCTAssertThrowsError(try validatePrintableField("bad\u{0007}", field: "f", maxLen: 16))
+        try validateOptionalConcreteHostId(nil)
+        try validateOptionalConcreteHostId("local")
+        XCTAssertThrowsError(try validateOptionalConcreteHostId("all"))
+        XCTAssertThrowsError(try validateOptionalConcreteHostId("BAD HOST"))
+        try validateSafeFilePath("capture.png")
+        XCTAssertThrowsError(try validateSafeFilePath("/"))
+        XCTAssertThrowsError(try validateSafeFilePath("capture.png", requireAbsolute: true))
+    }
+
     private static func makeHelloOkFrame(id: UInt64) throws -> Data {
         let helloResult = HelloResult(
             daemonVersion: "2.0.0",

@@ -59,7 +59,7 @@ final class DisplayBlindCoreAuditTests: XCTestCase {
 
     func testSpeakControllerIsDisplayBlindAndRejectsDisplayOwnedCameraRPCs() throws {
         let manifest = SpeakController.buildAbilityManifest()
-        try manifest.validate(forServiceID: OwoCtlConstants.speakServiceID)
+        try manifest.validate(forServiceID: SpeakConstants.serviceID)
 
         let camStatusSpec = try XCTUnwrap(manifest.commands.first { $0.name == "speak.camera_status" })
         XCTAssertEqual(camStatusSpec.riskTier, .readOnly)

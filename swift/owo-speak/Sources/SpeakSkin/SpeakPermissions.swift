@@ -116,6 +116,7 @@ public final class SpeakPermissions: @unchecked Sendable {
     private var promptedCameraSubscriberDenied = false
     private var retryDelaysSec: [TimeInterval] = [2.0, 4.0, 8.0]
     private var reportEpoch: UInt64 = 0
+    private var reportSequence: UInt64 = 0
 
     public init(
         adapter: any TccOsAdapter,
@@ -163,7 +164,7 @@ public final class SpeakPermissions: @unchecked Sendable {
                     requiresPostEvent: true
                 ),
             ],
-            serviceId: OwoCtlConstants.speakServiceID,
+            serviceId: SpeakConstants.serviceID,
             bundleId: SpeakPermissionsSnapshot.canonicalBundleId,
             guiCapable: guiCapable
         )
@@ -506,8 +507,10 @@ public final class SpeakPermissions: @unchecked Sendable {
     }
 
     public func resetAuthPermReportLatch() {
-        lock.withLock { reportEpoch &+= 1 }
-        coordinator.resetAuthPermReportLatch()
+        lock.withLock {
+            reportEpoch &+= 1
+            coordinator.resetAuthPermReportLatch()
+        }
     }
 
     public func publishSnapshot(
@@ -729,19 +732,31 @@ public final class SpeakPermissions: @unchecked Sendable {
     private func reportPermissionsToAuthd(
         _ snapshot: PermissionsSnapshotV1,
         retryAttempt: Int = 0,
-        expectedGeneration: UInt64? = nil
+        expectedGeneration: UInt64? = nil,
+        expectedSequence: UInt64? = nil
     ) {
         guard !isStandalone() else { return }
         guard let reporter = authPermReporter else { return }
-        let startEpoch = expectedGeneration ?? lock.withLock { reportEpoch }
+        let (startEpoch, startSeq): (UInt64, UInt64) = lock.withLock {
+            let epoch = expectedGeneration ?? reportEpoch
+            if let expectedSequence {
+                return (epoch, expectedSequence)
+            }
+            reportSequence &+= 1
+            return (epoch, reportSequence)
+        }
 
         let sendIfChanged: @Sendable () -> Void = { [weak self] in
             guard let self, !self.isStandalone() else { return }
-            guard self.lock.withLock({ self.reportEpoch }) == startEpoch else { return }
-            guard let prepared = self.coordinator.prepareAuthPermReport(
-                snapshot: snapshot,
-                permissionId: { SpeakSetupTarget(rawValue: $0.id)?.authdPermissionID }
-            ) else { return }
+            guard let prepared = self.lock.withLock({
+                guard self.reportEpoch == startEpoch && self.reportSequence == startSeq else {
+                    return nil as AuthPermReportLatch.PreparedReport?
+                }
+                return self.coordinator.prepareAuthPermReport(
+                    snapshot: snapshot,
+                    permissionId: { SpeakSetupTarget(rawValue: $0.id)?.authdPermissionID }
+                )
+            }) else { return }
             do {
                 try reporter(prepared.arguments)
                 _ = self.coordinator.markAuthPermReported(prepared.token)
@@ -754,11 +769,12 @@ public final class SpeakPermissions: @unchecked Sendable {
                     let delay = delays[retryAttempt]
                     queue.asyncAfter(deadline: .now() + delay) { [weak self] in
                         guard let self else { return }
-                        guard self.lock.withLock({ self.reportEpoch }) == startEpoch else { return }
+                        guard self.lock.withLock({ self.reportEpoch == startEpoch && self.reportSequence == startSeq }) else { return }
                         self.reportPermissionsToAuthd(
                             snapshot,
                             retryAttempt: retryAttempt + 1,
-                            expectedGeneration: startEpoch
+                            expectedGeneration: startEpoch,
+                            expectedSequence: startSeq
                         )
                     }
                 }

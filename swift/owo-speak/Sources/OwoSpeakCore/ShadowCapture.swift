@@ -20,7 +20,7 @@ public enum ShadowCapture {
         if let raw = environment["OWO_SPEAK_SHADOW_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines), raw.hasPrefix("/") {
             return URL(fileURLWithPath: raw, isDirectory: true)
         }
-        let ptr = SpeakPathPolicy.resolveOWOHome(environment: environment).appendingPathComponent("products/speak/.shadow-dir")
+        let ptr = SafePathPolicy.resolveOWOHome(environment: environment).appendingPathComponent("products/speak/.shadow-dir")
         guard let data = try? SpeakVault.safeReadNoFollow(at: ptr, maxBytes: 4096, requirePrivateOwnerOnly: true),
               let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
               raw.hasPrefix("/") else { return nil }

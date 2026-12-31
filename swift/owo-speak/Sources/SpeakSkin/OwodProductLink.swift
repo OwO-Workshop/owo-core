@@ -158,8 +158,8 @@ public final class DaemonShutdownGate: @unchecked Sendable {
 public protocol SpeakControlPlanePort: AnyObject, Sendable {
     var isStandalone: Bool { get }
     func fetchRuntimeConfig() throws -> SpeakRuntimeConfig
-    func writeSpeakConfig(_ entries: [SpeakConfigEntry]) throws
-    func writeGlobalConfig(_ entries: [SpeakConfigEntry]) throws
+    func writeSpeakConfig(_ entries: [ConfigSetEntry]) throws
+    func writeGlobalConfig(_ entries: [ConfigSetEntry]) throws
     func reportAuthPermissions(_ arguments: [String: JSONValue]) throws
 }
 
@@ -179,7 +179,7 @@ final class DaemonHostRPCTransport: OwoSpeakRPCTransport, @unchecked Sendable {
 
     func sendRequest(method: String, params: [String: JSONValue]) throws -> [String: JSONValue] {
         if method == "state.publish" {
-            let parsed = try JSONValue.object(params).decode(StatePublishParams.self)
+            let parsed = try decodeFromJSONObject(StatePublishParams.self, from: params)
             try publisher.publishSync(parsed)
             return ["ok": .bool(true)]
         }
@@ -298,7 +298,7 @@ final class SpeakPublishQueue: @unchecked Sendable {
             }
             do {
                 _ = try host.publishState(StatePublishParams(
-                    serviceId: OwoCtlConstants.speakServiceID,
+                    serviceId: SpeakConstants.serviceID,
                     key: "speak.status",
                     payload: gapPayload,
                     hostId: "local"
@@ -539,7 +539,8 @@ public final class OwodProductLink: @unchecked Sendable {
                 let notifyRev = params["payload"]?.objectValue?["config_rev"]?.uintValue
                     ?? params["config_rev"]?.uintValue
                 if method == "stream.open" {
-                    handleIncomingStreamOpen(params: params, host: host)
+                    // Handled synchronously inside `OwoCtlClient.onStreamOpenFD` when reading the frame.
+                    break
                 } else if sync == .resyncRequired {
                     do {
                         _ = try dispatcher.refreshRuntimeConfig()
@@ -584,14 +585,36 @@ public final class OwodProductLink: @unchecked Sendable {
                 }
             case .request(let id, let method, let params):
                 if method == "stream.open" {
+                    var prepared: (resultObject: [String: JSONValue], streamID: UInt32, ownedFD: OwnedFileDescriptor)?
                     do {
                         let (result, streamID, ownedFD) = try dispatcher.openRmsShmStream(params: params)
-                        try host.replyOk(id: id, result: try JSONValue.fromEncodable(result))
-                        try StreamFdHandoff.send(sockFD: host.socketFileDescriptor, streamID: streamID, fd: ownedFD.fd)
+                        do {
+                            let resultObj = try encodeToJSONObject(result)
+                            prepared = (resultObj, streamID, ownedFD)
+                        } catch {
+                            ownedFD.close()
+                            controller.detachRmsShmStream(streamID: streamID)
+                            throw error
+                        }
                     } catch let ctlErr as OwoCtlError {
                         try host.replyErr(id: id, error: ErrorObject(code: ctlErr.errorCode, message: ctlErr.description, retryable: false))
                     } catch {
                         try host.replyErr(id: id, error: ErrorObject(code: .internalError, message: String(describing: error), retryable: false))
+                    }
+                    if let prepared {
+                        defer { prepared.ownedFD.close() }
+                        do {
+                            try host.replyOkWithStreamFD(
+                                id: id,
+                                result: prepared.resultObject,
+                                streamID: prepared.streamID,
+                                fd: prepared.ownedFD.fd
+                            )
+                        } catch {
+                            controller.detachRmsShmStream(streamID: prepared.streamID)
+                            host.close()
+                            throw error
+                        }
                     }
                 } else if method == "service.call" {
                     var executed = false
@@ -744,12 +767,20 @@ public final class OwodProductLink: @unchecked Sendable {
         onStartupWarning: (@Sendable (String) -> Void)? = nil,
         asrEngineFactory: ((SpeakRuntimeConfig) throws -> any ASREngine)? = nil
     ) throws -> OwodProductLink {
-        let resolvedSockPath = try socketPath ?? SpeakPathPolicy.resolveSocketPath(environment: environment)
+        let resolvedSockPath = try socketPath ?? OwoCtlSwift.resolveSocketPath(
+            envCtlSock: environment["OWO_CTL_SOCK"],
+            envRuntimeDir: environment["OWO_RUNTIME_DIR"],
+            envOwoHome: environment["OWO_HOME"],
+            homeDir: environment["HOME"],
+            darwinTempDir: OwoCtlSwift.darwinUserTempDir()
+        )
         let resolvedLKGURL = lkgConfigURL
             ?? vaultRoot?.appendingPathComponent("lkg-config.json", isDirectory: false)
             ?? SpeakRuntimeConfig.defaultLKGURL(environment: environment)
 
         let initialIdempotency = IdempotencyTable()
+        let pendingShmSlotsLock = NSLock()
+        var pendingShmSlots: [(UInt32, RmsShmSlot)] = []
         var connected: ConnectedProduct?
         let runtimeConfig: SpeakRuntimeConfig
         do {
@@ -758,7 +789,14 @@ public final class OwodProductLink: @unchecked Sendable {
                 lkgConfigURL: resolvedLKGURL,
                 cursor: SyncCursor(),
                 idempotency: initialIdempotency,
-                onStartupWarning: onStartupWarning
+                onStartupWarning: onStartupWarning,
+                onStreamOpenFD: { _, streamID, kind, ownedFD in
+                    guard kind == .shm else { return }
+                    let slot = try ownedFD.withFD { try RmsShmSlot.mapFromFD($0, writable: true) }
+                    pendingShmSlotsLock.withLock {
+                        pendingShmSlots.append((streamID, slot))
+                    }
+                }
             )
             runtimeConfig = connected!.config
         } catch OwoCtlError.ioError(_, let code, _) where code == ENOENT || code == ECONNREFUSED {
@@ -900,6 +938,14 @@ public final class OwodProductLink: @unchecked Sendable {
         if let connected {
             link.syncCursor = connected.host.cursor
             link.attach(connected)
+            let bufferedSlots = pendingShmSlotsLock.withLock { () -> [(UInt32, RmsShmSlot)] in
+                let drained = pendingShmSlots
+                pendingShmSlots.removeAll(keepingCapacity: false)
+                return drained
+            }
+            for (streamID, slot) in bufferedSlots {
+                _ = controller.attachRmsShmStream(streamID: streamID, slot: slot)
+            }
             link.appliedConfigRev = connected.configRev
             link.publishAppliedConfigRev()
         }
@@ -921,8 +967,26 @@ public final class OwodProductLink: @unchecked Sendable {
             lkgConfigURL: lkgConfigURL,
             cursor: cursor,
             idempotency: idempotencyTable,
-            onStartupWarning: onStartupWarning
+            onStartupWarning: onStartupWarning,
+            onStreamOpenFD: makeStreamOpenFDHandler()
         )
+    }
+
+    private func makeStreamOpenFDHandler() -> (
+        _ params: [String: JSONValue],
+        _ streamID: UInt32,
+        _ kind: StreamFdKind,
+        _ fd: OwnedFileDescriptor
+    ) throws -> Void {
+        { [weak self] _, streamID, kind, ownedFD in
+            guard let self, kind == .shm else { return }
+            do {
+                let slot = try ownedFD.withFD { try RmsShmSlot.mapFromFD($0, writable: true) }
+                _ = self.controller.attachRmsShmStream(streamID: streamID, slot: slot)
+            } catch {
+                self.dispatcher.onConfigRefreshError?(error)
+            }
+        }
     }
 
     private static func connectProductSession(
@@ -930,10 +994,16 @@ public final class OwodProductLink: @unchecked Sendable {
         lkgConfigURL: URL,
         cursor: SyncCursor,
         idempotency: IdempotencyTable,
-        onStartupWarning: (@Sendable (String) -> Void)?
+        onStartupWarning: (@Sendable (String) -> Void)?,
+        onStreamOpenFD: ((
+            _ params: [String: JSONValue],
+            _ streamID: UInt32,
+            _ kind: StreamFdKind,
+            _ fd: OwnedFileDescriptor
+        ) throws -> Void)?
     ) throws -> ConnectedProduct {
-        try SpeakPathPolicy.refuseSymlinksOnAncestors(socketPath)
-        try SpeakPathPolicy.verifySocketFile(socketPath)
+        try SafePathPolicy.refuseSymlinksOnAncestors(socketPath)
+        try OwoCtlSwift.verifySocketFile(socketPath)
         let host = try OwoDaemonHost.connect(
             path: socketPath,
             hello: .speakDefault(),
@@ -941,7 +1011,7 @@ public final class OwodProductLink: @unchecked Sendable {
             cursor: cursor,
             idempotency: idempotency
         )
-        host.client.autoConsumeStreamFDs = false
+        host.setStreamOpenFDHandler(onStreamOpenFD)
         do {
             let localLKG = try SpeakRuntimeConfig.loadLKG(from: lkgConfigURL)
             var rawRemoteConfig: [String: JSONValue]?
@@ -1005,7 +1075,7 @@ public final class OwodProductLink: @unchecked Sendable {
                     do {
                         let setRes = try setSpeakConfig(
                             host: host,
-                            entries: [SpeakConfigEntry(key: "speak.skin", value: .string("auto"))],
+                            entries: [ConfigSetEntry(key: "speak.skin", value: .string("auto"))],
                             expectedRev: configRev > 0 ? configRev : nil
                         )
                         if let newRev = setRes["config_rev"]?.uintValue {
@@ -1035,21 +1105,19 @@ public final class OwodProductLink: @unchecked Sendable {
 
     private static func setSpeakConfig(
         host: OwoDaemonHost,
-        entries: [SpeakConfigEntry],
+        entries: [ConfigSetEntry],
         expectedRev: UInt64? = nil
     ) throws -> [String: JSONValue] {
-        let wireEntries: [JSONValue] = entries.map {
-            .object(["key": .string($0.key), "value": $0.value])
-        }
-        var params: [String: JSONValue] = ["entries": .array(wireEntries)]
-        if let expectedRev, expectedRev > 0 {
-            params["expected_rev"] = .uint(expectedRev)
-        }
         // Surface CAS CONFLICT instead of blindly overwriting with stale entries.
-        return try host.call(method: "config.set", params: params)
+        let params = ConfigSetParams(
+            entries: entries,
+            expectedRev: (expectedRev ?? 0) > 0 ? expectedRev : nil
+        )
+        return try host.setConfig(params)
     }
 
     private func attach(_ connected: ConnectedProduct) {
+        connected.host.setStreamOpenFDHandler(makeStreamOpenFDHandler())
         let old = lock.withLock { () -> OwoDaemonHost? in
             let prev = host
             host = connected.host
@@ -1093,7 +1161,7 @@ public final class OwodProductLink: @unchecked Sendable {
         let prefix = slot == .ui ? "speak-ui" : "speak-cfg"
         let identity = ClientIdentity(
             serviceId: nil,
-            version: OwoCtlConstants.runtimeVersion,
+            version: SpeakConstants.runtimeVersion,
             pid: UInt32(ProcessInfo.processInfo.processIdentifier),
             instanceId: "\(prefix)-\(UUID().uuidString.prefix(8).lowercased())"
         )
@@ -1112,25 +1180,6 @@ public final class OwodProductLink: @unchecked Sendable {
         return client
     }
 
-    private func handleIncomingStreamOpen(params: [String: JSONValue], host: OwoDaemonHost) {
-        guard let rawStreamID = params["stream_id"]?.uintValue,
-              let expectedStreamID = UInt32(exactly: rawStreamID)
-        else {
-            return
-        }
-        do {
-            let received = try StreamFdHandoff.recv(sockFD: host.socketFileDescriptor)
-            guard received.streamID == expectedStreamID else {
-                _ = Darwin.close(received.fd)
-                return
-            }
-            let slot = try RmsShmSlot.mapFromFD(received.fd, writable: true)
-            _ = controller.attachRmsShmStream(streamID: expectedStreamID, slot: slot)
-        } catch {
-            dispatcher.onConfigRefreshError?(error)
-        }
-    }
-
     private func emitTransitionEvents(params: StatePublishParams, sequence: UInt64, gap: SpeakPublishGap?) {
         guard let host = inboundSession else { return }
         var payload = params.payload
@@ -1140,9 +1189,9 @@ public final class OwodProductLink: @unchecked Sendable {
             payload["dropped_count"] = .int(Int64(gap.droppedCount))
         }
         do {
-            _ = try host.call(method: "events.emit", params: try JSONValue.fromEncodable(EventEmitParams(
+            _ = try host.call(method: "events.emit", params: try encodeToJSONObject(EventEmitParams(
                 topic: "speak.state.changed",
-                sourceService: OwoCtlConstants.speakServiceID,
+                sourceService: SpeakConstants.serviceID,
                 payload: payload,
                 seq: sequence
             )))
@@ -1162,9 +1211,9 @@ public final class OwodProductLink: @unchecked Sendable {
         }
         if previous != muted {
             do {
-                _ = try host.call(method: "events.emit", params: try JSONValue.fromEncodable(EventEmitParams(
+                _ = try host.call(method: "events.emit", params: try encodeToJSONObject(EventEmitParams(
                     topic: "speak.audio.muted",
-                    sourceService: OwoCtlConstants.speakServiceID,
+                    sourceService: SpeakConstants.serviceID,
                     payload: [
                         "muted": .bool(muted),
                         "sequence": .int(Int64(sequence)),
@@ -1182,8 +1231,8 @@ public final class OwodProductLink: @unchecked Sendable {
             configApplyTracker.recordApplied(rev: appliedConfigRev)
         }
         publishQueue.enqueueAsync(StatePublishParams(
-            serviceId: OwoCtlConstants.speakServiceID,
-            key: appliedConfigStateKey(serviceId: OwoCtlConstants.speakServiceID),
+            serviceId: SpeakConstants.serviceID,
+            key: appliedConfigStateKey(serviceId: SpeakConstants.serviceID),
             payload: payload,
             hostId: "local"
         ))
@@ -1197,46 +1246,13 @@ public final class OwodProductLink: @unchecked Sendable {
             )
         }
         publishQueue.enqueueAsync(StatePublishParams(
-            serviceId: OwoCtlConstants.speakServiceID,
-            key: appliedConfigStateKey(serviceId: OwoCtlConstants.speakServiceID),
+            serviceId: SpeakConstants.serviceID,
+            key: appliedConfigStateKey(serviceId: SpeakConstants.serviceID),
             payload: payload,
             hostId: "local"
         ))
     }
 }
-
-/// Compatibility entry used by existing Speak tests. Session ownership lives on `OwodProductLink`.
-public enum SpeakDaemonBootstrap {
-    public static let outboundSocketTimeoutMs: UInt64 = OwodProductLink.outboundSocketTimeoutMs
-
-    public static func build(
-        options: SpeakCLIOptions,
-        socketPath: String? = nil,
-        vaultRoot: URL? = nil,
-        lkgConfigURL: URL? = nil,
-        keyStore: any KeyStore = DataProtectionKeychainKeyStore(),
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        xpcServiceName: String = SpeakXPCClient.defaultServiceName,
-        onStatePublishError: (@Sendable (any Error) -> Void)? = nil,
-        onStartupWarning: (@Sendable (String) -> Void)? = nil,
-        asrEngineFactory: ((SpeakRuntimeConfig) throws -> any ASREngine)? = nil
-    ) throws -> OwodProductLink {
-        try OwodProductLink.assemble(
-            options: options,
-            socketPath: socketPath,
-            vaultRoot: vaultRoot,
-            lkgConfigURL: lkgConfigURL,
-            keyStore: keyStore,
-            environment: environment,
-            xpcServiceName: xpcServiceName,
-            onStatePublishError: onStatePublishError,
-            onStartupWarning: onStartupWarning,
-            asrEngineFactory: asrEngineFactory
-        )
-    }
-}
-
-public typealias SpeakDaemonStack = OwodProductLink
 
 extension OwodProductLink: SpeakControlPlanePort {
     public func fetchRuntimeConfig() throws -> SpeakRuntimeConfig {
@@ -1250,7 +1266,9 @@ extension OwodProductLink: SpeakControlPlanePort {
         return SpeakRuntimeConfig.parse(fromConfigResult: raw)
     }
 
-    public func writeSpeakConfig(_ entries: [SpeakConfigEntry]) throws {
+    /// Validates `entries` against the closed `speak.*` schema and writes them over the `role=product` session using CAS `expected_rev`.
+    public func writeSpeakConfig(_ entries: [ConfigSetEntry]) throws {
+        try SpeakRuntimeConfig.validateSpeakConfigEntries(entries)
         guard let host = inboundSession else {
             throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod disconnected")
         }
@@ -1265,7 +1283,9 @@ extension OwodProductLink: SpeakControlPlanePort {
         }
     }
 
-    public func writeGlobalConfig(_ entries: [SpeakConfigEntry]) throws {
+    /// Validates `entries` against the allowlisted `speak.*`/`display.*` schema and writes them over a `role=client` session using CAS `expected_rev`.
+    public func writeGlobalConfig(_ entries: [ConfigSetEntry]) throws {
+        try SpeakRuntimeConfig.validateGlobalConfigEntries(entries)
         guard inboundSession != nil else {
             throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod disconnected")
         }
@@ -1290,7 +1310,7 @@ extension OwodProductLink: SpeakControlPlanePort {
             action: AuthPermReport.action,
             arguments: arguments,
             timeoutMs: 2_000,
-            callStack: [OwoCtlConstants.speakServiceID]
+            callStack: [SpeakConstants.serviceID]
         )
         _ = try host.callServiceWithIdempotency(params, keyPrefix: "speak-perm")
     }

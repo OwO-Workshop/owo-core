@@ -65,9 +65,9 @@ public enum SpeakOffscreenRenderer {
         let pixelW = Int((Double(width) * scale).rounded())
         let pixelH = Int((Double(height) * scale).rounded())
         guard pixelW >= 1, pixelH >= 1,
-              pixelW <= OwoCtlConstants.maxCapturePixelDimension,
-              pixelH <= OwoCtlConstants.maxCapturePixelDimension,
-              pixelW * pixelH <= OwoCtlConstants.maxCaptureTotalPixels
+              pixelW <= SpeakConstants.maxCapturePixelDimension,
+              pixelH <= SpeakConstants.maxCapturePixelDimension,
+              pixelW * pixelH <= SpeakConstants.maxCaptureTotalPixels
         else {
             throw OwoCtlError.invalidParams("capture pixel dimensions \(pixelW)x\(pixelH) exceed hard memory cap")
         }
@@ -485,9 +485,9 @@ public enum SpeakOffscreenRenderer {
         let pixelW = Int((Double(width) * scale).rounded())
         let pixelH = Int((Double(height) * scale).rounded())
         guard pixelW >= 1, pixelH >= 1,
-              pixelW <= OwoCtlConstants.maxCapturePixelDimension,
-              pixelH <= OwoCtlConstants.maxCapturePixelDimension,
-              pixelW * pixelH <= OwoCtlConstants.maxCaptureTotalPixels
+              pixelW <= SpeakConstants.maxCapturePixelDimension,
+              pixelH <= SpeakConstants.maxCapturePixelDimension,
+              pixelW * pixelH <= SpeakConstants.maxCaptureTotalPixels
         else {
             throw OwoCtlError.invalidParams("capture pixel dimensions \(pixelW)x\(pixelH) exceed hard memory cap")
         }

@@ -177,6 +177,20 @@ public final class OwoDaemonHost: @unchecked Sendable {
         }
     }
 
+    /// Installs or clears the synchronous `stream.open` `SCM_RIGHTS` handler under `ioLock`.
+    public func setStreamOpenFDHandler(
+        _ handler: ((
+            _ params: [String: JSONValue],
+            _ streamID: UInt32,
+            _ kind: StreamFdKind,
+            _ fd: OwnedFileDescriptor
+        ) throws -> Void)?
+    ) {
+        ioLock.withLock {
+            client.onStreamOpenFD = handler
+        }
+    }
+
     public func sendEnvelope(_ envelope: WireEnvelope) throws {
         try ioLock.withLock {
             try client.sendEnvelope(envelope)
@@ -187,6 +201,35 @@ public final class OwoDaemonHost: @unchecked Sendable {
         try sendEnvelope(.resOk(id: id, result: result))
     }
 
+    /// Atomically writes `resOk(id:result:)` followed by the companion `SCM_RIGHTS` FD handoff
+    /// under `ioLock`. If `StreamFdHandoff.send` fails after `resOk` is on the wire, poisons and
+    /// closes the client so the peer never observes a desynced stream or duplicate reply.
+    public func replyOkWithStreamFD(
+        id: UInt64,
+        result: [String: JSONValue],
+        streamID: UInt32,
+        fd: Int32
+    ) throws {
+        try ioLock.withLock {
+            try client.sendEnvelope(.resOk(id: id, result: result))
+            do {
+                let sockFD = client.socketFileDescriptor
+                guard sockFD >= 0 else {
+                    throw OwoCtlError.ioError(
+                        context: "replyOkWithStreamFD",
+                        code: EBADF,
+                        message: "socket is closed"
+                    )
+                }
+                try StreamFdHandoff.send(sockFD: sockFD, streamID: streamID, fd: fd)
+            } catch {
+                closed = true
+                client.poisonAndClose()
+                throw error
+            }
+        }
+    }
+
     public func replyErr(id: UInt64, error: ErrorObject) throws {
         try sendEnvelope(.resErr(id: id, error: error))
     }
@@ -195,6 +238,16 @@ public final class OwoDaemonHost: @unchecked Sendable {
     public func publishState(_ params: StatePublishParams) throws -> [String: JSONValue] {
         try ioLock.withLock {
             let result = try client.publishState(params)
+            drainClientBuffersLocked()
+            return result
+        }
+    }
+
+    /// Atomically writes configuration entries to `owod` via `config.set`.
+    @discardableResult
+    public func setConfig(_ params: ConfigSetParams) throws -> [String: JSONValue] {
+        try ioLock.withLock {
+            let result = try client.setConfig(params)
             drainClientBuffersLocked()
             return result
         }
@@ -535,6 +588,20 @@ public final class OwoDaemonHost: @unchecked Sendable {
                 Darwin.poll(buf.baseAddress, nfds_t(buf.count), timeoutMs)
             }
             if rc > 0 {
+                if (fds[0].revents & Int16(POLLNVAL)) != 0 {
+                    throw OwoCtlError.ioError(
+                        context: "poll(OwoDaemonHost)",
+                        code: EBADF,
+                        message: "socket file descriptor became invalid (POLLNVAL)"
+                    )
+                }
+                if wakeFd >= 0, fds.count > 1, (fds[1].revents & Int16(POLLNVAL)) != 0 {
+                    throw OwoCtlError.ioError(
+                        context: "poll(OwoDaemonHost)",
+                        code: EBADF,
+                        message: "wake file descriptor became invalid (POLLNVAL)"
+                    )
+                }
                 if wakeFd >= 0, fds.count > 1, (fds[1].revents & Int16(POLLIN)) != 0 {
                     var buf = [UInt8](repeating: 0, count: 64)
                     _ = buf.withUnsafeMutableBytes { raw in

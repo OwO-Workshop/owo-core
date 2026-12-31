@@ -139,5 +139,72 @@ final class SafeFileStoreTests: XCTestCase {
                 return XCTFail("Expected invalidPath for control bytes, got \(error)")
             }
         }
+        XCTAssertThrowsError(try SafePathPolicy.validateSafePath("/tmp/owo\u{007F}vault")) { error in
+            guard case OwoCtlError.invalidPath = error else {
+                return XCTFail("Expected invalidPath for DEL byte, got \(error)")
+            }
+        }
+    }
+
+    func testSafePathPolicyResolveOWOHomeAndSecureDirectories() throws {
+        XCTAssertEqual(
+            SafePathPolicy.resolveOWOHome(environment: ["OWO_HOME": "/tmp/custom-owo", "HOME": "/tmp/ignored"]).path,
+            "/tmp/custom-owo"
+        )
+        XCTAssertEqual(
+            SafePathPolicy.resolveOWOHome(environment: ["HOME": "/tmp/home-dir"]).path,
+            "/tmp/home-dir/.owo"
+        )
+
+        let base = try makeTempRoot(prefix: "owokit-secdir")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let nested = base.appendingPathComponent("nested", isDirectory: true)
+        try SafePathPolicy.ensureSecureDirectory(nested.path)
+        try SafePathPolicy.verifySecureDirectory(nested.path)
+
+        var st = Darwin.stat()
+        XCTAssertEqual(Darwin.lstat(nested.path, &st), 0)
+        XCTAssertEqual(UInt32(st.st_mode) & 0o777, 0o700)
+
+        XCTAssertEqual(Darwin.chmod(nested.path, 0o755), 0)
+        XCTAssertThrowsError(try SafePathPolicy.verifySecureDirectory(nested.path)) { err in
+            guard case OwoCtlError.insecurePermissions = err else {
+                return XCTFail("Expected insecurePermissions for 0755 dir, got \(err)")
+            }
+        }
+        try SafePathPolicy.ensureSecureDirectory(nested.path)
+        try SafePathPolicy.verifySecureDirectory(nested.path)
+
+        let linkDir = base.appendingPathComponent("link-dir", isDirectory: true)
+        try FileManager.default.createSymbolicLink(atPath: linkDir.path, withDestinationPath: nested.path)
+        XCTAssertThrowsError(try SafePathPolicy.ensureSecureDirectory(linkDir.path)) { err in
+            guard case OwoCtlError.symlinkRefused = err else {
+                return XCTFail("Expected symlinkRefused for symlinked dir, got \(err)")
+            }
+        }
+        // Trailing-slash symlink path must not bypass lstat/O_NOFOLLOW.
+        XCTAssertThrowsError(try SafePathPolicy.ensureSecureDirectory(linkDir.path + "/")) { err in
+            guard case OwoCtlError.symlinkRefused = err else {
+                return XCTFail("Expected symlinkRefused for trailing-slash symlink dir, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(try SafePathPolicy.verifySecureDirectory(linkDir.path + "/")) { err in
+            guard case OwoCtlError.symlinkRefused = err else {
+                return XCTFail("Expected symlinkRefused verifying trailing-slash symlink dir, got \(err)")
+            }
+        }
+        // URL schemes are rejected fail-closed.
+        for urlScheme in ["https://evil.example/dir", "http://evil.example/dir", "FILE:///tmp/dir"] {
+            XCTAssertThrowsError(try SafePathPolicy.validateSafePath(urlScheme)) { err in
+                guard case OwoCtlError.invalidPath = err else {
+                    return XCTFail("Expected invalidPath for URL scheme '\(urlScheme)', got \(err)")
+                }
+            }
+            XCTAssertThrowsError(try SafePathPolicy.ensureSecureDirectory(urlScheme)) { err in
+                guard case OwoCtlError.invalidPath = err else {
+                    return XCTFail("Expected invalidPath in ensureSecureDirectory for '\(urlScheme)', got \(err)")
+                }
+            }
+        }
     }
 }

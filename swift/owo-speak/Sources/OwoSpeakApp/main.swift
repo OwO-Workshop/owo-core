@@ -8,8 +8,8 @@ import OwoSpeakXPC
 import SpeakCameraContract
 import SpeakSkin
 
-private func buildDaemonStack(_ opts: SpeakCLIOptions) throws -> SpeakDaemonStack {
-    let stack = try SpeakDaemonBootstrap.build(
+private func buildDaemonStack(_ opts: SpeakCLIOptions) throws -> OwodProductLink {
+    let stack = try OwodProductLink.assemble(
         options: opts,
         onStatePublishError: { error in
             logStderr("Warning: owo-speak state.publish failed: \(error)")
@@ -29,7 +29,7 @@ private func buildDaemonStack(_ opts: SpeakCLIOptions) throws -> SpeakDaemonStac
 
 private func runManifest() throws {
     let manifest = SpeakController.buildAbilityManifest()
-    try manifest.validate(forServiceID: OwoCtlConstants.speakServiceID)
+    try manifest.validate(forServiceID: SpeakConstants.serviceID)
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     let data = try encoder.encode(manifest)
@@ -39,7 +39,7 @@ private func runManifest() throws {
 }
 
 private func runDoctor(fix: Bool) {
-    let owoHome = SpeakPathPolicy.resolveOWOHome()
+    let owoHome = SafePathPolicy.resolveOWOHome()
     let speakRoot = owoHome
         .appendingPathComponent("products", isDirectory: true)
         .appendingPathComponent("speak", isDirectory: true)
@@ -47,10 +47,10 @@ private func runDoctor(fix: Bool) {
 
     do {
         if fix {
-            try SpeakPathPolicy.ensureSecureDirectory(speakRoot.path)
+            try SafePathPolicy.ensureSecureDirectory(speakRoot.path)
             print("OK: vault directory repaired/verified (\(speakRoot.path), mode 0700)")
         } else if FileManager.default.fileExists(atPath: speakRoot.path) {
-            try SpeakPathPolicy.verifySecureDirectory(speakRoot.path)
+            try SafePathPolicy.verifySecureDirectory(speakRoot.path)
             print("OK: vault directory verified (\(speakRoot.path), mode 0700)")
         } else {
             print("INFO: vault directory not initialized yet (\(speakRoot.path)); run with --fix to create")
@@ -63,9 +63,10 @@ private func runDoctor(fix: Bool) {
     }
 
     do {
-        let sockPath = try SpeakPathPolicy.resolveSocketPath()
+        let sockPath = try OwoCtlSwift.resolveSocketPath()
         if FileManager.default.fileExists(atPath: sockPath) {
-            try SpeakPathPolicy.verifySocketFile(sockPath)
+            try SafePathPolicy.refuseSymlinksOnAncestors(sockPath)
+            try OwoCtlSwift.verifySocketFile(sockPath)
             print("OK: owod.sock verified (\(sockPath), mode 0600)")
         } else {
             print("INFO: owod.sock not running at \(sockPath) (standalone mode available)")
@@ -154,7 +155,7 @@ private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
     let instanceLock: InstanceLock
     do {
         instanceLock = try InstanceLock.acquire(
-            at: InstanceLock.defaultLockURL(serviceId: OwoCtlConstants.speakServiceID)
+            at: InstanceLock.defaultLockURL(serviceId: SpeakConstants.serviceID)
         )
     } catch InstanceLockError.alreadyRunning(let pid, let path) {
         let pidDesc = pid.map { " (pid \($0))" } ?? ""
@@ -235,7 +236,7 @@ private func logStderr(_ message: String) {
 }
 
 private func startWindowServeThread(
-    stack: SpeakDaemonStack,
+    stack: OwodProductLink,
     serveGroup: DispatchGroup
 ) {
     serveGroup.enter()
@@ -249,7 +250,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
     let instanceLock: InstanceLock
     do {
         instanceLock = try InstanceLock.acquire(
-            at: InstanceLock.defaultLockURL(serviceId: OwoCtlConstants.speakServiceID)
+            at: InstanceLock.defaultLockURL(serviceId: SpeakConstants.serviceID)
         )
     } catch InstanceLockError.alreadyRunning(let pid, let path) {
         let pidDesc = pid.map { " (pid \($0))" } ?? ""

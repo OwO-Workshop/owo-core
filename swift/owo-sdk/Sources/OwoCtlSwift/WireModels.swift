@@ -25,6 +25,9 @@ public let FEATURE_RPC_CANCEL = "rpc_cancel"
 /// (`caller_pid`, `caller_role`, `caller_service_id`) on forwarded `service.call` frames.
 public let FEATURE_CALLER_IDENTITY = "caller_identity"
 
+/// Canonical feature name advertising out-of-band `SCM_RIGHTS` FD handoff on `stream.open`.
+public let FEATURE_SCM_RIGHTS = "scm_rights"
+
 // MARK: - Boundary Validators
 
 /// Validates `^[a-z0-9][a-z0-9-]{0,31}$` (bans `_` to prevent MCP namespace collisions).
@@ -139,6 +142,76 @@ public func isSafeRelativePath(_ value: String) -> Bool {
         if !ok { return false }
     }
     return true
+}
+
+/// Validates a surface identifier (`^[a-z0-9][a-z0-9_-]{0,31}$`).
+public func isValidSurfaceId(_ value: String) -> Bool {
+    let bytes = Array(value.utf8)
+    guard !bytes.isEmpty && bytes.count <= 32 else { return false }
+    guard isAsciiLower(bytes[0]) || isAsciiDigit(bytes[0]) else { return false }
+    return bytes.dropFirst().allSatisfy { b in
+        isAsciiLower(b) || isAsciiDigit(b) || b == UInt8(ascii: "_") || b == UInt8(ascii: "-")
+    }
+}
+
+/// Validates a lowercase 64-character hex SHA-256 digest.
+public func isValidSHA256Hex(_ value: String) -> Bool {
+    let bytes = Array(value.utf8)
+    guard bytes.count == 64 else { return false }
+    return bytes.allSatisfy { b in
+        isAsciiDigit(b) || (b >= UInt8(ascii: "a") && b <= UInt8(ascii: "f"))
+    }
+}
+
+/// Validates a non-empty printable UTF-8 field within `1...maxLen` bytes (rejecting ASCII control bytes).
+public func validatePrintableField(_ value: String, field: String, maxLen: Int) throws {
+    let bytes = Array(value.utf8)
+    guard !bytes.isEmpty, bytes.count <= maxLen else {
+        throw OwoCtlError.invalidParams("\(field) length must be 1..=\(maxLen) bytes")
+    }
+    if bytes.contains(where: { $0 < 0x20 || $0 == 0x7F }) {
+        throw OwoCtlError.invalidParams("\(field) must not contain control bytes")
+    }
+}
+
+/// Validates an optional concrete `host_id` (rejecting wildcard `"all"` and invalid service IDs).
+public func validateOptionalConcreteHostId(_ hostId: String?) throws {
+    guard let hostId else { return }
+    guard hostId != "all", isValidServiceId(hostId) else {
+        throw OwoCtlError.invalidParams("invalid concrete host_id '\(hostId)'")
+    }
+}
+
+/// Validates a file/artifact path against empty values, length cap, NUL/control bytes,
+/// trailing slash (including `"/"`), URL schemes, and `..` traversal segments.
+/// Set `requireAbsolute: true` to enforce canonical Rust `validate_artifact_path` rules
+/// (leading `/`, length `2..=maxBytes`).
+public func validateSafeFilePath(
+    _ path: String,
+    maxBytes: Int = 1_024,
+    requireAbsolute: Bool = false
+) throws {
+    let bytes = Array(path.utf8)
+    let minBytes = requireAbsolute ? 2 : 1
+    guard bytes.count >= minBytes, bytes.count <= maxBytes else {
+        throw OwoCtlError.invalidPath(path: path, reason: "path length must be \(minBytes)..=\(maxBytes) bytes")
+    }
+    if requireAbsolute && !path.hasPrefix("/") {
+        throw OwoCtlError.invalidPath(path: path, reason: "path must be absolute")
+    }
+    if bytes.contains(where: { $0 == 0 || $0 < 0x20 || $0 == 0x7F }) {
+        throw OwoCtlError.invalidPath(path: path, reason: "path contains NUL or control bytes")
+    }
+    if path.hasSuffix("/") {
+        throw OwoCtlError.invalidPath(path: path, reason: "trailing slash is disallowed")
+    }
+    let lower = path.lowercased()
+    if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("file://") {
+        throw OwoCtlError.invalidPath(path: path, reason: "URL schemes are forbidden")
+    }
+    for segment in path.split(separator: "/", omittingEmptySubsequences: false) where segment == ".." {
+        throw OwoCtlError.invalidPath(path: path, reason: "disallowed '..' path traversal")
+    }
 }
 
 /// Returns any forbidden `ADR-0002` machine/personal path token found in `text`, or `nil`.
@@ -1394,16 +1467,42 @@ public struct EventSubscribeResult: Codable, Sendable, Equatable {
     }
 }
 
-// MARK: - In-Process Headless Inject Contract (`OwO-Workshop/owo-core#2`)
+// MARK: - In-Process Headless Inject Contract (`CHARTER.md` §9, `OwO-Workshop/owo-core#2`)
 
+/// Complete 15-variant strictly in-process GUI/audio/hardware/clock input event matching `crates/owo-ctl/src/model.rs`.
 public enum InjectEvent: Sendable, Equatable {
+    /// Synthetic key-down transition with optional modifier names (`<= 8`).
     case keyDown(key: String, modifiers: [String])
+    /// Synthetic key-up transition with optional modifier names (`<= 8`).
     case keyUp(key: String, modifiers: [String])
+    /// Synthetic key tap repeated `count` (`1...16`) times.
     case keyTap(key: String, modifiers: [String], count: UInt8)
+    /// Synthetic key hold lasting `durationMs` (`1...60_000`) milliseconds.
     case keyHold(key: String, modifiers: [String], durationMs: UInt64)
+    /// Synthetic UTF-8 text input (`1...4_096` bytes, no NUL).
+    case text(String)
+    /// Synthetic pointer click at `(x, y)` (optionally resolving `targetId`, `count` in `1...16`, optional `meta` modifier).
+    case pointerClick(x: Double, y: Double, button: String?, count: UInt8, targetId: String?, meta: Bool = false)
+    /// Synthetic pointer button press at `(x, y)` (optionally resolving `targetId`).
+    case pointerDown(x: Double, y: Double, button: String?, targetId: String?)
+    /// Synthetic pointer move to finite coordinates `(x, y)`.
+    case pointerMove(x: Double, y: Double)
+    /// Synthetic pointer button release at `(x, y)`.
+    case pointerUp(x: Double, y: Double, button: String?)
+    /// Synthetic pointer hold at `(x, y)` for `durationMs` (`1...60_000`) milliseconds.
+    case pointerHold(x: Double, y: Double, durationMs: UInt64, button: String?, targetId: String?)
+    /// Synthetic scroll wheel delta `(dx, dy)` at `(x, y)`.
+    case scroll(x: Double, y: Double, dx: Double, dy: Double)
+    /// Synthetic file drop of `1...64` validated absolute file paths at `(x, y)`.
+    case dropFiles(x: Double, y: Double, paths: [String], targetId: String?)
+    /// Synthetic audio fixture path (validated absolute path, no URL schemes or `..`).
+    case audioFixture(path: String)
+    /// Synthetic hardware key state transition for `keyId` (valid state key).
     case hardwareKey(keyId: String, pressed: Bool)
+    /// Deterministic virtual clock advance of `ms` (`1...3_600_000`) milliseconds.
     case advanceMs(ms: UInt64)
 
+    /// Validates event bounds, printable fields, finite coordinates, and safe fixture paths.
     public func validate() throws {
         switch self {
         case .keyDown(let key, let mods), .keyUp(let key, let mods):
@@ -1418,6 +1517,52 @@ public enum InjectEvent: Sendable, Equatable {
                 throw OwoCtlError.invalidParams("key_hold duration_ms must be 1..=60000")
             }
             try validateKeyInput(key: key, modifiers: mods)
+        case .text(let value):
+            guard !value.isEmpty, value.utf8.count <= 4_096 else {
+                throw OwoCtlError.invalidParams("inject text length must be 1..=4096 bytes")
+            }
+            if value.utf8.contains(0) {
+                throw OwoCtlError.invalidParams("inject text must not contain NUL bytes")
+            }
+        case .pointerClick(let x, let y, let button, let count, let targetId, _):
+            try validateCoords(x: x, y: y)
+            try validateButton(button)
+            try validateTargetId(targetId)
+            guard (1...16).contains(count) else {
+                throw OwoCtlError.invalidParams("pointer_click count must be 1..=16")
+            }
+        case .pointerDown(let x, let y, let button, let targetId):
+            try validateCoords(x: x, y: y)
+            try validateButton(button)
+            try validateTargetId(targetId)
+        case .pointerMove(let x, let y):
+            try validateCoords(x: x, y: y)
+        case .pointerUp(let x, let y, let button):
+            try validateCoords(x: x, y: y)
+            try validateButton(button)
+        case .pointerHold(let x, let y, let durationMs, let button, let targetId):
+            try validateCoords(x: x, y: y)
+            try validateButton(button)
+            try validateTargetId(targetId)
+            guard (1...60_000).contains(durationMs) else {
+                throw OwoCtlError.invalidParams("pointer_hold duration_ms must be 1..=60000")
+            }
+        case .scroll(let x, let y, let dx, let dy):
+            try validateCoords(x: x, y: y)
+            guard dx.isFinite, dy.isFinite else {
+                throw OwoCtlError.invalidParams("scroll deltas must be finite")
+            }
+        case .dropFiles(let x, let y, let paths, let targetId):
+            try validateCoords(x: x, y: y)
+            try validateTargetId(targetId)
+            guard (1...64).contains(paths.count) else {
+                throw OwoCtlError.invalidParams("drop_files paths must be 1..=64")
+            }
+            for p in paths {
+                try validateSafeFilePath(p, requireAbsolute: true)
+            }
+        case .audioFixture(let path):
+            try validateSafeFilePath(path, requireAbsolute: true)
         case .hardwareKey(let keyId, _):
             guard isValidStateKey(keyId) else {
                 throw OwoCtlError.invalidParams("invalid hardware key_id '\(keyId)'")
@@ -1430,11 +1575,31 @@ public enum InjectEvent: Sendable, Equatable {
     }
 
     private func validateKeyInput(key: String, modifiers: [String]) throws {
-        if key.isEmpty || key.utf8.count > 64 {
-            throw OwoCtlError.invalidParams("inject key length must be 1..=64")
-        }
+        try validatePrintableField(key, field: "inject.key", maxLen: 64)
         if modifiers.count > 8 {
             throw OwoCtlError.invalidParams("inject modifiers exceeds 8")
+        }
+        for mod in modifiers {
+            try validatePrintableField(mod, field: "inject.modifier", maxLen: 32)
+        }
+    }
+
+    private func validateCoords(x: Double, y: Double) throws {
+        guard x.isFinite, y.isFinite else {
+            throw OwoCtlError.invalidParams("pointer coordinates must be finite")
+        }
+    }
+
+    private func validateButton(_ button: String?) throws {
+        guard let button else { return }
+        guard button == "left" || button == "right" || button == "middle" else {
+            throw OwoCtlError.invalidParams("unsupported pointer button '\(button)'")
+        }
+    }
+
+    private func validateTargetId(_ targetId: String?) throws {
+        if let targetId {
+            try validatePrintableField(targetId, field: "target_id", maxLen: 128)
         }
     }
 }
@@ -1446,6 +1611,16 @@ extension InjectEvent: Codable {
         case modifiers
         case count
         case durationMs = "duration_ms"
+        case text
+        case x
+        case y
+        case dx
+        case dy
+        case button
+        case paths
+        case targetId = "target_id"
+        case meta
+        case path
         case keyId = "key_id"
         case pressed
         case ms
@@ -1477,6 +1652,59 @@ extension InjectEvent: Codable {
                 modifiers: try c.decodeIfPresent([String].self, forKey: .modifiers) ?? [],
                 durationMs: try c.decode(UInt64.self, forKey: .durationMs)
             )
+        case "text":
+            self = .text(try c.decode(String.self, forKey: .text))
+        case "pointer_click":
+            self = .pointerClick(
+                x: try c.decode(Double.self, forKey: .x),
+                y: try c.decode(Double.self, forKey: .y),
+                button: try c.decodeIfPresent(String.self, forKey: .button),
+                count: try c.decodeIfPresent(UInt8.self, forKey: .count) ?? 1,
+                targetId: try c.decodeIfPresent(String.self, forKey: .targetId),
+                meta: try c.decodeIfPresent(Bool.self, forKey: .meta) ?? false
+            )
+        case "pointer_down":
+            self = .pointerDown(
+                x: try c.decode(Double.self, forKey: .x),
+                y: try c.decode(Double.self, forKey: .y),
+                button: try c.decodeIfPresent(String.self, forKey: .button),
+                targetId: try c.decodeIfPresent(String.self, forKey: .targetId)
+            )
+        case "pointer_move":
+            self = .pointerMove(
+                x: try c.decode(Double.self, forKey: .x),
+                y: try c.decode(Double.self, forKey: .y)
+            )
+        case "pointer_up":
+            self = .pointerUp(
+                x: try c.decode(Double.self, forKey: .x),
+                y: try c.decode(Double.self, forKey: .y),
+                button: try c.decodeIfPresent(String.self, forKey: .button)
+            )
+        case "pointer_hold":
+            self = .pointerHold(
+                x: try c.decode(Double.self, forKey: .x),
+                y: try c.decode(Double.self, forKey: .y),
+                durationMs: try c.decode(UInt64.self, forKey: .durationMs),
+                button: try c.decodeIfPresent(String.self, forKey: .button),
+                targetId: try c.decodeIfPresent(String.self, forKey: .targetId)
+            )
+        case "scroll":
+            self = .scroll(
+                x: try c.decode(Double.self, forKey: .x),
+                y: try c.decode(Double.self, forKey: .y),
+                dx: try c.decode(Double.self, forKey: .dx),
+                dy: try c.decode(Double.self, forKey: .dy)
+            )
+        case "drop_files":
+            self = .dropFiles(
+                x: try c.decode(Double.self, forKey: .x),
+                y: try c.decode(Double.self, forKey: .y),
+                paths: try c.decode([String].self, forKey: .paths),
+                targetId: try c.decodeIfPresent(String.self, forKey: .targetId)
+            )
+        case "audio_fixture":
+            self = .audioFixture(path: try c.decode(String.self, forKey: .path))
         case "hardware_key":
             self = .hardwareKey(
                 keyId: try c.decode(String.self, forKey: .keyId),
@@ -1510,6 +1738,54 @@ extension InjectEvent: Codable {
             try c.encode(key, forKey: .key)
             if !modifiers.isEmpty { try c.encode(modifiers, forKey: .modifiers) }
             try c.encode(durationMs, forKey: .durationMs)
+        case .text(let value):
+            try c.encode("text", forKey: .kind)
+            try c.encode(value, forKey: .text)
+        case .pointerClick(let x, let y, let button, let count, let targetId, let meta):
+            try c.encode("pointer_click", forKey: .kind)
+            try c.encode(x, forKey: .x)
+            try c.encode(y, forKey: .y)
+            try c.encodeIfPresent(button, forKey: .button)
+            try c.encode(count, forKey: .count)
+            try c.encodeIfPresent(targetId, forKey: .targetId)
+            if meta { try c.encode(meta, forKey: .meta) }
+        case .pointerDown(let x, let y, let button, let targetId):
+            try c.encode("pointer_down", forKey: .kind)
+            try c.encode(x, forKey: .x)
+            try c.encode(y, forKey: .y)
+            try c.encodeIfPresent(button, forKey: .button)
+            try c.encodeIfPresent(targetId, forKey: .targetId)
+        case .pointerMove(let x, let y):
+            try c.encode("pointer_move", forKey: .kind)
+            try c.encode(x, forKey: .x)
+            try c.encode(y, forKey: .y)
+        case .pointerUp(let x, let y, let button):
+            try c.encode("pointer_up", forKey: .kind)
+            try c.encode(x, forKey: .x)
+            try c.encode(y, forKey: .y)
+            try c.encodeIfPresent(button, forKey: .button)
+        case .pointerHold(let x, let y, let durationMs, let button, let targetId):
+            try c.encode("pointer_hold", forKey: .kind)
+            try c.encode(x, forKey: .x)
+            try c.encode(y, forKey: .y)
+            try c.encode(durationMs, forKey: .durationMs)
+            try c.encodeIfPresent(button, forKey: .button)
+            try c.encodeIfPresent(targetId, forKey: .targetId)
+        case .scroll(let x, let y, let dx, let dy):
+            try c.encode("scroll", forKey: .kind)
+            try c.encode(x, forKey: .x)
+            try c.encode(y, forKey: .y)
+            try c.encode(dx, forKey: .dx)
+            try c.encode(dy, forKey: .dy)
+        case .dropFiles(let x, let y, let paths, let targetId):
+            try c.encode("drop_files", forKey: .kind)
+            try c.encode(x, forKey: .x)
+            try c.encode(y, forKey: .y)
+            try c.encode(paths, forKey: .paths)
+            try c.encodeIfPresent(targetId, forKey: .targetId)
+        case .audioFixture(let path):
+            try c.encode("audio_fixture", forKey: .kind)
+            try c.encode(path, forKey: .path)
         case .hardwareKey(let keyId, let pressed):
             try c.encode("hardware_key", forKey: .kind)
             try c.encode(keyId, forKey: .keyId)
@@ -1521,6 +1797,7 @@ extension InjectEvent: Codable {
     }
 }
 
+/// Batchable request wrapper for `<surface>.inject` (`CHARTER.md` §9).
 public struct InjectBatchParams: Codable, Sendable, Equatable {
     public let surface: String?
     public let events: [InjectEvent]
@@ -1530,7 +1807,16 @@ public struct InjectBatchParams: Codable, Sendable, Equatable {
         self.events = events
     }
 
-    public func validate() throws {
+    /// Validates optional surface ID (and optional exact match against `expectedSurface`) plus `1...256` events.
+    public func validate(expectedSurface: String? = nil) throws {
+        if let surface {
+            guard isValidSurfaceId(surface) else {
+                throw OwoCtlError.invalidParams("invalid surface id '\(surface)'")
+            }
+            if let expectedSurface, surface != expectedSurface {
+                throw OwoCtlError.invalidParams("surface '\(surface)' does not match '\(expectedSurface)'")
+            }
+        }
         if events.isEmpty || events.count > 256 {
             throw OwoCtlError.invalidParams("inject events length must be 1..=256")
         }
@@ -1672,10 +1958,11 @@ public struct ComponentManifest: Codable, Sendable, Equatable {
 /// Maximum serialized UTF-8 byte size for `state.publish` payload (`crates/owo-ctl/src/model.rs`).
 public let MAX_STATE_PAYLOAD_BYTES = 4_096
 
-/// Validates a dotted `owod` config key (`^[a-z0-9][a-z0-9_.-]{0,127}$`).
+/// Validates a dotted `owod` config key (`^[a-z0-9][a-z0-9_.-]{0,127}$`, no trailing `.` or `..`).
 public func isValidConfigKey(_ value: String) -> Bool {
     let bytes = Array(value.utf8)
     guard !bytes.isEmpty && bytes.count <= 128 else { return false }
+    guard !value.hasSuffix("."), !value.contains("..") else { return false }
     guard isAsciiLower(bytes[0]) || isAsciiDigit(bytes[0]) else { return false }
     return bytes.dropFirst().allSatisfy { b in
         isAsciiLower(b) || isAsciiDigit(b) || b == UInt8(ascii: "_")
@@ -1767,6 +2054,19 @@ public struct ConfigSetParams: Codable, Sendable, Equatable {
     public func validate() throws {
         if entries.isEmpty || entries.count > 128 {
             throw OwoCtlError.invalidParams("config.set entries length must be 1..=128")
+        }
+        if let clientId {
+            try validatePrintableField(clientId, field: "client_id", maxLen: 128)
+        }
+        if let batchId {
+            let bytes = Array(batchId.utf8)
+            let validFirst = bytes.first.map { isAsciiLower($0) || isAsciiDigit($0) } ?? false
+            let validRest = bytes.dropFirst().allSatisfy { b in
+                isAsciiLower(b) || isAsciiDigit(b) || b == UInt8(ascii: "_") || b == UInt8(ascii: "-")
+            }
+            guard !bytes.isEmpty, bytes.count <= 64, validFirst, validRest else {
+                throw OwoCtlError.invalidParams("invalid batch_id '\(batchId)'")
+            }
         }
         if let token = approvalToken, !isValidApprovalId(token) {
             throw OwoCtlError.invalidParams("invalid approval_token '\(token)'")

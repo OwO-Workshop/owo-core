@@ -3,7 +3,6 @@ import Foundation
 import OwoCtlSwift
 import OwoKit
 import OwoSpeakCore
-import OwoSpeakXPC
 import SpeakCameraContract
 
 /// Parsed CLI options for `owo-speak` (`--headless`, `--window`, `--doctor`, `--manifest`, `--self-capture`).
@@ -168,8 +167,6 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     private var _onPanelOpen: (@Sendable (SpeakPanelTab?) -> Void)?
     private var _onCameraOverlayChanged: (@Sendable (Bool) -> Void)?
     private var _permissions: SpeakPermissions?
-    private let authPermLatch = AuthPermReportLatch()
-    private var _authPermRetryDelaysSec: [TimeInterval] = [2.0, 4.0, 8.0]
     public var permissions: SpeakPermissions? {
         get { callbackLock.withLock { _permissions } }
         set { callbackLock.withLock { _permissions = newValue } }
@@ -302,39 +299,26 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     }
 
     /// Publishes unified `StateTable` key `"permissions"` (`schema_version: 1`) and forwards live non-prompting
-    /// TCC status to `owo-authd` (`auth.perm_report`) when connected to `owod`.
+    /// TCC status to `owo-authd` (`auth.perm_report`) via `SpeakPermissions` when connected to `owod`.
     public func publishPermissionsSnapshot(
         status explicitStatus: SpeakSetupStatus? = nil,
         guiCapable: Bool? = nil,
         watchingTargets explicitWatching: Set<SpeakSetupTarget>? = nil,
         checkedAtUnixMs: UInt64 = SpeakWallClock.nowUnixMs()
     ) {
-        let activePermissions = callbackLock.withLock { _permissions }
-        if let activePermissions, explicitStatus == nil {
+        if let activePermissions = callbackLock.withLock({ _permissions }) {
             activePermissions.publishSnapshot(
+                status: explicitStatus,
                 guiCapable: guiCapable,
                 watchingTargets: explicitWatching,
                 checkedAtUnixMs: checkedAtUnixMs
             )
             return
         }
-        guard let resolved = explicitStatus ?? activePermissions?.snapshot() else { return }
-        let resolvedGuiCapable = guiCapable ?? (activePermissions?.guiCapable ?? false)
-        let watching: Set<SpeakSetupTarget>
-        if let explicitWatching {
-            watching = explicitWatching
-        } else if let activePermissions {
-            var set: Set<SpeakSetupTarget> = [.accessibility]
-            if let pending = activePermissions.pendingSetupTarget {
-                set.insert(pending)
-            }
-            watching = set
-        } else {
-            watching = []
-        }
+        guard let resolved = explicitStatus else { return }
         let snapshotV1 = resolved.permissionsSnapshotV1(
-            guiCapable: resolvedGuiCapable,
-            watchingTargets: watching,
+            guiCapable: guiCapable ?? false,
+            watchingTargets: explicitWatching ?? [],
             checkedAtUnixMs: checkedAtUnixMs
         )
         do {
@@ -344,73 +328,11 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             let errHandler = callbackLock.withLock { _onStatePublishError }
             errHandler?(error)
         }
-        reportPermissionsToAuthd(snapshotV1)
     }
 
-    /// Resets the `auth.perm_report` deduplication latch across session teardown/reconnect.
+    /// Resets `SpeakPermissions`'s `auth.perm_report` deduplication latch across session teardown/reconnect.
     internal func resetAuthPermReportGuard() {
-        authPermLatch.reset()
         permissions?.resetAuthPermReportLatch()
-    }
-
-    internal var authPermRetryDelaysSec: [TimeInterval] {
-        get { callbackLock.withLock { _authPermRetryDelaysSec } }
-        set { callbackLock.withLock { _authPermRetryDelaysSec = newValue } }
-    }
-
-    private func reportPermissionsToAuthd(
-        _ snapshot: PermissionsSnapshotV1,
-        retryAttempt: Int = 0,
-        expectedGeneration: UInt64? = nil
-    ) {
-        guard !isStandalone else { return }
-        guard let plane = callbackLock.withLock({ _controlPlane }) else { return }
-        let startGeneration = expectedGeneration ?? authPermLatch.currentGeneration
-
-        let sendIfChanged: @Sendable () -> Void = { [weak self] in
-            guard let self, !self.isStandalone else { return }
-            guard self.authPermLatch.currentGeneration == startGeneration else { return }
-            guard let prepared = self.authPermLatch.prepareIfChanged(
-                bundleId: SpeakPermissionsSnapshot.canonicalBundleId,
-                snapshot: snapshot,
-                permissionId: { SpeakSetupTarget(rawValue: $0.id)?.authdPermissionID }
-            ) else {
-                return
-            }
-            guard prepared.token.generation == startGeneration else { return }
-            do {
-                try plane.reportAuthPermissions(prepared.arguments)
-                _ = self.authPermLatch.markReported(prepared.token)
-            } catch {
-                let (errHandler, retryDelays) = self.callbackLock.withLock {
-                    (self._onAuthPermReportError, self._authPermRetryDelaysSec)
-                }
-                errHandler?(error)
-                // Bounded backoff retry on transient remoteError (e.g. owo-authd still starting at boot).
-                if case OwoCtlError.remoteError = error,
-                   let queue = self.authReportQueue,
-                   retryAttempt < retryDelays.count {
-                    let delay = retryDelays[retryAttempt]
-                    queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                        guard let self else { return }
-                        guard self.authPermLatch.currentGeneration == startGeneration,
-                              self.authPermLatch.lastReportedPairs == nil
-                        else { return }
-                        self.reportPermissionsToAuthd(
-                            snapshot,
-                            retryAttempt: retryAttempt + 1,
-                            expectedGeneration: startGeneration
-                        )
-                    }
-                }
-            }
-        }
-
-        if let authReportQueue {
-            authReportQueue.async(execute: sendIfChanged)
-        } else {
-            sendIfChanged()
-        }
     }
 
     /// Updates global `display.biome` (and `display.color_scheme` when picking a Biome #1 preset)
@@ -443,14 +365,14 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                 guard let writer = callbackLock.withLock({ _controlPlane }) else {
                     throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod global config writer unavailable")
                 }
-                var entries = [SpeakConfigEntry(key: "display.biome", value: .string(next.displayBiome))]
+                var entries = [ConfigSetEntry(key: "display.biome", value: .string(next.displayBiome))]
                 if next.displayBiome == BiomeCatalog.defaultBiomeID && requestedLower != BiomeCatalog.defaultBiomeID {
-                    entries.append(SpeakConfigEntry(key: "display.color_scheme", value: .string(next.displayColorScheme)))
+                    entries.append(ConfigSetEntry(key: "display.color_scheme", value: .string(next.displayColorScheme)))
                 }
                 try writer.writeGlobalConfig(entries)
                 if current.skinOverride != nil {
                     do {
-                        try writer.writeGlobalConfig([SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
+                        try writer.writeGlobalConfig([ConfigSetEntry(key: "speak.skin", value: .string("auto"))])
                     } catch {
                         let errHandler = callbackLock.withLock { _onConfigRefreshError }
                         errHandler?(error)
@@ -485,7 +407,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                     throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod config writer unavailable")
                 }
                 let wireValue = next.jsonValue(forSpeakKey: key) ?? value
-                try writer.writeSpeakConfig([SpeakConfigEntry(key: key, value: wireValue)])
+                try writer.writeSpeakConfig([ConfigSetEntry(key: key, value: wireValue)])
             }
 
             let saved = standalone ? next : next.clearingStandaloneDirtyKeys()
@@ -558,7 +480,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             }
         guard let writer else { return config }
         do {
-            try writer.writeSpeakConfig([SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
+            try writer.writeSpeakConfig([ConfigSetEntry(key: "speak.skin", value: .string("auto"))])
             return config.clearingSkinOverride()
         } catch {
             errHandler?(error)
@@ -597,93 +519,19 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         return false
     }
 
-    /// Dispatches one incoming `WireEnvelope` and returns an optional response envelope (`nil` for notifications/pongs).
-    public func handleEnvelope(_ envelope: WireEnvelope) -> WireEnvelope? {
-        handleEnvelopeWithSideEffect(envelope).reply
-    }
-
-    private struct DispatchOutcome {
-        let reply: WireEnvelope?
-        let pendingStreamFD: (streamID: UInt32, fd: OwnedFileDescriptor)?
-    }
-
-    private func handleEnvelopeWithSideEffect(_ envelope: WireEnvelope) -> DispatchOutcome {
-        switch envelope {
-        case .ping(let tsMs):
-            return DispatchOutcome(reply: .pong(tsMs: tsMs), pendingStreamFD: nil)
-        case .req(let id, let method, let params):
-            if method == "stream.open" {
-                do {
-                    let (result, streamID, ownedFD) = try openRmsShmStream(params: params)
-                    return DispatchOutcome(
-                        reply: .resOk(id: id, result: try JSONValue.fromEncodable(result)),
-                        pendingStreamFD: (streamID, ownedFD)
-                    )
-                } catch let ctlErr as OwoCtlError {
-                    return DispatchOutcome(
-                        reply: .resErr(id: id, error: ErrorObject(code: ctlErr.errorCode, message: ctlErr.description, retryable: false)),
-                        pendingStreamFD: nil
-                    )
-                } catch {
-                    return DispatchOutcome(
-                        reply: .resErr(id: id, error: ErrorObject(code: .internalError, message: String(describing: error), retryable: false)),
-                        pendingStreamFD: nil
-                    )
-                }
-            }
-            do {
-                let result = try dispatchRequest(method: method, params: params)
-                return DispatchOutcome(reply: .resOk(id: id, result: result), pendingStreamFD: nil)
-            } catch let permErr as SpeakPermissionDeniedError {
-                return DispatchOutcome(
-                    reply: .resErr(id: id, error: permErr.errorObject),
-                    pendingStreamFD: nil
-                )
-            } catch let ctlErr as OwoCtlError {
-                return DispatchOutcome(
-                    reply: .resErr(id: id, error: ErrorObject(code: ctlErr.errorCode, message: ctlErr.description, retryable: false)),
-                    pendingStreamFD: nil
-                )
-            } catch let muteErr as HardMuteError {
-                return DispatchOutcome(
-                    reply: .resErr(id: id, error: ErrorObject(code: .unavailable, message: muteErr.description, retryable: true)),
-                    pendingStreamFD: nil
-                )
-            } catch {
-                return DispatchOutcome(
-                    reply: .resErr(id: id, error: ErrorObject(code: .internalError, message: String(describing: error), retryable: false)),
-                    pendingStreamFD: nil
-                )
-            }
-        case .notify(let method, _, _, let params):
-            if Self.isConfigChangedNotification(method: method, params: params),
-               callbackLock.withLock({ _controlPlane != nil }) {
-                do {
-                    _ = try refreshRuntimeConfig()
-                } catch {
-                    let errHandler = callbackLock.withLock { _onConfigRefreshError }
-                    errHandler?(error)
-                }
-            }
-            return DispatchOutcome(reply: nil, pendingStreamFD: nil)
-        case .resOk, .resErr, .pong:
-            return DispatchOutcome(reply: nil, pendingStreamFD: nil)
-        }
-    }
-
     /// Allocates and attaches an unlinked `0600` 4 KiB `rms.f32x32.v1` `shm` slot for `stream.open`.
     public func openRmsShmStream(
         params: [String: JSONValue]
     ) throws -> (result: SpeakStreamOpenResult, streamID: UInt32, fd: OwnedFileDescriptor) {
         let parsed = try SpeakStreamOpenParams.parse(from: params)
-        guard parsed.serviceId == OwoCtlConstants.speakServiceID else {
+        guard parsed.serviceId == SpeakConstants.serviceID else {
             throw OwoCtlError.invalidParams("stream.open target service_id '\(parsed.serviceId)' does not match 'speak'")
         }
         guard parsed.transports.contains(.shm) else {
             throw OwoCtlError.invalidParams("rms stream requires 'shm' transport")
         }
-        guard parsed.format == OwoCtlConstants.rmsShmFormat || parsed.purpose == "rms" || parsed.purpose == OwoCtlConstants.rmsShmFormat else {
-            throw OwoCtlError.invalidParams("unsupported speak stream format '\(parsed.format)' (expected '\(OwoCtlConstants.rmsShmFormat)')")
+        guard parsed.format == RmsShmSlot.format || parsed.purpose == "rms" || parsed.purpose == RmsShmSlot.format else {
+            throw OwoCtlError.invalidParams("unsupported speak stream format '\(parsed.format)' (expected '\(RmsShmSlot.format)')")
         }
         if let maxBytes = parsed.maxBytes, maxBytes < UInt64(RmsShmSlot.totalBytes) {
             throw OwoCtlError.invalidParams("rms.f32x32.v1 shm requires at least \(RmsShmSlot.totalBytes) bytes")
@@ -702,7 +550,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             transport: .shm,
             kind: "shm",
             fdKind: .shm,
-            format: OwoCtlConstants.rmsShmFormat,
+            format: RmsShmSlot.format,
             shmBytes: UInt64(slot.mappedBytes)
         )
         return (res, streamID, ownedFD)
@@ -718,12 +566,12 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         var callContext: CallContext?
 
         if method == "service.call" {
-            let call = try JSONValue.object(params).decode(ServiceCallParams.self)
+            let call = try decodeFromJSONObject(ServiceCallParams.self, from: params)
             commandName = call.action == "lifecycle.quit"
                 ? "lifecycle.quit"
                 : "\(call.serviceId).\(call.action)"
             arguments = call.arguments
-            let stack = call.callStack + (call.callStack.contains(OwoCtlConstants.speakServiceID) ? [] : [OwoCtlConstants.speakServiceID])
+            let stack = call.callStack + (call.callStack.contains(SpeakConstants.serviceID) ? [] : [SpeakConstants.serviceID])
             callContext = CallContext(
                 callStack: stack,
                 deadlineUnixMs: call.deadlineUnixMs,
@@ -736,7 +584,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
 
         switch commandName {
         case "speak.capture":
-            let req = try JSONValue.object(arguments).decode(CaptureRequest.self)
+            let req = try decodeFromJSONObject(CaptureRequest.self, from: arguments)
             let studioSnapshot: SpeakStudioCaptureSnapshot?
             if req.surface == SpeakOffscreenRenderer.studioPanelSurface {
                 let (tab, cfg) = callbackLock.withLock { (_lastPanelTab, _latestConfig) }
@@ -767,16 +615,16 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                 capturesRoot: capturesRoot,
                 studioSnapshot: studioSnapshot
             )
-            return try JSONValue.fromEncodable(res)
+            return try encodeToJSONObject(res)
 
         case "speak.inject":
-            let batch = try JSONValue.object(arguments).decode(SpeakInjectBatchParams.self)
+            let batch = try decodeFromJSONObject(InjectBatchParams.self, from: arguments)
             var preflightAudio: (@Sendable () throws -> Void)?
             if let guardRef = permissions {
                 preflightAudio = { try guardRef.preflightAudioForRPC(action: "speak.inject") }
             }
             let report = try injector.inject(batch: batch, context: callContext, preflightAudio: preflightAudio)
-            return try JSONValue.fromEncodable(report)
+            return try encodeToJSONObject(report)
 
         case "speak.status":
             var payload = try controller.handleServiceCall(command: commandName, arguments: arguments, context: callContext)
@@ -821,7 +669,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                         guard let writer = callbackLock.withLock({ _controlPlane }) else {
                             throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod config writer unavailable")
                         }
-                        try writer.writeSpeakConfig([SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
+                        try writer.writeSpeakConfig([ConfigSetEntry(key: "speak.skin", value: .string("auto"))])
                     }
                     let cleared = current.clearingSkinOverride()
                     if let lkgConfigURL, cleared != current {
@@ -958,11 +806,11 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                     "toggled_to": .string("listening"),
                     "state": .string(controller.currentState.kindName),
                     "lease_id": .string(lease.leaseId),
-                    "ttl_ms": JSONValue.fromUInt64(lease.ttlMs),
+                    "ttl_ms": .uint(lease.ttlMs),
                     "audio_policy": .string(lease.audioPolicy),
                 ]
             case .stopped(let rec):
-                var payload = try JSONValue.fromEncodable(rec)
+                var payload = try encodeToJSONObject(rec)
                 payload["toggled_to"] = .string("done")
                 payload["state"] = .string(controller.currentState.kindName)
                 return payload
@@ -996,84 +844,9 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
 
     private func currentCameraStatusPayload() throws -> [String: JSONValue] {
         let overlayState = currentCameraOverlayState()
-        var payload = try JSONValue.fromEncodable(overlayState)
+        var payload = try encodeToJSONObject(overlayState)
         payload["native_minimal_only"] = .bool(skinRegistry.isNativeMinimalOnlyEnforced)
         payload["setup"] = permissions.map { .object($0.cameraStatusPayload()) } ?? .null
         return payload
-    }
-
-    /// Runs the `owod.sock` serve loop cleanly across poll/idle intervals until EOF or `maxRequests`.
-    /// Defaults to infinite blocking (`-1`) when `onIdleTick == nil` so idle daemons wake at 0 Hz.
-    public func serve(
-        on session: OwoSpeakCtlSession<UnixSocketStream>,
-        maxRequests: Int? = nil,
-        pollIntervalMs: Int32? = nil,
-        onIdleTick: (@Sendable () -> Void)? = nil
-    ) throws {
-        let effectivePollIntervalMs: Int32 = pollIntervalMs ?? (onIdleTick == nil ? -1 : 50)
-        var handled = 0
-        while maxRequests.map({ handled < $0 }) ?? true {
-            let incoming: WireFrame?
-            do {
-                incoming = try session.waitForNextFrameOrWake(
-                    timeoutMs: effectivePollIntervalMs,
-                    wakePipe: nil
-                )
-            } catch OwoCtlError.timeout {
-                onIdleTick?()
-                continue
-            } catch OwoCtlError.ioError(_, let code, _) where code == ECONNRESET || code == EPIPE || code == EBADF {
-                break
-            } catch OwoCtlError.invalidFrame(let msg) where msg.contains("unexpected EOF") {
-                break
-            }
-
-            guard let incoming else {
-                onIdleTick?()
-                continue
-            }
-
-            switch incoming {
-            case .inband:
-                onIdleTick?()
-            case .control(let envelope):
-                if case .notify(let method, _, _, let params) = envelope, method == "stream.open" {
-                    handleIncomingStreamOpenNotify(params: params, on: session)
-                    onIdleTick?()
-                    continue
-                }
-                let outcome = handleEnvelopeWithSideEffect(envelope)
-                if let reply = outcome.reply {
-                    try session.sendEnvelope(reply)
-                    if let pending = outcome.pendingStreamFD {
-                        try session.sendStreamFD(streamID: pending.streamID, fd: pending.fd.fd)
-                    }
-                    handled += 1
-                }
-                onIdleTick?()
-            }
-        }
-    }
-
-    /// Receives a hub-brokered `stream.open` `SCM_RIGHTS` FD from `owod` (matching `owo-buddyd/src/service.rs`).
-    private func handleIncomingStreamOpenNotify(
-        params: [String: JSONValue],
-        on session: OwoSpeakCtlSession<UnixSocketStream>
-    ) {
-        guard let rawStreamID = params["stream_id"]?.uint64Value,
-              let expectedStreamID = UInt32(exactly: rawStreamID)
-        else {
-            return
-        }
-        let expectedKind = SpeakStreamFdKind(rawValue: params["fd_kind"]?.stringValue ?? "shm") ?? .shm
-        do {
-            let (tagStreamID, ownedFD) = try session.recvStreamFD(expectedKind: expectedKind)
-            guard tagStreamID == expectedStreamID, expectedKind == .shm else { return }
-            let slot = try RmsShmSlot.mapFromFD(ownedFD.fd, writable: true)
-            _ = controller.attachRmsShmStream(streamID: expectedStreamID, slot: slot)
-        } catch {
-            let errHandler = callbackLock.withLock { _onConfigRefreshError }
-            errHandler?(error)
-        }
     }
 }
