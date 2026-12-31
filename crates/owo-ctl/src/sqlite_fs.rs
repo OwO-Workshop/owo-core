@@ -26,11 +26,11 @@ pub const DB_VERSIONS_FILENAME: &str = "db-versions.json";
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Opens `path` with `O_NOFOLLOW`, refusing symlinks.
+/// Opens `path` with `O_NOFOLLOW | O_NONBLOCK`, refusing symlinks and non-regular files.
 pub fn open_regular_nofollow(path: &Path) -> Result<File, CtlError> {
     match OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => {
@@ -75,44 +75,15 @@ pub fn read_sqlite_header_user_version(path: &Path) -> Result<u32, CtlError> {
     ]))
 }
 
-/// Copies a restored database onto `<db>.lkg` without opening SQLite.
+/// Copies a restored database onto `<db>.lkg` atomically at `0600` without opening SQLite.
+///
+/// Refuses symlinks on both source and destination, fails closed on tampered `0o022`/`0o7000`
+/// source or parent permissions, fsyncs the staged file, renames, and fsyncs the parent
+/// directory via `O_NOFOLLOW | O_DIRECTORY`.
 pub fn refresh_lkg_from_db_file(db_path: &Path) -> Result<PathBuf, CtlError> {
+    harden_regular_file_0600(db_path)?;
     let dest = append_suffix(db_path, ".lkg");
-    let mut src = open_regular_nofollow(db_path)?;
-    let parent = dest.parent().ok_or_else(|| CtlError::InvalidPath {
-        path: dest.display().to_string(),
-        reason: "lkg path has no parent directory".into(),
-    })?;
-    let tmp = parent.join(format!(
-        ".lkg-refresh.{}.{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    {
-        let _umask = crate::umask::UmaskGuard::restrict_077()?;
-        let mut out = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(O_NOFOLLOW)
-            .open(&tmp)
-            .map_err(|err| CtlError::io(format!("create '{}'", tmp.display()), err))?;
-        std::io::copy(&mut src, &mut out)
-            .map_err(|err| CtlError::io("copy restored db into lkg staging", err))?;
-        out.sync_all()
-            .map_err(|err| CtlError::io(format!("fsync '{}'", tmp.display()), err))?;
-    }
-    fs::rename(&tmp, &dest).map_err(|err| {
-        let _ = fs::remove_file(&tmp);
-        CtlError::io(
-            format!("rename '{}' -> '{}'", tmp.display(), dest.display()),
-            err,
-        )
-    })?;
-    harden_regular_file_0600(&dest)?;
+    copy_atomic_0600(db_path, &dest, "lkg-refresh", true)?;
     Ok(dest)
 }
 
@@ -120,49 +91,79 @@ fn current_euid() -> u32 {
     crate::transport::current_euid()
 }
 
-fn check_not_symlink(path: &Path) -> Result<Option<fs::Metadata>, CtlError> {
-    match fs::symlink_metadata(path) {
+fn parent_dir_nonempty(path: &Path) -> Result<&Path, CtlError> {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| CtlError::InvalidPath {
+            path: path.display().to_string(),
+            reason: "has no parent directory".into(),
+        })
+}
+
+/// Returns `Ok(Some(meta))` for a non-symlink entry, `Ok(None)` when absent, or
+/// [`CtlError::SymlinkRefused`] when `path` is a symlink (stripping trailing `/` first so
+/// POSIX `lstat` cannot dereference a trailing-slash directory symlink).
+pub fn check_not_symlink(path: &Path) -> Result<Option<fs::Metadata>, CtlError> {
+    let clean = crate::capture::strip_trailing_slashes(path);
+    match fs::symlink_metadata(&clean) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(CtlError::SymlinkRefused(path.to_path_buf()));
+                return Err(CtlError::SymlinkRefused(clean));
             }
             Ok(Some(meta))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(CtlError::io(format!("stat '{}'", path.display()), err)),
+        Err(err) => Err(CtlError::io(format!("stat '{}'", clean.display()), err)),
     }
 }
 
-/// Fsyncs a directory via `O_NOFOLLOW` FD after atomic renames or sidecar unlinks.
+fn map_dir_open_err(dir: &Path, context: &str, err: std::io::Error) -> CtlError {
+    let clean = crate::capture::strip_trailing_slashes(dir);
+    match err.raw_os_error() {
+        Some(libc::ELOOP) => CtlError::SymlinkRefused(clean),
+        // macOS returns ENOTDIR (not ELOOP) when O_DIRECTORY | O_NOFOLLOW hits a symlink.
+        Some(libc::ENOTDIR)
+            if fs::symlink_metadata(&clean)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false) =>
+        {
+            CtlError::SymlinkRefused(clean)
+        }
+        Some(libc::ENOTDIR) => CtlError::InvalidPath {
+            path: clean.display().to_string(),
+            reason: "not a directory".into(),
+        },
+        _ => CtlError::io(format!("{context} '{}'", clean.display()), err),
+    }
+}
+
+/// Fsyncs a directory via an `O_NOFOLLOW | O_DIRECTORY` FD after atomic renames or sidecar unlinks,
+/// stripping trailing `/` so POSIX `open` never dereferences a trailing-slash directory symlink.
 pub fn fsync_dir(dir: &Path) -> Result<(), CtlError> {
+    let clean = crate::capture::strip_trailing_slashes(dir);
     let dir_fd = OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW)
-        .open(dir)
-        .map_err(|err| {
-            if err.raw_os_error() == Some(libc::ELOOP) {
-                CtlError::SymlinkRefused(dir.to_path_buf())
-            } else {
-                CtlError::io(format!("open dir for fsync '{}'", dir.display()), err)
-            }
-        })?;
+        .custom_flags(O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(&clean)
+        .map_err(|err| map_dir_open_err(&clean, "open dir for fsync", err))?;
     let meta = dir_fd
         .metadata()
-        .map_err(|err| CtlError::io(format!("fstat dir '{}'", dir.display()), err))?;
+        .map_err(|err| CtlError::io(format!("fstat dir '{}'", clean.display()), err))?;
     if !meta.is_dir() {
         return Err(CtlError::InvalidPath {
-            path: dir.display().to_string(),
+            path: clean.display().to_string(),
             reason: "not a directory".into(),
         });
     }
     dir_fd
         .sync_all()
-        .map_err(|err| CtlError::io(format!("fsync dir '{}'", dir.display()), err))
+        .map_err(|err| CtlError::io(format!("fsync dir '{}'", clean.display()), err))
 }
 
-/// Creates `dir` (recursively) at `0700` if missing, refusing symlinks, failing closed on wrong
-/// owner UID or group/world-writable modes (`mode & 0o022 != 0`), and tightening safe drifted
-/// read/exec-excessive perms to `0700`.
+/// Creates `dir` (recursively) at `0700` if missing, refusing symlinks (including trailing-slash
+/// directory symlinks), failing closed on wrong owner UID, special mode bits (`mode & 0o7000 != 0`),
+/// or group/world-writable modes (`mode & 0o022 != 0`), and tightening safe read/exec-excessive
+/// permissions to `0700` with post-`fchmod` verification.
 pub fn ensure_dir_0700(dir: &Path) -> Result<(), CtlError> {
     ensure_dir_internal(dir, true)
 }
@@ -174,81 +175,104 @@ pub fn ensure_external_dir(dir: &Path) -> Result<(), CtlError> {
 }
 
 fn ensure_dir_internal(dir: &Path, tighten_existing: bool) -> Result<(), CtlError> {
-    if check_not_symlink(dir)?.is_none() {
+    let clean = crate::capture::strip_trailing_slashes(dir);
+    if check_not_symlink(&clean)?.is_none() {
+        let _umask = crate::umask::UmaskGuard::restrict_077()?;
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(dir)
-            .map_err(|err| CtlError::io(format!("mkdir 0700 '{}'", dir.display()), err))?;
-    }
-    let Some(meta) = check_not_symlink(dir)? else {
-        return Err(CtlError::InvalidPath {
-            path: dir.display().to_string(),
-            reason: "directory vanished after creation".into(),
-        });
-    };
-    if !meta.is_dir() {
-        return Err(CtlError::InvalidPath {
-            path: dir.display().to_string(),
-            reason: "exists and is not a directory".into(),
-        });
+            .create(&clean)
+            .map_err(|err| CtlError::io(format!("mkdir 0700 '{}'", clean.display()), err))?;
     }
     if tighten_existing {
         let dir_fd = OpenOptions::new()
             .read(true)
-            .custom_flags(O_NOFOLLOW)
-            .open(dir)
-            .map_err(|err| {
-                if err.raw_os_error() == Some(libc::ELOOP) {
-                    CtlError::SymlinkRefused(dir.to_path_buf())
-                } else {
-                    CtlError::io(format!("open dir '{}'", dir.display()), err)
-                }
-            })?;
+            .custom_flags(O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(&clean)
+            .map_err(|err| map_dir_open_err(&clean, "open dir", err))?;
         let fd_meta = dir_fd
             .metadata()
-            .map_err(|err| CtlError::io(format!("fstat dir '{}'", dir.display()), err))?;
+            .map_err(|err| CtlError::io(format!("fstat dir '{}'", clean.display()), err))?;
         if !fd_meta.is_dir() {
             return Err(CtlError::InvalidPath {
-                path: dir.display().to_string(),
+                path: clean.display().to_string(),
                 reason: "ceased to be a directory before permission check".into(),
             });
         }
         let expected_uid = current_euid();
         let uid = fd_meta.uid();
-        let mode = fd_meta.permissions().mode() & 0o777;
+        let mode = fd_meta.permissions().mode() & 0o7777;
         if uid != expected_uid {
             return Err(CtlError::InsecurePermissions {
-                path: dir.to_path_buf(),
+                path: clean,
                 mode,
                 uid,
                 expected_uid,
                 reason: "directory is not owned by the current effective user".into(),
             });
         }
+        if (mode & 0o7000) != 0 {
+            return Err(CtlError::InsecurePermissions {
+                path: clean.clone(),
+                mode,
+                uid,
+                expected_uid,
+                reason: format!(
+                    "refusing directory with disallowed special mode bits (mode {mode:04o}); inspect contents and run `chmod 0700 '{}'` or remove it manually",
+                    clean.display()
+                ),
+            });
+        }
         if (mode & 0o022) != 0 {
             return Err(CtlError::InsecurePermissions {
-                path: dir.to_path_buf(),
+                path: clean.clone(),
                 mode,
                 uid,
                 expected_uid,
                 reason: format!(
                     "refusing group/world-writable directory (mode {mode:04o}, possible tampering); inspect contents and run `chmod 0700 '{}'` or remove it manually",
-                    dir.display()
+                    clean.display()
                 ),
             });
         }
         if mode != 0o700 {
             dir_fd
                 .set_permissions(fs::Permissions::from_mode(0o700))
-                .map_err(|err| CtlError::io(format!("chmod 0700 '{}'", dir.display()), err))?;
+                .map_err(|err| CtlError::io(format!("chmod 0700 '{}'", clean.display()), err))?;
+            let verified = dir_fd.metadata().map_err(|err| {
+                CtlError::io(format!("verify fstat dir '{}'", clean.display()), err)
+            })?;
+            let verified_mode = verified.permissions().mode() & 0o7777;
+            if verified_mode != 0o700 {
+                return Err(CtlError::InsecurePermissions {
+                    path: clean,
+                    mode: verified_mode,
+                    uid: verified.uid(),
+                    expected_uid,
+                    reason: "directory permissions must be 0700".into(),
+                });
+            }
+        }
+    } else {
+        let Some(meta) = check_not_symlink(&clean)? else {
+            return Err(CtlError::InvalidPath {
+                path: clean.display().to_string(),
+                reason: "directory vanished after creation".into(),
+            });
+        };
+        if !meta.is_dir() {
+            return Err(CtlError::InvalidPath {
+                path: clean.display().to_string(),
+                reason: "exists and is not a directory".into(),
+            });
         }
     }
     Ok(())
 }
 
-/// Hardens an existing regular file to `0600` via `O_NOFOLLOW` FD, failing closed on wrong
-/// owner UID or group/world-writable modes (`mode & 0o022 != 0`).
+/// Hardens an existing regular file to `0600` via an `O_NOFOLLOW | O_NONBLOCK` FD, failing
+/// closed on wrong owner UID, special mode bits (`mode & 0o7000 != 0`), or group/world-writable
+/// modes (`mode & 0o022 != 0`), with post-`fchmod` verification.
 pub fn harden_regular_file_0600(path: &Path) -> Result<(), CtlError> {
     let file = open_regular_nofollow(path)?;
     let meta = file
@@ -256,7 +280,7 @@ pub fn harden_regular_file_0600(path: &Path) -> Result<(), CtlError> {
         .map_err(|err| CtlError::io(format!("fstat '{}'", path.display()), err))?;
     let expected_uid = current_euid();
     let uid = meta.uid();
-    let mode = meta.permissions().mode() & 0o777;
+    let mode = meta.permissions().mode() & 0o7777;
     if uid != expected_uid {
         return Err(CtlError::InsecurePermissions {
             path: path.to_path_buf(),
@@ -264,6 +288,18 @@ pub fn harden_regular_file_0600(path: &Path) -> Result<(), CtlError> {
             uid,
             expected_uid,
             reason: "file is not owned by the current effective user".into(),
+        });
+    }
+    if (mode & 0o7000) != 0 {
+        return Err(CtlError::InsecurePermissions {
+            path: path.to_path_buf(),
+            mode,
+            uid,
+            expected_uid,
+            reason: format!(
+                "refusing file with disallowed special mode bits (mode {mode:04o}); inspect contents and run `chmod 0600 '{}'` or remove it manually",
+                path.display()
+            ),
         });
     }
     if (mode & 0o022) != 0 {
@@ -281,8 +317,34 @@ pub fn harden_regular_file_0600(path: &Path) -> Result<(), CtlError> {
     if mode != 0o600 {
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|err| CtlError::io(format!("chmod 0600 '{}'", path.display()), err))?;
+        let verified = file
+            .metadata()
+            .map_err(|err| CtlError::io(format!("verify fstat '{}'", path.display()), err))?;
+        let verified_mode = verified.permissions().mode() & 0o7777;
+        if verified_mode != 0o600 {
+            return Err(CtlError::InsecurePermissions {
+                path: path.to_path_buf(),
+                mode: verified_mode,
+                uid: verified.uid(),
+                expected_uid,
+                reason: "file permissions must be 0600".into(),
+            });
+        }
     }
     Ok(())
+}
+
+/// Hardens `path` via [`harden_regular_file_0600`] when present, returning `Ok(())` when absent.
+///
+/// Dangling symlinks still fail closed with [`CtlError::SymlinkRefused`].
+pub fn harden_regular_file_0600_if_exists(path: &Path) -> Result<(), CtlError> {
+    match harden_regular_file_0600(path) {
+        Ok(()) => Ok(()),
+        Err(CtlError::Io { ref source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Appends `suffix` to `path` without inserting a path separator.
@@ -368,12 +430,7 @@ where
             reason: "refusing to overwrite directory with a file".into(),
         }));
     }
-    let parent = dest.parent().ok_or_else(|| {
-        E::from(CtlError::InvalidPath {
-            path: dest.display().to_string(),
-            reason: "has no parent directory".into(),
-        })
-    })?;
+    let parent = parent_dir_nonempty(dest).map_err(E::from)?;
     if enforce_parent_0700 {
         ensure_dir_0700(parent).map_err(E::from)?;
     } else {
@@ -382,18 +439,21 @@ where
 
     let mut tmp = TempPathGuard::file(unique_tmp_path(dest, tag));
     let outcome = {
-        let mut writer = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(O_NOFOLLOW)
-            .open(tmp.path())
-            .map_err(|err| {
-                E::from(CtlError::io(
-                    format!("create '{}'", tmp.path().display()),
-                    err,
-                ))
-            })?;
+        let mut writer = {
+            let _umask = crate::umask::UmaskGuard::restrict_077().map_err(E::from)?;
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(O_NOFOLLOW)
+                .open(tmp.path())
+                .map_err(|err| {
+                    E::from(CtlError::io(
+                        format!("create '{}'", tmp.path().display()),
+                        err,
+                    ))
+                })?
+        };
         writer
             .set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|err| {
@@ -490,7 +550,7 @@ pub fn remove_sqlite_sidecars(db_path: &Path) -> Result<bool, CtlError> {
             removed = true;
         }
     }
-    if removed && let Some(parent) = db_path.parent() {
+    if removed && let Ok(parent) = parent_dir_nonempty(db_path) {
         fsync_dir(parent)?;
     }
     Ok(removed)
@@ -612,6 +672,245 @@ mod tests {
         }
         if bytes != b"hello" {
             return Err("atomic write payload mismatch".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fsync_dir_and_ensure_dir_refuse_symlink_including_trailing_slash() -> Result<(), String> {
+        let dir = temp_dir("fsync-sym")?;
+        let real = dir.join("real");
+        let link = dir.join("link");
+        fs::create_dir_all(&real).map_err(|e| e.to_string())?;
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+        symlink(&real, &link).map_err(|e| e.to_string())?;
+        let link_trailing = PathBuf::from(format!("{}/", link.display()));
+
+        // Nearest valid passing neighbor: real directory succeeds.
+        fsync_dir(&real).map_err(|e| e.to_string())?;
+        ensure_dir_0700(&real).map_err(|e| e.to_string())?;
+
+        for bad in [&link, &link_trailing] {
+            match fsync_dir(bad) {
+                Err(CtlError::SymlinkRefused(p)) if p == link => {}
+                other => {
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err(format!("fsync_dir({bad:?}) must refuse symlink, got {other:?}"));
+                }
+            }
+            match ensure_dir_0700(bad) {
+                Err(CtlError::SymlinkRefused(p)) if p == link => {}
+                other => {
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err(format!(
+                        "ensure_dir_0700({bad:?}) must refuse symlink, got {other:?}"
+                    ));
+                }
+            }
+            match check_not_symlink(bad) {
+                Err(CtlError::SymlinkRefused(p)) if p == link => {}
+                other => {
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err(format!(
+                        "check_not_symlink({bad:?}) must refuse symlink, got {other:?}"
+                    ));
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn special_mode_bits_07000_fail_closed_on_dir_and_file() -> Result<(), String> {
+        let dir = temp_dir("special-bits")?;
+        let sticky_dir = dir.join("sticky-dir");
+        fs::create_dir_all(&sticky_dir).map_err(|e| e.to_string())?;
+        fs::set_permissions(&sticky_dir, fs::Permissions::from_mode(0o1700))
+            .map_err(|e| e.to_string())?;
+        match ensure_dir_0700(&sticky_dir) {
+            Err(CtlError::InsecurePermissions { mode, .. }) if (mode & 0o7000) == 0o1000 => {}
+            other => {
+                let _ = fs::set_permissions(&sticky_dir, fs::Permissions::from_mode(0o700));
+                let _ = fs::remove_dir_all(&dir);
+                return Err(format!("01700 dir must fail closed, got {other:?}"));
+            }
+        }
+        let dir_mode = fs::symlink_metadata(&sticky_dir)
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o7777;
+        let _ = fs::set_permissions(&sticky_dir, fs::Permissions::from_mode(0o700));
+        if dir_mode != 0o1700 {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(format!("01700 dir must not be chmodded, got {dir_mode:04o}"));
+        }
+
+        let sticky_file = dir.join("sticky.db");
+        write_header(&sticky_file, 1)?;
+        fs::set_permissions(&sticky_file, fs::Permissions::from_mode(0o1600))
+            .map_err(|e| e.to_string())?;
+        match harden_regular_file_0600(&sticky_file) {
+            Err(CtlError::InsecurePermissions { mode, .. }) if (mode & 0o7000) == 0o1000 => {}
+            other => {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(format!("01600 file must fail closed, got {other:?}"));
+            }
+        }
+        let file_mode = fs::symlink_metadata(&sticky_file)
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o7777;
+        let _ = fs::remove_dir_all(&dir);
+        if file_mode != 0o1600 {
+            return Err(format!("01600 file must not be chmodded, got {file_mode:04o}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn harden_regular_file_0600_if_exists_handles_missing_dangling_0664_and_0644()
+    -> Result<(), String> {
+        let dir = temp_dir("if-exists")?;
+        harden_regular_file_0600_if_exists(&dir.join("absent.db")).map_err(|e| e.to_string())?;
+
+        let dangling = dir.join("dangling.db");
+        symlink(dir.join("nonexistent-target"), &dangling).map_err(|e| e.to_string())?;
+        match harden_regular_file_0600_if_exists(&dangling) {
+            Err(CtlError::SymlinkRefused(p)) if p == dangling => {}
+            other => {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(format!("dangling symlink must fail closed, got {other:?}"));
+            }
+        }
+
+        let bad = dir.join("group-writable.db");
+        write_header(&bad, 1)?;
+        fs::set_permissions(&bad, fs::Permissions::from_mode(0o664)).map_err(|e| e.to_string())?;
+        match harden_regular_file_0600_if_exists(&bad) {
+            Err(CtlError::InsecurePermissions { mode, .. }) if (mode & 0o777) == 0o664 => {}
+            other => {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(format!("0664 file must fail closed, got {other:?}"));
+            }
+        }
+
+        let safe = dir.join("safe.db");
+        write_header(&safe, 1)?;
+        fs::set_permissions(&safe, fs::Permissions::from_mode(0o644)).map_err(|e| e.to_string())?;
+        harden_regular_file_0600_if_exists(&safe).map_err(|e| e.to_string())?;
+        let mode = fs::symlink_metadata(&safe)
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o7777;
+        let _ = fs::remove_dir_all(&dir);
+        if mode != 0o600 {
+            return Err(format!("0644 file must auto-tighten to 0600, got {mode:04o}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_lkg_refuses_symlinks_022_and_bare_paths_and_succeeds_on_valid_neighbor()
+    -> Result<(), String> {
+        let dir = temp_dir("lkg-hardening")?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+        let db = dir.join("app.db");
+        write_header(&db, 1)?;
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+        let outside = dir.join("outside.db");
+        write_header(&outside, 9)?;
+        let lkg = append_suffix(&db, ".lkg");
+        symlink(&outside, &lkg).map_err(|e| e.to_string())?;
+
+        match refresh_lkg_from_db_file(&db) {
+            Err(CtlError::SymlinkRefused(p)) if p == lkg => {}
+            other => {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(format!("symlink .lkg must fail closed, got {other:?}"));
+            }
+        }
+        if read_sqlite_header_user_version(&outside).map_err(|e| e.to_string())? != 9 {
+            let _ = fs::remove_dir_all(&dir);
+            return Err("symlink target must remain untouched".into());
+        }
+        fs::remove_file(&lkg).map_err(|e| e.to_string())?;
+
+        // Symlink source DB must also fail closed.
+        let sym_src = dir.join("sym-src.db");
+        symlink(&db, &sym_src).map_err(|e| e.to_string())?;
+        match refresh_lkg_from_db_file(&sym_src) {
+            Err(CtlError::SymlinkRefused(p)) if p == sym_src => {}
+            other => {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(format!("symlink src must fail closed, got {other:?}"));
+            }
+        }
+
+        // Group-writable 0666 source DB must fail closed instead of being laundered into 0600 .lkg.
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o666)).map_err(|e| e.to_string())?;
+        match refresh_lkg_from_db_file(&db) {
+            Err(CtlError::InsecurePermissions { mode, .. }) if (mode & 0o777) == 0o666 => {}
+            other => {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(format!("0666 src DB must fail closed, got {other:?}"));
+            }
+        }
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+
+        // Bare relative filename with empty parent must fail with InvalidPath, not Io(ENOENT).
+        match write_atomic_0600(Path::new("bare-relative-file.tmp"), b"x", "bare") {
+            Err(CtlError::InvalidPath { .. }) => {}
+            other => {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(format!("bare filename must return InvalidPath, got {other:?}"));
+            }
+        }
+
+        // Group-writable 0775 parent fails closed without chmod.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).map_err(|e| e.to_string())?;
+        let res = refresh_lkg_from_db_file(&db);
+        let mode_after = fs::symlink_metadata(&dir)
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+        match res {
+            Err(CtlError::InsecurePermissions { mode, .. }) if (mode & 0o777) == 0o775 => {}
+            other => {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(format!("0775 parent must fail closed, got {other:?}"));
+            }
+        }
+        if mode_after != 0o775 {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(format!(
+                "fail-closed must not chmod parent, got {mode_after:04o}"
+            ));
+        }
+
+        // Nearest valid passing neighbor: 0755 parent + 0600 db succeeds, tightens dir to 0700.
+        let created = refresh_lkg_from_db_file(&db).map_err(|e| e.to_string())?;
+        let lkg_ver = read_sqlite_header_user_version(&created).map_err(|e| e.to_string())?;
+        let dir_final = fs::symlink_metadata(&dir)
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o7777;
+        let lkg_mode = fs::symlink_metadata(&created)
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o7777;
+        let _ = fs::remove_dir_all(&dir);
+        if lkg_ver != 1 || dir_final != 0o700 || lkg_mode != 0o600 {
+            return Err(format!(
+                "passing neighbor mismatch: ver={lkg_ver}, dir={dir_final:04o}, lkg={lkg_mode:04o}"
+            ));
         }
         Ok(())
     }

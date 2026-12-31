@@ -861,9 +861,7 @@ impl ConfigStore {
         db_path: &Path,
         schema: ConfigSchemaRegistry,
     ) -> Result<Self, ConfigStoreError> {
-        let writer_lock = DbLock::acquire(db_path).map_err(|err| {
-            ConfigStoreError::Db(DbError::InvalidPath(format!("database writer lock: {err}")))
-        })?;
+        let writer_lock = DbLock::acquire(db_path)?;
         let (conn, _outcome) = open_owo_db(db_path)?;
         Ok(Self {
             conn,

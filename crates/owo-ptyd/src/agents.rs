@@ -102,8 +102,7 @@ fn open_hardened_dir_fd(dir: &Path) -> Result<Option<File>, PtydError> {
     if !meta.is_dir() {
         return Err(invalid("agents path is not a directory"));
     }
-    // SAFETY: `geteuid` is always safe to call and has no preconditions.
-    let expected_uid = unsafe { libc::geteuid() };
+    let expected_uid = owo_ctl::transport::current_euid();
     if meta.uid() != expected_uid {
         return Err(invalid("agents directory is not owned by current user"));
     }

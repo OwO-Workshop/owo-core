@@ -204,3 +204,164 @@ fn group_world_writable_dir_and_file_fail_closed() -> Result<(), String> {
     let _ = fs::remove_dir_all(dir);
     Ok(())
 }
+
+#[test]
+fn db_versions_json_preserves_unknown_extra_fields_and_fails_closed_on_tampered_ledger()
+-> Result<(), String> {
+    let (db, dir) = temp_db("extra-fields")?;
+    {
+        let mut conn = open_hardened_connection(&db, DbOpenOptions::primary_unlocked())
+            .map_err(|e| e.to_string())?;
+        apply_migrations(&mut conn, &db, &MIGRATIONS[..1]).map_err(|e| e.to_string())?;
+    }
+
+    let versions_path = dir.join(owo_sqlite::DB_VERSIONS_FILENAME);
+    let seeded = r#"{
+  "app.db": {
+    "user_version": 1,
+    "updated_ts_ms": 100,
+    "future_owner": "v9",
+    "future_meta": {"tier": "forward"}
+  },
+  "sibling.db": {
+    "user_version": 4,
+    "updated_ts_ms": 200,
+    "custom_key": "keep-me"
+  }
+}"#;
+    fs::write(&versions_path, seeded).map_err(|e| e.to_string())?;
+    fs::set_permissions(&versions_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
+
+    // Tampered 0664/0666 db-versions.json must fail closed BEFORE apply_migrations mutates schema!
+    for bad_mode in [0o664_u32, 0o666_u32] {
+        fs::set_permissions(&versions_path, fs::Permissions::from_mode(bad_mode))
+            .map_err(|e| e.to_string())?;
+        {
+            let mut conn = open_hardened_connection(&db, DbOpenOptions::primary_unlocked())
+                .map_err(|e| e.to_string())?;
+            match apply_migrations(&mut conn, &db, MIGRATIONS) {
+                Err(SqliteError::InsecurePermissions { path, mode, .. })
+                    if path == versions_path && (mode & 0o777) == bad_mode => {}
+                other => {
+                    return Err(format!(
+                        "tampered {bad_mode:04o} db-versions.json must fail apply_migrations before upgrade, got {other:?}"
+                    ));
+                }
+            }
+        }
+        let ver_after_refusal =
+            read_sqlite_header_user_version(&db).map_err(|e| e.to_string())?;
+        if ver_after_refusal != 1 {
+            return Err(format!(
+                "apply_migrations mutated DB to v{ver_after_refusal} despite tampered ledger (split-brain)"
+            ));
+        }
+        let mode_after = fs::symlink_metadata(&versions_path)
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o7777;
+        if mode_after != bad_mode {
+            return Err(format!(
+                "fail-closed must not chmod ledger, got {mode_after:04o}"
+            ));
+        }
+    }
+
+    // Nearest valid passing neighbor: 0644 ledger auto-tightens to 0600 and migration succeeds.
+    fs::set_permissions(&versions_path, fs::Permissions::from_mode(0o644))
+        .map_err(|e| e.to_string())?;
+    {
+        let mut conn = open_hardened_connection(&db, DbOpenOptions::primary_unlocked())
+            .map_err(|e| e.to_string())?;
+        apply_migrations(&mut conn, &db, MIGRATIONS).map_err(|e| e.to_string())?;
+    }
+    let ledger_mode = fs::symlink_metadata(&versions_path)
+        .map_err(|e| e.to_string())?
+        .permissions()
+        .mode()
+        & 0o7777;
+    if ledger_mode != 0o600 {
+        return Err(format!(
+            "0644 ledger must auto-tighten to 0600, got {ledger_mode:04o}"
+        ));
+    }
+
+    let raw_after_mig = fs::read_to_string(&versions_path).map_err(|e| e.to_string())?;
+    let parsed: std::collections::BTreeMap<String, owo_sqlite::DbVersionRecord> =
+        serde_json::from_str(&raw_after_mig).map_err(|e| e.to_string())?;
+    let app = parsed
+        .get("app.db")
+        .ok_or_else(|| "missing app.db entry after migration".to_owned())?;
+    if app.user_version != 2 {
+        return Err(format!("expected v2, got {}", app.user_version));
+    }
+    if app.extra.get("future_owner") != Some(&serde_json::Value::String("v9".into())) {
+        return Err(format!(
+            "migration wiped extra.future_owner: {:?}",
+            app.extra
+        ));
+    }
+    if app.extra.get("future_meta") != Some(&serde_json::json!({"tier": "forward"})) {
+        return Err(format!("migration wiped extra.future_meta: {:?}", app.extra));
+    }
+    let sibling = parsed
+        .get("sibling.db")
+        .ok_or_else(|| "missing sibling.db entry".to_owned())?;
+    if sibling.extra.get("custom_key") != Some(&serde_json::Value::String("keep-me".into())) {
+        return Err(format!("migration wiped sibling extra: {:?}", sibling.extra));
+    }
+
+    // Tampered 0666 db-versions.json BEFORE rollback from v2 must fail closed without overwriting v2 DB!
+    fs::set_permissions(&versions_path, fs::Permissions::from_mode(0o666))
+        .map_err(|e| e.to_string())?;
+    match restore_pre_migration_backup(&db, 2) {
+        Err(SqliteError::InsecurePermissions { path, mode, .. })
+            if path == versions_path && (mode & 0o777) == 0o666 => {}
+        other => {
+            return Err(format!(
+                "tampered 0666 db-versions.json must fail rollback preflight, got {other:?}"
+            ));
+        }
+    }
+    if read_sqlite_header_user_version(&db).map_err(|e| e.to_string())? != 2 {
+        return Err("rollback preflight failure must leave live v2 DB untouched".into());
+    }
+    let mode_after_rb_refusal = fs::symlink_metadata(&versions_path)
+        .map_err(|e| e.to_string())?
+        .permissions()
+        .mode()
+        & 0o7777;
+    if mode_after_rb_refusal != 0o666 {
+        return Err(format!(
+            "fail-closed rollback must not chmod ledger, got {mode_after_rb_refusal:04o}"
+        ));
+    }
+
+    // Restore 0600 ledger and verify rollback succeeds and preserves unknown extra fields.
+    fs::set_permissions(&versions_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
+    restore_pre_migration_backup(&db, 2).map_err(|e| e.to_string())?;
+    let raw_after_rb = fs::read_to_string(&versions_path).map_err(|e| e.to_string())?;
+    let parsed_rb: std::collections::BTreeMap<String, owo_sqlite::DbVersionRecord> =
+        serde_json::from_str(&raw_after_rb).map_err(|e| e.to_string())?;
+    let app_rb = parsed_rb
+        .get("app.db")
+        .ok_or_else(|| "missing app.db entry after rollback".to_owned())?;
+    if app_rb.user_version != 1 {
+        return Err(format!(
+            "expected v1 after rollback, got {}",
+            app_rb.user_version
+        ));
+    }
+    if app_rb.extra.get("future_owner") != Some(&serde_json::Value::String("v9".into())) {
+        return Err(format!(
+            "rollback wiped extra.future_owner: {:?}",
+            app_rb.extra
+        ));
+    }
+
+    let _ = fs::remove_dir_all(dir);
+    Ok(())
+}

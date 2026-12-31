@@ -16,8 +16,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use owo_sqlite::SqliteError;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 
 use crate::error::AuthError;
 use crate::model::{
@@ -31,49 +29,17 @@ use crate::permissions::{
 };
 use crate::secret_guard::{reject_raw_credentials, validate_keychain_uri, validate_metadata_map};
 
+pub use owo_ctl::sqlite_fs::SQLITE_MAGIC;
+pub use owo_sqlite::{
+    DB_VERSIONS_FILENAME, DEFAULT_BUSY_TIMEOUT_MS, DbVersionRecord, Migration, MigrationOutcome,
+    RecoveryReport, lkg_path, pre_migration_backup_path,
+};
+
 /// Canonical database filename under `~/.owo/products/authd/`.
 pub const AUTHD_DB_FILENAME: &str = "authd.db";
 
-/// Version ledger written beside `authd.db` for offline `owo rollback`.
-pub const DB_VERSIONS_FILENAME: &str = "db-versions.json";
-
 /// Current `PRAGMA user_version` schema version for `authd.db`.
 pub const AUTHD_DB_SCHEMA_VERSION: u32 = 3;
-
-/// SQLite 3 file header magic bytes (`[0..16]`).
-pub const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
-
-/// Default busy timeout for single-writer `authd.db`.
-pub const DEFAULT_BUSY_TIMEOUT_MS: u32 = 5_000;
-
-/// Forward-only SQLite migration step.
-#[derive(Debug, Clone, Copy)]
-pub struct Migration {
-    pub version: u32,
-    pub name: &'static str,
-    pub sql: &'static str,
-}
-
-/// Summary returned after opening or migrating `authd.db`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MigrationOutcome {
-    pub previous_version: u32,
-    pub current_version: u32,
-    pub applied_versions: Vec<u32>,
-    pub pre_migration_backup: Option<PathBuf>,
-    pub lkg_path: Option<PathBuf>,
-}
-
-/// Persisted entry inside `<db_dir>/db-versions.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DbVersionRecord {
-    pub user_version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pre_migration_backup: Option<String>,
-    pub updated_ts_ms: u64,
-    #[serde(default, flatten)]
-    pub extra: Map<String, Value>,
-}
 
 /// Forward-only metadata-only migrations for `authd.db` (zero raw credential columns).
 const AUTHD_DB_MIGRATIONS: [Migration; 3] = [
@@ -191,137 +157,79 @@ pub fn default_authd_db_path() -> Result<PathBuf, AuthError> {
     Ok(root.join("products").join("authd").join(AUTHD_DB_FILENAME))
 }
 
-/// Returns `<db>.pre-v<target_version>.bak`.
-#[must_use]
-pub fn pre_migration_backup_path(db_path: &Path, target_version: u32) -> PathBuf {
-    append_suffix(db_path, &format!(".pre-v{target_version}.bak"))
-}
-
-/// Returns `<db>.lkg`.
-#[must_use]
-pub fn lkg_path(db_path: &Path) -> PathBuf {
-    append_suffix(db_path, ".lkg")
-}
-
-fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
-}
-
 pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn harden_db_and_sidecars(db_path: &Path) -> Result<(), AuthError> {
-    owo_sqlite::harden_db_and_sidecars(db_path).map_err(map_sqlite_error)
+impl From<SqliteError> for AuthError {
+    fn from(err: SqliteError) -> Self {
+        match err {
+            SqliteError::InvalidPath(msg) => Self::InvalidParams(msg),
+            SqliteError::SymlinkRefused(path) => Self::SymlinkRefused(path),
+            SqliteError::InsecurePermissions {
+                path,
+                mode,
+                uid,
+                expected_uid,
+                reason,
+            } => Self::InsecurePermissions {
+                path,
+                mode,
+                uid,
+                expected_uid,
+                reason,
+            },
+            SqliteError::InvalidSqliteHeader { path, reason } => {
+                Self::InvalidSqliteHeader { path, reason }
+            }
+            SqliteError::SchemaDowngrade {
+                db_path,
+                current_version,
+                supported_version,
+            } => Self::SchemaDowngrade {
+                db_path,
+                current_version,
+                supported_version,
+            },
+            SqliteError::IntegrityCheckFailed { path, details } => {
+                Self::IntegrityCheckFailed { path, details }
+            }
+            SqliteError::BackupMissing(path) => Self::InvalidParams(format!(
+                "required SQLite backup missing at '{}'",
+                path.display()
+            )),
+            SqliteError::WriterLocked { path } => {
+                Self::Conflict(format!("database writer lock held at '{}'", path.display()))
+            }
+            SqliteError::Io { context, source } => Self::Io { context, source },
+            SqliteError::Sqlite { context, source } => Self::Sqlite { context, source },
+            SqliteError::Json { context, source } => Self::Json { context, source },
+            SqliteError::LockPoisoned => Self::LockPoisoned,
+            other => Self::InvalidParams(other.to_string()),
+        }
+    }
 }
 
 /// Reads `PRAGMA user_version` directly from SQLite file header bytes `[60..64]`.
 pub fn read_sqlite_header_user_version(db_path: &Path) -> Result<u32, AuthError> {
-    owo_sqlite::read_sqlite_header_user_version(db_path).map_err(map_sqlite_error)
-}
-
-fn wal_checkpoint_truncate(conn: &Connection) -> Result<bool, AuthError> {
-    owo_sqlite::wal_checkpoint_truncate(conn).map_err(map_sqlite_error)
-}
-
-fn open_hardened_connection(db_path: &Path) -> Result<Connection, AuthError> {
-    owo_sqlite::open_hardened_connection(db_path, owo_sqlite::DbOpenOptions::primary_unlocked())
-        .map_err(map_sqlite_error)
+    owo_sqlite::read_sqlite_header_user_version(db_path).map_err(AuthError::from)
 }
 
 /// Applies forward-only migrations with pre-migration `VACUUM INTO .pre-v<N>.bak`,
 /// header verification, `db-versions.json` update, and `.lkg` checkpointing.
-fn map_sqlite_error(err: SqliteError) -> AuthError {
-    match err {
-        SqliteError::InvalidPath(msg) => AuthError::InvalidParams(msg),
-        SqliteError::SymlinkRefused(path) => AuthError::SymlinkRefused(path),
-        SqliteError::InsecurePermissions {
-            path,
-            mode,
-            uid,
-            expected_uid,
-            reason,
-        } => AuthError::InsecurePermissions {
-            path,
-            mode,
-            uid,
-            expected_uid,
-            reason,
-        },
-        SqliteError::InvalidSqliteHeader { path, reason } => {
-            AuthError::InvalidSqliteHeader { path, reason }
-        }
-        SqliteError::SchemaDowngrade {
-            db_path,
-            current_version,
-            supported_version,
-        } => AuthError::SchemaDowngrade {
-            db_path,
-            current_version,
-            supported_version,
-        },
-        SqliteError::IntegrityCheckFailed { path, details } => {
-            AuthError::IntegrityCheckFailed { path, details }
-        }
-        SqliteError::BackupMissing(path) => AuthError::InvalidParams(format!(
-            "required SQLite backup missing at '{}'",
-            path.display()
-        )),
-        SqliteError::WriterLocked { path } => {
-            AuthError::Conflict(format!("database writer lock held at '{}'", path.display()))
-        }
-        SqliteError::Io { context, source } => AuthError::Io { context, source },
-        SqliteError::Sqlite { context, source } => AuthError::Sqlite { context, source },
-        SqliteError::Json { context, source } => AuthError::Json { context, source },
-        SqliteError::LockPoisoned => AuthError::LockPoisoned,
-    }
-}
-
-/// Summary returned by [`recover_from_lkg`] and [`restore_pre_migration_backup`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecoveryReport {
-    pub db_path: PathBuf,
-    pub source_path: PathBuf,
-    pub quarantine_path: Option<PathBuf>,
-    pub restored_version: u32,
-}
-
 pub fn apply_migrations(
     conn: &mut Connection,
     db_path: &Path,
     migrations: &[Migration],
 ) -> Result<MigrationOutcome, AuthError> {
-    let mapped: Vec<owo_sqlite::Migration> = migrations
-        .iter()
-        .map(|m| owo_sqlite::Migration {
-            version: m.version,
-            name: m.name,
-            sql: m.sql,
-        })
-        .collect();
-    let outcome = owo_sqlite::apply_migrations(conn, db_path, &mapped).map_err(map_sqlite_error)?;
-    Ok(MigrationOutcome {
-        previous_version: outcome.previous_version,
-        current_version: outcome.current_version,
-        applied_versions: outcome.applied_versions,
-        pre_migration_backup: outcome.pre_migration_backup,
-        lkg_path: outcome.lkg_path,
-    })
+    owo_sqlite::apply_migrations(conn, db_path, migrations).map_err(AuthError::from)
 }
 
 /// Quarantines a corrupt `authd.db` and restores the verified `.lkg` snapshot.
 pub fn recover_from_lkg(db_path: &Path) -> Result<RecoveryReport, AuthError> {
-    let report = owo_sqlite::recover_from_lkg(db_path).map_err(map_sqlite_error)?;
-    Ok(RecoveryReport {
-        db_path: report.db_path,
-        source_path: report.source_path,
-        quarantine_path: report.quarantine_path,
-        restored_version: report.restored_version,
-    })
+    owo_sqlite::recover_from_lkg(db_path).map_err(AuthError::from)
 }
 
 /// Restores `.pre-v<target>.bak` and refreshes `.lkg` to the restored version.
@@ -329,14 +237,7 @@ pub fn restore_pre_migration_backup(
     db_path: &Path,
     target_version: u32,
 ) -> Result<RecoveryReport, AuthError> {
-    let report = owo_sqlite::restore_pre_migration_backup(db_path, target_version)
-        .map_err(map_sqlite_error)?;
-    Ok(RecoveryReport {
-        db_path: report.db_path,
-        source_path: report.source_path,
-        quarantine_path: report.quarantine_path,
-        restored_version: report.restored_version,
-    })
+    owo_sqlite::restore_pre_migration_backup(db_path, target_version).map_err(AuthError::from)
 }
 
 /// Parameters for creating or updating a metadata-only profile row in `authd.db`.
@@ -378,8 +279,11 @@ impl AuthStore {
         db_path: &Path,
         migrations: &[Migration],
     ) -> Result<(Self, MigrationOutcome), AuthError> {
-        let writer_lock = owo_sqlite::DbLock::acquire(db_path).map_err(map_sqlite_error)?;
-        let mut conn = open_hardened_connection(db_path)?;
+        let writer_lock = owo_sqlite::DbLock::acquire(db_path)?;
+        let mut conn = owo_sqlite::open_hardened_connection(
+            db_path,
+            owo_sqlite::DbOpenOptions::primary_unlocked(),
+        )?;
         let outcome = apply_migrations(&mut conn, db_path, migrations)?;
         let has_metadata_json = has_metadata_json_column(&conn)?;
         Ok((
@@ -412,8 +316,8 @@ impl AuthStore {
 
     /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` so callers/tests can verify flushed DB bytes.
     pub fn checkpoint_truncate(&self) -> Result<bool, AuthError> {
-        let ok = wal_checkpoint_truncate(&self.conn)?;
-        harden_db_and_sidecars(&self.path)?;
+        let ok = owo_sqlite::wal_checkpoint_truncate(&self.conn)?;
+        owo_sqlite::harden_db_and_sidecars(&self.path)?;
         Ok(ok)
     }
 
