@@ -1066,6 +1066,7 @@ impl CalcViewState {
         let incoming_tab_id = non_empty_str(payload, "tab_id")
             .map(sanitize_calc_single_line)
             .filter(|s| !s.is_empty());
+        let was_hydrated = self.hydrated;
         let tab_changed = incoming_tab_id
             .as_deref()
             .is_some_and(|id| id != self.active_tab_id);
@@ -1090,6 +1091,15 @@ impl CalcViewState {
 
         if outcome == ReconcileOutcome::SkippedStale {
             return false;
+        }
+
+        // On first hydrate of a `mathmd/1` sheet with YAML frontmatter, place the initial caret
+        // right after the closing `---` fence so immediate typing writes into the sheet body
+        // instead of corrupting the frontmatter header. Subsequent reconciliations preserve caret.
+        if !was_hydrated && self.editor.caret() == (0, 0) {
+            if let Some((line, col)) = first_body_caret_after_frontmatter(&self.editor) {
+                self.editor.set_caret(line, col, false);
+            }
         }
 
         if let Some(wb_id) = non_empty_str(payload, "wb_id") {
@@ -1837,6 +1847,21 @@ pub fn append_calc_center_scene(
     }
 }
 
+/// Returns the first body `(line, col)` immediately after a closed leading `---` YAML
+/// frontmatter block, or `None` when the tab does not begin with a closed frontmatter block.
+fn first_body_caret_after_frontmatter(editor: &CalcEditorState) -> Option<(usize, usize)> {
+    if editor.line_str(0).trim() != "---" {
+        return None;
+    }
+    let close_idx = (1..editor.line_count()).find(|&idx| editor.line_str(idx).trim() == "---")?;
+    let body_line = close_idx + 1;
+    if body_line < editor.line_count() {
+        Some((body_line, 0))
+    } else {
+        Some((close_idx, editor.line_char_len(close_idx)))
+    }
+}
+
 /// Strips ANSI escapes, C0/C1 controls, bidi overrides/isolates, zero-width/BOM, and
 /// Unicode Tag / Variation Selector Supplement characters from single-line Calc metadata.
 #[must_use]
@@ -2305,6 +2330,71 @@ mod tests {
         assert!(line2.is_some_and(|t| t
             .cell_grid_style()
             .is_some_and(|s| s.underline_style == UnderlineStyle::Curly)));
+        Ok(())
+    }
+
+    #[test]
+    fn initial_hydrate_places_caret_after_mathmd_frontmatter_without_moving_on_resync()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut view = CalcViewState::new("scratch");
+        let fm_source = "---\nowo: mathmd/1\ntitle: \"Sheet 1\"\n---\n";
+        let payload = serde_json::json!({
+            "wb_id": "scratch",
+            "tab_id": "main",
+            "title": "Sheet 1",
+            "source_text": fm_source,
+            "tab_rev": 0,
+            "eval_rev": 0,
+            "workbook_rev": 0,
+            "error_count": 0,
+            "lines": []
+        })
+        .as_object()
+        .cloned()
+        .ok_or("payload obj")?;
+
+        let _ = view.apply_tab_get_payload(&payload);
+        assert_eq!(
+            view.editor.caret(),
+            (4, 0),
+            "initial hydrate must position caret on body line after closing '---' fence"
+        );
+        assert_eq!(view.active_tab_title, "Sheet 1");
+
+        // Typing immediately appends cleanly into the body rather than corrupting line 0 `---`.
+        let _ = view
+            .editor
+            .insert_str("x = 21 * 2")
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(
+            view.editor.text(),
+            "---\nowo: mathmd/1\ntitle: \"Sheet 1\"\n---\nx = 21 * 2"
+        );
+        assert_eq!(view.editor.caret(), (4, 10));
+
+        // Subsequent tab_get while caret is inside frontmatter (e.g. user editing line 2) must NOT jump.
+        view.editor.set_caret(2, 7, false);
+        let updated = serde_json::json!({
+            "wb_id": "scratch",
+            "tab_id": "main",
+            "title": "Sheet 1",
+            "source_text": "---\nowo: mathmd/1\ntitle: \"Sheet 1\"\n---\nx = 21 * 2",
+            "tab_rev": 1,
+            "eval_rev": 1,
+            "workbook_rev": 1,
+            "kpi": "42",
+            "error_count": 0,
+            "lines": [{"line": 5, "value": "42"}]
+        })
+        .as_object()
+        .cloned()
+        .ok_or("updated obj")?;
+        let _ = view.apply_tab_get_payload(&updated);
+        assert_eq!(
+            view.editor.caret(),
+            (2, 7),
+            "subsequent reconcile must preserve user caret even inside frontmatter"
+        );
         Ok(())
     }
 }

@@ -28,7 +28,10 @@ use std::thread::{self, JoinHandle};
 
 use owo_calcd::sanitize::{contains_forbidden_control_or_bidi, CONTENT_TRUST_UNTRUSTED_DATA};
 use owo_calcd::service::{CalcDaemon, CalcService};
-use owo_calcd::store::{managed_mirror_path, HardenedWorkbookStore, ManagedSlug, WorkbookId};
+use owo_calcd::store::{
+    default_tab_source, managed_mirror_path, HardenedWorkbookStore, ManagedSlug, WorkbookId,
+    DEFAULT_TAB_TITLE,
+};
 use owo_ctl::{InjectBatchParams, InjectEvent};
 use owo_mux::left_rail::SessionKind;
 use serde_json::{json, Map, Value};
@@ -463,7 +466,7 @@ fn exercise_status(entry: Entry, inject_extra_edit: bool) -> Result<Value> {
                     .map(|t| t.text.as_str())
                     .ok_or("calc_status_left text missing from rendered scene")?;
                 assert!(
-                    status_left.contains("Scratch") && status_left.contains("main"),
+                    status_left.contains("Scratch") && status_left.contains(DEFAULT_TAB_TITLE),
                     "calc_status_left missing workbook/tab title: {status_left:?}"
                 );
                 let status_kpi = scene
@@ -491,12 +494,17 @@ fn exercise_status(entry: Entry, inject_extra_edit: bool) -> Result<Value> {
                 })
             }
             Entry::Cli | Entry::Mcp => {
-                // Unknown argument must fail closed without mutating state.
-                let invalid = invoke_frontend(entry, env.socket(), "calc", "status", json!({"bogus": 1}))?
-                    .ok_or("missing invalid calc.status reply")?;
+                // Unknown argument must fail closed with typed InvalidParams without mutating state.
+                let invalid =
+                    invoke_frontend(entry, env.socket(), "calc", "status", json!({"bogus": 1}))?
+                        .ok_or("missing invalid calc.status reply")?;
+                let invalid_msg = invalid.as_str().ok_or_else(|| {
+                    format!("unknown argument to calc.status must be rejected; got {invalid}")
+                })?;
+                let lower = invalid_msg.to_ascii_lowercase();
                 assert!(
-                    invalid.is_string(),
-                    "unknown argument to calc.status must be rejected; got {invalid}"
+                    lower.contains("unexpected") || lower.contains("invalid") || lower.contains("bogus"),
+                    "calc.status unknown arg must report typed InvalidParams; got {invalid_msg:?}"
                 );
                 let rep = invoke_frontend(entry, env.socket(), "calc", "status", json!({}))?
                     .ok_or("missing calc.status reply")?;
@@ -556,9 +564,10 @@ fn exercise_tab_get(entry: Entry) -> Result<Value> {
         // Verify published `calc.status` StateTable payload is sanitized too!
         assert_json_strings_sanitized(&env.calc_status_state()?, None)?;
 
+        // Wait for the initial hydrate `calc.tab_get` journal row so `tab_get_before` is exact.
         let tab_get_before = env
             .hub()?
-            .count_service_calls_where("calc", "tab_get", 0, |_| true)?;
+            .count_service_calls_where("calc", "tab_get", 1, |_| true)?;
 
         let dirty_text = format!(
             "// {REDACT_SENTINEL} € \u{202E}\u{E0041}\x1b[31mred\x1b[0m\nπ ÷ 2\n0.1 + 0.2"
@@ -675,12 +684,16 @@ fn exercise_tab_edit(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value>
     let env = CalcParityEnv::start(&format!("t5-calc-edit-{entry:?}"))?;
     let res = (|| -> Result<Value> {
         env.open_scratch_and_focus_mux()?;
-        let edit_text = format!("{REDACT_SENTINEL} = 0.1 + 0.2\nprev * 10");
+        let initial_source = default_tab_source(DEFAULT_TAB_TITLE);
+        let body_edit = format!("{REDACT_SENTINEL} = 0.1 + 0.2\nprev * 10");
+        let full_text = format!("{initial_source}{body_edit}");
 
         match entry {
             Entry::Simulator => {
-                // Production UI text injection on focused calc:scratch editor.
-                let _ = env.fixture()?.type_text(&edit_text)?;
+                // Production UI text injection on focused calc:scratch editor. Initial hydrate
+                // places caret right after the `---` frontmatter fence so typing writes cleanly
+                // into the sheet body and produces byte-identical source to CLI/MCP `tab_edit`.
+                let _ = env.fixture()?.type_text(&body_edit)?;
             }
             Entry::Cli | Entry::Mcp => {
                 let rep = invoke_frontend(
@@ -691,7 +704,7 @@ fn exercise_tab_edit(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value>
                     json!({
                         "wb_id": "scratch",
                         "tab_id": "main",
-                        "text": edit_text,
+                        "text": full_text,
                         "expected_tab_rev": 0
                     }),
                 )?
@@ -776,7 +789,7 @@ fn exercise_tab_edit(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value>
                 json!({
                     "wb_id": "scratch",
                     "tab_id": "main",
-                    "text": edit_text,
+                    "text": full_text,
                     "expected_tab_rev": 2
                 }),
             )?;
@@ -875,17 +888,19 @@ fn exercise_eval(entry: Entry, inject_write_fault: bool) -> Result<Value> {
             env.wait_for_calc_tile_hydrated("scratch", 1)?;
         }
 
-        // Deterministic FIFO journal flush barrier: issue a journaled `calc.status` call and wait
-        // until its row lands in `owo-log.db` before asserting 0 rows for the preceding `calc.eval`.
-        let status_before = env
-            .hub()?
-            .count_service_calls_where("calc", "status", 0, |_| true)?;
-        let _ = env.hub()?.dispatch_dynamic("calc", "status", Map::new())?;
+        // Deterministic FIFO journal flush barrier: issue a tagged `calc.status({"wb_id":"scratch"})`
+        // call (distinct from startup `calc.status({})`) and wait until its row lands in `owo-log.db`
+        // before asserting 0 rows for the preceding `calc.eval`.
+        let _ = env.hub()?.dispatch_dynamic(
+            "calc",
+            "status",
+            serde_json::from_value(json!({"wb_id": "scratch"}))?,
+        )?;
         let _ = env.hub()?.count_service_calls_where(
             "calc",
             "status",
-            status_before + 1,
-            |_| true,
+            1,
+            |args| args.get("wb_id").and_then(Value::as_str) == Some("scratch"),
         )?;
 
         let eval_journal_rows = env
@@ -944,17 +959,57 @@ pub(super) fn eval() -> Result {
 // 6. owod-offline fail-closed control (online succeeds -> hub.stop() -> stale + 0 disk bypass)
 // ---------------------------------------------------------------------------
 
-pub(super) fn offline_fail_closed_replay() -> Result {
-    let mut env = CalcParityEnv::start("t5-calc-offline")?;
-    let res = (|| -> Result {
+fn exercise_offline_fail_closed(inject_extra_online_edit: bool) -> Result<Value> {
+    let mut env = CalcParityEnv::start(if inject_extra_online_edit {
+        "t5-calc-offline-fault"
+    } else {
+        "t5-calc-offline"
+    })?;
+    let res = (|| -> Result<Value> {
         env.open_scratch_and_focus_mux()?;
+        let initial_source = default_tab_source(DEFAULT_TAB_TITLE);
+        let expected_online = format!("{initial_source}x = 21 * 2");
 
-        // Online: mux.inject edit succeeds (`effect == 1`) and updates disk mirror.
+        // Online: mux.inject edit succeeds (`effect == 1`) after frontmatter and updates disk mirror.
         let _ = env.fixture()?.type_text("x = 21 * 2")?;
         env.wait_for_calc_tile_hydrated("scratch", 1)?;
         let mirror_path = env.mirror_path("scratch", "main")?;
         let mirror_online = fs::read_to_string(&mirror_path)?;
-        assert_eq!(mirror_online, "x = 21 * 2");
+        assert_eq!(mirror_online, expected_online);
+
+        let expected_rev = if inject_extra_online_edit {
+            // REAL extra edit + revert before disconnect: final source & KPI stay identical while
+            // tab_rev advances 1 -> 3 so `assert_real_fault_rejected` / `OWO_EXPECT_FAIL_PROOF=1`
+            // detects the extra leaf mutation cleanly!
+            let _ = invoke_frontend(
+                Entry::Cli,
+                env.socket(),
+                "calc",
+                "tab_edit",
+                json!({
+                    "wb_id": "scratch",
+                    "tab_id": "main",
+                    "text": format!("{initial_source}temp = 99"),
+                    "expected_tab_rev": 1
+                }),
+            )?;
+            let _ = invoke_frontend(
+                Entry::Cli,
+                env.socket(),
+                "calc",
+                "tab_edit",
+                json!({
+                    "wb_id": "scratch",
+                    "tab_id": "main",
+                    "text": expected_online,
+                    "expected_tab_rev": 2
+                }),
+            )?;
+            env.wait_for_calc_tile_hydrated("scratch", 3)?;
+            3_u64
+        } else {
+            1_u64
+        };
 
         // Stop owod hub -> Mux detects disconnect and marks cached Calc state `stale == true`.
         env.stop_hub_early();
@@ -969,7 +1024,7 @@ pub(super) fn offline_fail_closed_replay() -> Result {
         })?;
 
         // Verify offline banner renders, caret hides, AND identical edit fails closed with 0 disk bypass!
-        {
+        let (offline_action, kpi, tab_rev) = {
             let mut ctrl = env.fixture()?.controller().lock().map_err(|_| "Mux lock")?;
             let (scene, hits) = ctrl.runtime_mut().build_scene(1440, 900, 1.0)?;
             assert!(
@@ -994,26 +1049,50 @@ pub(super) fn offline_fail_closed_replay() -> Result {
             )?;
             assert_eq!(out.dispatched[0].action, "text:calc_offline_rejected");
             assert!(ctrl.runtime_mut().shell_mut().take_calc_actions().is_empty());
-            assert_eq!(
-                ctrl.runtime()
-                    .shell()
-                    .surfaces()
-                    .calc_view("scratch")
-                    .ok_or("calc view missing")?
-                    .editor
-                    .text(),
-                "x = 21 * 2"
-            );
-        }
+            let view = ctrl
+                .runtime()
+                .shell()
+                .surfaces()
+                .calc_view("scratch")
+                .ok_or("calc view missing")?;
+            assert_eq!(view.editor.text(), expected_online);
+            assert_eq!(view.active_kpi.as_deref(), Some("42"));
+            assert_eq!(view.error_count, 0);
+            assert_eq!(view.editor.authoritative_tab_rev(), expected_rev);
+            (
+                out.dispatched[0].action.clone(),
+                view.active_kpi.clone(),
+                view.editor.authoritative_tab_rev(),
+            )
+        };
 
         // Disk mirror remains byte-identical (zero local disk bypass).
-        assert_eq!(fs::read_to_string(&mirror_path)?, mirror_online);
-        println!(
-            "{}",
-            json!({"action": "calc.tab_edit", "case": "owod offline fail-closed (stale=true, effect=0, disk untouched)", "status": "verified"})
-        );
-        Ok(())
+        let mirror_after = fs::read_to_string(&mirror_path)?;
+        assert_eq!(mirror_after, mirror_online);
+        Ok(json!({
+            "source_text": mirror_after,
+            "kpi": kpi,
+            "offline_action": offline_action,
+            "disk_untouched_offline": mirror_after == mirror_online,
+            "tab_rev": tab_rev,
+        }))
     })();
     env.shutdown()?;
     res
+}
+
+pub(super) fn offline_fail_closed_replay() -> Result {
+    let baseline = exercise_offline_fail_closed(false)?;
+    let fault = exercise_offline_fail_closed(true)?;
+    assert_real_fault_rejected(
+        &baseline,
+        &fault,
+        &["source_text", "kpi", "offline_action", "disk_untouched_offline"],
+        "calc.offline_fail_closed",
+    )?;
+    println!(
+        "{}",
+        json!({"action": "calc.tab_edit", "case": "owod offline fail-closed (stale=true, effect=0, disk untouched)", "duplicate_control": "detected", "status": "verified"})
+    );
+    Ok(())
 }

@@ -958,3 +958,93 @@ fn calc_shell_regressions_viewport_scroll_selection_close_noop_focus_and_cursor(
     );
     Ok(())
 }
+
+#[test]
+fn real_calcd_default_tab_frontmatter_and_sheet_title_roundtrip_headless() -> TestResult {
+    // Ratchet against drift between `owo-calcd`'s default tab frontmatter/title (`Sheet 1`) and
+    // `owo-mux`'s initial hydrate caret placement & status strip rendering (sandbox-safe!).
+    let clock = ManualClock::new(70_000);
+    let mut shell = BoringShell::with_v16_live_workspace(None, Some("mbp".to_owned()));
+    let default_src = owo_calcd::store::default_tab_source(owo_calcd::store::DEFAULT_TAB_TITLE);
+    let status = make_obj(json!({
+        "service_id": "calc",
+        "zone": "B1",
+        "active_wb_id": "scratch",
+        "active_wb_title": "Scratch",
+        "active_tab_id": owo_calcd::store::DEFAULT_TAB_ID,
+        "active_tab_title": owo_calcd::store::DEFAULT_TAB_TITLE,
+        "workbook_rev": 0,
+        "tab_rev": 0,
+        "eval_rev": 0,
+        "tab_count": 1,
+        "error_count": 0,
+        "active_kpi": null
+    }))?;
+    let eff = shell
+        .surfaces_mut()
+        .apply_state_delta(Some("calc"), "calc.status", false, Some(&status));
+    for tile in eff.upsert_tiles {
+        assert!(shell.left_rail_mut().upsert_surface_tile(tile));
+    }
+    assert!(shell.left_rail_mut().select_session("calc:scratch"));
+
+    let tab_get = make_obj(json!({
+        "wb_id": "scratch",
+        "tab_id": owo_calcd::store::DEFAULT_TAB_ID,
+        "title": owo_calcd::store::DEFAULT_TAB_TITLE,
+        "source_text": default_src,
+        "tab_rev": 0,
+        "eval_rev": 0,
+        "workbook_rev": 0,
+        "kpi": null,
+        "error_count": 0,
+        "content_trust": owo_calcd::sanitize::CONTENT_TRUST_UNTRUSTED_DATA,
+        "lines": [],
+        "vars": {}
+    }))?;
+    shell.apply_calc_tab_get_result("scratch", Ok(&tab_get));
+
+    // Verify status strip shows real default tab title ("Sheet 1") and initial caret is past `---`.
+    let (scene, _) = shell.build_scene(1440, 900, 1.0, 1_000)?;
+    let status_left = scene
+        .texts
+        .iter()
+        .find(|t| t.id == "calc_status_left")
+        .map(|t| t.text.as_str())
+        .ok_or("calc_status_left missing")?;
+    assert!(
+        status_left.contains("Scratch")
+            && status_left.contains(owo_calcd::store::DEFAULT_TAB_TITLE),
+        "unexpected calc_status_left: {status_left:?}"
+    );
+    assert_eq!(
+        shell
+            .surfaces()
+            .calc_view("scratch")
+            .ok_or("view")?
+            .editor
+            .caret(),
+        (4, 0)
+    );
+
+    // Immediate user typing writes cleanly into the sheet body and evaluates with 0 errors in real owo-calcd!
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::Text {
+            text: "x = 21 * 2".into(),
+        }]),
+        &clock,
+    )?;
+    let actions = shell.take_calc_actions();
+    let submitted_text = actions
+        .iter()
+        .find_map(|a| match a {
+            CalcShellAction::TabEdit { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .ok_or("expected CalcShellAction::TabEdit")?;
+    assert_eq!(submitted_text, format!("{default_src}x = 21 * 2"));
+    let eval = owo_calcd::core::mathmd::evaluate_tab(submitted_text)?;
+    assert_eq!(eval.error_count, 0);
+    assert_eq!(eval.kpi.as_deref(), Some("42"));
+    Ok(())
+}
