@@ -4,6 +4,7 @@
 //! OwO Calc (`owo-calcd`) Zone B1 offline exact-decimal notebook calculator daemon.
 
 pub mod core;
+pub mod doctor;
 pub mod fx_config;
 pub mod sanitize;
 pub mod service;
