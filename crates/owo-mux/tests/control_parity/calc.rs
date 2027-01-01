@@ -38,7 +38,7 @@ use serde_json::{json, Map, Value};
 
 use super::{
     assert_parity_traces_match, assert_real_fault_rejected, invoke_frontend, until, Entry,
-    IsolatedHub, MuxControlFixture, Result,
+    FixtureTempDir, IsolatedHub, MuxControlFixture, Result,
 };
 
 const REDACT_SENTINEL: &str = "secret_salary_998877";
@@ -50,6 +50,9 @@ pub(super) struct CalcParityEnv {
     fixture: Option<MuxControlFixture>,
     daemon_stop: Arc<AtomicBool>,
     daemon_thread: Option<JoinHandle<()>>,
+    /// Dedicated temp dir independent of `IsolatedHub`'s root so `stop_hub_early()` can stop
+    /// `owod` and drop `IsolatedHub` without deleting `calc_dir` or `.mmd` mirrors on disk.
+    _calc_tmp: FixtureTempDir,
     calc_dir: PathBuf,
     root_dir: PathBuf,
     socket: PathBuf,
@@ -60,7 +63,8 @@ impl CalcParityEnv {
         let hub = IsolatedHub::start(label)?;
         let root_dir = hub.root().to_path_buf();
         let socket = hub.socket().to_path_buf();
-        let calc_dir = root_dir.join("products").join("calc");
+        let calc_tmp = FixtureTempDir::new(&format!("{label}-calc"))?;
+        let calc_dir = calc_tmp.path().join("products").join("calc");
         fs::create_dir_all(&calc_dir)?;
 
         // Enable `calc` plugin on the isolated `owod` hub before daemon registration.
@@ -99,6 +103,7 @@ impl CalcParityEnv {
             fixture: Some(fixture),
             daemon_stop,
             daemon_thread: Some(daemon_thread),
+            _calc_tmp: calc_tmp,
             calc_dir,
             root_dir,
             socket,
@@ -690,10 +695,25 @@ fn exercise_tab_edit(entry: Entry, inject_duplicate_leaf: bool) -> Result<Value>
 
         match entry {
             Entry::Simulator => {
-                // Production UI text injection on focused calc:scratch editor. Initial hydrate
-                // places caret right after the `---` frontmatter fence so typing writes cleanly
-                // into the sheet body and produces byte-identical source to CLI/MCP `tab_edit`.
-                let _ = env.fixture()?.type_text(&body_edit)?;
+                // Deliver text via the real in-process AppKit window input path
+                // (`inject_window_input`) rather than `mux.inject` RPC, so `owod` only sees
+                // the redacted `calc.tab_edit` RPC (never a test-harness `mux.inject` RPC
+                // payload containing raw user text). Initial hydrate places caret right after
+                // the `---` frontmatter fence so typing writes cleanly into the sheet body and
+                // produces byte-identical source to CLI/MCP `tab_edit`.
+                let mut ctrl = env.fixture()?.controller().lock().map_err(|_| "Mux lock")?;
+                let _ = ctrl.runtime_mut().inject_window_input(
+                    &InjectBatchParams {
+                        surface: Some("mux".into()),
+                        events: vec![InjectEvent::Text {
+                            text: body_edit.clone(),
+                        }],
+                        extra: Default::default(),
+                    },
+                    1440,
+                    900,
+                    false,
+                )?;
             }
             Entry::Cli | Entry::Mcp => {
                 let rep = invoke_frontend(
