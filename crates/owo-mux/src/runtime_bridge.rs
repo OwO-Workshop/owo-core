@@ -2276,6 +2276,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.hub_status_message = None;
         let status_changed =
             self.shell.set_terminal_hub_connected(true) | self.shell.set_terminal_ptyd_error(None);
+        self.shell.set_calc_hub_offline(false, None);
         if self.shell.is_live_workspace() {
             let mut tele = *self.shell.telemetry();
             if tele.link_offline {
@@ -2310,7 +2311,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub fn set_hub_reconnecting(&mut self, message: impl Into<String>) {
         self.shell.require_selection_control();
         self.hub_connection_state = HubConnectionState::Reconnecting;
-        self.hub_status_message = Some(message.into());
+        let msg = message.into();
+        self.shell.set_calc_hub_offline(true, Some(msg.clone()));
+        self.hub_status_message = Some(msg);
         let status_changed = self.shell.set_terminal_hub_connected(false)
             | self.shell.set_terminal_ptyd_available(false);
         for row in &mut self.shell.monitor_wire_mut().snapshot_mut().daemons {
@@ -2341,7 +2344,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub fn set_hub_security_halted(&mut self, message: impl Into<String>) {
         self.shell.require_selection_control();
         self.hub_connection_state = HubConnectionState::SecurityHalted;
-        self.hub_status_message = Some(message.into());
+        let msg = message.into();
+        self.shell.set_calc_hub_offline(true, Some(msg.clone()));
+        self.hub_status_message = Some(msg);
         let status_changed = self.shell.set_terminal_hub_connected(false)
             | self.shell.set_terminal_ptyd_available(false);
         self.session_status_dirty = true;
@@ -4344,7 +4349,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     .filter_map(|c| c.get("name").and_then(Value::as_str))
                     .find_map(|name| {
                         let suffix = name.strip_prefix(&format!("{service_id}.")).unwrap_or(name);
-                        matches!(suffix, "open" | "launch" | "studio").then(|| suffix.to_owned())
+                        matches!(suffix, "open" | "launch" | "studio" | "workbook_open")
+                            .then(|| suffix.to_owned())
                     })
             });
             let running = obj.get("online").and_then(Value::as_bool).unwrap_or(true);
@@ -5508,6 +5514,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         for tile in effect.upsert_tiles {
             let _ = self.shell.left_rail_mut().upsert_surface_tile(tile);
         }
+        for (wb_id, tab_id) in effect.calc_needs_tab_fetch {
+            self.shell
+                .queue_calc_action(crate::shell::CalcShellAction::TabGet { wb_id, tab_id });
+        }
         if active_changed {
             let _ = self.sync_active_session_scope();
         }
@@ -6528,6 +6538,40 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     wake = true;
                 }
                 ControlDelta::ApplySpeakDictations(map) => self.apply_speak_dictations(&map),
+                ControlDelta::ApplyCalcWorkbookOpen { wb_id, result } => {
+                    let res_ref = match &result {
+                        Ok(m) => Ok(m),
+                        Err(e) => Err(e.as_str()),
+                    };
+                    self.shell.apply_calc_workbook_open_result(&wb_id, res_ref);
+                    wake = true;
+                }
+                ControlDelta::ApplyCalcTabGet { wb_id, result } => {
+                    let res_ref = match &result {
+                        Ok(m) => Ok(m),
+                        Err(e) => Err(e.as_str()),
+                    };
+                    self.shell.apply_calc_tab_get_result(&wb_id, res_ref);
+                    wake = true;
+                }
+                ControlDelta::ApplyCalcTabEdit {
+                    wb_id,
+                    tab_id,
+                    client_edit_seq,
+                    result,
+                } => {
+                    let res_ref = match &result {
+                        Ok(m) => Ok(m),
+                        Err((c, e)) => Err((*c, e.as_str())),
+                    };
+                    self.shell.apply_calc_tab_edit_result(
+                        &wb_id,
+                        &tab_id,
+                        client_edit_seq,
+                        res_ref,
+                    );
+                    wake = true;
+                }
                 ControlDelta::ApplyLivePtydFolders(map) => self.apply_live_ptyd_folders(&map),
                 ControlDelta::PushHelperPluginLaunchError {
                     service_id,
@@ -6831,6 +6875,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         for (cwd, is_refresh) in sweep.workspace_timeouts {
             self.workspace
                 .on_remote_poll_timeout(Path::new(&cwd), is_refresh);
+        }
+        for (wb_id, tab_id, client_edit_seq, err_msg) in sweep.calc_tab_edit_timeouts {
+            self.shell.apply_calc_tab_edit_result(
+                &wb_id,
+                &tab_id,
+                client_edit_seq,
+                Err((ErrorCode::Timeout, err_msg.as_str())),
+            );
         }
     }
 

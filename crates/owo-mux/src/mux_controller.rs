@@ -28,8 +28,8 @@ use crate::render_target::{MuxRenderTarget, Rect, RenderError, RenderScene};
 use crate::runtime_bridge::{LinkRequest, MuxRuntime, OutboundTurn};
 use crate::screensaver::ScreensaverPhase;
 use crate::shell::{
-    AuthShellAction, BuddyShellAction, ConfigUndoAction, HelperApprovalAction, MuxBuddyEvent,
-    MuxCursorKind, PanelFocus, PasteDestination, PtyShellAction, ShellInjectOutcome,
+    AuthShellAction, BuddyShellAction, CalcShellAction, ConfigUndoAction, HelperApprovalAction,
+    MuxBuddyEvent, MuxCursorKind, PanelFocus, PasteDestination, PtyShellAction, ShellInjectOutcome,
     SpeakShellAction,
 };
 use crate::text_editor::DroppedPayload;
@@ -75,6 +75,8 @@ pub enum ControlEffect {
     Monitor(MonitorAction),
     /// Outbound `owo-speak` dictation/meeting control action.
     Speak(SpeakShellAction),
+    /// Outbound `owo-calcd` workbook/tab/eval control action.
+    Calc(CalcShellAction),
     /// Outbound Helper micro-approval decision sent to `owo-ptyd`.
     HelperApproval(HelperApprovalAction),
     /// Outbound `config.undo` request from Unified Settings.
@@ -704,6 +706,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxController<T, C, B>
         }
         for action in shell.take_speak_actions() {
             control.push(ControlEffect::Speak(action));
+        }
+        for action in shell.take_calc_actions() {
+            control.push(ControlEffect::Calc(action));
         }
         for action in shell.take_helper_approval_actions() {
             control.push(ControlEffect::HelperApproval(action));

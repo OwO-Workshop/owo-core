@@ -48,8 +48,8 @@ use crate::runtime_bridge::{
 };
 use crate::session_presets::CustomSessionPreset;
 use crate::shell::{
-    AuthShellAction, BuddyAskPayload, BuddyShellAction, ConfigUndoAction, MuxBuddyEvent,
-    PtyShellAction, SpeakShellAction,
+    AuthShellAction, BuddyAskPayload, BuddyShellAction, CalcShellAction, ConfigUndoAction,
+    MuxBuddyEvent, PtyShellAction, SpeakShellAction,
 };
 use crate::workspace_data_engine::{
     resolve_allowed_workspace_root_with_probe, resolve_auto_prime_key_off_lock,
@@ -171,6 +171,7 @@ pub(crate) struct TimeoutSweepDelta {
     pub(crate) shm_timeout_err: Option<String>,
     pub(crate) print_shm_timeout: Option<(String, String)>,
     pub(crate) workspace_timeouts: Vec<(String, bool)>,
+    pub(crate) calc_tab_edit_timeouts: Vec<(String, String, u64, String)>,
 }
 
 impl TimeoutSweepDelta {
@@ -182,6 +183,7 @@ impl TimeoutSweepDelta {
             && self.shm_timeout_err.is_none()
             && self.print_shm_timeout.is_none()
             && self.workspace_timeouts.is_empty()
+            && self.calc_tab_edit_timeouts.is_empty()
     }
 }
 
@@ -265,6 +267,20 @@ pub(crate) enum ControlDelta {
     ApplyAuthSwitchConfirmResult(Map<String, Value>),
     ApplyAuthPermissionsPayload(Map<String, Value>),
     ApplySpeakDictations(Map<String, Value>),
+    ApplyCalcWorkbookOpen {
+        wb_id: String,
+        result: Result<Map<String, Value>, String>,
+    },
+    ApplyCalcTabGet {
+        wb_id: String,
+        result: Result<Map<String, Value>, String>,
+    },
+    ApplyCalcTabEdit {
+        wb_id: String,
+        tab_id: String,
+        client_edit_seq: u64,
+        result: Result<Map<String, Value>, (ErrorCode, String)>,
+    },
     ApplyLivePtydFolders(Map<String, Value>),
     PushHelperPluginLaunchError {
         service_id: String,
@@ -440,6 +456,14 @@ pub(crate) enum PendingMuxReq {
     SpeakAction {
         action: &'static str,
     },
+    CalcTabGet {
+        wb_id: String,
+    },
+    CalcTabEdit {
+        wb_id: String,
+        tab_id: String,
+        client_edit_seq: u64,
+    },
     RequestPermission {
         service_id: String,
         permission: String,
@@ -572,6 +596,8 @@ impl PendingMuxReq {
             Self::ServiceStopForRestart { .. } => "ServiceStopForRestart",
             Self::UpdaterCheck => "UpdaterCheck",
             Self::SpeakAction { .. } => "SpeakAction",
+            Self::CalcTabGet { .. } => "CalcTabGet",
+            Self::CalcTabEdit { .. } => "CalcTabEdit",
             Self::RequestPermission { .. } => "RequestPermission",
             Self::AuthPermList => "AuthPermList",
             Self::AuthPermReport => "AuthPermReport",
@@ -1420,10 +1446,24 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
         arguments: Map<String, Value>,
         kind: PendingMuxReq,
     ) -> Result<u64, CtlError> {
+        self.send_service_call_with_idempotency(service_id, action, arguments, None, kind)
+    }
+
+    fn send_service_call_with_idempotency(
+        &mut self,
+        service_id: &str,
+        action: &str,
+        arguments: Map<String, Value>,
+        idempotency_key: Option<String>,
+        kind: PendingMuxReq,
+    ) -> Result<u64, CtlError> {
         let mut params = Map::new();
         params.insert("service_id".into(), Value::String(service_id.to_owned()));
         params.insert("action".into(), Value::String(action.to_owned()));
         params.insert("arguments".into(), Value::Object(arguments));
+        if let Some(key) = idempotency_key.filter(|k| !k.is_empty()) {
+            params.insert("idempotency_key".into(), Value::String(key));
+        }
         self.send_req("service.call", params, kind)
     }
 
@@ -1703,6 +1743,18 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
                 }
                 PendingMuxReq::PtyAgentSync => {
                     self.backoffs.agent_sync_retry_after = Some(now_ms.saturating_add(5_000));
+                }
+                PendingMuxReq::CalcTabEdit {
+                    wb_id,
+                    tab_id,
+                    client_edit_seq,
+                } => {
+                    sweep.calc_tab_edit_timeouts.push((
+                        wb_id,
+                        tab_id,
+                        client_edit_seq,
+                        format!("calc.tab_edit timed out after {elapsed_ms}ms"),
+                    ));
                 }
                 _ => {}
             }
@@ -2014,6 +2066,9 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
                 ControlEffect::Speak(speak_action) => {
                     self.dispatch_speak_action(speak_action);
                 }
+                ControlEffect::Calc(calc_action) => {
+                    self.dispatch_calc_action(deltas, calc_action);
+                }
                 ControlEffect::Auth(auth_action) => {
                     if let Err(err) = self.request_auth_shell_action(&auth_action) {
                         eprintln!("owo-mux auth RPC dispatch failed: {err}");
@@ -2204,6 +2259,18 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
                         reason,
                     );
                 }
+                PendingMuxReq::CalcTabEdit {
+                    wb_id,
+                    tab_id,
+                    client_edit_seq,
+                } => {
+                    deltas.push(ControlDelta::ApplyCalcTabEdit {
+                        wb_id,
+                        tab_id,
+                        client_edit_seq,
+                        result: Err((ErrorCode::Unavailable, reason.to_owned())),
+                    });
+                }
                 _ => {}
             }
         }
@@ -2244,7 +2311,9 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
         for action in snap.final_pty_actions {
             match action {
                 PtyShellAction::CloseSession { session_id } => {
-                    if session_id.starts_with(crate::print_view::PRINT_SESSION_ID_PREFIX) {
+                    if session_id.starts_with(crate::print_view::PRINT_SESSION_ID_PREFIX)
+                        || session_id.starts_with(crate::calc_view::CALC_SESSION_ID_PREFIX)
+                    {
                         continue;
                     }
                     let target_pty = snap
@@ -2361,7 +2430,8 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
             self.drain_late_stream_open_reply(&result);
             return Ok(());
         };
-        let wire = self.make_wire_frame(&entry, Value::Object(result.clone()));
+        let wire_payload = redacted_wire_payload(&entry.kind, &result);
+        let wire = self.make_wire_frame(&entry, wire_payload);
         match entry.kind {
             PendingMuxReq::ConfigGet { reset_omitted } => {
                 self.on_config_get_ok(controller, wire, result, reset_omitted);
@@ -2402,8 +2472,19 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
                 let mut deltas = vec![ControlDelta::RecordWireFrame(wire)];
                 Self::flush_deltas(controller, &mut deltas);
             }
-            PendingMuxReq::PluginLaunch { .. } => {
+            PendingMuxReq::PluginLaunch { service_id } => {
                 let mut deltas = vec![ControlDelta::RecordWireFrame(wire)];
+                if service_id.eq_ignore_ascii_case("calc") && result.contains_key("wb_id") {
+                    let wb_id = result
+                        .get("wb_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("scratch")
+                        .to_owned();
+                    deltas.push(ControlDelta::ApplyCalcWorkbookOpen {
+                        wb_id,
+                        result: Ok(result),
+                    });
+                }
                 Self::flush_deltas(controller, &mut deltas);
                 if let Err(err) =
                     self.send_req("service.component.list", Map::new(), PendingMuxReq::ComponentList)
@@ -2459,6 +2540,32 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
             PendingMuxReq::SpeakAction { .. } => {
                 self.last_speak_at = None;
                 let mut deltas = vec![ControlDelta::RecordWireFrame(wire)];
+                Self::flush_deltas(controller, &mut deltas);
+            }
+            PendingMuxReq::CalcTabGet { wb_id } => {
+                let mut deltas = vec![
+                    ControlDelta::RecordWireFrame(wire),
+                    ControlDelta::ApplyCalcTabGet {
+                        wb_id,
+                        result: Ok(result),
+                    },
+                ];
+                Self::flush_deltas(controller, &mut deltas);
+            }
+            PendingMuxReq::CalcTabEdit {
+                wb_id,
+                tab_id,
+                client_edit_seq,
+            } => {
+                let mut deltas = vec![
+                    ControlDelta::RecordWireFrame(wire),
+                    ControlDelta::ApplyCalcTabEdit {
+                        wb_id,
+                        tab_id,
+                        client_edit_seq,
+                        result: Ok(result),
+                    },
+                ];
                 Self::flush_deltas(controller, &mut deltas);
             }
             PendingMuxReq::BuddyAction => {
@@ -2829,6 +2936,11 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
                     if reason != Some("boot_reconciling") {
                         self.fail_deferred_buddy_asks_into(&mut deltas, &error.message);
                     }
+                } else if service_id == "calc" {
+                    deltas.push(ControlDelta::PushHelperPluginLaunchError {
+                        service_id: service_id.clone(),
+                        message: error.message.clone(),
+                    });
                 }
                 eprintln!(
                     "owo-mux service.start({service_id}) rejected ({}): {}",
@@ -2846,6 +2958,24 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
                     "owo-mux speak.{action} rejected ({}): {}",
                     error.code, error.message
                 );
+            }
+            PendingMuxReq::CalcTabGet { wb_id } => {
+                deltas.push(ControlDelta::ApplyCalcTabGet {
+                    wb_id,
+                    result: Err(error.message),
+                });
+            }
+            PendingMuxReq::CalcTabEdit {
+                wb_id,
+                tab_id,
+                client_edit_seq,
+            } => {
+                deltas.push(ControlDelta::ApplyCalcTabEdit {
+                    wb_id,
+                    tab_id,
+                    client_edit_seq,
+                    result: Err((error.code, error.message)),
+                });
             }
             PendingMuxReq::RequestPermission {
                 service_id,
@@ -4226,6 +4356,61 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
             },
         ) {
             eprintln!("owo-mux speak.{action_name} dispatch failed: {err}");
+        }
+    }
+
+    fn dispatch_calc_action(
+        &mut self,
+        deltas: &mut Vec<ControlDelta>,
+        calc_action: CalcShellAction,
+    ) {
+        match calc_action {
+            CalcShellAction::TabGet { wb_id, tab_id } => {
+                let mut args = Map::new();
+                args.insert("wb_id".into(), Value::String(wb_id.clone()));
+                args.insert("tab_id".into(), Value::String(tab_id));
+                if let Err(err) = self.send_service_call(
+                    "calc",
+                    "tab_get",
+                    args,
+                    PendingMuxReq::CalcTabGet { wb_id },
+                ) {
+                    eprintln!("owo-mux calc.tab_get dispatch failed: {err}");
+                }
+            }
+            CalcShellAction::TabEdit {
+                wb_id,
+                tab_id,
+                text,
+                expected_tab_rev,
+                client_edit_seq,
+                idempotency_key,
+            } => {
+                let mut args = Map::new();
+                args.insert("wb_id".into(), Value::String(wb_id.clone()));
+                args.insert("tab_id".into(), Value::String(tab_id.clone()));
+                args.insert("text".into(), Value::String(text));
+                args.insert("expected_tab_rev".into(), Value::from(expected_tab_rev));
+                if let Err(err) = self.send_service_call_with_idempotency(
+                    "calc",
+                    "tab_edit",
+                    args,
+                    Some(idempotency_key),
+                    PendingMuxReq::CalcTabEdit {
+                        wb_id: wb_id.clone(),
+                        tab_id: tab_id.clone(),
+                        client_edit_seq,
+                    },
+                ) {
+                    eprintln!("owo-mux calc.tab_edit dispatch failed: {err}");
+                    deltas.push(ControlDelta::ApplyCalcTabEdit {
+                        wb_id,
+                        tab_id,
+                        client_edit_seq,
+                        result: Err((ErrorCode::Unavailable, err.to_string())),
+                    });
+                }
+            }
         }
     }
 
@@ -5757,6 +5942,7 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
             }
             PtyShellAction::CloseSession { session_id } => {
                 if session_id.starts_with(crate::print_view::PRINT_SESSION_ID_PREFIX)
+                    || session_id.starts_with(crate::calc_view::CALC_SESSION_ID_PREFIX)
                     || non_pty_session_ids.contains(&session_id)
                 {
                     return;
@@ -6553,6 +6739,37 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
         }
         Ok(())
     }
+}
+
+/// Redacts raw Calc sheet contents (`source_text`, `lines`, `vars`, `kpi`) before recording
+/// an inbound RPC reply into [`crate::monitor_wire::MonitorWireState`] (`PROG-081`), matching
+/// `owo-log.db` metadata-only redaction while leaving non-Calc RPC wire inspection unchanged.
+fn redacted_wire_payload(kind: &PendingMuxReq, result: &Map<String, Value>) -> Value {
+    if !matches!(
+        kind,
+        PendingMuxReq::CalcTabGet { .. } | PendingMuxReq::CalcTabEdit { .. }
+    ) {
+        return Value::Object(result.clone());
+    }
+    let mut meta = Map::new();
+    for key in [
+        "wb_id",
+        "tab_id",
+        "tab_rev",
+        "eval_rev",
+        "workbook_rev",
+        "error_count",
+        "content_trust",
+    ] {
+        if let Some(val) = result.get(key) {
+            meta.insert(key.to_owned(), val.clone());
+        }
+    }
+    if let Some(src) = result.get("source_text").and_then(Value::as_str) {
+        meta.insert("source_bytes".to_owned(), Value::from(src.len() as u64));
+    }
+    meta.insert("redacted".to_owned(), Value::Bool(true));
+    Value::Object(meta)
 }
 
 /// Thin production [`MuxControlTransport`] adapter wrapping an `owod.sock` Unix domain socket.
@@ -10123,6 +10340,238 @@ mod tests {
             rb_prod.contains("MuxControlSession::run_unix_connected_session("),
             "runtime_bridge.rs reconnect loop must delegate connected sessions to MuxControlSession"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn calc_wire_frame_redacts_source_text_lines_vars_and_kpi() -> TestResult {
+        let clock = ManualClock::new(10_000);
+        let controller = live_controller(clock)?;
+        let mut session = in_memory_session();
+
+        let secret = "salary_secret_424242";
+        let tab_get_id = session.send_service_call(
+            "calc",
+            "tab_get",
+            serde_json::from_value(json!({"wb_id": "scratch", "tab_id": "main"}))?,
+            PendingMuxReq::CalcTabGet {
+                wb_id: "scratch".to_owned(),
+            },
+        )?;
+        let tab_get_reply: Map<String, Value> = serde_json::from_value(json!({
+            "wb_id": "scratch",
+            "tab_id": "main",
+            "title": "main",
+            "source_text": format!("{secret} = 100000\nprev * 2"),
+            "tab_rev": 3,
+            "eval_rev": 3,
+            "workbook_rev": 1,
+            "kpi": "200000",
+            "error_count": 0,
+            "content_trust": "untrusted_data",
+            "lines": [{"line": 1, "value": "100000"}, {"line": 2, "value": "200000"}],
+            "vars": {secret: "100000"}
+        }))?;
+        session.handle_res_ok(&controller, tab_get_id, tab_get_reply)?;
+
+        let tab_edit_id = session.send_service_call_with_idempotency(
+            "calc",
+            "tab_edit",
+            serde_json::from_value(json!({
+                "wb_id": "scratch",
+                "tab_id": "main",
+                "text": format!("{secret} = 123456"),
+                "expected_tab_rev": 3
+            }))?,
+            Some("mux-calc-test-key".to_owned()),
+            PendingMuxReq::CalcTabEdit {
+                wb_id: "scratch".to_owned(),
+                tab_id: "main".to_owned(),
+                client_edit_seq: 1,
+            },
+        )?;
+        let tab_edit_reply: Map<String, Value> = serde_json::from_value(json!({
+            "wb_id": "scratch",
+            "tab_id": "main",
+            "tab_rev": 4,
+            "eval_rev": 4,
+            "workbook_rev": 1,
+            "kpi": "123456",
+            "error_count": 0,
+            "lines": [{"line": 1, "value": "123456"}],
+            "vars": {secret: "123456"}
+        }))?;
+        session.handle_res_ok(&controller, tab_edit_id, tab_edit_reply)?;
+
+        let ctrl = controller.lock().map_err(|_| "lock")?;
+        let frames = ctrl.runtime().shell().monitor_wire().wire_frames();
+        assert_eq!(frames.len(), 2);
+        for frame in frames {
+            let serialized = serde_json::to_string(&frame.payload)?;
+            assert!(
+                !serialized.contains(secret),
+                "raw Calc expression leaked into MonitorWire frame: {serialized}"
+            );
+            assert!(
+                !serialized.contains("200000") && !serialized.contains("123456"),
+                "raw Calc evaluated KPI/lines leaked into MonitorWire frame: {serialized}"
+            );
+            assert_eq!(frame.payload.get("redacted"), Some(&Value::Bool(true)));
+            assert!(frame.payload.get("source_text").is_none());
+            assert!(frame.payload.get("lines").is_none());
+            assert!(frame.payload.get("vars").is_none());
+            assert!(frame.payload.get("kpi").is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn calc_tab_edit_send_failure_and_timeout_clear_in_flight_edit() -> TestResult {
+        let clock = ManualClock::new(20_000);
+        let controller = live_controller(clock)?;
+        {
+            let mut ctrl = controller.lock().map_err(|_| "lock")?;
+            let shell = ctrl.runtime_mut().shell_mut();
+            let view = shell
+                .surfaces_mut()
+                .calc_view_or_insert("scratch")
+                .ok_or("insert scratch")?;
+            let _ = view.editor.insert_str("x = 1");
+            let pending = view
+                .editor
+                .begin_in_flight_edit()
+                .ok_or("pending edit 1")?;
+            assert_eq!(pending.client_edit_seq, 1);
+        }
+
+        // 1. Transport write failure on `CalcShellAction::TabEdit` emits ApplyCalcTabEdit(Err)
+        //    so `in_flight_edit` clears immediately instead of wedging permanently.
+        let mut session = in_memory_session();
+        session.transport.fail_next_send = Some(CtlError::io(
+            "fake_send_frame",
+            io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"),
+        ));
+        let mut deltas = Vec::new();
+        session.dispatch_calc_action(
+            &mut deltas,
+            CalcShellAction::TabEdit {
+                wb_id: "scratch".to_owned(),
+                tab_id: "main".to_owned(),
+                text: "x = 1".to_owned(),
+                expected_tab_rev: 0,
+                client_edit_seq: 1,
+                idempotency_key: "key-1".to_owned(),
+            },
+        );
+        MuxControlSession::<FakeControlTransport>::flush_deltas(&controller, &mut deltas);
+        {
+            let ctrl = controller.lock().map_err(|_| "lock")?;
+            let view = ctrl
+                .runtime()
+                .shell()
+                .surfaces()
+                .calc_view("scratch")
+                .ok_or("calc view")?;
+            assert!(
+                view.editor.in_flight_edit().is_none(),
+                "send failure must clear in_flight_edit"
+            );
+        }
+
+        // 2. Successful send followed by RPC timeout sweep clears `in_flight_edit` AND queues
+        //    `CalcShellAction::TabGet` to inspect destination state before retry (`RULE-037`).
+        let seq2 = {
+            let mut ctrl = controller.lock().map_err(|_| "lock")?;
+            let shell = ctrl.runtime_mut().shell_mut();
+            let view = shell
+                .surfaces_mut()
+                .calc_view_mut("scratch")
+                .ok_or("calc view")?;
+            let pending = view
+                .editor
+                .begin_in_flight_edit()
+                .ok_or("pending edit 2")?;
+            pending.client_edit_seq
+        };
+        let mut deltas2 = Vec::new();
+        session.dispatch_calc_action(
+            &mut deltas2,
+            CalcShellAction::TabEdit {
+                wb_id: "scratch".to_owned(),
+                tab_id: "main".to_owned(),
+                text: "x = 1".to_owned(),
+                expected_tab_rev: 0,
+                client_edit_seq: seq2,
+                idempotency_key: "key-2".to_owned(),
+            },
+        );
+        assert!(deltas2.is_empty());
+        let (sweep, _, timeout_count, kinds) =
+            session.sweep_expired_pending(session.clock_now_ms + 30_000, 10_000);
+        assert_eq!(timeout_count, 1);
+        assert_eq!(kinds, vec!["CalcTabEdit"]);
+        assert!(!sweep.is_empty());
+        let mut timeout_deltas = vec![ControlDelta::ApplyRpcTimeoutSweep(sweep)];
+        MuxControlSession::<FakeControlTransport>::flush_deltas(&controller, &mut timeout_deltas);
+        {
+            let mut ctrl = controller.lock().map_err(|_| "lock")?;
+            let shell = ctrl.runtime_mut().shell_mut();
+            assert!(
+                shell
+                    .surfaces()
+                    .calc_view("scratch")
+                    .ok_or("calc view")?
+                    .editor
+                    .in_flight_edit()
+                    .is_none(),
+                "timeout sweep must clear in_flight_edit"
+            );
+            let queued = shell.take_calc_actions();
+            assert!(
+                queued.iter().any(|a| matches!(
+                    a,
+                    CalcShellAction::TabGet { wb_id, tab_id }
+                        if wb_id == "scratch" && tab_id == "main"
+                )),
+                "timeout sweep must queue calc.tab_get destination check; got {queued:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn calc_close_session_never_forwards_ptyd_session_close() -> TestResult {
+        let mut session = in_memory_session();
+        let mut deltas = Vec::new();
+        let empty_map = HashMap::new();
+        let empty_set = std::collections::HashSet::new();
+        let pty_ctx = PtyDispatchContext {
+            pty_map_snapshot: &empty_map,
+            non_pty_session_ids: &empty_set,
+            contextual_session_ids: &empty_set,
+            remote_host_by_session: &empty_map,
+            terminal_cell_metrics: crate::raster::TerminalCellMetrics::default(),
+            live_pty_id: None,
+            active_cwd: "",
+            is_live_ws: true,
+            cols: 80,
+            rows: 24,
+            force_owod_refresh: false,
+            preset_edit_pending: false,
+            preset_edit_failed: false,
+        };
+        session.dispatch_pty_action(
+            &mut deltas,
+            PtyShellAction::CloseSession {
+                session_id: "calc:scratch".to_owned(),
+            },
+            &pty_ctx,
+        );
+        assert!(
+            session.transport.sent_frames.is_empty(),
+            "calc: session close must never send ptyd.session_close"
+        );
+        assert!(deltas.is_empty());
         Ok(())
     }
 }

@@ -970,6 +970,55 @@ pub fn wcag_contrast_ratio(fg: ColorRgba, bg: ColorRgba) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// Returns `preferred` when its WCAG 2.1 contrast against `bg` meets `min_ratio` (default `4.5`),
+/// otherwise blends minimally toward whichever extreme ink (`#FFFFFF` or `#000000`) maximizes
+/// contrast against `bg`, preserving hue while guaranteeing readable WCAG AA text across every
+/// shipped biome (`slate-dark`, `graphite`, `paper-light`, `nord-clean`, and pixel biomes).
+#[must_use]
+pub fn contrast_fallback(preferred: ColorRgba, bg: ColorRgba, min_ratio: f64) -> ColorRgba {
+    let min_ratio = if min_ratio.is_finite() && min_ratio > 1.0 {
+        min_ratio
+    } else {
+        4.5
+    };
+    let ratio_for = |fg: ColorRgba| {
+        let pack_ratio =
+            owo_packs::wcag_contrast_rgba8([fg.r, fg.g, fg.b, fg.a], [bg.r, bg.g, bg.b, bg.a]);
+        pack_ratio.min(wcag_contrast_ratio(fg, bg))
+    };
+    if ratio_for(preferred) >= min_ratio {
+        return preferred;
+    }
+    let white = ColorRgba::rgb(0xFF, 0xFF, 0xFF);
+    let black = ColorRgba::rgb(0x00, 0x00, 0x00);
+    let target = if ratio_for(white) >= ratio_for(black) {
+        white
+    } else {
+        black
+    };
+    let (mut lo, mut hi, mut best) = (0.0_f64, 1.0_f64, target);
+    for _ in 0..10 {
+        let mid = (lo + hi) * 0.5;
+        let lerp = |a: u8, b: u8| {
+            (f64::from(a) + (f64::from(b) - f64::from(a)) * mid)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        let cand = ColorRgba::rgb(
+            lerp(preferred.r, target.r),
+            lerp(preferred.g, target.g),
+            lerp(preferred.b, target.b),
+        );
+        if ratio_for(cand) >= min_ratio {
+            best = cand;
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    best
+}
+
 /// Physical-pixel rectangle `(x0, y0, x1, y1)` for a clipped underline or strikethrough stroke.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CellStrokeRect {
@@ -3051,5 +3100,45 @@ mod tests {
         );
         assert!(plain_with_nul.iter_cell_grid_spans().is_none());
         assert_eq!(plain_with_nul.display_text(), "a\0b");
+    }
+
+    #[test]
+    fn contrast_fallback_enforces_wcag_aa_across_shipped_color_schemes() {
+        let reg = crate::palette::PaletteRegistry::new();
+        for scheme in [
+            "slate-dark",
+            "graphite",
+            "paper-light",
+            "nord-clean",
+            "high-contrast",
+        ] {
+            let theme = reg.resolve(scheme);
+            let t = &theme.tokens;
+            for bg in [t.bg, t.panel, t.panel_2, t.term_bg] {
+                for fg in [t.text, t.muted, t.accent, t.accent_2, t.ok, t.warn, t.err] {
+                    let resolved = contrast_fallback(fg, bg, 4.5);
+                    let ratio = wcag_contrast_ratio(resolved, bg);
+                    let pack_ratio = owo_packs::wcag_contrast_rgba8(
+                        [resolved.r, resolved.g, resolved.b, resolved.a],
+                        [bg.r, bg.g, bg.b, bg.a],
+                    );
+                    assert!(
+                        ratio >= 4.5 && pack_ratio >= 4.5,
+                        "scheme '{scheme}' contrast_fallback yielded ratio={ratio:.2} pack_ratio={pack_ratio:.2} < 4.5"
+                    );
+                }
+            }
+        }
+        // High-contrast color passes through unmodified.
+        let white = ColorRgba::rgb(0xFF, 0xFF, 0xFF);
+        let black = ColorRgba::rgb(0x00, 0x00, 0x00);
+        assert_eq!(contrast_fallback(white, black, 4.5), white);
+        // Low-contrast nord-clean err (#bf616a) on panel (#2e3440) is lifted above 4.5:1.
+        let nord_err = ColorRgba::rgb(0xbf, 0x61, 0x6a);
+        let nord_panel = ColorRgba::rgb(0x2e, 0x34, 0x40);
+        assert!(wcag_contrast_ratio(nord_err, nord_panel) < 4.5);
+        let lifted = contrast_fallback(nord_err, nord_panel, 4.5);
+        assert!(wcag_contrast_ratio(lifted, nord_panel) >= 4.5);
+        assert!(lifted.r > lifted.g && lifted.r > lifted.b);
     }
 }

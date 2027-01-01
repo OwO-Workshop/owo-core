@@ -8,6 +8,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use owo_ctl::{LayoutRect, MAX_STATE_PAYLOAD_BYTES};
 use serde_json::{Map, Value};
 
+use crate::calc_view::{
+    append_calc_center_scene, extract_calc_wb_id, sanitize_calc_single_line, CalcViewState,
+    CALC_SESSION_ID_PREFIX, CALC_STATE_MAX_BYTES, CALC_STATUS_STATE_KEY, MAX_CALC_VIEWS,
+};
 use crate::external_view::{
     append_external_center_scene, ExternalAppViewState, MAX_EXTERNAL_VIEWS, OSRS_SESSION_STATE_KEY,
 };
@@ -110,6 +114,7 @@ pub struct DockedStageTarget {
 pub enum CenterSurface<'a> {
     Terminal,
     ShmCamera(Option<&'a PrintViewState>),
+    Calc(Option<&'a CalcViewState>),
     DockedStage(Option<&'a ExternalAppViewState>),
     Registered { adapter_id: String, title: String },
 }
@@ -120,6 +125,7 @@ pub struct SurfaceDeltaEffect {
     pub handled: bool,
     pub upsert_tiles: Vec<SurfaceTileProjection>,
     pub remove_print_devices: Vec<String>,
+    pub calc_needs_tab_fetch: Vec<(String, String)>,
     pub remove_external_sessions: Vec<String>,
     pub remove_registered_sessions: Vec<String>,
 }
@@ -149,8 +155,10 @@ struct RegisteredAdapterState {
 #[derive(Debug, Clone, Default)]
 pub struct SurfaceRegistry {
     print_views: BTreeMap<String, PrintViewState>,
+    calc_views: BTreeMap<String, CalcViewState>,
     external_views: BTreeMap<String, ExternalAppViewState>,
     print_state_key_devices: BTreeMap<String, String>,
+    calc_state_key_wbs: BTreeMap<String, String>,
     external_state_key_sessions: BTreeMap<String, String>,
     dismissed_print_devices: BTreeSet<String>,
     registered: Vec<RegisteredAdapterState>,
@@ -230,6 +238,49 @@ impl SurfaceRegistry {
         self.print_views.len()
     }
 
+    pub(crate) fn calc_views_mut(&mut self) -> &mut BTreeMap<String, CalcViewState> {
+        &mut self.calc_views
+    }
+
+    /// Inserts or replaces one Calc workbook view while enforcing [`MAX_CALC_VIEWS`].
+    pub fn insert_calc_view(&mut self, view: CalcViewState) -> bool {
+        if !self.calc_views.contains_key(&view.wb_id) && self.calc_views.len() >= MAX_CALC_VIEWS {
+            return false;
+        }
+        self.calc_views.insert(view.wb_id.clone(), view);
+        true
+    }
+
+    /// Returns an existing Calc view or inserts a sanitized new one within [`MAX_CALC_VIEWS`].
+    pub fn calc_view_or_insert(&mut self, raw_wb_id: &str) -> Option<&mut CalcViewState> {
+        let clean = sanitize_calc_single_line(raw_wb_id);
+        if clean.is_empty() || clean.len() > 64 {
+            return None;
+        }
+        if !self.calc_views.contains_key(&clean) && self.calc_views.len() >= MAX_CALC_VIEWS {
+            return None;
+        }
+        Some(
+            self.calc_views
+                .entry(clean.clone())
+                .or_insert_with(|| CalcViewState::new(clean)),
+        )
+    }
+
+    #[must_use]
+    pub fn calc_view(&self, wb_id: &str) -> Option<&CalcViewState> {
+        self.calc_views.get(wb_id)
+    }
+
+    pub fn calc_view_mut(&mut self, wb_id: &str) -> Option<&mut CalcViewState> {
+        self.calc_views.get_mut(wb_id)
+    }
+
+    pub fn remove_calc_workbook(&mut self, wb_id: &str) -> bool {
+        self.calc_state_key_wbs.retain(|_, mapped| mapped != wb_id);
+        self.calc_views.remove(wb_id).is_some()
+    }
+
     /// Marks `device_id` dismissed so periodic `print.*` deltas keep `print_views` live
     /// without re-upserting a closed left-rail tile. Returns `true` when newly recorded;
     /// rejects empty, control-char, or oversized IDs and enforces the `MAX_PRINT_VIEWS` cap.
@@ -296,6 +347,7 @@ impl SurfaceRegistry {
     #[must_use]
     pub fn matches_state_key(&self, service_id: Option<&str>, key: &str) -> bool {
         is_print_state_key(service_id, key)
+            || is_calc_state_key(service_id, key)
             || is_external_session_state_key(service_id, key)
             || self.registered_adapter_for_key(service_id, key).is_some()
     }
@@ -308,6 +360,7 @@ impl SurfaceRegistry {
             .values()
             .map(PrintViewState::session_id)
             .collect();
+        ids.extend(self.calc_views.values().map(CalcViewState::session_id));
         ids.extend(self.external_views.keys().cloned());
         for slot in &self.registered {
             ids.extend(slot.instances.keys().cloned());
@@ -356,6 +409,9 @@ impl SurfaceRegistry {
         if is_print_state_key(service_id, key) {
             return self.apply_print_delta(key, removed, payload);
         }
+        if is_calc_state_key(service_id, key) {
+            return self.apply_calc_delta(key, removed, payload);
+        }
         if is_external_session_state_key(service_id, key) {
             return self.apply_external_delta(service_id, key, removed, payload);
         }
@@ -371,6 +427,9 @@ impl SurfaceRegistry {
         if is_print_state_key(service_id, key) {
             return Some(format!("print:{}", key.trim()));
         }
+        if is_calc_state_key(service_id, key) {
+            return Some(format!("calc:{}", key.trim()));
+        }
         if is_external_session_state_key(service_id, key) {
             return Some(format!(
                 "external:{}",
@@ -383,11 +442,15 @@ impl SurfaceRegistry {
         None
     }
 
-    /// Drops print/external/registered keys missing from a snapshot.
+    /// Drops print/calc/external/registered keys missing from a snapshot.
     pub fn reconcile_snapshot_keys(&mut self, seen_keys: &HashSet<String>) -> SurfaceDeltaEffect {
         let seen_print: HashSet<String> = seen_keys
             .iter()
             .filter_map(|key| key.strip_prefix("print:").map(str::to_owned))
+            .collect();
+        let seen_calc: HashSet<String> = seen_keys
+            .iter()
+            .filter_map(|key| key.strip_prefix("calc:").map(str::to_owned))
             .collect();
         let seen_external: HashSet<String> = seen_keys
             .iter()
@@ -398,6 +461,8 @@ impl SurfaceRegistry {
             .filter_map(|key| key.strip_prefix("registered:").map(str::to_owned))
             .collect();
         let mut effect = self.reconcile_print_snapshot_keys(&seen_print);
+        let calc = self.reconcile_calc_snapshot_keys(&seen_calc);
+        effect.upsert_tiles.extend(calc.upsert_tiles);
         let external = self.reconcile_external_snapshot_keys(&seen_external);
         effect
             .remove_external_sessions
@@ -407,6 +472,41 @@ impl SurfaceRegistry {
             .remove_registered_sessions
             .extend(registered.remove_registered_sessions);
         effect.handled = true;
+        effect
+    }
+
+    /// Marks Calc views stale when `calc.status` / calc keys are absent from a state snapshot.
+    fn reconcile_calc_snapshot_keys(
+        &mut self,
+        seen_calc_keys: &HashSet<String>,
+    ) -> SurfaceDeltaEffect {
+        let mut effect = SurfaceDeltaEffect {
+            handled: true,
+            ..SurfaceDeltaEffect::default()
+        };
+        let stale_calc: Vec<String> = self
+            .calc_state_key_wbs
+            .keys()
+            .filter(|k| !seen_calc_keys.contains(k.as_str()))
+            .cloned()
+            .collect();
+        for key in stale_calc {
+            let delta = self.apply_calc_delta(&key, true, None);
+            effect.upsert_tiles.extend(delta.upsert_tiles);
+        }
+        // If `owod` reconnected while `owo-calcd` is still offline (`calc.status` absent from
+        // snapshot), ensure every cached Calc view is marked stale & reflected on the Left Rail.
+        if !seen_calc_keys.contains(CALC_STATUS_STATE_KEY) {
+            for view in self.calc_views.values_mut() {
+                if !view.stale {
+                    view.set_stale(
+                        true,
+                        Some("OFFLINE — owo-calcd disconnected (read-only)".to_owned()),
+                    );
+                    effect.upsert_tiles.push(calc_tile_projection(view));
+                }
+            }
+        }
         effect
     }
 
@@ -498,6 +598,11 @@ impl SurfaceRegistry {
     }
 
     #[must_use]
+    pub fn tile_projection_for_calc(&self, wb_id: &str) -> Option<SurfaceTileProjection> {
+        self.calc_views.get(wb_id).map(calc_tile_projection)
+    }
+
+    #[must_use]
     pub fn tile_projection_for_external(&self, session_id: &str) -> Option<SurfaceTileProjection> {
         self.external_views
             .get(session_id)
@@ -516,6 +621,12 @@ impl SurfaceRegistry {
                     .strip_prefix(PRINT_SESSION_ID_PREFIX)
                     .unwrap_or(session_id);
                 CenterSurface::ShmCamera(self.print_views.get(device_id))
+            }
+            SessionKind::Calc => {
+                let wb_id = session_id
+                    .strip_prefix(CALC_SESSION_ID_PREFIX)
+                    .unwrap_or(session_id);
+                CenterSurface::Calc(self.calc_views.get(wb_id))
             }
             SessionKind::ExternalApp(_) => {
                 CenterSurface::DockedStage(self.external_views.get(session_id))
@@ -550,6 +661,9 @@ impl SurfaceRegistry {
             CenterSurface::ShmCamera(view) => {
                 append_print_center_scene(pane, *view, theme, scene, hit_rects);
             }
+            CenterSurface::Calc(view) => {
+                append_calc_center_scene(pane, *view, theme, scene, hit_rects);
+            }
             CenterSurface::DockedStage(view) => {
                 append_external_center_scene(pane, *view, theme, scene, hit_rects);
             }
@@ -559,10 +673,17 @@ impl SurfaceRegistry {
         }
     }
 
+    /// Resolves capabilities for `kind`.
+    ///
+    /// ADR note (`CHARTER.md` §10 first-party surface exception, `#711`):
+    /// `SessionKind::Calc` is registered directly alongside `SessionKind::Print` so `owo-mux`
+    /// can host a native 120Hz Metal `CalcEditorState` (`0xProto` ligatures, split result gutter,
+    /// `provides_context: true`, `docks_stage: false`, `accepts_pty_input: false`) with zero
+    /// runtime Cargo dependency on `owo-calcd` and zero shadow math (`RULE-027`).
     #[must_use]
     pub fn capabilities_for_kind(kind: &SessionKind) -> SurfaceCapabilities {
         match kind {
-            SessionKind::Print | SessionKind::RegisteredSurface(_) => {
+            SessionKind::Print | SessionKind::Calc | SessionKind::RegisteredSurface(_) => {
                 SurfaceCapabilities::read_only_context()
             }
             SessionKind::ExternalApp(_) => SurfaceCapabilities::docked_stage(),
@@ -585,6 +706,12 @@ impl SurfaceRegistry {
                     device_id,
                     self.print_views.get(device_id),
                 ))
+            }
+            SessionKind::Calc => {
+                let wb_id = session_id
+                    .strip_prefix(CALC_SESSION_ID_PREFIX)
+                    .unwrap_or(session_id);
+                Some(calc_context_descriptor(wb_id, self.calc_views.get(wb_id)))
             }
             SessionKind::RegisteredSurface(adapter_id) => self
                 .registered
@@ -629,6 +756,49 @@ impl SurfaceRegistry {
         for dev_id in self.print_views.keys() {
             out.extend_from_slice(dev_id.as_bytes());
             out.push(0);
+        }
+        out.extend_from_slice(&(self.calc_views.len() as u64).to_le_bytes());
+        for (wb_id, cv) in &self.calc_views {
+            out.extend_from_slice(wb_id.as_bytes());
+            out.push(0);
+            out.extend_from_slice(cv.workbook_title.as_bytes());
+            out.push(0);
+            out.extend_from_slice(cv.active_tab_id.as_bytes());
+            out.push(0);
+            out.extend_from_slice(cv.active_tab_title.as_bytes());
+            out.push(0);
+            if let Some(ref kpi) = cv.active_kpi {
+                out.extend_from_slice(kpi.as_bytes());
+            }
+            out.push(0);
+            if let Some(ref banner) = cv.offline_banner_message {
+                out.extend_from_slice(banner.as_bytes());
+            }
+            out.push(0);
+            if let Some(ref err) = cv.launch_error {
+                out.extend_from_slice(err.as_bytes());
+            }
+            out.push(0);
+            out.extend_from_slice(&cv.workbook_rev.to_le_bytes());
+            out.extend_from_slice(&cv.editor.authoritative_tab_rev().to_le_bytes());
+            out.extend_from_slice(&cv.editor.authoritative_eval_rev().to_le_bytes());
+            out.extend_from_slice(&cv.editor.client_edit_seq().to_le_bytes());
+            out.extend_from_slice(&(cv.editor.caret_line() as u64).to_le_bytes());
+            out.extend_from_slice(&(cv.editor.caret_col() as u64).to_le_bytes());
+            out.extend_from_slice(&(cv.editor.scroll_top_line() as u64).to_le_bytes());
+            if let Some((al, ac)) = cv.editor.selection_anchor() {
+                out.push(1);
+                out.extend_from_slice(&(al as u64).to_le_bytes());
+                out.extend_from_slice(&(ac as u64).to_le_bytes());
+            } else {
+                out.push(0);
+            }
+            out.extend_from_slice(&(cv.eval_lines.len() as u64).to_le_bytes());
+            out.extend_from_slice(&cv.error_count.to_le_bytes());
+            out.push(u8::from(cv.hydrated));
+            out.push(u8::from(cv.stale));
+            out.push(u8::from(cv.launch_error.is_some()));
+            out.push(u8::from(cv.editor.is_dirty()));
         }
         out.extend_from_slice(&(self.external_views.len() as u64).to_le_bytes());
         for (sid, ext) in &self.external_views {
@@ -759,6 +929,93 @@ impl SurfaceRegistry {
         }
         if !dismissed {
             effect.upsert_tiles.push(projection);
+        }
+        effect
+    }
+
+    fn apply_calc_delta(
+        &mut self,
+        key: &str,
+        removed: bool,
+        payload: Option<&Map<String, Value>>,
+    ) -> SurfaceDeltaEffect {
+        let mut effect = SurfaceDeltaEffect {
+            handled: true,
+            ..SurfaceDeltaEffect::default()
+        };
+        if removed {
+            let prev_wb = self.calc_state_key_wbs.remove(key);
+            if key.trim() == CALC_STATUS_STATE_KEY || key.trim() == "calc" {
+                // `owo-calcd` publishes a single `calc.status` key; its removal means the daemon
+                // disconnected, so EVERY cached Calc workbook must become stale/read-only.
+                for view in self.calc_views.values_mut() {
+                    view.set_stale(
+                        true,
+                        Some("OFFLINE — owo-calcd disconnected (read-only)".to_owned()),
+                    );
+                    effect.upsert_tiles.push(calc_tile_projection(view));
+                }
+            } else if let Some(prev_wb) = prev_wb {
+                if !self.calc_state_key_wbs.values().any(|v| v == &prev_wb) {
+                    if let Some(view) = self.calc_views.get_mut(&prev_wb) {
+                        view.set_stale(
+                            true,
+                            Some("OFFLINE — owo-calcd disconnected (read-only)".to_owned()),
+                        );
+                        effect.upsert_tiles.push(calc_tile_projection(view));
+                    }
+                }
+            }
+            return effect;
+        }
+        let Some(obj) = payload else {
+            return effect;
+        };
+        let within_budget = serde_json::to_vec(obj)
+            .map(|b| b.len() <= CALC_STATE_MAX_BYTES)
+            .unwrap_or(false);
+        if !within_budget {
+            return effect;
+        }
+        let Some(wb_id) = extract_calc_wb_id(key, Some(obj)) else {
+            // Daemon is online with no active workbook open yet (`active_wb_id: null`).
+            // Clear any prior launch error without spawning a phantom Left Rail tile.
+            for view in self.calc_views.values_mut() {
+                if view.launch_error.is_some() || view.stale {
+                    view.set_launch_error(None);
+                    view.set_stale(false, None);
+                    effect.upsert_tiles.push(calc_tile_projection(view));
+                    effect
+                        .calc_needs_tab_fetch
+                        .push((view.wb_id.clone(), view.active_tab_id.clone()));
+                }
+            }
+            return effect;
+        };
+        let Some(view) = self.calc_view_or_insert(&wb_id) else {
+            return effect;
+        };
+        let was_stale = view.stale;
+        view.set_stale(false, None);
+        let needs_fetch = view.apply_status_payload(obj) || was_stale;
+        let tab_id = view.active_tab_id.clone();
+        let projection = calc_tile_projection(view);
+        self.calc_state_key_wbs
+            .insert(key.to_owned(), wb_id.clone());
+        effect.upsert_tiles.push(projection);
+        if needs_fetch {
+            effect.calc_needs_tab_fetch.push((wb_id.clone(), tab_id));
+        }
+        // Any other previously-stale cached Calc workbooks also recover when `owo-calcd` returns.
+        for (other_id, other_view) in &mut self.calc_views {
+            if other_id != &wb_id && (other_view.stale || other_view.launch_error.is_some()) {
+                other_view.set_launch_error(None);
+                other_view.set_stale(false, None);
+                effect.upsert_tiles.push(calc_tile_projection(other_view));
+                effect
+                    .calc_needs_tab_fetch
+                    .push((other_id.clone(), other_view.active_tab_id.clone()));
+            }
         }
         effect
     }
@@ -948,6 +1205,53 @@ impl SurfaceRegistry {
     }
 }
 
+/// Projects a Calc workbook view onto a Left Rail `CAL` tile.
+///
+/// Status discipline (`#711`):
+/// - `SessionStatus::Error` (red pip) is reserved strictly for daemon launch failures (`⌘N ×2` retries launch).
+/// - `SessionStatus::NeedsAttention` (amber pip) signals in-sheet formula errors (`⌘N ×2` focuses running tile).
+#[must_use]
+pub fn calc_tile_projection(view: &CalcViewState) -> SurfaceTileProjection {
+    let (status, subtitle, disconnected) = if view.launch_error.is_some() {
+        (SessionStatus::Error, "daemon error".to_owned(), true)
+    } else if view.stale {
+        (SessionStatus::Idle, "offline (read-only)".to_owned(), true)
+    } else if view.error_count > 0 {
+        (
+            SessionStatus::NeedsAttention,
+            format!("{} formula err", view.error_count),
+            false,
+        )
+    } else {
+        let sub = view
+            .active_kpi
+            .as_deref()
+            .map(|k| format!("= {k}"))
+            .unwrap_or_else(|| view.active_tab_title.clone());
+        (SessionStatus::Running, sub, false)
+    };
+    SurfaceTileProjection {
+        id: view.session_id(),
+        title: if view.workbook_title.trim().is_empty() {
+            view.wb_id.clone()
+        } else {
+            view.workbook_title.clone()
+        },
+        subtitle,
+        host: "calc".to_owned(),
+        agent_type: "calc".to_owned(),
+        kind: SessionKind::Calc,
+        status,
+        link_state: if disconnected {
+            SessionLinkState::Disconnected
+        } else {
+            SessionLinkState::Connected
+        },
+        disconnected,
+        monogram: "CAL".to_owned(),
+    }
+}
+
 /// Projects a print view onto a generic left-rail tile.
 #[must_use]
 pub fn print_tile_projection(view: &PrintViewState) -> SurfaceTileProjection {
@@ -1080,6 +1384,51 @@ fn registered_tile_projection(
     }
 }
 
+fn calc_context_descriptor(wb_id: &str, view: Option<&CalcViewState>) -> SurfaceContextDescriptor {
+    if let Some(cv) = view {
+        let badge = if cv.launch_error.is_some() {
+            "ERROR".to_owned()
+        } else if cv.stale {
+            "OFFLINE".to_owned()
+        } else if cv.error_count > 0 {
+            format!("{} ERR", cv.error_count)
+        } else {
+            "CALC".to_owned()
+        };
+        let summary = cv
+            .active_kpi
+            .as_deref()
+            .map(|k| format!("{} · = {k}", cv.active_tab_title))
+            .unwrap_or_else(|| cv.active_tab_title.clone());
+        SurfaceContextDescriptor {
+            key: format!("calc:{wb_id}"),
+            title: cv.workbook_title.clone(),
+            badge,
+            status_summary: summary,
+            temps_line: None,
+            tool_hints: vec![
+                "calc.status".to_owned(),
+                "calc.tab_get".to_owned(),
+                "calc.tab_edit".to_owned(),
+                "calc.eval".to_owned(),
+            ],
+            device_id: wb_id.to_owned(),
+            ams_slots: Vec::new(),
+        }
+    } else {
+        SurfaceContextDescriptor {
+            key: format!("calc:{wb_id}"),
+            title: wb_id.to_owned(),
+            badge: "OFFLINE".to_owned(),
+            status_summary: "offline · waiting for owo-calcd".to_owned(),
+            temps_line: None,
+            tool_hints: vec!["calc.status".to_owned()],
+            device_id: wb_id.to_owned(),
+            ams_slots: Vec::new(),
+        }
+    }
+}
+
 fn print_context_descriptor(
     device_id: &str,
     view: Option<&PrintViewState>,
@@ -1202,13 +1551,25 @@ fn is_print_state_key(service_id: Option<&str>, key: &str) -> bool {
         && (trimmed == "print" || trimmed.starts_with("print."))
 }
 
+fn is_calc_state_key(service_id: Option<&str>, key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed == "applied_config" || trimmed.ends_with(".applied_config") {
+        return false;
+    }
+    matches!(service_id, None | Some("calc"))
+        && (trimmed == "calc" || trimmed.starts_with("calc."))
+}
+
 fn is_external_session_state_key(service_id: Option<&str>, key: &str) -> bool {
     let trimmed = key.trim();
     if trimmed == OSRS_SESSION_STATE_KEY {
         return matches!(service_id, None | Some("osrs"));
     }
-    if let Some(svc) =
-        service_id.filter(|s| !s.is_empty() && !is_core_infra_service(s) && *s != "print")
+    if is_calc_state_key(service_id, trimmed) {
+        return false;
+    }
+    if let Some(svc) = service_id
+        .filter(|s| !s.is_empty() && !is_core_infra_service(s) && *s != "print" && *s != "calc")
     {
         return trimmed == format!("{svc}.session");
     }
@@ -1231,7 +1592,10 @@ fn is_core_infra_service(service_id: &str) -> bool {
 pub const fn kind_is_registered_surface(kind: &SessionKind) -> bool {
     matches!(
         kind,
-        SessionKind::Print | SessionKind::ExternalApp(_) | SessionKind::RegisteredSurface(_)
+        SessionKind::Print
+            | SessionKind::Calc
+            | SessionKind::ExternalApp(_)
+            | SessionKind::RegisteredSurface(_)
     )
 }
 
@@ -1564,6 +1928,127 @@ mod tests {
         assert!(!effect.handled);
         assert!(effect.upsert_tiles.is_empty());
         assert!(registry.print_views().is_empty());
+    }
+
+    #[test]
+    fn calc_state_keys_never_hijacked_as_external_app() -> Result<(), Box<dyn std::error::Error>> {
+        assert!(!is_external_session_state_key(Some("calc"), "calc.session"));
+        assert!(!is_external_session_state_key(Some("calc"), "calc.status"));
+        assert!(is_external_session_state_key(Some("osrs"), "osrs.session"));
+
+        let mut registry = SurfaceRegistry::new();
+        let status_payload = json!({
+            "service_id": "calc",
+            "active_wb_id": "scratch",
+            "active_wb_title": "Budget",
+            "active_tab_id": "main",
+            "active_tab_title": "main",
+            "workbook_rev": 1,
+            "tab_rev": 2,
+            "eval_rev": 2,
+            "error_count": 1,
+            "active_kpi": "42"
+        })
+        .as_object()
+        .cloned()
+        .ok_or("calc status payload")?;
+        let eff = registry.apply_state_delta(
+            Some("calc"),
+            "calc.status",
+            false,
+            Some(&status_payload),
+        );
+        assert!(eff.handled);
+        assert_eq!(eff.upsert_tiles.len(), 1);
+        assert_eq!(eff.upsert_tiles[0].id, "calc:scratch");
+        assert_eq!(eff.upsert_tiles[0].kind, SessionKind::Calc);
+        assert_eq!(eff.upsert_tiles[0].monogram, "CAL");
+        assert_eq!(eff.upsert_tiles[0].status, SessionStatus::NeedsAttention);
+        assert!(!registry.has_docked_surfaces());
+        assert_eq!(
+            eff.calc_needs_tab_fetch,
+            vec![("scratch".to_owned(), "main".to_owned())]
+        );
+
+        let caps = SurfaceRegistry::capabilities_for_kind(&SessionKind::Calc);
+        assert!(caps.provides_context);
+        assert!(!caps.docks_stage);
+        assert!(!caps.accepts_pty_input);
+
+        // calc.session also routes to SessionKind::Calc, NEVER ExternalApp("calc").
+        let eff_session = registry.apply_state_delta(
+            Some("calc"),
+            "calc.session",
+            false,
+            Some(&status_payload),
+        );
+        assert!(eff_session.handled);
+        assert_eq!(eff_session.upsert_tiles[0].kind, SessionKind::Calc);
+        assert!(!registry.has_docked_surfaces());
+
+        // Daemon launch failure maps strictly to SessionStatus::Error (red).
+        if let Some(view) = registry.calc_view_mut("scratch") {
+            view.set_launch_error(Some("spawn failed".to_owned()));
+        }
+        let err_tile = registry
+            .tile_projection_for_calc("scratch")
+            .ok_or("calc tile")?;
+        assert_eq!(err_tile.status, SessionStatus::Error);
+
+        // Nearest neighbor: osrs.session STILL routes to SessionKind::ExternalApp("osrs").
+        let osrs = osrs_payload("osrs:main", true)?;
+        let osrs_eff =
+            registry.apply_state_delta(Some("osrs"), "osrs.session", false, Some(&osrs));
+        assert_eq!(
+            osrs_eff.upsert_tiles[0].kind,
+            SessionKind::ExternalApp("osrs".to_owned())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn calc_multi_workbook_disconnect_snapshot_reconcile_and_cap_enforcement(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut registry = SurfaceRegistry::new();
+        let wb1 = json!({
+            "active_wb_id": "scratch", "active_tab_id": "main", "tab_rev": 1, "eval_rev": 1
+        })
+        .as_object()
+        .cloned()
+        .ok_or("wb1")?;
+        let wb2 = json!({
+            "active_wb_id": "budget", "active_tab_id": "main", "tab_rev": 1, "eval_rev": 1
+        })
+        .as_object()
+        .cloned()
+        .ok_or("wb2")?;
+        let _ = registry.apply_state_delta(Some("calc"), "calc.status", false, Some(&wb1));
+        let _ = registry.apply_state_delta(Some("calc"), "calc.status", false, Some(&wb2));
+        assert!(registry.calc_view("scratch").is_some_and(|v| !v.stale));
+        assert!(registry.calc_view("budget").is_some_and(|v| !v.stale));
+
+        // Empty snapshot reconciliation marks ALL open Calc views stale and propagates tile upserts.
+        let rec = registry.reconcile_snapshot_keys(&HashSet::new());
+        assert!(registry.calc_view("scratch").is_some_and(|v| v.stale));
+        assert!(registry.calc_view("budget").is_some_and(|v| v.stale));
+        assert!(rec.upsert_tiles.iter().any(|t| t.id == "calc:scratch" && t.disconnected));
+        assert!(rec.upsert_tiles.iter().any(|t| t.id == "calc:budget" && t.disconnected));
+
+        // When owo-calcd comes back with budget active, BOTH budget and scratch clear stale & queue resync.
+        let back = registry.apply_state_delta(Some("calc"), "calc.status", false, Some(&wb2));
+        assert!(registry.calc_view("scratch").is_some_and(|v| !v.stale));
+        assert!(registry.calc_view("budget").is_some_and(|v| !v.stale));
+        assert!(back.calc_needs_tab_fetch.iter().any(|(id, _)| id == "scratch"));
+        assert!(back.calc_needs_tab_fetch.iter().any(|(id, _)| id == "budget"));
+
+        // Cap enforcement: MAX_CALC_VIEWS (32) cannot be bypassed via calc_view_or_insert or insert_calc_view.
+        let mut capped = SurfaceRegistry::new();
+        for i in 0..MAX_CALC_VIEWS {
+            assert!(capped.calc_view_or_insert(&format!("wb_{i}")).is_some());
+        }
+        assert!(capped.calc_view_or_insert("wb_overflow").is_none());
+        assert!(!capped.insert_calc_view(CalcViewState::new("wb_overflow")));
+        Ok(())
     }
 
     #[test]

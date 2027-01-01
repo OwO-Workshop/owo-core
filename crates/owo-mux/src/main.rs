@@ -2563,6 +2563,13 @@ mod macos_window {
                 | "x"
                 | "v"
                 | "c"
+                | "t"
+                | "w"
+                | "["
+                | "]"
+                | "l"
+                | "j"
+                | "z"
                 | "+"
                 | "="
                 | "-"
@@ -6850,11 +6857,15 @@ mod tests {
         }
         for key in [
             "m", "k", "n", "u", "b", "r", "/", ",", "p", "f", "g", "a", "x", "v", "c", "1", "9",
-            "q",
+            "q", "t", "w", "[", "]", "l", "j", "z",
         ] {
             assert!(
                 macos_window::should_intercept_cmd_key_equivalent(0, key, true),
                 "Cmd+{key} must be intercepted by OwoMuxView"
+            );
+            assert!(
+                !macos_window::should_intercept_cmd_key_equivalent(0, key, false),
+                "plain {key} without Cmd must not be intercepted"
             );
         }
         assert!(

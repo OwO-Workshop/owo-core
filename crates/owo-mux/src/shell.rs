@@ -461,6 +461,23 @@ pub enum SpeakShellAction {
     MeetingStop,
 }
 
+/// Queued `owo-calcd` RPC intent drained via [`crate::mux_controller::ControlEffect::Calc`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CalcShellAction {
+    TabGet {
+        wb_id: String,
+        tab_id: String,
+    },
+    TabEdit {
+        wb_id: String,
+        tab_id: String,
+        text: String,
+        expected_tab_rev: u64,
+        client_edit_seq: u64,
+        idempotency_key: String,
+    },
+}
+
 /// Hard character cap for secret-redacted prompts emitted on `mux.prompt_submitted`.
 pub const MAX_MUX_PROMPT_SUMMARY_CHARS: usize = 80;
 
@@ -1625,6 +1642,7 @@ pub(crate) struct MuxOutbox {
     pub(crate) buddy_actions: Vec<BuddyShellAction>,
     pub(crate) monitor_actions: Vec<crate::monitor_wire::MonitorAction>,
     pub(crate) speak_actions: Vec<SpeakShellAction>,
+    pub(crate) calc_actions: Vec<CalcShellAction>,
     pub(crate) config_undo_actions: Vec<ConfigUndoAction>,
     pub(crate) mux_buddy_events: Vec<MuxBuddyEvent>,
     pub(crate) refresh: Option<RefreshRequest>,
@@ -3213,7 +3231,26 @@ impl BoringShell {
                 return MuxCursorKind::IBeam;
             }
         }
-        if self.any_overlay_open() || !self.active_accepts_pty_input() {
+        if self.any_overlay_open() {
+            return MuxCursorKind::Arrow;
+        }
+        if self.active_is_calc_surface() {
+            let pane = self.terminal_pane_rect(viewport);
+            let show_banner = self
+                .active_calc_view()
+                .is_some_and(|v| v.stale || v.launch_error.is_some());
+            let geom = crate::calc_view::compute_calc_pane_geometry(pane, show_banner);
+            let ed = geom.editor_rect;
+            if pt.0 >= ed.x
+                && pt.0 < ed.x + ed.width
+                && pt.1 >= ed.y
+                && pt.1 < ed.y + ed.height
+            {
+                return MuxCursorKind::IBeam;
+            }
+            return MuxCursorKind::Arrow;
+        }
+        if !self.active_accepts_pty_input() {
             return MuxCursorKind::Arrow;
         }
         if self.terminal().surface().hovered_link().is_some() {
@@ -3323,6 +3360,12 @@ impl BoringShell {
             return self
                 .active_helper_editor()
                 .selected_text()
+                .map(str::to_owned);
+        }
+        if self.calc_editor_has_key_focus() {
+            return self
+                .active_calc_view()
+                .and_then(|v| v.editor.selected_text())
                 .map(str::to_owned);
         }
         self.terminal_copy_selection()
@@ -3499,6 +3542,9 @@ impl BoringShell {
         } else if is_paste && self.any_overlay_open() {
             Ok("paste:blocked".to_owned())
         } else if !self.any_overlay_open() {
+            if self.active_is_calc_surface() {
+                return Ok(self.apply_calc_text_input(text, is_paste));
+            }
             if self.active_is_print_surface() {
                 return Ok(format!("{prefix}:print_readonly"));
             }
@@ -3512,7 +3558,7 @@ impl BoringShell {
     }
 
     /// Cuts and returns the active text selection for clipboard cut (`Cmd+X`) across
-    /// Left Rail inline rename, Session Picker name, Helper modal, or Contextual Agent terminal.
+    /// Left Rail inline rename, Session Picker name, Helper modal, Calc editor, or Contextual Agent terminal.
     pub fn cut_selection(&mut self) -> Option<String> {
         if let Some(edit) = self.left_rail.inline_edit_mut() {
             return edit.editor.cut_selection();
@@ -3528,6 +3574,17 @@ impl BoringShell {
         }
         if self.is_helper_modal_open() {
             return self.helper_editor.cut_selection();
+        }
+        if self.calc_editor_has_key_focus() {
+            let wb_id = self.active_calc_wb_id()?.to_owned();
+            let removed = self
+                .surfaces
+                .calc_view_mut(&wb_id)
+                .and_then(|v| v.editor.cut_selection().ok())
+                .flatten()?;
+            self.flush_pending_calc_edit(&wb_id);
+            self.anim_dirty = true;
+            return Some(removed);
         }
         None
     }
@@ -4504,6 +4561,15 @@ impl BoringShell {
             {
                 self.dismiss_print_device_locally(dev_id);
             }
+        } else if matches!(kind, Some(SessionKind::Calc))
+            || sid.starts_with(crate::calc_view::CALC_SESSION_ID_PREFIX)
+        {
+            if let Some(wb_id) = sid
+                .strip_prefix(crate::calc_view::CALC_SESSION_ID_PREFIX)
+                .filter(|w| !w.is_empty())
+            {
+                self.surfaces.remove_calc_workbook(wb_id);
+            }
         } else {
             self.lock_outbox()
                 .pty_actions
@@ -5106,8 +5172,12 @@ impl BoringShell {
         }
     }
 
-    /// Surfaces a component launch failure reported asynchronously by `owod` into the Helper log.
+    /// Surfaces a component launch failure reported asynchronously by `owod` into the Helper log
+    /// (and marks the `CAL` left-rail tile with `SessionStatus::Error` when `owo-calcd` fails).
     pub fn push_helper_plugin_launch_error(&mut self, service_id: &str, message: &str) {
+        if service_id.eq_ignore_ascii_case("calc") {
+            self.set_calc_daemon_launch_error(message);
+        }
         if self.active_overlay == ActiveOverlay::HelperModal {
             self.push_helper_line(
                 HelperLogKind::Err,
@@ -5662,6 +5732,16 @@ impl BoringShell {
     /// for `owod` `service.call` dispatch.
     pub fn take_speak_actions(&mut self) -> Vec<SpeakShellAction> {
         std::mem::take(&mut self.lock_outbox().speak_actions)
+    }
+
+    /// Drains queued `owo-calcd` RPC intents for `owod` `service.call` dispatch.
+    pub fn take_calc_actions(&mut self) -> Vec<CalcShellAction> {
+        std::mem::take(&mut self.lock_outbox().calc_actions)
+    }
+
+    /// Enqueues an `owo-calcd` RPC intent onto the shell outbox.
+    pub(crate) fn queue_calc_action(&mut self, action: CalcShellAction) {
+        self.lock_outbox().calc_actions.push(action);
     }
 
     /// Drains queued Settings `Undo` / `Rollback` actions for `owod` `config.undo` / `config.rollback`.
@@ -6963,6 +7043,299 @@ impl BoringShell {
         self.surfaces.print_views().get(device_id)
     }
 
+    /// Returns the active Calc workbook ID when a `SessionKind::Calc` tile is focused.
+    #[must_use]
+    pub fn active_calc_wb_id(&self) -> Option<&str> {
+        self.left_rail
+            .active_session()
+            .filter(|s| s.kind == SessionKind::Calc)
+            .and_then(|s| s.id.strip_prefix(crate::calc_view::CALC_SESSION_ID_PREFIX))
+            .filter(|id| !id.is_empty())
+    }
+
+    /// Returns the active [`crate::calc_view::CalcViewState`] when a `calc:<wb_id>` tile is focused.
+    #[must_use]
+    pub fn active_calc_view(&self) -> Option<&crate::calc_view::CalcViewState> {
+        let wb_id = self.active_calc_wb_id()?;
+        self.surfaces.calc_view(wb_id)
+    }
+
+    /// Marks every cached Calc workbook stale (`owod` offline) or resyncs on reconnect.
+    pub fn set_calc_hub_offline(&mut self, offline: bool, reason: Option<String>) {
+        let mut to_sync = Vec::new();
+        let mut tiles = Vec::new();
+        for view in self.surfaces.calc_views_mut().values_mut() {
+            view.set_stale(offline, reason.clone());
+            tiles.push(crate::surface_registry::calc_tile_projection(view));
+            if !offline {
+                to_sync.push((view.wb_id.clone(), view.active_tab_id.clone()));
+            }
+        }
+        for tile in tiles {
+            let _ = self.left_rail.upsert_surface_tile(tile);
+        }
+        for (wb_id, tab_id) in to_sync {
+            self.lock_outbox()
+                .calc_actions
+                .push(CalcShellAction::TabGet { wb_id, tab_id });
+        }
+        self.anim_dirty = true;
+    }
+
+    /// Records a daemon launch failure on the Calc tile so Left Rail shows `SessionStatus::Error` (red)
+    /// and `⌘N ×2` retries launch (distinct from `NeedsAttention` amber formula errors).
+    pub fn set_calc_daemon_launch_error(&mut self, message: &str) {
+        let wb_id = self
+            .active_calc_wb_id()
+            .unwrap_or(crate::calc_view::DEFAULT_CALC_WB_ID)
+            .to_owned();
+        let Some(tile) = self.surfaces.calc_view_or_insert(&wb_id).map(|view| {
+            view.set_launch_error(Some(message.to_owned()));
+            crate::surface_registry::calc_tile_projection(view)
+        }) else {
+            return;
+        };
+        let _ = self.left_rail.upsert_surface_tile(tile);
+        self.anim_dirty = true;
+    }
+
+    fn sync_calc_visible_lines_for_viewport(&mut self, viewport: (u32, u32)) {
+        if viewport.0 == 0 || viewport.1 == 0 {
+            return;
+        }
+        let Some(wb_id) = self.active_calc_wb_id().map(str::to_owned) else {
+            return;
+        };
+        let layout = compute_v16_layout(viewport.0, viewport.1, self.right_panel.is_open);
+        let [cx, cy, cw, ch] = layout.terminal;
+        let pane = Rect::new(cx, cy, cw, ch);
+        if let Some(view) = self.surfaces.calc_view_mut(&wb_id) {
+            let geom = crate::calc_view::compute_calc_pane_geometry(
+                pane,
+                view.stale || view.launch_error.is_some(),
+            );
+            view.editor.set_visible_lines(geom.visible_lines);
+        }
+    }
+
+    fn sync_active_calc_visible_lines(&mut self) {
+        self.sync_calc_visible_lines_for_viewport(self.last_viewport);
+    }
+
+    /// Applies an authoritative `calc.workbook_open` reply, upserting the `SessionKind::Calc` tile.
+    pub fn apply_calc_workbook_open_result(
+        &mut self,
+        wb_id: &str,
+        result: Result<&serde_json::Map<String, Value>, &str>,
+    ) {
+        match result {
+            Ok(map) => {
+                let effective_id = map
+                    .get("wb_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(wb_id)
+                    .to_owned();
+                let Some((tile, canonical_wb_id, tab_id)) =
+                    self.surfaces.calc_view_or_insert(&effective_id).map(|view| {
+                        view.set_stale(false, None);
+                        view.apply_workbook_open_payload(map);
+                        (
+                            crate::surface_registry::calc_tile_projection(view),
+                            view.wb_id.clone(),
+                            view.active_tab_id.clone(),
+                        )
+                    })
+                else {
+                    return;
+                };
+                let sid = tile.id.clone();
+                let _ = self.left_rail.upsert_surface_tile(tile);
+                let _ = self.request_selection(SessionIntent::Select(sid));
+                self.lock_outbox().calc_actions.push(CalcShellAction::TabGet {
+                    wb_id: canonical_wb_id,
+                    tab_id,
+                });
+                self.anim_dirty = true;
+            }
+            Err(err) => {
+                self.set_calc_daemon_launch_error(err);
+            }
+        }
+    }
+
+    /// Applies an authoritative `calc.tab_get` reply, reconciling source & evaluated lines cleanly.
+    pub fn apply_calc_tab_get_result(
+        &mut self,
+        wb_id: &str,
+        result: Result<&serde_json::Map<String, Value>, &str>,
+    ) {
+        match result {
+            Ok(map) => {
+                let Some((tile, canonical_wb_id, still_dirty)) =
+                    self.surfaces.calc_view_or_insert(wb_id).map(|view| {
+                        view.set_stale(false, None);
+                        let still_dirty = view.apply_tab_get_payload(map);
+                        (
+                            crate::surface_registry::calc_tile_projection(view),
+                            view.wb_id.clone(),
+                            still_dirty,
+                        )
+                    })
+                else {
+                    return;
+                };
+                let _ = self.left_rail.upsert_surface_tile(tile);
+                if still_dirty {
+                    self.flush_pending_calc_edit(&canonical_wb_id);
+                }
+                self.anim_dirty = true;
+            }
+            Err(_) => {
+                self.anim_dirty = true;
+            }
+        }
+    }
+
+    /// Applies an authoritative `calc.tab_edit` reply (or handles CAS conflict / timeout cleanly).
+    pub fn apply_calc_tab_edit_result(
+        &mut self,
+        wb_id: &str,
+        tab_id: &str,
+        client_edit_seq: u64,
+        result: Result<&serde_json::Map<String, Value>, (owo_ctl::ErrorCode, &str)>,
+    ) {
+        match result {
+            Ok(map) => {
+                let Some((tile, canonical_wb_id, still_dirty)) =
+                    self.surfaces.calc_view_or_insert(wb_id).map(|view| {
+                        view.set_stale(false, None);
+                        view.apply_tab_edit_ack(client_edit_seq, map);
+                        (
+                            crate::surface_registry::calc_tile_projection(view),
+                            view.wb_id.clone(),
+                            view.editor.is_dirty(),
+                        )
+                    })
+                else {
+                    return;
+                };
+                let _ = self.left_rail.upsert_surface_tile(tile);
+                if still_dirty {
+                    self.flush_pending_calc_edit(&canonical_wb_id);
+                }
+                self.anim_dirty = true;
+            }
+            Err((code, _msg)) => {
+                let needs_resync = matches!(
+                    code,
+                    owo_ctl::ErrorCode::Conflict | owo_ctl::ErrorCode::Timeout
+                );
+                if let Some(view) = self.surfaces.calc_view_mut(wb_id) {
+                    view.editor.clear_in_flight_edit(client_edit_seq);
+                    if needs_resync {
+                        view.mark_needs_force_resync();
+                    }
+                }
+                if needs_resync {
+                    // Check destination state via `calc.tab_get` before retrying any edit (`RULE-037`).
+                    self.lock_outbox().calc_actions.push(CalcShellAction::TabGet {
+                        wb_id: wb_id.to_owned(),
+                        tab_id: tab_id.to_owned(),
+                    });
+                }
+                self.anim_dirty = true;
+            }
+        }
+    }
+
+    fn flush_pending_calc_edit(&mut self, wb_id: &str) {
+        let Some((tab_id, pending)) = self.surfaces.calc_view_mut(wb_id).and_then(|v| {
+            let pending = v.editor.begin_in_flight_edit()?;
+            Some((v.active_tab_id.clone(), pending))
+        }) else {
+            return;
+        };
+        let idempotency_key = owo_ctl::generate_idempotency_key("mux-calc");
+        self.lock_outbox().calc_actions.push(CalcShellAction::TabEdit {
+            wb_id: wb_id.to_owned(),
+            tab_id,
+            text: pending.submitted_text,
+            expected_tab_rev: pending.base_tab_rev,
+            client_edit_seq: pending.client_edit_seq,
+            idempotency_key,
+        });
+    }
+
+    fn calc_editor_has_key_focus(&self) -> bool {
+        self.active_is_calc_surface()
+            && !self.any_overlay_open()
+            && self.left_rail.inline_edit().is_none()
+            && self.focused_contextual_slot().is_none()
+            && !matches!(
+                self.focused_panel,
+                Some(PanelFocus::LeftRail | PanelFocus::RightPanel)
+            )
+    }
+
+    fn apply_calc_text_input(&mut self, text: &str, is_paste: bool) -> String {
+        self.set_focused_panel(Some(PanelFocus::Center));
+        self.focused_id = Some("calc_editor_viewport".to_owned());
+        let prefix = if is_paste { "paste" } else { "text" };
+        self.apply_calc_editor_edit_with_sep(prefix, ":", |ed| ed.insert_str(text))
+    }
+
+    fn apply_calc_editor_edit<F>(&mut self, action_tag: &str, edit_fn: F) -> String
+    where
+        F: FnOnce(
+            &mut crate::calc_view::CalcEditorState,
+        ) -> Result<u64, crate::calc_view::CalcEditRejection>,
+    {
+        self.apply_calc_editor_edit_with_sep(action_tag, "->", edit_fn)
+    }
+
+    fn apply_calc_editor_edit_with_sep<F>(
+        &mut self,
+        action_tag: &str,
+        sep: &str,
+        edit_fn: F,
+    ) -> String
+    where
+        F: FnOnce(
+            &mut crate::calc_view::CalcEditorState,
+        ) -> Result<u64, crate::calc_view::CalcEditRejection>,
+    {
+        self.sync_active_calc_visible_lines();
+        let Some(wb_id) = self.active_calc_wb_id().map(str::to_owned) else {
+            return format!("{action_tag}{sep}calc_no_workbook");
+        };
+        let result = {
+            let Some(view) = self.surfaces.calc_view_mut(&wb_id) else {
+                return format!("{action_tag}{sep}calc_no_view");
+            };
+            let seq_before = view.editor.client_edit_seq();
+            edit_fn(&mut view.editor).map(|seq_after| seq_after > seq_before)
+        };
+        match result {
+            Ok(mutated) => {
+                if mutated {
+                    self.flush_pending_calc_edit(&wb_id);
+                    self.anim_dirty = true;
+                }
+                format!("{action_tag}{sep}calc_editor")
+            }
+            Err(crate::calc_view::CalcEditRejection::OfflineStale) => {
+                self.anim_dirty = true;
+                format!("{action_tag}{sep}calc_offline_rejected")
+            }
+            Err(_) => {
+                self.anim_dirty = true;
+                format!("{action_tag}{sep}calc_limit_rejected")
+            }
+        }
+    }
+
     /// Returns the owning `service_id` when a `SessionKind::ExternalApp` tile is focused.
     #[must_use]
     pub fn active_external_service_id(&self) -> Option<&str> {
@@ -7179,6 +7552,7 @@ impl BoringShell {
             }
         }
         self.sync_right_panel_context_projection();
+        self.sync_active_calc_visible_lines();
         resized
     }
 
@@ -7200,6 +7574,16 @@ impl BoringShell {
             let _ = self.sync_workspace_slots(false, false);
             return;
         };
+        if self.active_is_calc_surface() {
+            // Wave 2 #711 leaves the 316px 2-tab Right Panel (`Tabs | Agent`) + lazy Contextual
+            // PTY ensure to Wave 5 #717 so focusing a Calc sheet never steals keyboard input into
+            // `RightPanelContext` or eagerly spawns a contextual PTY.
+            if self.right_panel.ctx_agent.is_some() || self.right_panel.ctx_agent_focused {
+                self.clear_active_ctx_agent();
+            }
+            let _ = self.sync_workspace_slots(false, false);
+            return;
+        }
         if !self.active_is_print_surface() {
             self.sync_registered_context_agent(&descriptor);
             let _ = self.sync_workspace_slots(true, false);
@@ -9026,6 +9410,13 @@ impl BoringShell {
     }
 
     #[must_use]
+    pub fn active_is_calc_surface(&self) -> bool {
+        self.left_rail
+            .active_session()
+            .is_some_and(|s| s.kind == SessionKind::Calc)
+    }
+
+    #[must_use]
     pub fn active_is_docked_stage(&self) -> bool {
         self.left_rail
             .active_session()
@@ -10806,6 +11197,9 @@ impl BoringShell {
 
         // 3. Center flush Terminal using take_damage() + CachedRowDrawList (#463)
         let [cx, cy, cw, ch] = layout.terminal;
+        if self.active_is_calc_surface() {
+            self.sync_calc_visible_lines_for_viewport((logical_width, logical_height));
+        }
         let center = self.active_center_surface();
         if !matches!(center, crate::surface_registry::CenterSurface::Terminal) {
             self.surfaces.render_center(
@@ -16700,13 +17094,39 @@ impl BoringShell {
                                 .scroll_by_px(delta_px, Rect::new(rp[0], rp[1], rp[2], rp[3]));
                             action = format!("scroll:right_panel={offset:.1}");
                         } else if point_in_v16_rect(layout.terminal, *x, *y) {
-                            self.sync_terminal_surface_rect((logical_width, logical_height));
-                            if let Some(scrolled) = self.scroll_terminal_slot(
-                                TerminalSlotId::Primary,
-                                (*x, *y),
-                                (*dx, *dy),
-                            ) {
-                                action = scrolled;
+                            if self.active_is_calc_surface() && has_dy {
+                                if let Some(wb_id) = self.active_calc_wb_id().map(str::to_owned) {
+                                    let lines = (-*dy).round() as isize;
+                                    let step = if lines == 0 {
+                                        if *dy > 0.0 { -1 } else { 1 }
+                                    } else {
+                                        lines
+                                    };
+                                    let [cx, cy, cw, ch] = layout.terminal;
+                                    let pane = Rect::new(cx, cy, cw, ch);
+                                    if let Some(view) = self.surfaces.calc_view_mut(&wb_id) {
+                                        let geom = crate::calc_view::compute_calc_pane_geometry(
+                                            pane,
+                                            view.stale || view.launch_error.is_some(),
+                                        );
+                                        view.editor.set_visible_lines(geom.visible_lines);
+                                        view.editor.scroll_by_lines(step);
+                                        action = format!(
+                                            "scroll:calc={}",
+                                            view.editor.scroll_top_line()
+                                        );
+                                        self.anim_dirty = true;
+                                    }
+                                }
+                            } else {
+                                self.sync_terminal_surface_rect((logical_width, logical_height));
+                                if let Some(scrolled) = self.scroll_terminal_slot(
+                                    TerminalSlotId::Primary,
+                                    (*x, *y),
+                                    (*dx, *dy),
+                                ) {
+                                    action = scrolled;
+                                }
                             }
                         }
                     }
@@ -17726,6 +18146,37 @@ impl BoringShell {
                             return self.focus_print_picker_entry(&dev_id);
                         }
                     }
+                    // If a live `SessionKind::Calc` tile already exists and is NOT in daemon-launch
+                    // `SessionStatus::Error` (including `NeedsAttention` amber formula errors),
+                    // focus it; daemon-launch `Error` tiles fall through to retry launch (`#711`).
+                    if plugin.service_id.eq_ignore_ascii_case("calc") {
+                        let existing_calc_sid = self
+                            .left_rail
+                            .sessions()
+                            .iter()
+                            .find(|s| {
+                                s.kind == SessionKind::Calc
+                                    && s.status != SessionStatus::Error
+                                    && !s.disconnected
+                            })
+                            .map(|s| s.id.clone());
+                        if let Some(calc_sid) = existing_calc_sid {
+                            if self.request_selection(SessionIntent::Select(calc_sid.clone())) {
+                                return format!("session_picker:focus:{calc_sid}");
+                            }
+                            return format!("session_picker:focus_blocked:{calc_sid}");
+                        }
+                        self.lock_outbox()
+                            .pty_actions
+                            .push(PtyShellAction::LaunchPlugin {
+                                service_id: plugin.service_id.clone(),
+                                action: plugin
+                                    .launch_action
+                                    .clone()
+                                    .or_else(|| Some("workbook_open".to_owned())),
+                            });
+                        return format!("session_picker:plugin:{}", plugin.service_id);
+                    }
                     // If a live/in-flight docked ExternalApp tile (e.g. `osrs:*`) already exists,
                     // focus it; errored tiles fall through to retry `launch`.
                     let existing_ext_sid = self
@@ -18179,6 +18630,12 @@ impl BoringShell {
                     return format!("chord:cmd+/->settings:{}", self.settings.is_open);
                 }
                 "b" | "\\" => {
+                    // ⇧⌘B matches strictly before bare ⌘B (`#711` / Wave 5 `#717` seam).
+                    let chord = if key == "b" && has_shift {
+                        "chord:cmd+shift+b"
+                    } else {
+                        "chord:cmd+b"
+                    };
                     self.flash_keycap(KeybarKeyId::CmdB, now_ms);
                     self.right_panel.toggle_open();
                     if !self.right_panel.is_open {
@@ -18188,7 +18645,7 @@ impl BoringShell {
                         }
                     }
                     let _ = self.sync_workspace_slots(true, false);
-                    return format!("chord:cmd+b->right_panel:{}", self.right_panel.is_open);
+                    return format!("{chord}->right_panel:{}", self.right_panel.is_open);
                 }
                 "f" if has_shift => {
                     self.top_bar.close_popovers();
@@ -18335,6 +18792,32 @@ impl BoringShell {
                         .session_picker_name_editor
                         .delete_to_line_start(max_cols);
                     return "chord:cmd+backspace->session_picker_delete_line_start".to_owned();
+                }
+                "a" if self.calc_editor_has_key_focus() && !has_shift => {
+                    if let Some(wb_id) = self.active_calc_wb_id().map(str::to_owned) {
+                        if let Some(view) = self.surfaces.calc_view_mut(&wb_id) {
+                            view.editor.select_all();
+                            self.anim_dirty = true;
+                        }
+                    }
+                    return "chord:cmd+a->calc_select_all".to_owned();
+                }
+                "c" if self.calc_editor_has_key_focus() && !has_shift => {
+                    if let Some(sel) = self
+                        .active_calc_view()
+                        .and_then(|v| v.editor.selected_text())
+                        .map(str::to_owned)
+                    {
+                        self.lock_outbox().clipboard_copy = Some(sel);
+                    }
+                    return "chord:cmd+c->calc_copy".to_owned();
+                }
+                "x" if self.calc_editor_has_key_focus() && !has_shift => {
+                    if let Some(sel) = self.cut_selection() {
+                        self.lock_outbox().clipboard_copy = Some(sel);
+                        return "chord:cmd+x->calc_cut".to_owned();
+                    }
+                    return "chord:cmd+x->calc_cut_noop".to_owned();
                 }
                 "a" if has_shift && self.terminal_viewport_focused() => {
                     let session = self.active_session_opt();
@@ -18497,6 +18980,25 @@ impl BoringShell {
                             return action;
                         }
                     }
+                    if self.calc_editor_has_key_focus() {
+                        self.sync_active_calc_visible_lines();
+                        if let Some(wb_id) = self.active_calc_wb_id().map(str::to_owned) {
+                            if let Some(view) = self.surfaces.calc_view_mut(&wb_id) {
+                                match dir {
+                                    "left" => view.editor.move_line_start(has_shift),
+                                    "right" => view.editor.move_line_end(has_shift),
+                                    "up" => view.editor.move_doc_start(has_shift),
+                                    _ => view.editor.move_doc_end(has_shift),
+                                }
+                                self.anim_dirty = true;
+                            }
+                        }
+                        return if has_shift {
+                            format!("chord:cmd+shift+{dir}->calc_editor")
+                        } else {
+                            format!("chord:cmd+{dir}->calc_editor")
+                        };
+                    }
                     if has_shift && matches!(dir, "up" | "down") && !self.any_overlay_open() {
                         if self.terminal_viewport_focused() {
                             let direction = if dir == "up" {
@@ -18559,6 +19061,18 @@ impl BoringShell {
                         return action;
                     }
                     return "chord:cmd+enter".to_owned();
+                }
+                d if has_alt
+                    && d.len() == 1
+                    && d.as_bytes()[0].is_ascii_digit()
+                    && d.as_bytes()[0] != b'0'
+                    && self.active_is_calc_surface()
+                    && !self.any_overlay_open() =>
+                {
+                    // ⌥⌘1..9 matches strictly before bare ⌘1..9 so Calc tab jump never collides
+                    // with Left Rail session selection (`#711` / Wave 5 `#717` seam).
+                    let idx = usize::from(d.as_bytes()[0] - b'0');
+                    return format!("chord:alt+cmd+{d}->calc_tab:{idx}");
                 }
                 d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
                     let idx = usize::from(d.as_bytes()[0] - b'0');
@@ -18736,6 +19250,9 @@ impl BoringShell {
                         let sent = self.submit_broadcast_input();
                         return format!("key_tap:enter->broadcast_send:{sent}");
                     }
+                    if self.calc_editor_has_key_focus() {
+                        return self.apply_calc_editor_edit("key_tap:enter", |ed| ed.insert_newline());
+                    }
                     if let Some(slot) = self.active_pty_key_slot() {
                         let _ = self.send_slot_key(slot, TerminalKey::Enter, term_mods, pure_pty);
                         if slot == TerminalSlotId::Primary && !term_mods.any() {
@@ -18830,6 +19347,9 @@ impl BoringShell {
                         );
                         return format!("key_tap:backspace->{}", slot_search_target(slot));
                     }
+                    if self.calc_editor_has_key_focus() {
+                        return self.apply_calc_editor_edit("key_tap:backspace", |ed| ed.backspace());
+                    }
                     if let Some(slot) = self.active_pty_key_slot() {
                         let _ =
                             self.send_slot_key(slot, TerminalKey::Backspace, term_mods, pure_pty);
@@ -18858,6 +19378,10 @@ impl BoringShell {
                         self.helper_focused_chip = None;
                         self.helper_editor.delete_forward();
                         return "key_tap:delete->helper_input".to_owned();
+                    }
+                    if self.calc_editor_has_key_focus() {
+                        return self
+                            .apply_calc_editor_edit("key_tap:delete", |ed| ed.delete_forward());
                     }
                     if let Some(slot) = self.active_pty_key_slot() {
                         let _ = self.send_slot_key(slot, TerminalKey::Delete, term_mods, pure_pty);
@@ -18894,6 +19418,15 @@ impl BoringShell {
                             .move_line_start(max_cols, has_shift);
                         return tag.to_owned();
                     }
+                    if self.calc_editor_has_key_focus() {
+                        if let Some(wb_id) = self.active_calc_wb_id().map(str::to_owned) {
+                            if let Some(view) = self.surfaces.calc_view_mut(&wb_id) {
+                                view.editor.move_line_start(has_shift);
+                                self.anim_dirty = true;
+                            }
+                        }
+                        return "key_tap:home->calc_editor".to_owned();
+                    }
                     if let Some(slot) = self.active_pty_key_slot() {
                         let _ = self.send_slot_key(slot, TerminalKey::Home, term_mods, pure_pty);
                         return format!("key_tap:home->{}", slot_key_target(slot));
@@ -18922,6 +19455,15 @@ impl BoringShell {
                         self.active_helper_editor_mut()
                             .move_line_end(max_cols, has_shift);
                         return tag.to_owned();
+                    }
+                    if self.calc_editor_has_key_focus() {
+                        if let Some(wb_id) = self.active_calc_wb_id().map(str::to_owned) {
+                            if let Some(view) = self.surfaces.calc_view_mut(&wb_id) {
+                                view.editor.move_line_end(has_shift);
+                                self.anim_dirty = true;
+                            }
+                        }
+                        return "key_tap:end->calc_editor".to_owned();
                     }
                     if let Some(slot) = self.active_pty_key_slot() {
                         let _ = self.send_slot_key(slot, TerminalKey::End, term_mods, pure_pty);
@@ -18971,6 +19513,12 @@ impl BoringShell {
                     if self.buddy_picker_target().is_some() {
                         self.cycle_buddy_picker_tab(if has_shift { -1 } else { 1 });
                         return format!("key_tap:tab->buddy_tab:{:?}", self.buddy_picker_tab);
+                    }
+                    if self.calc_editor_has_key_focus() {
+                        if has_shift {
+                            return "key_tap:shift+tab->calc_editor_noop".to_owned();
+                        }
+                        return self.apply_calc_editor_edit("key_tap:tab", |ed| ed.insert_str("  "));
                     }
                     if let Some(slot) = self.active_pty_key_slot() {
                         let _ = self.send_slot_key(slot, TerminalKey::Tab, term_mods, pure_pty);
@@ -19055,6 +19603,21 @@ impl BoringShell {
                             );
                         }
                     }
+                    if self.calc_editor_has_key_focus() {
+                        self.sync_active_calc_visible_lines();
+                        if let Some(wb_id) = self.active_calc_wb_id().map(str::to_owned) {
+                            if let Some(view) = self.surfaces.calc_view_mut(&wb_id) {
+                                match dir {
+                                    "left" => view.editor.move_left(has_shift),
+                                    "right" => view.editor.move_right(has_shift),
+                                    "up" => view.editor.move_up(has_shift),
+                                    _ => view.editor.move_down(has_shift),
+                                }
+                                self.anim_dirty = true;
+                            }
+                        }
+                        return format!("key_tap:{dir}->calc_editor");
+                    }
                     if self.focused_contextual_slot().is_none() {
                         let is_dbl = self.record_arrow_double_tap(dir, false, now_ms);
                         if let Some(action) = self.handle_menu_arrow(dir, false, is_dbl, now_ms) {
@@ -19072,6 +19635,20 @@ impl BoringShell {
                 }
                 "pageup" | "pagedown" => {
                     let is_up = key == "pageup";
+                    if self.calc_editor_has_key_focus() {
+                        self.sync_active_calc_visible_lines();
+                        if let Some(wb_id) = self.active_calc_wb_id().map(str::to_owned) {
+                            if let Some(view) = self.surfaces.calc_view_mut(&wb_id) {
+                                if is_up {
+                                    view.editor.page_up(has_shift);
+                                } else {
+                                    view.editor.page_down(has_shift);
+                                }
+                                self.anim_dirty = true;
+                            }
+                        }
+                        return format!("key_tap:{key}->calc_editor");
+                    }
                     let delta = if is_up { 12 } else { -12 };
                     if let Some(slot) = self.focused_pty_input_slot() {
                         let kind = self.current_key_event_kind();
@@ -20839,6 +21416,30 @@ impl BoringShell {
                 self.reset_visible_contextual_session();
                 "click:ctx_agent_reset".to_owned()
             }
+            "calc_editor_viewport" | "calc_viewport" => {
+                self.set_focused_panel(Some(PanelFocus::Center));
+                self.focused_id = Some("calc_editor_viewport".to_owned());
+                self.sync_calc_visible_lines_for_viewport((logical_width, logical_height));
+                let shift_held = self.shift_held;
+                if let Some(wb_id) = self.active_calc_wb_id().map(str::to_owned) {
+                    let layout = compute_v16_layout(
+                        logical_width,
+                        logical_height,
+                        self.right_panel.is_open,
+                    );
+                    let [cx, cy, cw, ch] = layout.terminal;
+                    let pane = Rect::new(cx, cy, cw, ch);
+                    if let Some(view) = self.surfaces.calc_view_mut(&wb_id) {
+                        if let Some((line, col)) =
+                            crate::calc_view::calc_hit_point_to_caret(pane, view, pt.0, pt.1)
+                        {
+                            view.editor.set_caret(line, col, shift_held);
+                            self.anim_dirty = true;
+                        }
+                    }
+                }
+                "click:calc_editor_viewport".to_owned()
+            }
             "terminal_viewport" | "terminal_pane" => self.handle_terminal_viewport_click(
                 target_id,
                 count,
@@ -21790,6 +22391,10 @@ fn is_non_bouncing_container(id: &str) -> bool {
             | "keybar"
             | "terminal_viewport"
             | "terminal_pane"
+            | "calc_viewport"
+            | "calc_editor_viewport"
+            | "calc_result_gutter"
+            | "calc_status_strip"
             | "ctx_agent_terminal"
             | "helper_terminal"
             | "command_palette"
