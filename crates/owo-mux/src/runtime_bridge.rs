@@ -1173,6 +1173,26 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.shell.persisted_workspace_state()
     }
 
+    pub(crate) fn has_unsynced_print_dismissals(&self) -> bool {
+        self.shell.has_unsynced_print_dismissals()
+    }
+
+    pub(crate) fn print_dismissal_gen(&self) -> u64 {
+        self.shell.print_dismissal_gen()
+    }
+
+    pub(crate) fn persisted_workspace_applied(&self) -> bool {
+        self.shell.persisted_workspace_applied()
+    }
+
+    pub(crate) fn ack_print_dismissal_overrides(&mut self, acked_gen: u64) {
+        self.shell.ack_print_dismissal_overrides(acked_gen);
+    }
+
+    pub(crate) fn mark_startup_workspace_absent(&mut self) {
+        self.shell.mark_startup_workspace_absent();
+    }
+
     /// Captures the default selection and the editable PTY catalog for Control.
     #[must_use]
     pub fn persisted_session_presets_state(&self) -> PersistedSessionPresetsState {
@@ -5203,7 +5223,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
         if let Some(ws_val) = cfg.get("mux.workspace") {
             if let Ok(ws) = serde_json::from_value::<PersistedMuxWorkspace>(ws_val.clone()) {
+                let prev_active = self.shell.left_rail().active_session_id().to_owned();
                 self.shell.apply_persisted_workspace(ws);
+                if self.shell.left_rail().active_session_id() != prev_active {
+                    let _ = self.sync_active_session_scope();
+                }
             }
         }
 
@@ -6249,6 +6273,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
         let (display_snapshot, workspace_snapshot, presets_snapshot, settings_snapshot) =
             self.snapshot_persisted_config(ptyd_seen, pty_list_checked);
+        let print_dismissal_gen = self.shell.print_dismissal_gen();
         OutboundTurn {
             effects,
             clock_now_ms,
@@ -6291,6 +6316,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             remote_host_by_session,
             display_snapshot,
             workspace_snapshot,
+            print_dismissal_gen,
             presets_snapshot,
             settings_snapshot,
         }
@@ -7004,6 +7030,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             config_sync.preserve_unconflicted_pending(&mut live);
         }
         if reset_omitted {
+            self.shell.clear_local_print_dismissal_overrides();
             self.shell
                 .settings_mut()
                 .reset_omitted_generic_defaults(&live);
@@ -7395,6 +7422,7 @@ pub(crate) struct OutboundTurn {
     pub(crate) remote_host_by_session: HashMap<String, String>,
     pub(crate) display_snapshot: PersistedDisplayState,
     pub(crate) workspace_snapshot: Option<PersistedMuxWorkspace>,
+    pub(crate) print_dismissal_gen: u64,
     pub(crate) presets_snapshot: PersistedSessionPresetsState,
     pub(crate) settings_snapshot: BTreeMap<String, Value>,
 }
@@ -8216,7 +8244,11 @@ pub(crate) struct ConfigSyncState {
     pub(crate) preset_edits: Vec<Value>,
     pub(crate) pending_entries: BTreeMap<String, Value>,
     pending_baselines: HashMap<String, Value>,
+    in_flight_keys: HashSet<String>,
     in_flight_superseded: HashSet<String>,
+    pending_print_dismissal_gen: Option<u64>,
+    in_flight_print_dismissal_gen: Option<u64>,
+    acked_print_dismissal_gen: Option<u64>,
     first_dirty_at: Option<u64>,
     last_dirty_at: Option<u64>,
     retry_after: Option<u64>,
@@ -8237,7 +8269,11 @@ impl ConfigSyncState {
             preset_edits: Vec::new(),
             pending_entries: BTreeMap::new(),
             pending_baselines: HashMap::new(),
+            in_flight_keys: HashSet::new(),
             in_flight_superseded: HashSet::new(),
+            pending_print_dismissal_gen: None,
+            in_flight_print_dismissal_gen: None,
+            acked_print_dismissal_gen: None,
             first_dirty_at: None,
             last_dirty_at: None,
             retry_after: None,
@@ -8282,6 +8318,62 @@ impl ConfigSyncState {
 
     pub(crate) fn arm_workspace_baseline(&mut self, ws: PersistedMuxWorkspace) {
         self.last_workspace = Some(ws);
+    }
+
+    pub(crate) fn arm_workspace_baseline_and_seed(
+        &mut self,
+        ws: PersistedMuxWorkspace,
+        seed_write: bool,
+        remote_ws_baseline: Option<&Value>,
+        print_dismissal_gen: u64,
+        now_ms: u64,
+    ) {
+        if seed_write {
+            if let Ok(val) = serde_json::to_value(&ws) {
+                if let Some(base) = remote_ws_baseline {
+                    self.pending_baselines
+                        .entry("mux.workspace".to_owned())
+                        .or_insert_with(|| base.clone());
+                }
+                self.pending_entries.insert("mux.workspace".to_owned(), val);
+                self.pending_print_dismissal_gen = Some(print_dismissal_gen);
+                self.first_dirty_at.get_or_insert(now_ms);
+                self.last_dirty_at = Some(now_ms);
+            }
+        }
+        self.arm_workspace_baseline(ws);
+    }
+
+    pub(crate) fn note_pending_print_dismissal_gen(&mut self, gen: u64) {
+        if self.pending_entries.contains_key("mux.workspace") {
+            self.pending_print_dismissal_gen = Some(gen);
+        }
+    }
+
+    pub(crate) fn take_acked_print_dismissal_gen(&mut self) -> Option<u64> {
+        self.acked_print_dismissal_gen.take()
+    }
+
+    /// Re-queues `"mux.workspace"` after a remote config apply when local unsynced print
+    /// dismissals/reopens were preserved over stale/diverged remote workspace JSON.
+    pub(crate) fn reconcile_unsynced_workspace_after_remote_apply(
+        &mut self,
+        remote_ws_val: Option<&Value>,
+        local_ws: &PersistedMuxWorkspace,
+        print_dismissal_gen: u64,
+        now_ms: u64,
+    ) {
+        self.in_flight_superseded.remove("mux.workspace");
+        if let Some(base) = remote_ws_val {
+            self.pending_baselines
+                .insert("mux.workspace".to_owned(), base.clone());
+        }
+        if let Ok(val) = serde_json::to_value(local_ws) {
+            self.pending_entries.insert("mux.workspace".to_owned(), val);
+            self.pending_print_dismissal_gen = Some(print_dismissal_gen);
+            self.first_dirty_at.get_or_insert(now_ms);
+            self.last_dirty_at = Some(now_ms);
+        }
     }
 
     pub(crate) fn arm_presets_baseline(&mut self, presets: PersistedSessionPresetsState) {
@@ -8407,10 +8499,10 @@ impl ConfigSyncState {
     /// pre-edit baseline (no concurrent remote edit on that key), preserving unconflicted local
     /// edits across unrelated `config.changed` refreshes.
     fn preserve_unconflicted_pending(&self, live: &mut Map<String, Value>) {
-        if self.pending_entries.is_empty() {
+        if self.pending_entries.is_empty() && self.in_flight_keys.is_empty() {
             return;
         }
-        for key in self.pending_entries.keys() {
+        for key in self.pending_entries.keys().chain(self.in_flight_keys.iter()) {
             if let Some(base) = self.pending_baselines.get(key) {
                 if live.get(key) == Some(base) {
                     live.remove(key);
@@ -8439,6 +8531,9 @@ impl ConfigSyncState {
         for key in cfg_map.keys() {
             self.pending_entries.remove(key);
             self.pending_baselines.remove(key);
+            if key == "mux.workspace" {
+                self.pending_print_dismissal_gen = None;
+            }
             self.in_flight_superseded.insert(key.clone());
         }
         if self.pending_entries.is_empty() {
@@ -8467,17 +8562,15 @@ impl ConfigSyncState {
             workspace.as_ref(),
         );
         if !changes.is_empty() {
-            let prev_entries = self.last_display.as_ref().map(|d| {
-                diff_persisted_entries(None, d, None, self.last_workspace.as_ref())
-            });
             for (k, v) in changes {
-                if let Some(prev_val) = prev_entries
-                    .as_ref()
-                    .and_then(|entries| entries.iter().find(|(ek, _)| ek == &k).map(|(_, ev)| ev))
-                {
-                    self.pending_baselines
-                        .entry(k.clone())
-                        .or_insert_with(|| prev_val.clone());
+                if k == "mux.workspace" && !self.pending_baselines.contains_key("mux.workspace") {
+                    if let Some(prev_val) = self
+                        .last_workspace
+                        .as_ref()
+                        .and_then(|ws| serde_json::to_value(ws).ok())
+                    {
+                        self.pending_baselines.insert(k.clone(), prev_val);
+                    }
                 }
                 self.pending_entries.insert(k, v);
             }
@@ -8507,7 +8600,12 @@ impl ConfigSyncState {
             &batch,
         ) {
             Ok(_) => {
+                if let Some(gen) = self.pending_print_dismissal_gen.take() {
+                    self.acked_print_dismissal_gen = Some(gen);
+                }
                 self.pending_entries.clear();
+                self.pending_baselines.clear();
+                self.in_flight_keys.clear();
                 self.first_dirty_at = None;
                 self.last_dirty_at = None;
                 self.retry_after = None;
@@ -8575,6 +8673,12 @@ impl ConfigSyncState {
         let batch: Vec<(String, Value)> = std::mem::take(&mut self.pending_entries)
             .into_iter()
             .collect();
+        self.in_flight_keys = batch.iter().map(|(k, _)| k.clone()).collect();
+        self.in_flight_print_dismissal_gen = if self.in_flight_keys.contains("mux.workspace") {
+            self.pending_print_dismissal_gen.take()
+        } else {
+            None
+        };
         self.in_flight_superseded.clear();
         if let Some(val) = held_default {
             self.pending_entries
@@ -8593,8 +8697,13 @@ impl ConfigSyncState {
         immediate_conflict_retry: bool,
     ) {
         let superseded = std::mem::take(&mut self.in_flight_superseded);
+        self.in_flight_keys.clear();
+        let in_flight_gen = self.in_flight_print_dismissal_gen.take();
         match result {
             Ok(()) => {
+                if let Some(gen) = in_flight_gen {
+                    self.acked_print_dismissal_gen = Some(gen);
+                }
                 self.retry_after = None;
                 self.pending_baselines
                     .retain(|k, _| self.pending_entries.contains_key(k));
@@ -8604,6 +8713,11 @@ impl ConfigSyncState {
                     if !superseded.contains(&key) {
                         self.pending_entries.entry(key).or_insert(value);
                     }
+                }
+                if self.pending_entries.contains_key("mux.workspace")
+                    && self.pending_print_dismissal_gen.is_none()
+                {
+                    self.pending_print_dismissal_gen = in_flight_gen;
                 }
                 if !self.pending_entries.is_empty() {
                     self.first_dirty_at.get_or_insert(now_ms);
@@ -8846,6 +8960,9 @@ impl ConfigWriterWorker {
         // If the undone edit was still sitting in the local debounce queue (never written to
         // `owod`), cancel it locally so we never undo an unrelated prior global revision.
         if config_sync.pending_entries.remove(key).is_some() {
+            if key == "mux.workspace" {
+                config_sync.pending_print_dismissal_gen = None;
+            }
             if config_sync.pending_entries.is_empty() {
                 config_sync.first_dirty_at = None;
                 config_sync.last_dirty_at = None;
@@ -8859,6 +8976,7 @@ impl ConfigWriterWorker {
             return false;
         };
         config_sync.pending_entries.clear();
+        config_sync.pending_print_dismissal_gen = None;
         config_sync.first_dirty_at = None;
         config_sync.last_dirty_at = None;
         if tx.send(ConfigWriteJob::UndoLast).is_ok() {
@@ -10064,6 +10182,7 @@ mod tests {
             habitat_buddy_id: None,
             habitat_hat: None,
             habitat_accessory: None,
+            dismissed_print_devices: Vec::new(),
         };
         let mut d3 = d2;
         d3.biome = "deep-ocean".into();
@@ -11628,6 +11747,7 @@ mod tests {
             habitat_buddy_id: None,
             habitat_hat: None,
             habitat_accessory: None,
+            dismissed_print_devices: Vec::new(),
         };
         sync.arm_display_baseline(base_display.clone());
         sync.arm_workspace_baseline(ws.clone());
@@ -17458,6 +17578,473 @@ mod tests {
             probe.path_probe_count(&repo_dir),
             repo_before,
             "steady-state sibling repo must perform zero FS probes"
+        );
+        Ok(())
+    }
+
+    fn hold_close_print_batch(device_id: &str) -> owo_ctl::InjectBatchParams {
+        owo_ctl::InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![owo_ctl::InjectEvent::PointerHold {
+                x: 0.0,
+                y: 0.0,
+                duration_ms: crate::shell::HOLD_DELETE_DURATION_MS,
+                button: Some("left".into()),
+                target_id: Some(format!("session_close_print:{device_id}")),
+            }],
+            extra: Map::new(),
+        }
+    }
+
+    #[test]
+    fn ticket_708_closed_print_tile_stays_dismissed_across_state_deltas_and_reopens_explicitly(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let clock = ManualClock::new(2_000);
+        let mut rt = MuxRuntime::new_live(
+            clock.clone(),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            None,
+        )?;
+        let pty_id = rt.shell().left_rail().active_session_id().to_owned();
+        let x1c = json!({
+            "device_id": "x1c-lab",
+            "device_name": "Bambu X1C",
+            "state": "printing",
+            "stage": "Printing",
+            "progress_pct": 42
+        });
+        let a1 = json!({
+            "device_id": "a1-mini",
+            "device_name": "Bambu A1 Mini",
+            "state": "idle",
+            "stage": "Ready",
+            "progress_pct": 0
+        });
+        rt.apply_state_delta(Some("print"), "print.status.x1c-lab", false, x1c.as_object());
+        rt.apply_state_delta(Some("print"), "print.status.a1-mini", false, a1.as_object());
+        assert!(rt
+            .shell()
+            .left_rail()
+            .sessions()
+            .iter()
+            .any(|s| s.id == "print:x1c-lab"));
+        assert!(rt
+            .shell()
+            .left_rail()
+            .sessions()
+            .iter()
+            .any(|s| s.id == "print:a1-mini"));
+
+        // Focus print:x1c-lab, render so hit rects exist, then hold-delete its close button.
+        assert!(rt.shell_mut().select_session("print:x1c-lab"));
+        assert!(
+            rt.shell().right_panel().ctx_agent.is_some(),
+            "active print tile must mount right_panel.ctx_agent"
+        );
+        let _ = rt.shell_mut().take_pty_actions();
+        let _ = rt.shell_mut().build_scene(1_200, 800, 1.0, 2_100)?;
+        let hold = hold_close_print_batch("x1c-lab");
+        let _ = rt.shell_mut().inject_batch(&hold, &clock)?;
+        assert_eq!(
+            rt.shell()
+                .right_panel()
+                .ctx_agent
+                .as_ref()
+                .map(|a| a.device_id.as_str()),
+            Some("a1-mini"),
+            "closing active print:x1c-lab with sibling print:a1-mini next must hand ctx_agent to a1-mini"
+        );
+        assert!(
+            !rt.shell()
+                .left_rail()
+                .sessions()
+                .iter()
+                .any(|s| s.id == "print:x1c-lab"),
+            "closed print:x1c-lab tile must be removed from left_rail"
+        );
+        assert!(
+            rt.shell()
+                .left_rail()
+                .sessions()
+                .iter()
+                .any(|s| s.id == "print:a1-mini"),
+            "sibling print:a1-mini tile must stay on left_rail"
+        );
+        assert!(
+            !rt.shell_mut().take_pty_actions().iter().any(|act| matches!(
+                act,
+                crate::shell::PtyShellAction::CloseSession { session_id }
+                    if session_id == "print:x1c-lab"
+            )),
+            "closing a print tile must never queue PtyShellAction::CloseSession to owo-ptyd"
+        );
+
+        // Subsequent print state.delta updates print_views in the background without resurrecting tile.
+        let x1c_next = json!({
+            "device_id": "x1c-lab",
+            "device_name": "Bambu X1C",
+            "state": "printing",
+            "stage": "Printing",
+            "progress_pct": 77
+        });
+        let a1_next = json!({
+            "device_id": "a1-mini",
+            "device_name": "Bambu A1 Mini",
+            "state": "heating",
+            "stage": "Heating",
+            "progress_pct": 5
+        });
+        rt.apply_state_delta(
+            Some("print"),
+            "print.status.x1c-lab",
+            false,
+            x1c_next.as_object(),
+        );
+        rt.apply_state_delta(
+            Some("print"),
+            "print.status.a1-mini",
+            false,
+            a1_next.as_object(),
+        );
+        assert!(
+            !rt.shell()
+                .left_rail()
+                .sessions()
+                .iter()
+                .any(|s| s.id == "print:x1c-lab"),
+            "periodic print state.delta must not resurrect dismissed print:x1c-lab tile"
+        );
+        assert_eq!(
+            rt.shell()
+                .surfaces()
+                .print_view("x1c-lab")
+                .and_then(|v| v.progress_pct),
+            Some(77),
+            "background print_views must keep updating for Cmd+P picker and Buddy context"
+        );
+        assert_eq!(
+            rt.shell()
+                .left_rail()
+                .sessions()
+                .iter()
+                .find(|s| s.id == "print:a1-mini")
+                .map(|s| s.workspace.as_str()),
+            Some("heating"),
+            "non-dismissed sibling printer must continue receiving tile updates"
+        );
+
+        // owo-printd disconnect (removed: true) followed by reconnect must preserve dismissal.
+        rt.apply_state_delta(Some("print"), "print.status.x1c-lab", true, None);
+        assert!(rt.shell().surfaces().print_view("x1c-lab").is_none());
+        let x1c_reconnected = json!({
+            "device_id": "x1c-lab",
+            "device_name": "Bambu X1C",
+            "state": "printing",
+            "stage": "Printing",
+            "progress_pct": 88
+        });
+        rt.apply_state_delta(
+            Some("print"),
+            "print.status.x1c-lab",
+            false,
+            x1c_reconnected.as_object(),
+        );
+        assert!(
+            !rt.shell()
+                .left_rail()
+                .sessions()
+                .iter()
+                .any(|s| s.id == "print:x1c-lab"),
+            "printd reconnect after removed:true must not resurrect dismissed print:x1c-lab"
+        );
+        assert_eq!(
+            rt.shell()
+                .surfaces()
+                .print_view("x1c-lab")
+                .and_then(|v| v.progress_pct),
+            Some(88)
+        );
+
+        // Explicit Cmd+P picker selection reopens and focuses print:x1c-lab.
+        let open_picker = owo_ctl::InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![owo_ctl::InjectEvent::KeyTap {
+                key: "p".into(),
+                modifiers: vec!["cmd".into()],
+                count: 1,
+            }],
+            extra: Map::new(),
+        };
+        let open_res = rt.shell_mut().inject_batch(&open_picker, &clock)?;
+        assert!(open_res.session_picker_open);
+        let (_, picker_hits) = rt.shell_mut().build_scene(1_200, 800, 1.0, 3_000)?;
+        assert!(
+            picker_hits
+                .iter()
+                .any(|r| r.id == "session_picker_core_live-print-x1c-lab"),
+            "dismissed live printer must remain selectable in Cmd+P picker"
+        );
+        let click_picker = owo_ctl::InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![owo_ctl::InjectEvent::PointerClick {
+                target_id: Some("session_picker_core_live-print-x1c-lab".into()),
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                meta: false,
+            }],
+            extra: Map::new(),
+        };
+        let click_res = rt.shell_mut().inject_batch(&click_picker, &clock)?;
+        assert!(!click_res.session_picker_open);
+        assert_eq!(
+            rt.shell().left_rail().active_session_id(),
+            "print:x1c-lab"
+        );
+
+        // Close again while non-active, then reopen via explicit select_session (mux.session_select).
+        assert!(rt.shell_mut().select_session(&pty_id));
+        let _ = rt.shell_mut().build_scene(1_200, 800, 1.0, 3_100)?;
+        let _ = rt.shell_mut().inject_batch(&hold, &clock)?;
+        assert!(!rt
+            .shell()
+            .left_rail()
+            .sessions()
+            .iter()
+            .any(|s| s.id == "print:x1c-lab"));
+        assert!(
+            rt.shell_mut().select_session("print:x1c-lab"),
+            "explicit select_session(print:<device_id>) must reopen a dismissed live printer"
+        );
+        assert_eq!(
+            rt.shell().left_rail().active_session_id(),
+            "print:x1c-lab"
+        );
+
+        // Unknown print device still fails closed.
+        assert!(
+            !rt.shell_mut().select_session("print:missing"),
+            "unknown print:<missing> must fail closed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_708_config_sync_persists_print_dismissal_and_survives_unrelated_config_changed_and_offline_reconnect(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let clock = ManualClock::new(5_000);
+        let mut rt = MuxRuntime::new_live(
+            clock.clone(),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            None,
+        )?;
+        let x1c = json!({
+            "device_id": "x1c-lab",
+            "device_name": "Bambu X1C",
+            "state": "printing"
+        });
+        rt.apply_state_delta(Some("print"), "print.status.x1c-lab", false, x1c.as_object());
+
+        let mut sync = ConfigSyncState::new();
+        sync.arm_display_baseline(rt.persisted_display_state());
+        sync.arm_workspace_baseline(rt.persisted_workspace_state());
+
+        // 1. Hold-close print:x1c-lab -> ConfigSyncState::observe queues mux.workspace with dismissed_print_devices.
+        let _ = rt.shell_mut().build_scene(1_200, 800, 1.0, 5_100)?;
+        let hold = hold_close_print_batch("x1c-lab");
+        let _ = rt.shell_mut().inject_batch(&hold, &clock)?;
+        let gen1 = rt.print_dismissal_gen();
+        let pre_edit_ws_val = serde_json::to_value(
+            sync.last_workspace
+                .as_ref()
+                .ok_or("baseline workspace")?,
+        )?;
+        sync.observe(
+            rt.persisted_display_state(),
+            Some(rt.persisted_workspace_state()),
+            5_200,
+        );
+        sync.note_pending_print_dismissal_gen(gen1);
+        let queued = sync
+            .pending_entries
+            .get("mux.workspace")
+            .ok_or("closing print tile must queue mux.workspace persistence")?;
+        assert_eq!(queued["dismissed_print_devices"], json!(["x1c-lab"]));
+
+        // 2. In-flight config.set + concurrent unrelated config.changed (CONFLICT race):
+        //    even after take_entries_now drains pending_entries into in_flight_keys,
+        //    preserve_unconflicted_pending shields mux.workspace and CONFLICT retries it.
+        let in_flight_batch = sync
+            .take_entries_now(5_400, false)
+            .ok_or("expected in-flight batch")?;
+        assert!(sync.pending_entries.is_empty());
+        let mut remote_cfg = Map::new();
+        remote_cfg.insert("display.biome".into(), json!("deep-ocean"));
+        remote_cfg.insert("mux.workspace".into(), pre_edit_ws_val.clone());
+        let (live, apply_res) = rt.apply_config_get_snapshot(&remote_cfg, Some(9), false, &sync);
+        apply_res?;
+        assert!(
+            !live.contains_key("mux.workspace"),
+            "preserve_unconflicted_pending must shield in-flight unconflicted mux.workspace edit"
+        );
+        sync.on_remote_config_applied(
+            &live,
+            rt.persisted_display_state(),
+            rt.persisted_workspace_state(),
+        );
+        // Simulate expected_rev CONFLICT on the in-flight batch -> must re-queue for immediate retry.
+        sync.on_async_flush_result(
+            Err((in_flight_batch, "expected_rev conflict".into())),
+            5_450,
+            true,
+        );
+        assert_eq!(
+            sync.pending_entries
+                .get("mux.workspace")
+                .and_then(|v| v.get("dismissed_print_devices")),
+            Some(&json!(["x1c-lab"])),
+            "CONFLICT during concurrent unrelated config.changed must re-queue mux.workspace"
+        );
+
+        // 3. Seeded reconnect write + diverged legacy remote JSON + unrelated config.changed:
+        //    reconcile_unsynced_workspace_after_remote_apply keeps mux.workspace queued.
+        let legacy_remote_ws = json!({
+            "version": 1,
+            "active_session_id": "old-boot-session",
+            "right_panel_open": true,
+            "right_panel_tab": "tickets"
+        });
+        let stale_ws: PersistedMuxWorkspace = serde_json::from_value(legacy_remote_ws.clone())?;
+        rt.shell_mut().apply_persisted_workspace(stale_ws);
+        assert!(rt.shell().surfaces().is_print_device_dismissed("x1c-lab"));
+        assert!(rt.has_unsynced_print_dismissals());
+        let mut reconnect_sync = ConfigSyncState::new();
+        reconnect_sync.arm_display_baseline(rt.persisted_display_state());
+        reconnect_sync.arm_workspace_baseline_and_seed(
+            rt.persisted_workspace_state(),
+            rt.has_unsynced_print_dismissals(),
+            Some(&legacy_remote_ws),
+            rt.print_dismissal_gen(),
+            6_000,
+        );
+        let mut diverged_cfg = Map::new();
+        diverged_cfg.insert("display.audio".into(), json!(true));
+        diverged_cfg.insert(
+            "mux.workspace".into(),
+            json!({
+                "version": 1,
+                "active_session_id": "another-boot-session",
+                "right_panel_open": false,
+                "right_panel_tab": "tickets"
+            }),
+        );
+        let (live2, res2) =
+            rt.apply_config_get_snapshot(&diverged_cfg, Some(10), false, &reconnect_sync);
+        res2?;
+        let local_ws2 = rt.persisted_workspace_state();
+        reconnect_sync.on_remote_config_applied(
+            &live2,
+            rt.persisted_display_state(),
+            local_ws2.clone(),
+        );
+        if rt.has_unsynced_print_dismissals() {
+            reconnect_sync.reconcile_unsynced_workspace_after_remote_apply(
+                diverged_cfg.get("mux.workspace"),
+                &local_ws2,
+                rt.print_dismissal_gen(),
+                6_050,
+            );
+        }
+        assert_eq!(
+            reconnect_sync
+                .pending_entries
+                .get("mux.workspace")
+                .and_then(|v| v.get("dismissed_print_devices")),
+            Some(&json!(["x1c-lab"])),
+            "diverged remote config.changed must never silently drop seeded print dismissal"
+        );
+
+        // 4. Ack on config.set Ok clears local overrides -> subsequent remote reopen / config.undo
+        //    takes full effect instead of being permanently overridden.
+        let _ = reconnect_sync.take_entries_now(6_100, false);
+        reconnect_sync.on_async_flush_result(Ok(()), 6_120, false);
+        let acked = reconnect_sync
+            .take_acked_print_dismissal_gen()
+            .ok_or("SetBatch(Ok) must yield acked print dismissal generation")?;
+        rt.ack_print_dismissal_overrides(acked);
+        assert!(
+            !rt.has_unsynced_print_dismissals(),
+            "acking matching generation must clear local override journal"
+        );
+        // Remote config.changed clears dismissed_print_devices -> local shell adopts it cleanly.
+        let mut remote_clear = Map::new();
+        remote_clear.insert("mux.workspace".into(), pre_edit_ws_val);
+        let (_live3, res3) =
+            rt.apply_config_get_snapshot(&remote_clear, Some(11), false, &reconnect_sync);
+        res3?;
+        assert!(
+            !rt.shell().surfaces().is_print_device_dismissed("x1c-lab"),
+            "after config.set ack, remote mux.workspace clearing dismissal must take effect"
+        );
+
+        // Re-dismiss, then simulate config.undo (reset_omitted = true) -> clears dismissal.
+        rt.apply_state_delta(Some("print"), "print.status.x1c-lab", false, x1c.as_object());
+        let _ = rt.shell_mut().build_scene(1_200, 800, 1.0, 6_200)?;
+        let _ = rt.shell_mut().inject_batch(&hold, &clock)?;
+        assert!(rt.shell().surfaces().is_print_device_dismissed("x1c-lab"));
+        let (_live_undo, res_undo) =
+            rt.apply_config_get_snapshot(&remote_clear, Some(12), true, &reconnect_sync);
+        res_undo?;
+        assert!(
+            !rt.shell().surfaces().is_print_device_dismissed("x1c-lab"),
+            "config.undo (reset_omitted=true) must revert local dismissal cleanly"
+        );
+
+        // 5. Re-dismiss, then explicit mux.session_select RPC via handle_mux_service_call reopens
+        //    dismissed printer, bumps selection_revision, and queues mux.workspace clearing dismissal.
+        rt.apply_state_delta(Some("print"), "print.status.x1c-lab", false, x1c.as_object());
+        let _ = rt.shell_mut().build_scene(1_200, 800, 1.0, 6_300)?;
+        let _ = rt.shell_mut().inject_batch(&hold, &clock)?;
+        reconnect_sync.arm_workspace_baseline(rt.persisted_workspace_state());
+        let ctrl_arc = Arc::new(Mutex::new(MuxController::new(rt)));
+        let sel_args = json!({ "session_id": "print:x1c-lab" });
+        let reply = handle_mux_service_call(
+            &ctrl_arc,
+            "session_select",
+            sel_args.as_object(),
+            None,
+        )
+        .map_err(|(code, msg)| format!("{code:?}: {msg}"))?;
+        assert_eq!(reply.get("active_session_id"), Some(&json!("print:x1c-lab")));
+        let bad_args = json!({ "session_id": "print:missing" });
+        let bad = handle_mux_service_call(&ctrl_arc, "session_select", bad_args.as_object(), None);
+        assert!(
+            matches!(bad, Err((ErrorCode::InvalidParams, _))),
+            "unknown print:<missing> must fail closed with InvalidParams"
+        );
+        let (disp_after, ws_after, rev_after) = {
+            let guard = ctrl_arc.lock().map_err(|_| "lock")?;
+            let r = guard.runtime();
+            assert!(!r.shell().surfaces().is_print_device_dismissed("x1c-lab"));
+            (
+                r.persisted_display_state(),
+                r.persisted_workspace_state(),
+                r.selection_revision,
+            )
+        };
+        assert_eq!(rev_after, 1);
+        assert!(ws_after.dismissed_print_devices.is_empty());
+        reconnect_sync.observe(disp_after, Some(ws_after), 6_400);
+        let reopen_queued = reconnect_sync
+            .pending_entries
+            .get("mux.workspace")
+            .ok_or("reopening dismissed printer must queue mux.workspace persistence")?;
+        assert!(
+            reopen_queued.get("dismissed_print_devices").is_none(),
+            "reopening dismissed printer must clear dismissed_print_devices in persisted mux.workspace"
         );
         Ok(())
     }
