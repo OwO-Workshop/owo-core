@@ -856,4 +856,136 @@ final class SpeakInteractionCoordinatorTests: XCTestCase {
         env.coordinator.drainPendingActions()
         XCTAssertEqual(env.controller.currentState, .idle)
     }
+
+    @MainActor
+    func testFnStopsCmdShiftDDictationAfterDoubleTapWindowWhilePreservingLockAndTripleFn() throws {
+        // 1. Pure FSM: ⌘⇧D starts unlocked chord dictation; Fn within doubleTapWindowMs (<= 350 ms) is ignored;
+        //    Fn after > 350 ms stops dictation cleanly.
+        var machine = LiveHotkeyStateMachine(minHoldDurationMs: 180, doubleTapWindowMs: 350)
+        XCTAssertEqual(
+            machine.evaluateKeyDown(
+                keyCode: LiveHotkeyStateMachine.dictationKeyCode,
+                modifiers: [.command, .shift],
+                isRepeat: false,
+                nowMs: 1_000
+            ),
+            LiveHotkeyDecision(action: .startDictation(trigger: "hotkey:cmd_shift_d"), shouldConsume: true)
+        )
+        XCTAssertFalse(machine.isLockedHandsFree)
+
+        // Accidental Fn brush within doubleTapWindowMs (including exact 350 ms boundary) must not immediately stop.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 1_200),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 1_250),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 1_350),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 1_350),
+            .none
+        )
+
+        // Pressing Fn after doubleTapWindowMs stops the ⌘⇧D-started dictation; subsequent Fn release is a no-op.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 1_351),
+            .stopDictation
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 1_410),
+            .none
+        )
+
+        // 2. Preserves ⌘⇧D double-tap lock, Fn push-to-talk hold, Fn double-tap lock, and Fn triple-tap meeting.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 1_500),
+            .startDictation(trigger: "hotkey:fn_hold")
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 1_750),
+            .stopDictation
+        )
+
+        XCTAssertEqual(
+            machine.evaluateKeyDown(
+                keyCode: LiveHotkeyStateMachine.dictationKeyCode,
+                modifiers: [.command, .shift],
+                isRepeat: false,
+                nowMs: 2_000
+            ),
+            LiveHotkeyDecision(action: .startDictation(trigger: "hotkey:cmd_shift_d"), shouldConsume: true)
+        )
+        XCTAssertEqual(
+            machine.evaluateKeyDown(
+                keyCode: LiveHotkeyStateMachine.dictationKeyCode,
+                modifiers: [.command, .shift],
+                isRepeat: false,
+                nowMs: 2_180
+            ),
+            LiveHotkeyDecision(action: .none, shouldConsume: true)
+        )
+        XCTAssertTrue(machine.isLockedHandsFree)
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 2_250),
+            .stopDictation
+        )
+        XCTAssertFalse(machine.isLockedHandsFree)
+
+        // Fn triple-tap still promotes to meeting.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 3_000),
+            .startDictation(trigger: "hotkey:fn_hold")
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 3_060),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 3_150),
+            .none
+        )
+        XCTAssertTrue(machine.isLockedHandsFree)
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 3_210),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 3_320),
+            .toggleMeeting(trigger: "hotkey:fn_triple")
+        )
+        XCTAssertTrue(machine.isMeetingActive)
+
+        // 3. End-to-end parity across LiveHotkeyMonitor and speak.inject: ⌘⇧D start -> >350ms -> Fn press stops cleanly.
+        let injectEnv = try makeFixtureStack()
+        defer { try? FileManager.default.removeItem(at: injectEnv.tmpDir) }
+        let liveEnv = try makeFixtureStack()
+        defer { try? FileManager.default.removeItem(at: liveEnv.tmpDir) }
+        let liveMonitor = LiveHotkeyMonitor(trustChecker: { true }, eventTapInstaller: { true })
+        XCTAssertTrue(liveMonitor.start(onEvent: { liveEnv.coordinator.handle($0).shouldConsume }))
+        defer { liveMonitor.stop() }
+
+        let injectStopped = try injectEnv.injector.inject(batch: InjectBatchParams(surface: "speak", events: [
+            .keyTap(key: "d", modifiers: ["cmd", "shift"], count: 1),
+            .advanceMs(ms: 400),
+            .keyTap(key: "fn", modifiers: [], count: 1),
+        ]))
+        XCTAssertEqual(injectStopped.state, "done")
+        XCTAssertEqual(injectEnv.vault.countRecords(kind: .dictation), 1)
+
+        XCTAssertTrue(liveMonitor.handleKeyDown(keyCode: LiveHotkeyStateMachine.dictationKeyCode, modifiers: [.command, .shift]))
+        liveEnv.coordinator.drainPendingActions()
+        XCTAssertTrue(liveEnv.controller.currentState.isListening)
+        liveEnv.clock.advance(byMs: 400)
+        liveMonitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
+        liveEnv.clock.advance(byMs: 50)
+        liveMonitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
+        liveEnv.coordinator.drainPendingActions()
+        XCTAssertEqual(liveEnv.controller.currentState.kindName, "done")
+        XCTAssertEqual(liveEnv.vault.countRecords(kind: .dictation), 1)
+    }
 }

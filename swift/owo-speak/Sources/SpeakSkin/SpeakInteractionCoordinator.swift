@@ -795,15 +795,26 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
                 }
                 mode = .holdFn(pressedAtMs: nowMs)
                 return .none
-            case .dictationChordToggle(_, let lockedHandsFree, let secondTapPressedAtMs, let secondTapReleasedAtMs)
-                where lockedHandsFree:
-                guard secondTapPressedAtMs == nil else { return .none }
-                if let releasedAtMs = secondTapReleasedAtMs,
-                   nowMs >= releasedAtMs,
-                   (nowMs - releasedAtMs) <= doubleTapWindowMs
+            case .dictationChordToggle(let startedAtMs, let lockedHandsFree, let secondTapPressedAtMs, let secondTapReleasedAtMs):
+                if lockedHandsFree {
+                    guard secondTapPressedAtMs == nil else { return .none }
+                    if let releasedAtMs = secondTapReleasedAtMs,
+                       nowMs >= releasedAtMs,
+                       (nowMs - releasedAtMs) <= doubleTapWindowMs
+                    {
+                        mode = .meetingActive(fnTapCount: 0, fnPressedAtMs: nil, lastTapReleasedAtMs: nil)
+                        return .toggleMeeting(trigger: "hotkey:fn_triple")
+                    }
+                    mode = .idle
+                    return .stopDictation
+                }
+                // Allow Fn to stop a ⌘⇧D-started dictation once past the initial double-tap guard window.
+                if let startMs = startedAtMs,
+                   doubleTapWindowMs > 0,
+                   nowMs >= startMs,
+                   (nowMs - startMs) <= doubleTapWindowMs
                 {
-                    mode = .meetingActive(fnTapCount: 0, fnPressedAtMs: nil, lastTapReleasedAtMs: nil)
-                    return .toggleMeeting(trigger: "hotkey:fn_triple")
+                    return .none
                 }
                 mode = .idle
                 return .stopDictation
@@ -821,7 +832,7 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
                 }
                 mode = .meetingActive(fnTapCount: validCount, fnPressedAtMs: nowMs, lastTapReleasedAtMs: nil)
                 return .none
-            case .holdFn, .dictationChordToggle:
+            case .holdFn:
                 return .none
             }
         }

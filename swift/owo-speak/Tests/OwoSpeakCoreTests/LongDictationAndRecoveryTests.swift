@@ -200,10 +200,11 @@ final class LongDictationAndRecoveryTests: XCTestCase {
         ])
         XCTAssertEqual(joined, "First chunk transcript. Second chunk transcript. Third chunk transcript.")
 
-        // Dynamic per-chunk timeout never caps at flat 12s.
-        XCTAssertEqual(AppleOnDeviceASREngine.perChunkTimeoutSeconds(chunkSampleCount: 5 * 16_000, sampleRateHz: 16_000), 15.0, accuracy: 0.01)
-        XCTAssertEqual(AppleOnDeviceASREngine.perChunkTimeoutSeconds(chunkSampleCount: 22 * 16_000, sampleRateHz: 16_000), 33.0, accuracy: 0.01)
-        XCTAssertEqual(AppleOnDeviceASREngine.perChunkTimeoutSeconds(chunkSampleCount: 28 * 16_000, sampleRateHz: 16_000), 42.0, accuracy: 0.01)
+        // Dynamic per-chunk timeout scales above the 12s floor and caps strictly below SpeakUIActions's 30s RPC timeout.
+        XCTAssertEqual(AppleOnDeviceASREngine.perChunkTimeoutSeconds(chunkSampleCount: 5 * 16_000, sampleRateHz: 16_000), 12.0, accuracy: 0.01)
+        XCTAssertEqual(AppleOnDeviceASREngine.perChunkTimeoutSeconds(chunkSampleCount: 12 * 16_000, sampleRateHz: 16_000), 18.0, accuracy: 0.01)
+        XCTAssertEqual(AppleOnDeviceASREngine.perChunkTimeoutSeconds(chunkSampleCount: 22 * 16_000, sampleRateHz: 16_000), 24.0, accuracy: 0.01)
+        XCTAssertEqual(AppleOnDeviceASREngine.perChunkTimeoutSeconds(chunkSampleCount: 28 * 16_000, sampleRateHz: 16_000), 24.0, accuracy: 0.01)
     }
 
     func testAppleTranscriptAccumulatorZeroPlaceholderPartialsThenRealFinalDoesNotDuplicate() {

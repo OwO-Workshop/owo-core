@@ -98,7 +98,12 @@ final class AudioWarmupAndBufferPaddingTests: XCTestCase {
 
     func testAVAudioEngineCaptureSourcePrewarmReusesWarmEngineAndResetsLazilyOnConfigChange() throws {
         let driver = MockAudioCaptureEngineDriver(sampleRateHz: 48_000)
-        let source = AVAudioEngineCaptureSource(driver: driver, stopFlushGraceSeconds: 0.01)
+        // Disable mid-capture auto-recovery here to test deterministic stop-time reset; mid-capture recovery is tested in AudioMeterAndFinishLatencyTests.
+        let source = AVAudioEngineCaptureSource(
+            driver: driver,
+            stopFlushGraceSeconds: 0.01,
+            maxMidCaptureRecoveryAttempts: 0
+        )
 
         // Action-time TCC invariant: init() must NOT touch hardware or prepare an engine.
         XCTAssertEqual(driver.prepareCount, 0)
