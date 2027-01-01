@@ -77,8 +77,10 @@ echo "==> [3/8] Schema, BiomeCatalog codegen & workspace component manifest vali
 python3 scripts/validate-schemas.py
 python3 -B scripts/gen_biome_catalog.py --check
 
-echo "==> [4/8] Micro-benchmark smoke gate (buddy_sprites_bench --test)"
+echo "==> [4/8] Micro-benchmark smoke gate (buddy_sprites_bench --test & calc_eval_bench)"
 cargo test -p owo-mux --locked --all-features --bench buddy_sprites_bench -- --test
+cargo test -p owo-calcd --locked --all-features --bench calc_eval_bench -- --test
+cargo bench -p owo-calcd --locked --bench calc_eval_bench
 
 echo "==> [5/8] OwO Mux, Buddy, Print & OSRS .app bundle layout & runtime biome pack checks"
 cargo build -p owo-mux --locked --bin owo-mux
