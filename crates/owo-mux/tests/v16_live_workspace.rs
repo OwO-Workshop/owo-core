@@ -118,8 +118,9 @@ fn live_workspace_has_zero_placeholder_strings_across_all_tabs_popovers_and_moda
     assert!(!shell.left_rail().habitat().is_alert);
     assert_eq!(shell.terminal().with_vt(|vt| vt.scrollback_len()), 0);
 
-    // 2. Telemetry strip omits CTX / 5H / 7D when no real agent telemetry exists.
-    let (base_scene, _) =
+    // 2. Bottom context bar keeps its 30px telemetry_bar frame + hit rect with 0 gauges
+    //    on plain shell (no CTX/5H/7D/PACE and no host CPU/RAM/SSD).
+    let (base_scene, base_rects) =
         shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 1_000)?;
     assert!(
         !base_scene
@@ -144,22 +145,24 @@ fn live_workspace_has_zero_placeholder_strings_across_all_tabs_popovers_and_moda
         );
     }
     assert!(
-        !base_scene.texts.iter().any(|t| matches!(
-            t.id.as_str(),
-            "telemetry_label_ctx" | "telemetry_label_5h" | "telemetry_label_7d"
-        )),
-        "live telemetry strip must omit CTX/5H/7D when no agent telemetry exists"
+        base_scene.quads.iter().any(|q| q.id == "telemetry_bar")
+            && base_rects.iter().any(|r| r.id == "telemetry_bar"),
+        "live plain shell must retain telemetry_bar frame quad and click hit rect"
     );
-    for id in [
-        "telemetry_label_cpu",
-        "telemetry_label_ram",
-        "telemetry_label_ssd",
-    ] {
-        assert!(
-            base_scene.texts.iter().any(|t| t.id == id),
-            "live telemetry strip must render {id}"
-        );
-    }
+    assert!(
+        !base_scene
+            .texts
+            .iter()
+            .any(|t| t.id.starts_with("telemetry_label_") || t.id.starts_with("telemetry_value_")),
+        "live plain shell bottom bar must omit all gauges (including CPU/RAM/SSD)"
+    );
+    assert!(
+        !base_scene
+            .quads
+            .iter()
+            .any(|q| q.id.starts_with("telemetry_track_") || q.id.starts_with("telemetry_fill_")),
+        "live plain shell bottom bar must emit zero gauge tracks/fills"
+    );
 
     // 3. Right Panel: Tickets / Speak / Files empty states contain zero placeholders.
     assert!(base_text.contains("No open issues"));
@@ -6731,6 +6734,34 @@ fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> Te
     let quota = parse_agy_usage_json(agy_usage, now_ms).ok_or("agy quota")?;
     runtime.apply_live_data_update(LiveDataUpdate::ProviderQuota(quota));
 
+    // 3b. Populate live host CPU (P/E clusters + cores), RAM, and SSD to prove they stay in
+    //     Cmd+M System Monitor while NEVER leaking into the bottom context bar.
+    runtime.apply_live_data_update(LiveDataUpdate::SystemMetrics {
+        cpu: Some(owo_mux::live_data::CpuSample {
+            overall_pct: 33,
+            per_core: vec![64, 64, 64, 64, 12, 12, 12, 12, 12, 12, 12, 12],
+            p_core_count: 8,
+            e_core_count: 4,
+            p_core_pct: Some(12),
+            e_core_pct: Some(64),
+        }),
+        memory: Some(owo_mux::live_data::MemorySample {
+            used_pct: 52,
+            active_gb: 12.0,
+            wired_gb: 3.0,
+            cached_gb: 1.6,
+            total_gb: 32.0,
+        }),
+        volumes: Some(owo_mux::live_data::VolumesSample {
+            sys_ssd_used_gb: 410.0,
+            sys_ssd_total_gb: 1_000.0,
+            ssd_used_pct: 41,
+            ext_ssd_name: None,
+            ext_ssd_used_gb: 0.0,
+            ext_ssd_total_tb: 0.0,
+        }),
+    });
+
     // 4. Open `⌘M` System Monitor on active `agy` session and verify both bottom bar AND Monitor!
     runtime.shell_mut().monitor_wire_mut().on_cmd_m(false);
     let (scene_agy, _) = runtime.build_scene(1_440, 900, 1.0)?;
@@ -6742,7 +6773,8 @@ fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> Te
         .collect();
     assert_eq!(
         bar_labels,
-        vec!["CTX", "5H", "7D", "PACE", "CPU", "RAM", "SSD"]
+        vec!["CTX", "5H", "7D", "PACE"],
+        "agent session bottom bar must show only CTX/5H/7D/PACE (zero CPU/RAM/SSD)"
     );
     assert!(scene_agy
         .texts
@@ -6776,6 +6808,18 @@ fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> Te
         .texts
         .iter()
         .any(|t| t.id == "monitor_pace_pct_3" && t.text == "+21%"));
+    assert!(
+        scene_agy
+            .texts
+            .iter()
+            .any(|t| t.text == "P:12% E:64% | 12 CORES"),
+        "Cmd+M System Monitor must keep live P/E cluster CPU telemetry"
+    );
+    assert!(
+        scene_agy.texts.iter().any(|t| t.id == "monitor_ram_lbl" && t.text == "RAM")
+            && scene_agy.texts.iter().any(|t| t.id == "monitor_ssd_lbl_0"),
+        "Cmd+M System Monitor must keep live RAM and SSD telemetry"
+    );
 
     // 5. Authoritative `auth:quota` StateTable overrides CLI fallback cleanly.
     let auth_quota_payload = json!({
@@ -6804,17 +6848,26 @@ fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> Te
         .iter()
         .any(|t| t.id == "telemetry_value_pace" && t.text == "+17%"));
 
-    // 6. Switching to the plain shell session strictly omits CTX/5H/7D/PACE on BOTH bottom bar
-    //    and `⌘M` System Monitor (zero cross-provider or shell leakage!).
+    // 6. Switching to the plain shell session strictly omits ALL gauges on bottom bar
+    //    (0 agent gauges and 0 host CPU/RAM/SSD) while keeping telemetry_bar frame and
+    //    live host CPU/RAM/SSD in `⌘M` System Monitor.
     let _ = runtime.shell_mut().cycle_session(1);
-    let (scene_shell, _) = runtime.build_scene(1_440, 900, 1.0)?;
+    let (scene_shell, rects_shell) = runtime.build_scene(1_440, 900, 1.0)?;
     let shell_bar_labels: Vec<&str> = scene_shell
         .texts
         .iter()
         .filter(|t| t.id.starts_with("telemetry_label_"))
         .map(|t| t.text.as_str())
         .collect();
-    assert_eq!(shell_bar_labels, vec!["CPU", "RAM", "SSD"]);
+    assert!(
+        shell_bar_labels.is_empty(),
+        "plain shell bottom bar must emit 0 gauges, got {shell_bar_labels:?}"
+    );
+    assert!(
+        scene_shell.quads.iter().any(|q| q.id == "telemetry_bar")
+            && rects_shell.iter().any(|r| r.id == "telemetry_bar"),
+        "plain shell must keep telemetry_bar frame + click hit rect"
+    );
     assert!(!scene_shell.quads.iter().any(|q| q.id == "monitor_pace_sec"));
     assert!(
         !runtime
@@ -6822,6 +6875,15 @@ fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> Te
             .monitor_wire()
             .snapshot()
             .has_agent_telemetry
+    );
+    assert!(
+        scene_shell
+            .texts
+            .iter()
+            .any(|t| t.text == "P:12% E:64% | 12 CORES")
+            && scene_shell.texts.iter().any(|t| t.id == "monitor_ram_lbl")
+            && scene_shell.texts.iter().any(|t| t.id == "monitor_ssd_lbl_0"),
+        "Cmd+M System Monitor must continue showing live CPU/RAM/SSD on plain shell sessions"
     );
 
     let _ = fs::remove_dir_all(&tmp);

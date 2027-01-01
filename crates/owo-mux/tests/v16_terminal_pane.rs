@@ -1,7 +1,7 @@
 //! Integration & pixel-rasterization tests for Variant #16 Center Terminal (`terminal_workspace.rs`),
 //! verifying flush `.v16-main.v16-frame` + 8px gap + `.v16-telemetry.v16-frame`, ANSI 16/256/24-bit
 //! truecolor SGR, scrollback navigation, offline link banner + Reconnect hit target, full-height
-//! native terminal viewport, 6-gauge agent vs 3-gauge shell telemetry bars, §3.4
+//! native terminal viewport, agent-only optional gauges vs clean shell telemetry bar, §3.4
 //! Boring/Fun layout invariance, and real `0xProto` CoreText PNG rendering (`#75`).
 
 mod common;
@@ -416,14 +416,16 @@ fn flush_main_frame_eight_px_telemetry_gap_and_v16_frame_chrome() -> TestResult 
 }
 
 #[test]
-fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> TestResult {
+fn telemetry_strip_agent_only_gauges_clean_shell_and_thresholds() -> TestResult {
     let registry = common::registry_with_shipped_biomes();
     let fun_theme = registry.resolve("ancient-temple");
     let boring_theme = registry.resolve(DEFAULT_BIOME);
 
     let mut term = TerminalSession::new("scratch-7", 80, 20)?;
+    let pane = Rect::new(0.0, 0.0, 800.0, 600.0);
+    let expected_tele = telemetry_frame_rect(pane);
 
-    // 1. Plain shell session (agent gauges None, show_agent_gauges false) -> 3 equal-width gauges
+    // 1. Plain shell session (agent gauges None, populated host cpu/ram/ssd) -> clean 30px frame, 0 gauges
     term.set_telemetry(TelemetryStripData {
         ctx_pct: None,
         five_h_pct: None,
@@ -445,76 +447,56 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
     let mut hits_shell = Vec::new();
     append_terminal_scene(
         &term,
-        0.0,
-        0.0,
-        800.0,
-        600.0,
+        pane.x,
+        pane.y,
+        pane.width,
+        pane.height,
         &boring_theme,
         &mut scene_shell,
         &mut hits_shell,
     );
 
-    let shell_labels: Vec<&str> = scene_shell
-        .texts
-        .iter()
-        .filter(|t| t.id.starts_with("telemetry_label_"))
-        .map(|t| t.text.as_str())
-        .collect();
-    let shell_values: Vec<&str> = scene_shell
-        .texts
-        .iter()
-        .filter(|t| t.id.starts_with("telemetry_value_"))
-        .map(|t| t.text.as_str())
-        .collect();
-    assert_eq!(shell_labels, vec!["CPU", "RAM", "SSD"]);
-    assert_eq!(shell_values, vec!["18%", "44%", "62%"]);
-
-    // Verify split left muted label + right bold value + 3px bar height + equal column widths
-    let cpu_lbl = scene_shell
-        .texts
-        .iter()
-        .find(|t| t.id == "telemetry_label_cpu")
-        .ok_or("missing cpu label")?;
-    assert_eq!(cpu_lbl.align, TextAlign::Left);
-    assert_eq!(cpu_lbl.color, boring_theme.tokens.muted);
-
-    let cpu_val = scene_shell
-        .texts
-        .iter()
-        .find(|t| t.id == "telemetry_value_cpu")
-        .ok_or("missing cpu value")?;
-    assert_eq!(cpu_val.align, TextAlign::Right);
-    assert_eq!(cpu_val.color, boring_theme.tokens.text);
-    assert!(cpu_val.bold);
-
-    let shell_tracks: Vec<&owo_mux::render_target::SceneQuad> = scene_shell
+    let shell_bar = scene_shell
         .quads
         .iter()
-        .filter(|q| q.id.starts_with("telemetry_track_"))
-        .collect();
-    assert_eq!(shell_tracks.len(), 3);
-    for tr in &shell_tracks {
-        assert_eq!(tr.height, 3.0);
-        assert!((tr.width - shell_tracks[0].width).abs() < 0.01);
-    }
+        .find(|q| q.id == "telemetry_bar")
+        .ok_or("plain shell must still emit telemetry_bar frame quad")?;
+    assert_eq!(
+        Rect::new(shell_bar.x, shell_bar.y, shell_bar.width, shell_bar.height),
+        expected_tele
+    );
+    let shell_bar_hit = hits_shell
+        .iter()
+        .find(|r| r.id == "telemetry_bar")
+        .ok_or("plain shell must still emit telemetry_bar hit rect for click-to-open Cmd+M")?;
+    assert_eq!(
+        Rect::new(
+            shell_bar_hit.x,
+            shell_bar_hit.y,
+            shell_bar_hit.width,
+            shell_bar_hit.height
+        ),
+        expected_tele
+    );
+    assert!(
+        !scene_shell
+            .texts
+            .iter()
+            .any(|t| t.id.starts_with("telemetry_label_") || t.id.starts_with("telemetry_value_")),
+        "plain shell bottom bar must emit 0 gauge labels/values"
+    );
+    assert!(
+        !scene_shell
+            .quads
+            .iter()
+            .any(|q| q.id.starts_with("telemetry_track_") || q.id.starts_with("telemetry_fill_")),
+        "plain shell bottom bar must emit 0 gauge tracks/fills"
+    );
 
-    // Normal baseline tones in Boring Slate Dark: CPU=ok, RAM=accent, SSD=accent
     let find_color =
         |scene: &RenderScene, id: &str| scene.quads.iter().find(|q| q.id == id).map(|q| q.color);
-    assert_eq!(
-        find_color(&scene_shell, "telemetry_fill_cpu"),
-        Some(boring_theme.tokens.ok)
-    );
-    assert_eq!(
-        find_color(&scene_shell, "telemetry_fill_ram"),
-        Some(boring_theme.tokens.accent)
-    );
-    assert_eq!(
-        find_color(&scene_shell, "telemetry_fill_ssd"),
-        Some(boring_theme.tokens.accent)
-    );
 
-    // 2. Agent/Fun session (ctx_pct.is_some() or show_agent_gauges) -> all 6 equal-width gauges
+    // 2. Agent/Fun session (CTX/5H/7D populated alongside host CPU/RAM/SSD) -> ONLY 3 equal-width agent gauges
     term.set_telemetry(TelemetryStripData {
         ctx_pct: Some(34),
         five_h_pct: Some(28),
@@ -536,10 +518,10 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
     let mut hits_agent = Vec::new();
     append_terminal_scene(
         &term,
-        0.0,
-        0.0,
-        800.0,
-        600.0,
+        pane.x,
+        pane.y,
+        pane.width,
+        pane.height,
         &fun_theme,
         &mut scene_agent,
         &mut hits_agent,
@@ -557,10 +539,28 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
         .filter(|t| t.id.starts_with("telemetry_value_"))
         .map(|t| t.text.as_str())
         .collect();
-    assert_eq!(agent_labels, vec!["CTX", "5H", "7D", "CPU", "RAM", "SSD"]);
-    assert_eq!(agent_values, vec!["34%", "28%", "46%", "18%", "44%", "62%"]);
+    assert_eq!(agent_labels, vec!["CTX", "5H", "7D"]);
+    assert_eq!(agent_values, vec!["34%", "28%", "46%"]);
 
-    // Verify exact 01-fun-ancient-temple.png tones: CTX/RAM/SSD = accent (#ff9f1c), 5H/7D/CPU = ok (#84cc16)
+    // Verify split left muted label + right bold value + 3px bar height + equal column widths
+    let ctx_lbl = scene_agent
+        .texts
+        .iter()
+        .find(|t| t.id == "telemetry_label_ctx")
+        .ok_or("missing ctx label")?;
+    assert_eq!(ctx_lbl.align, TextAlign::Left);
+    assert_eq!(ctx_lbl.color, fun_theme.tokens.muted);
+
+    let ctx_val = scene_agent
+        .texts
+        .iter()
+        .find(|t| t.id == "telemetry_value_ctx")
+        .ok_or("missing ctx value")?;
+    assert_eq!(ctx_val.align, TextAlign::Right);
+    assert_eq!(ctx_val.color, fun_theme.tokens.text);
+    assert!(ctx_val.bold);
+
+    // Verify agent gauge tones: CTX = accent, 5H/7D = ok; zero host CPU/RAM/SSD fills
     assert_eq!(
         find_color(&scene_agent, "telemetry_fill_ctx"),
         Some(fun_theme.tokens.accent)
@@ -573,37 +573,27 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
         find_color(&scene_agent, "telemetry_fill_7d"),
         Some(fun_theme.tokens.ok)
     );
-    assert_eq!(
-        find_color(&scene_agent, "telemetry_fill_cpu"),
-        Some(fun_theme.tokens.ok)
-    );
-    assert_eq!(
-        find_color(&scene_agent, "telemetry_fill_ram"),
-        Some(fun_theme.tokens.accent)
-    );
-    assert_eq!(
-        find_color(&scene_agent, "telemetry_fill_ssd"),
-        Some(fun_theme.tokens.accent)
-    );
+    assert_eq!(find_color(&scene_agent, "telemetry_fill_cpu"), None);
+    assert_eq!(find_color(&scene_agent, "telemetry_fill_ram"), None);
+    assert_eq!(find_color(&scene_agent, "telemetry_fill_ssd"), None);
 
     let agent_tracks: Vec<&owo_mux::render_target::SceneQuad> = scene_agent
         .quads
         .iter()
         .filter(|q| q.id.starts_with("telemetry_track_"))
         .collect();
-    assert_eq!(agent_tracks.len(), 6);
+    assert_eq!(agent_tracks.len(), 3);
     for tr in &agent_tracks {
         assert_eq!(tr.height, 3.0);
         assert!((tr.width - agent_tracks[0].width).abs() < 0.01);
     }
 
-    // 3. Pillar 6 truthful omission: None for 5H/7D/PACE silently omits them;
-    //    agent gauges warn at >=75% (70 stays accent); host gauges warn at >70 and err at >85.
+    // 3. Pillar 6 truthful omission + agent thresholds: warn at >=75% (70 stays accent), err at >85%.
     term.set_show_agent_gauges(false);
     term.set_telemetry(TelemetryStripData {
         ctx_pct: Some(70),
-        five_h_pct: None,
-        seven_d_pct: None,
+        five_h_pct: Some(75),
+        seven_d_pct: Some(86),
         pace_delta_pct: None,
         cpu_pct: 71,
         ram_pct: 85,
@@ -621,10 +611,10 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
     let mut hits_p6 = Vec::new();
     append_terminal_scene(
         &term,
-        0.0,
-        0.0,
-        800.0,
-        600.0,
+        pane.x,
+        pane.y,
+        pane.width,
+        pane.height,
         &boring_theme,
         &mut scene_p6,
         &mut hits_p6,
@@ -635,21 +625,17 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
         .filter(|t| t.id.starts_with("telemetry_label_"))
         .map(|t| t.text.as_str())
         .collect();
-    assert_eq!(p6_labels, vec!["CTX", "CPU", "RAM", "SSD"]);
+    assert_eq!(p6_labels, vec!["CTX", "5H", "7D"]);
     assert_eq!(
         find_color(&scene_p6, "telemetry_fill_ctx"),
         Some(boring_theme.tokens.accent)
     );
     assert_eq!(
-        find_color(&scene_p6, "telemetry_fill_cpu"),
+        find_color(&scene_p6, "telemetry_fill_5h"),
         Some(boring_theme.tokens.warn)
     );
     assert_eq!(
-        find_color(&scene_p6, "telemetry_fill_ram"),
-        Some(boring_theme.tokens.warn)
-    );
-    assert_eq!(
-        find_color(&scene_p6, "telemetry_fill_ssd"),
+        find_color(&scene_p6, "telemetry_fill_7d"),
         Some(boring_theme.tokens.err)
     );
 
@@ -677,10 +663,10 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
     let mut hits_thresh = Vec::new();
     append_terminal_scene(
         &term,
-        0.0,
-        0.0,
-        800.0,
-        600.0,
+        pane.x,
+        pane.y,
+        pane.width,
+        pane.height,
         &boring_theme,
         &mut scene_thresh,
         &mut hits_thresh,
@@ -693,8 +679,8 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
         .collect();
     assert_eq!(
         thresh_labels,
-        vec!["CTX", "PACE", "CPU", "RAM", "SSD"],
-        "None 5H/7D must be silently omitted per Pillar 6 (never fake 0%)"
+        vec!["CTX", "PACE"],
+        "None 5H/7D must be silently omitted per Pillar 6 (never fake 0%) and host gauges never appear"
     );
     assert!(
         scene_thresh
@@ -709,20 +695,69 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
             .any(|t| t.id == "telemetry_value_pace" && t.text == "+14%")
     );
     assert_eq!(
+        find_color(&scene_thresh, "telemetry_fill_ctx"),
+        Some(boring_theme.tokens.err)
+    );
+    assert_eq!(
         find_color(&scene_thresh, "telemetry_fill_pace"),
         Some(boring_theme.tokens.ok)
     );
+
+    // 5. Narrow-viewport PACE drop guard for max-4 agent columns:
+    //    col_width_for(4) = (w - 24 - 30) / 4 < 54.0  <=>  w < 270.0.
+    term.set_telemetry(TelemetryStripData {
+        ctx_pct: Some(25),
+        five_h_pct: Some(15),
+        seven_d_pct: Some(40),
+        pace_delta_pct: Some(-8),
+        cpu_pct: 50,
+        ram_pct: 60,
+        ssd_pct: 70,
+        link_offline: false,
+    });
+    let labels_at_width = |session: &TerminalSession, w: f64| -> Vec<String> {
+        let mut s = RenderScene::new(
+            w.ceil() as u32,
+            200,
+            1.0,
+            boring_theme.tokens.bg,
+            &boring_theme.skin,
+            boring_theme.chrome_style,
+        );
+        let mut h = Vec::new();
+        append_terminal_scene(session, 0.0, 0.0, w, 200.0, &boring_theme, &mut s, &mut h);
+        s.texts
+            .iter()
+            .filter(|t| t.id.starts_with("telemetry_label_"))
+            .map(|t| t.text.clone())
+            .collect()
+    };
     assert_eq!(
-        find_color(&scene_thresh, "telemetry_fill_cpu"),
-        Some(boring_theme.tokens.ok)
+        labels_at_width(&term, 269.0),
+        vec!["CTX", "5H", "7D"],
+        "narrow viewport (col_width_for(4) = 53.75 < 54.0) must drop PACE first"
     );
     assert_eq!(
-        find_color(&scene_thresh, "telemetry_fill_ram"),
-        Some(boring_theme.tokens.warn)
+        labels_at_width(&term, 270.0),
+        vec!["CTX", "5H", "7D", "PACE"],
+        "viewport at exact threshold (col_width_for(4) = 54.0) must keep PACE"
     );
+
+    // With only 3 active items (CTX, 5H, PACE), PACE stays even at w=260.0 because items.len() == 3.
+    term.set_telemetry(TelemetryStripData {
+        ctx_pct: Some(25),
+        five_h_pct: Some(15),
+        seven_d_pct: None,
+        pace_delta_pct: Some(-8),
+        cpu_pct: 50,
+        ram_pct: 60,
+        ssd_pct: 70,
+        link_offline: false,
+    });
     assert_eq!(
-        find_color(&scene_thresh, "telemetry_fill_ssd"),
-        Some(boring_theme.tokens.err)
+        labels_at_width(&term, 260.0),
+        vec!["CTX", "5H", "PACE"],
+        "3-item bar must retain PACE when items.len() <= 3"
     );
 
     Ok(())
@@ -1397,48 +1432,122 @@ fn vt100_bracketed_paste_mode_and_injection_stripping() -> TestResult {
 }
 
 #[test]
-fn telemetry_strip_renders_cluster_aware_pe_cpu_percentages() -> TestResult {
+fn telemetry_strip_never_renders_host_cpu_ram_ssd_gauges() -> TestResult {
     let registry = common::registry_with_shipped_biomes();
-    let theme = registry.resolve(DEFAULT_BIOME);
-    let mut term = TerminalSession::new_empty("pe-cpu-strip", 80, 24)?;
-    term.set_telemetry(TelemetryStripData {
-        ctx_pct: None,
-        five_h_pct: None,
-        seven_d_pct: None,
-        pace_delta_pct: None,
-        cpu_pct: 33,
-        ram_pct: 48,
-        ssd_pct: 55,
-        link_offline: false,
-    });
-    term.set_cpu_cluster_pcts(Some((0, 100)));
+    let minimal_theme = registry.resolve(DEFAULT_BIOME);
+    let pixel_theme = registry.resolve("ancient-temple");
+    let pane = Rect::new(10.0, 10.0, 780.0, 600.0);
+    let expected_tele = telemetry_frame_rect(pane);
 
-    let mut scene = RenderScene::new(
-        800,
-        620,
-        1.0,
-        theme.tokens.bg,
-        &theme.skin,
-        theme.chrome_style,
-    );
-    let mut hit_rects = Vec::new();
-    append_terminal_scene(
-        &term,
-        10.0,
-        10.0,
-        780.0,
-        600.0,
-        &theme,
-        &mut scene,
-        &mut hit_rects,
-    );
+    for theme in [&minimal_theme, &pixel_theme] {
+        // Plain shell with populated non-zero host metrics: 0 gauges, frame + hit rect intact.
+        let mut shell_term = TerminalSession::new_empty("host-omitted-shell", 80, 24)?;
+        shell_term.set_telemetry(TelemetryStripData {
+            ctx_pct: None,
+            five_h_pct: None,
+            seven_d_pct: None,
+            pace_delta_pct: None,
+            cpu_pct: 33,
+            ram_pct: 48,
+            ssd_pct: 55,
+            link_offline: false,
+        });
+        let mut shell_scene = RenderScene::new(
+            800,
+            620,
+            1.0,
+            theme.tokens.bg,
+            &theme.skin,
+            theme.chrome_style,
+        );
+        let mut shell_hits = Vec::new();
+        append_terminal_scene(
+            &shell_term,
+            pane.x,
+            pane.y,
+            pane.width,
+            pane.height,
+            theme,
+            &mut shell_scene,
+            &mut shell_hits,
+        );
 
-    assert!(
-        scene
+        let bar_quad = shell_scene
+            .quads
+            .iter()
+            .find(|q| q.id == "telemetry_bar")
+            .ok_or("missing telemetry_bar quad on plain shell")?;
+        assert_eq!(
+            Rect::new(bar_quad.x, bar_quad.y, bar_quad.width, bar_quad.height),
+            expected_tele
+        );
+        assert!(
+            shell_hits.iter().any(|r| {
+                r.id == "telemetry_bar"
+                    && Rect::new(r.x, r.y, r.width, r.height) == expected_tele
+            }),
+            "telemetry_bar hit rect must stay intact at telemetry_frame_rect(pane)"
+        );
+        for slug in ["cpu", "ram", "ssd"] {
+            assert!(
+                !shell_scene.texts.iter().any(|t| {
+                    t.id == format!("telemetry_label_{slug}")
+                        || t.id == format!("telemetry_value_{slug}")
+                }),
+                "bottom context bar must never emit host {slug} text"
+            );
+            assert!(
+                !shell_scene.quads.iter().any(|q| {
+                    q.id == format!("telemetry_track_{slug}")
+                        || q.id == format!("telemetry_fill_{slug}")
+                }),
+                "bottom context bar must never emit host {slug} track/fill"
+            );
+        }
+
+        // Agent session with populated host + agent metrics: only agent gauges, zero host gauges.
+        let mut agent_term = TerminalSession::new_empty("host-omitted-agent", 80, 24)?;
+        agent_term.set_telemetry(TelemetryStripData {
+            ctx_pct: Some(41),
+            five_h_pct: Some(19),
+            seven_d_pct: Some(52),
+            pace_delta_pct: Some(9),
+            cpu_pct: 88,
+            ram_pct: 77,
+            ssd_pct: 66,
+            link_offline: false,
+        });
+        let mut agent_scene = RenderScene::new(
+            800,
+            620,
+            1.0,
+            theme.tokens.bg,
+            &theme.skin,
+            theme.chrome_style,
+        );
+        let mut agent_hits = Vec::new();
+        append_terminal_scene(
+            &agent_term,
+            pane.x,
+            pane.y,
+            pane.width,
+            pane.height,
+            theme,
+            &mut agent_scene,
+            &mut agent_hits,
+        );
+
+        let labels: Vec<&str> = agent_scene
             .texts
             .iter()
-            .any(|t| t.id == "telemetry_value_cpu" && t.text == "P:0% E:100%"),
-        "telemetry strip CPU gauge must render P:0% E:100% when cluster percentages are set"
-    );
+            .filter(|t| t.id.starts_with("telemetry_label_"))
+            .map(|t| t.text.as_str())
+            .collect();
+        assert_eq!(labels, vec!["CTX", "5H", "7D", "PACE"]);
+        assert_eq!(
+            shell_hits, agent_hits,
+            "switching between plain shell and agent session must keep identical hit geometry"
+        );
+    }
     Ok(())
 }

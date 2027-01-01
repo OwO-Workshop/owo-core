@@ -1005,6 +1005,8 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
             })?;
 
             // Repeated LiveDataPoller ticks must NOT clear ctx_pct or downgrade `"pi"`.
+            // Also inject live host CPU (P/E clusters), RAM, and SSD metrics to prove host
+            // telemetry renders in Cmd+M System Monitor while remaining absent from bottom bar.
             {
                 let mut guard = runtime.lock().map_err(|_| "runtime poisoned")?;
                 let guard = guard.runtime_mut();
@@ -1016,9 +1018,57 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
                     quota: None,
                     live_cwd: None,
                 });
+                guard.apply_live_data_update(LiveDataUpdate::SystemMetrics {
+                    cpu: Some(owo_mux::live_data::CpuSample {
+                        overall_pct: 33,
+                        per_core: vec![64, 64, 64, 64, 12, 12, 12, 12, 12, 12, 12, 12],
+                        p_core_count: 8,
+                        e_core_count: 4,
+                        p_core_pct: Some(12),
+                        e_core_pct: Some(64),
+                    }),
+                    memory: Some(owo_mux::live_data::MemorySample {
+                        used_pct: 52,
+                        active_gb: 12.0,
+                        wired_gb: 3.0,
+                        cached_gb: 1.6,
+                        total_gb: 32.0,
+                    }),
+                    volumes: Some(owo_mux::live_data::VolumesSample {
+                        sys_ssd_used_gb: 410.0,
+                        sys_ssd_total_gb: 1_000.0,
+                        ssd_used_pct: 41,
+                        ext_ssd_name: None,
+                        ext_ssd_used_gb: 0.0,
+                        ext_ssd_total_tb: 0.0,
+                    }),
+                });
             }
-            let _ = fixture.open_monitor()?;
-            let _ = fixture.capture(Some(&root.join(format!("t5-{label}-live.png"))), true)?;
+            // Open Monitor by clicking `telemetry_bar` through `mux.inject` (CLI/MCP parity),
+            // proving the 30px bottom context bar hit rect stays intact and opens Cmd+M.
+            let click_bar = json!({
+                "surface": "mux",
+                "events": [serde_json::to_value(InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("telemetry_bar".into()),
+                    meta: false,
+                })?]
+            });
+            let _ = match entry {
+                ParityEntry::Cli => invoke_cli_on_socket(&socket, "mux", "inject", click_bar)?,
+                ParityEntry::Mcp => invoke_mcp_on_socket(&socket, "mux", "inject", click_bar)?,
+            };
+            let cap_live = fixture.capture(Some(&root.join(format!("t5-{label}-live.png"))), true)?;
+            let cap_rects = cap_live["layout_rects"]
+                .as_array()
+                .ok_or("expected layout_rects in mux.capture")?;
+            assert!(
+                cap_rects.iter().any(|r| r["id"] == json!("telemetry_bar")),
+                "{label}: mux.capture must expose telemetry_bar hit rect"
+            );
             {
                 let mut guard = runtime.lock().map_err(|_| "runtime poisoned")?;
                 let guard = guard.runtime_mut();
@@ -1028,6 +1078,26 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
                     DEFAULT_CAPTURE_HEIGHT,
                     1.0,
                 )?;
+                let bottom_bar_labels: Vec<&str> = scene
+                    .texts
+                    .iter()
+                    .filter(|t| t.id.starts_with("telemetry_label_"))
+                    .map(|t| t.text.as_str())
+                    .collect();
+                assert_eq!(
+                    bottom_bar_labels,
+                    vec!["CTX", "5H", "7D"],
+                    "{label}: bottom bar on active agent session must emit only CTX/5H/7D (zero CPU/RAM/SSD)"
+                );
+                assert!(
+                    scene
+                        .texts
+                        .iter()
+                        .any(|t| t.text == "P:12% E:64% | 12 CORES")
+                        && scene.texts.iter().any(|t| t.id == "monitor_ram_lbl")
+                        && scene.texts.iter().any(|t| t.id == "monitor_ssd_lbl_0"),
+                    "{label}: Cmd+M System Monitor opened via telemetry_bar click must display live CPU/RAM/SSD"
+                );
                 let texts: String = scene
                     .texts
                     .iter()
@@ -1057,7 +1127,8 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
                 assert_eq!(sess.status, SessionStatus::NeedsAttention);
             }
 
-            // Clear via CLI or MCP (`clear: true`) and confirm live Mux Monitor clears cleanly.
+            // Clear via CLI or MCP (`clear: true`) and confirm live Mux Monitor clears agent
+            // telemetry while bottom bar becomes clean (0 gauges) and Monitor keeps CPU/RAM/SSD.
             let cleared = match entry {
                 ParityEntry::Cli => invoke_cli_on_socket(
                     &socket,
@@ -1084,7 +1155,7 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
             {
                 let mut guard = runtime.lock().map_err(|_| "runtime poisoned")?;
                 let guard = guard.runtime_mut();
-                let (scene, _) = guard.build_scene(
+                let (scene, rects) = guard.build_scene(
                     DEFAULT_CAPTURE_WIDTH,
                     DEFAULT_CAPTURE_HEIGHT,
                     1.0,
@@ -1093,6 +1164,30 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
                 assert!(
                     !scene.quads.iter().any(|q| q.id == "monitor_pace_sec"),
                     "{label}: Monitor must clear monitor_pace_sec on clear: true"
+                );
+                let cleared_bar_labels: Vec<&str> = scene
+                    .texts
+                    .iter()
+                    .filter(|t| t.id.starts_with("telemetry_label_"))
+                    .map(|t| t.text.as_str())
+                    .collect();
+                assert!(
+                    cleared_bar_labels.is_empty(),
+                    "{label}: bottom bar after clear must emit 0 gauges (no CPU/RAM/SSD), got {cleared_bar_labels:?}"
+                );
+                assert!(
+                    scene.quads.iter().any(|q| q.id == "telemetry_bar")
+                        && rects.iter().any(|r| r.id == "telemetry_bar"),
+                    "{label}: bottom bar after clear must keep telemetry_bar frame + hit rect"
+                );
+                assert!(
+                    scene
+                        .texts
+                        .iter()
+                        .any(|t| t.text == "P:12% E:64% | 12 CORES")
+                        && scene.texts.iter().any(|t| t.id == "monitor_ram_lbl")
+                        && scene.texts.iter().any(|t| t.id == "monitor_ssd_lbl_0"),
+                    "{label}: Cmd+M System Monitor must still display live CPU/RAM/SSD after agent clear"
                 );
             }
 
