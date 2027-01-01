@@ -17,7 +17,7 @@ pub mod left_rail;
 pub mod live_data;
 pub mod metal_renderer;
 pub mod monitor_wire;
-pub(crate) mod mux_control_protocol;
+pub(crate) mod mux_control_session;
 pub mod mux_controller;
 pub mod mux_skin;
 pub mod pack_loader;
@@ -73,9 +73,12 @@ pub const fn chrome_style_wire_display_mode(style: ChromeStyle) -> &'static str 
 /// `⌘M` opens Monitor; `⌘M ×2` promotes to the live Wire Inspector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MonitorOverlay {
+    /// Monitor overlay is hidden; normal workspace rendering is active.
     #[default]
     Closed,
+    /// Compact health, permissions, and daemon status overlay is visible.
     Monitor,
+    /// Expanded live control-plane wire traffic and log inspector is visible.
     WireInspector,
 }
 
