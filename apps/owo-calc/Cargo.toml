@@ -1,0 +1,30 @@
+[package]
+name = "owo-calcd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zone B1 offline exact-decimal notebook calculator daemon and mathmd/1 engine for OwO v2"
+publish = false
+
+[[bin]]
+name = "owo-calcd"
+path = "src/main.rs"
+
+[features]
+default = []
+sim = []
+
+[dependencies]
+owo-ctl.workspace = true
+owo-sqlite.workspace = true
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror = "2.0"
+
+[dev-dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

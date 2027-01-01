@@ -51,6 +51,12 @@ WORKSPACE_PRODUCTS = {
         "package": "owo-osrsd",
         "test": "ability_manifest_dump",
     },
+    "calc": {
+        "root": "apps/owo-calc",
+        "kind": "rust-dump",
+        "package": "owo-calcd",
+        "test": "ability_manifest_dump",
+    },
 }
 EXTERNAL_SERVICES = ("harness",)
 HARNESS_SOURCE = "tools/mcp/src/tools.rs"

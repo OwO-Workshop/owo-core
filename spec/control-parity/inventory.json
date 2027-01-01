@@ -282,6 +282,19 @@
       ]
     },
     {
+      "service": "calc",
+      "source": "apps/owo-calc",
+      "human": "OwO Calc backend seed (Wave 1 CLI/MCP control; OwO Mux native Metal CalcEditorState lands in Wave 2 #711)",
+      "observable": "Bounded calc.status StateTable snapshot, HardenedDb calc.db plus 0600 O_NOFOLLOW .mmd mirrors, CAS tab_rev/eval_rev/workbook_rev transitions, sanitized untrusted_data tab_get payloads, redacted owo-log.db journals, and zero-write ephemeral calc.eval previews",
+      "actions": [
+        "calc.eval",
+        "calc.status",
+        "calc.tab_edit",
+        "calc.tab_get",
+        "calc.workbook_open"
+      ]
+    },
+    {
       "service": "frame",
       "source": "swift/owo-frame",
       "human": "OwO Frame menu-bar app, Carbon global hotkeys, and terminal/MCP window, capture, and guarded input control",
@@ -343,6 +356,12 @@
       "human": "Live Accessibility TCC approval, ScreenCaptureKit capture, and physical CGEvent delivery",
       "status": "blocked",
       "reason": "Hermetic Frame dumps and inventory registration cover the 11 frame.* Control actions. Live macOS Accessibility approval, ScreenCaptureKit capture, and physical CGEvent delivery remain unverified."
+    },
+    {
+      "product": "calc",
+      "human": "OwO Mux native Metal CalcEditorState surface and 3-surface control_parity.rs CASES",
+      "status": "missing",
+      "reason": "Wave 1 backend seed (#710) verifies owo-calcd over owod, owo CLI, and owo mcp in apps/owo-calc/tests/owod_conformance.rs. OwO Mux SessionKind::Calc UI surface and 3-surface control_parity.rs CASES land in Wave 2 Mux Seed (#711)."
     },
     {
       "product": "owo-hardware",

@@ -1364,6 +1364,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "owo-calcd"
+version = "2.0.0"
+dependencies = [
+ "libc",
+ "owo-ctl",
+ "owo-sqlite",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "owo-cli"
 version = "2.0.0"
 dependencies = [
