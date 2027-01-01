@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 
 use crate::atlas_cache::BuddyPose;
 use crate::audio_queue::AudioOutputBackend;
+use crate::clock::LiveClockCatchUp;
 use crate::external_view::WindowStageTelemetry;
 use crate::frame_pacing::{
     compute_frame_demand, ActivityDemand, FrameAction, FunAmbientState, PresentDriver,
@@ -21,9 +22,10 @@ use crate::frame_pacing::{
 };
 use crate::left_rail::KeybarKeyId;
 use crate::monitor_wire::MonitorAction;
+use crate::mux_control_session::{ControlDelta, ControlTurnPollInput};
 use crate::pty_pool::PtyWorkerPool;
 use crate::render_target::{MuxRenderTarget, Rect, RenderError, RenderScene};
-use crate::runtime_bridge::{LinkRequest, MuxRuntime};
+use crate::runtime_bridge::{LinkRequest, MuxRuntime, OutboundTurn};
 use crate::screensaver::ScreensaverPhase;
 use crate::shell::{
     AuthShellAction, BuddyShellAction, ConfigUndoAction, HelperApprovalAction, MuxBuddyEvent,
@@ -98,7 +100,7 @@ pub enum WakeHint {
 pub struct MuxEffects {
     /// Host-side effects executed by AppKit or headless adapters.
     pub host: Vec<HostEffect>,
-    /// Control-plane effects dispatched over `owod.sock` by `ConnectedSessionState`.
+    /// Control-plane effects dispatched over `owod.sock` by `MuxControlSession`.
     pub control: Vec<ControlEffect>,
     /// Wake hint describing whether a repaint or PTY activity burst is needed.
     pub wake: WakeHint,
@@ -443,7 +445,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxController<T, C, B>
 
     /// Live AppKit input seam: captures pre/post local UI snapshots, dispatches window input,
     /// drains host effects through `executor` (including a `TerminalGridResize` if the right
-    /// panel toggled), leaves control effects queued for `ConnectedSessionState`, and classifies
+    /// panel toggled), leaves control effects queued for `MuxControlSession`, and classifies
     /// the host wake action. Drains partial host effects even when a mid-batch error occurs.
     pub fn handle_input<E: HostEffectExecutor + ?Sized>(
         &mut self,
@@ -552,7 +554,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxController<T, C, B>
     /// Advances chords, animations, terminal polling, live data, and screensaver state for one
     /// host tick, returning drained host effects and the resulting wake hint.
     ///
-    /// Leaves control-plane queues intact in `MuxOutbox` so `ConnectedSessionState` drains them
+    /// Leaves control-plane queues intact in `MuxOutbox` so `MuxControlSession` drains them
     /// exclusively via [`Self::handle_control_event`].
     pub fn handle_tick(&mut self, width: u32, height: u32) -> MuxEffects {
         let now_ms = self.runtime.now_ms();
@@ -1175,6 +1177,42 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxController<T, C, B>
             .link_request_for_open(row, column, session, expected)
     }
 
+    /// Atomically polls one control-plane turn for [`crate::mux_control_session::MuxControlSession`]:
+    /// catches up live clock, polls parked/active PTYs when the host does not own visible PTY
+    /// polling, drains control effects via [`Self::handle_control_event`], and snapshots all
+    /// correlated outbound metadata under one lock.
+    pub(crate) fn poll_control_turn(&mut self, input: ControlTurnPollInput<'_>) -> OutboundTurn
+    where
+        C: LiveClockCatchUp,
+    {
+        let mut need_wake = false;
+        let clock_now_ms = {
+            let guard = self.runtime_mut();
+            guard.catch_up_live_clock();
+            let now_ms = guard.now_ms();
+            if guard.host_owns_visible_pty() {
+                if now_ms.saturating_sub(*input.last_parked_status_sync) >= 500 {
+                    *input.last_parked_status_sync = now_ms;
+                    need_wake |= guard.sync_parked_background_sessions();
+                }
+            } else if let Err(err) = guard.poll_active_terminal_from_bridge() {
+                eprintln!("owo-mux active terminal poll error: {err}");
+            }
+            now_ms
+        };
+        let effects = self.handle_control_event();
+        let guard = self.runtime_mut();
+        if need_wake && effects.wake == WakeHint::Idle {
+            guard.notify_host_wake();
+        }
+        guard.snapshot_outbound_turn(effects, clock_now_ms, &input)
+    }
+
+    /// Applies one batch of [`ControlDelta`] mutations atomically under a single lock.
+    pub(crate) fn apply_control_deltas(&mut self, deltas: Vec<ControlDelta>) {
+        self.runtime.apply_control_deltas(deltas);
+    }
+
     /// Runs the 1Hz power/caffeine worker thread against `controller`, independent of frame ticks.
     pub fn run_caffeine(
         controller: Arc<Mutex<Self>>,
@@ -1185,6 +1223,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxController<T, C, B>
         crate::runtime_bridge::run_caffeine_on_controller(controller, socket, rx, shutdown);
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::{contains_dot_shell_token, strip_rust_comments_and_strings};
 
 #[cfg(test)]
 mod tests {
@@ -1231,7 +1272,9 @@ mod tests {
         )?))
     }
 
-    fn strip_rust_comments_and_strings(src: &str) -> String {
+    /// Strips line/block comments, string/raw-string literals, and char/byte literals while
+    /// preserving Rust lifetime tokens (`'a`, `'static`, `'label`) for prod-only static ratchets.
+    pub(crate) fn strip_rust_comments_and_strings(src: &str) -> String {
         let bytes = src.as_bytes();
         let mut out = String::with_capacity(src.len());
         let mut i = 0usize;
@@ -1287,6 +1330,38 @@ mod tests {
                 i += 2;
                 continue;
             }
+            // Skip char/byte literals (`'"'`, `b'"'`, `'\''`, `'\u{22}'`) without swallowing lifetimes.
+            if bytes[i] == b'\'' {
+                if i + 2 < bytes.len() && bytes[i + 1] == b'\\' {
+                    let mut j = i + 2;
+                    while j < bytes.len() && bytes[j] != b'\n' {
+                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            j += 2;
+                            continue;
+                        }
+                        if bytes[j] == b'\'' {
+                            out.push_str("''");
+                            i = j + 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if i == j + 1 {
+                        continue;
+                    }
+                } else if let Some(ch) = src[i + 1..].chars().next() {
+                    let next_idx = i + 1 + ch.len_utf8();
+                    if ch != '\''
+                        && ch != '\n'
+                        && next_idx < bytes.len()
+                        && bytes[next_idx] == b'\''
+                    {
+                        out.push_str("''");
+                        i = next_idx + 1;
+                        continue;
+                    }
+                }
+            }
             // Handle raw string literals (`r"..."`, `r#"..."#`, `br"..."`, `cr"..."`).
             if bytes[i] == b'r'
                 && (i == 0
@@ -1337,7 +1412,7 @@ mod tests {
         out
     }
 
-    fn contains_dot_shell_token(code: &str) -> bool {
+    pub(crate) fn contains_dot_shell_token(code: &str) -> bool {
         let bytes = code.as_bytes();
         let needle = b".shell";
         let mut idx = 0usize;
@@ -1352,6 +1427,17 @@ mod tests {
             idx = abs + 1;
         }
         false
+    }
+
+    #[test]
+    fn strip_rust_comments_and_strings_handles_char_byte_literals_and_lifetimes() {
+        let sample = r#"fn f<'a>(c: char) -> bool { c == '"' || b'"' == b'\'' || c == '\"' } // comment "x"
+let after = UnixStream::connect("ignored");"#;
+        let stripped = strip_rust_comments_and_strings(sample);
+        assert!(stripped.contains("fn f<'a>"));
+        assert!(stripped.contains("UnixStream::connect(\"\")"));
+        assert!(!stripped.contains("ignored"));
+        assert!(!stripped.contains("comment"));
     }
 
     #[test]
@@ -2354,6 +2440,12 @@ mod tests {
                 .next()
                 .ok_or("runtime_bridge.rs missing prod section")?,
         );
+        let mcs_prod = strip_rust_comments_and_strings(
+            include_str!("mux_control_session.rs")
+                .split("\n#[cfg(test)]\nmod tests")
+                .next()
+                .ok_or("mux_control_session.rs missing prod section")?,
+        );
 
         // (a) Production construction and ownership of MuxController in main.rs.
         let new_calls = main_prod.matches("MuxController::new(").count();
@@ -2377,14 +2469,14 @@ mod tests {
         }
 
         // (b) Every declared HostEffect and ControlEffect variant has a real producer inside
-        //     `impl MuxController` (not a match arm) AND a real consumer in main.rs / runtime_bridge.rs.
+        //     `impl MuxController` (not a match arm) AND a real consumer in main.rs / mux_control_session.rs.
         let ctrl_impl_start = mc_prod
             .find("impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxController<T, C, B>")
             .ok_or("missing impl MuxController block")?;
         let ctrl_impl_code = &mc_prod[ctrl_impl_start..];
         for (enum_name, prefix, consumer_code) in [
             ("HostEffect", "HostEffect::", main_prod.as_str()),
-            ("ControlEffect", "ControlEffect::", rb_prod.as_str()),
+            ("ControlEffect", "ControlEffect::", mcs_prod.as_str()),
         ] {
             let variants = parse_enum_variants(&mc_prod, enum_name)?;
             assert!(
@@ -2407,41 +2499,46 @@ mod tests {
             }
         }
 
-        // (c) SessionTick, 8-Vec ControlEffect unpacking, and ConnectedSessionState `.shell`
-        //     access (field OR method) are deleted.
-        assert!(
-            !rb_prod.contains("struct SessionTick") && !rb_prod.contains("SessionTick {"),
-            "SessionTick shadow copy must be deleted from runtime_bridge.rs"
-        );
-        for forbidden_unpack in [
-            "auth_actions =",
-            "buddy_actions =",
-            "monitor_actions =",
-            "speak_actions =",
-            "helper_approval_actions =",
-            "config_undo_actions =",
-            "mux_buddy_events =",
+        // (c) SessionTick, 8-Vec ControlEffect unpacking, ConnectedSessionState, and
+        //     MuxControlSession `.shell` access (field OR method) are deleted.
+        for (file, prod) in [
+            ("runtime_bridge.rs", rb_prod.as_str()),
+            ("mux_control_session.rs", mcs_prod.as_str()),
         ] {
             assert!(
-                !rb_prod.contains(forbidden_unpack),
-                "ConnectedSessionState must not unpack ControlEffect back into `{forbidden_unpack}`"
+                !prod.contains("struct SessionTick") && !prod.contains("SessionTick {"),
+                "SessionTick shadow copy must be deleted from {file}"
             );
+            assert!(
+                !prod.contains("ConnectedSessionState"),
+                "ConnectedSessionState must be deleted from {file}"
+            );
+            for forbidden_unpack in [
+                "auth_actions =",
+                "buddy_actions =",
+                "monitor_actions =",
+                "speak_actions =",
+                "helper_approval_actions =",
+                "config_undo_actions =",
+                "mux_buddy_events =",
+            ] {
+                assert!(
+                    !prod.contains(forbidden_unpack),
+                    "{file} must not unpack ControlEffect back into `{forbidden_unpack}`"
+                );
+            }
         }
-        let cs_start = rb_prod
-            .find("impl ConnectedSessionState")
-            .ok_or("missing impl ConnectedSessionState")?;
-        let cs_end = rb_prod[cs_start..]
-            .find("fn run_owod_mux_connected_session")
-            .map(|off| cs_start + off)
-            .ok_or("missing run_owod_mux_connected_session")?;
-        let cs_block = &rb_prod[cs_start..cs_end];
         assert!(
-            cs_block.contains(".handle_control_event("),
-            "ConnectedSessionState must drain control events via MuxController::handle_control_event"
+            mcs_prod.contains(".poll_control_turn(") && mcs_prod.contains(".apply_control_deltas("),
+            "MuxControlSession must exchange batched turns/deltas through MuxController::poll_control_turn and apply_control_deltas"
         );
         assert!(
-            !contains_dot_shell_token(cs_block) && !cs_block.contains(".shell_mut("),
-            "ConnectedSessionState must not reach through .shell field or .shell()/.shell_mut()"
+            ctrl_impl_code.contains("self.handle_control_event()"),
+            "MuxController::poll_control_turn must delegate control drain to MuxController::handle_control_event"
+        );
+        assert!(
+            !contains_dot_shell_token(&mcs_prod) && !mcs_prod.contains(".shell_mut("),
+            "mux_control_session.rs must not reach through .shell field or .shell()/.shell_mut()"
         );
 
         // (d) main.rs must not duplicate handle_tick orchestration.
