@@ -1,20 +1,23 @@
 //! Workbook storage seam (`WorkbookStore`, `TabBacking`, `SimWorkbookStore`, `HardenedWorkbookStore`).
 //!
 //! Enforces:
-//! - Type-level delete/chmod firewall: managed mirror writes accept ONLY [`ManagedSlug`],
-//!   making accidental mutation of [`TabBacking::LinkedRepo`] files a compile-time error.
+//! - Type-level delete/chmod firewall (`backing.rs`): managed mirror filesystem helpers accept
+//!   ONLY [`ManagedSlug`], making accidental mutation of [`TabBacking::LinkedRepo`] files a
+//!   compile-time error.
 //! - Canonical `HardenedDb` (`~/.owo/products/calc/calc.db`) with `0600` `O_NOFOLLOW` write-through
-//!   `.mmd` mirrors under `~/.owo/products/calc/workbooks/<wb_id>/<slug>.mmd`.
+//!   `.mmd` mirrors and boot/`owo restore` reconciliation (`hardened.rs`).
 //! - Bounded `tab_revisions` (`MAX_TAB_REVISIONS = 25` per tab, `MAX_TAB_REVISIONS_BYTES = 4 MiB`
 //!   total) pruned in deterministic insertion order inside the committing transaction.
+//! - Zero-`unsafe` `kqueue EVFILT_VNODE` watcher for `LinkedRepo` tabs (`watcher.rs`).
+
+pub mod backing;
+pub mod hardened;
+pub mod watcher;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use owo_ctl::sqlite_fs::{ensure_dir_0700, write_atomic_0600};
-use owo_sqlite::{DbOpenOptions, HardenedDb, Migration};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
 
 use crate::core::limits::{
@@ -22,164 +25,19 @@ use crate::core::limits::{
 };
 use crate::sanitize::sanitize_single_line;
 
+pub use backing::{
+    ManagedSlug, TabBacking, TabId, ValidatedRepoPath, WorkbookId, chmod_managed_mirror_0600,
+    is_denied_secret_or_system_path, managed_mirror_path, rename_managed_mirror,
+    unlink_managed_mirror, write_managed_mirror,
+};
+pub use hardened::{HardenedWorkbookStore, IdempotencyWrite, PersistedIdempotencyRecord};
+pub use watcher::{LinkedRepoSnapshot, LinkedRepoWatchUpdate, LinkedRepoWatcher};
+
 /// Default tab identifier created on first `calc.workbook_open`.
 pub const DEFAULT_TAB_ID: &str = "main";
 
 /// Default tab display title created on first `calc.workbook_open`.
 pub const DEFAULT_TAB_TITLE: &str = "Sheet 1";
-
-/// Schema v1 migration for `~/.owo/products/calc/calc.db` (aligned with Wave 2 `#713`).
-const CALC_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "calc_initial_schema",
-    sql: "\
-CREATE TABLE IF NOT EXISTS workbooks (
-    wb_id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    workbook_rev INTEGER NOT NULL DEFAULT 0,
-    active_tab_id TEXT NOT NULL,
-    updated_at_ms INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS tabs (
-    wb_id TEXT NOT NULL,
-    tab_id TEXT NOT NULL,
-    title TEXT NOT NULL,
-    slug TEXT NOT NULL,
-    sort_order INTEGER NOT NULL DEFAULT 0,
-    backing_kind TEXT NOT NULL,
-    linked_path TEXT,
-    source_text TEXT NOT NULL,
-    tab_rev INTEGER NOT NULL DEFAULT 0,
-    eval_rev INTEGER NOT NULL DEFAULT 0,
-    last_written_sha256 TEXT NOT NULL,
-    sync_state TEXT NOT NULL DEFAULT 'synced',
-    tombstoned_at_ms INTEGER,
-    updated_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (wb_id, tab_id),
-    FOREIGN KEY (wb_id) REFERENCES workbooks(wb_id) ON DELETE CASCADE
-);
-CREATE TABLE IF NOT EXISTS tab_revisions (
-    wb_id TEXT NOT NULL,
-    tab_id TEXT NOT NULL,
-    rev INTEGER NOT NULL,
-    source_text TEXT NOT NULL,
-    byte_len INTEGER NOT NULL,
-    created_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (wb_id, tab_id, rev),
-    FOREIGN KEY (wb_id, tab_id) REFERENCES tabs(wb_id, tab_id) ON DELETE CASCADE
-);
-",
-}];
-
-fn validate_slug_like(raw: &str) -> Result<(), StoreError> {
-    if raw.is_empty() || raw.len() > 64 {
-        return Err(StoreError::InvalidIdentifier);
-    }
-    let bytes = raw.as_bytes();
-    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
-        return Err(StoreError::InvalidIdentifier);
-    }
-    if !bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
-    {
-        return Err(StoreError::InvalidIdentifier);
-    }
-    Ok(())
-}
-
-/// Validated workbook identifier (`[a-z0-9][a-z0-9_-]{0,63}`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WorkbookId(String);
-
-impl WorkbookId {
-    pub fn parse(raw: &str) -> Result<Self, StoreError> {
-        validate_slug_like(raw)?;
-        Ok(Self(raw.to_owned()))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-/// Validated tab identifier (`[a-z0-9][a-z0-9_-]{0,63}`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TabId(String);
-
-impl TabId {
-    pub fn parse(raw: &str) -> Result<Self, StoreError> {
-        validate_slug_like(raw)?;
-        Ok(Self(raw.to_owned()))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-/// Validated managed tab mirror filename slug (`<slug>.mmd`).
-///
-/// Mirror filesystem helpers accept ONLY `&ManagedSlug` (never [`TabBacking`] or
-/// [`ValidatedRepoPath`]) so linked user repo files cannot be unlinked or chmod'd.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ManagedSlug(String);
-
-impl ManagedSlug {
-    pub fn parse(raw: &str) -> Result<Self, StoreError> {
-        validate_slug_like(raw)?;
-        Ok(Self(raw.to_owned()))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-/// Validated external repo `.mmd` / `.math.md` path (extended by Wave 2 `#713` TCC/secret-path gate).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ValidatedRepoPath(PathBuf);
-
-impl ValidatedRepoPath {
-    pub fn parse(path: &Path) -> Result<Self, StoreError> {
-        if !path.is_absolute() {
-            return Err(StoreError::InvalidPath("linked repo path must be absolute"));
-        }
-        for comp in path.components() {
-            if matches!(comp, Component::ParentDir) {
-                return Err(StoreError::InvalidPath(
-                    "linked repo path must not contain '..'",
-                ));
-            }
-        }
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-            return Err(StoreError::InvalidPath(
-                "linked repo path missing valid UTF-8 filename",
-            ));
-        };
-        if !(file_name.ends_with(".mmd") || file_name.ends_with(".math.md")) {
-            return Err(StoreError::InvalidPath(
-                "linked repo path must end with .mmd or .math.md",
-            ));
-        }
-        Ok(Self(path.to_path_buf()))
-    }
-
-    #[must_use]
-    pub fn as_path(&self) -> &Path {
-        &self.0
-    }
-}
-
-/// Type-level delete/chmod firewall distinguishing managed mirrors from linked repo files.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TabBacking {
-    Managed(ManagedSlug),
-    LinkedRepo(ValidatedRepoPath),
-}
 
 /// Persisted workbook metadata record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,6 +80,28 @@ pub struct TabEditOutcome {
     pub workbook_rev: u64,
 }
 
+/// Explicit resolution strategy for a managed tab in `sync_state = "disk_diverged"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DivergenceResolution {
+    /// Promote the externally edited on-disk `.mmd` mirror into `calc.db` as a new revision.
+    AcceptDisk,
+    /// Rehydrate the on-disk `.mmd` mirror atomically at `0600` from canonical `calc.db` bytes.
+    KeepDb,
+}
+
+/// Summary returned by [`WorkbookStore::reconcile_mirrors`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    /// Managed mirrors rehydrated atomically from `calc.db` (missing, stale clean, or mode fix).
+    pub rehydrated: usize,
+    /// Managed mirrors already matching `calc.db` at `0600`.
+    pub already_synced: usize,
+    /// Managed mirrors whose on-disk SHA-256 differed from `last_written_sha256` (`disk_diverged`).
+    pub diverged: usize,
+    /// Managed mirror paths refused because a symlink was found (`O_NOFOLLOW`).
+    pub symlinks_refused: usize,
+}
+
 /// Typed storage errors (never echo unbounded caller strings).
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -255,16 +135,20 @@ pub enum StoreError {
 
 /// Storage abstraction implemented by [`SimWorkbookStore`] and [`HardenedWorkbookStore`].
 pub trait WorkbookStore {
+    /// Opens an existing workbook or creates it with its default tab.
     fn open_or_create_workbook(
         &mut self,
         wb_id: &WorkbookId,
         title: Option<&str>,
     ) -> Result<WorkbookOpenOutcome, StoreError>;
 
+    /// Reads workbook metadata by identifier.
     fn get_workbook(&self, wb_id: &WorkbookId) -> Result<Option<WorkbookRecord>, StoreError>;
 
+    /// Reads a tab record by `(wb_id, tab_id)`.
     fn get_tab(&self, wb_id: &WorkbookId, tab_id: &TabId) -> Result<Option<TabRecord>, StoreError>;
 
+    /// Commits a CAS-checked edit to a managed tab (`expected_tab_rev` must match).
     fn edit_tab_cas(
         &mut self,
         wb_id: &WorkbookId,
@@ -273,8 +157,21 @@ pub trait WorkbookStore {
         expected_tab_rev: u64,
     ) -> Result<TabEditOutcome, StoreError>;
 
+    /// Reconciles managed `.mmd` mirrors against `calc.db` on boot or after `owo restore`.
+    fn reconcile_mirrors(&mut self) -> Result<ReconcileReport, StoreError>;
+
+    /// Explicitly resolves a `disk_diverged` managed tab via [`DivergenceResolution`].
+    fn resolve_divergence(
+        &mut self,
+        wb_id: &WorkbookId,
+        tab_id: &TabId,
+        resolution: DivergenceResolution,
+    ) -> Result<TabRecord, StoreError>;
+
+    /// Returns the currently active workbook and active tab summary, if any.
     fn active_workbook_summary(&self) -> Result<Option<(WorkbookRecord, TabRecord)>, StoreError>;
 
+    /// Total committed storage writes observed by this store instance.
     fn write_count(&self) -> u64;
 }
 
@@ -304,43 +201,14 @@ pub fn default_calc_data_dir() -> Result<PathBuf, StoreError> {
         .join("calc"))
 }
 
-/// Computes the canonical mirror path `<workbooks_root>/<wb_id>/<slug>.mmd`.
-#[must_use]
-pub fn managed_mirror_path(
-    workbooks_root: &Path,
-    wb_id: &WorkbookId,
-    slug: &ManagedSlug,
-) -> PathBuf {
-    workbooks_root
-        .join(wb_id.as_str())
-        .join(format!("{}.mmd", slug.as_str()))
-}
-
-/// Atomically writes a managed `.mmd` mirror at `0600` (`O_NOFOLLOW`, `0700` parent, `fsync`).
-///
-/// Accepts ONLY [`ManagedSlug`] so [`TabBacking::LinkedRepo`] paths cannot be passed here.
-pub fn write_managed_mirror(
-    workbooks_root: &Path,
-    wb_id: &WorkbookId,
-    slug: &ManagedSlug,
-    bytes: &[u8],
-) -> Result<PathBuf, StoreError> {
-    ensure_dir_0700(workbooks_root).map_err(map_ctl_store_err)?;
-    let wb_dir = workbooks_root.join(wb_id.as_str());
-    ensure_dir_0700(&wb_dir).map_err(map_ctl_store_err)?;
-    let dest = managed_mirror_path(workbooks_root, wb_id, slug);
-    write_atomic_0600(&dest, bytes, "mmd").map_err(map_ctl_store_err)?;
-    Ok(dest)
-}
-
-fn map_ctl_store_err(err: owo_ctl::CtlError) -> StoreError {
+pub(crate) fn map_ctl_store_err(err: owo_ctl::CtlError) -> StoreError {
     match err {
         owo_ctl::CtlError::SymlinkRefused(path) => StoreError::SymlinkRefused(path),
         other => StoreError::Backend(other.to_string()),
     }
 }
 
-fn now_unix_ms() -> u64 {
+pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -365,6 +233,7 @@ struct SimRevision {
 pub struct SimWorkbookStore {
     workbooks: BTreeMap<String, WorkbookRecord>,
     tabs: BTreeMap<(String, String), TabRecord>,
+    sim_mirrors: BTreeMap<(String, String), String>,
     revisions: VecDeque<SimRevision>,
     active_wb_id: Option<String>,
     logical_clock_ms: u64,
@@ -372,6 +241,7 @@ pub struct SimWorkbookStore {
 }
 
 impl SimWorkbookStore {
+    /// Creates an empty deterministic simulation workbook store.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -387,6 +257,24 @@ impl SimWorkbookStore {
     #[must_use]
     pub fn revision_total_bytes(&self) -> usize {
         self.revisions.iter().map(|r| r.byte_len).sum()
+    }
+
+    /// Simulates an external on-disk mirror edit (or deletion when `None`) for deterministic tests.
+    pub fn set_simulated_mirror(
+        &mut self,
+        wb_id: &WorkbookId,
+        tab_id: &TabId,
+        disk_text: Option<&str>,
+    ) {
+        let key = (wb_id.as_str().to_owned(), tab_id.as_str().to_owned());
+        match disk_text {
+            Some(text) => {
+                self.sim_mirrors.insert(key, text.to_owned());
+            }
+            None => {
+                self.sim_mirrors.remove(&key);
+            }
+        }
     }
 
     fn tick(&mut self) -> u64 {
@@ -466,7 +354,7 @@ impl WorkbookStore for SimWorkbookStore {
             tab_id: tab_id.as_str().to_owned(),
             title: DEFAULT_TAB_TITLE.to_owned(),
             backing: TabBacking::Managed(slug),
-            source_text,
+            source_text: source_text.clone(),
             tab_rev: 0,
             eval_rev: 0,
             last_written_sha256: sha256,
@@ -474,9 +362,10 @@ impl WorkbookStore for SimWorkbookStore {
             updated_at_ms: ts,
         };
 
+        let key = (tab.wb_id.clone(), tab.tab_id.clone());
         self.workbooks.insert(wb.wb_id.clone(), wb.clone());
-        self.tabs
-            .insert((tab.wb_id.clone(), tab.tab_id.clone()), tab.clone());
+        self.tabs.insert(key.clone(), tab.clone());
+        self.sim_mirrors.insert(key, source_text);
         self.active_wb_id = Some(wb.wb_id.clone());
         self.writes = self.writes.saturating_add(1);
 
@@ -507,14 +396,25 @@ impl WorkbookStore for SimWorkbookStore {
     ) -> Result<TabEditOutcome, StoreError> {
         let _ = validate_tab_source(new_text)?;
         let key = (wb_id.as_str().to_owned(), tab_id.as_str().to_owned());
-        let existing_rev = self
+        let existing = self
             .tabs
             .get(&key)
             .ok_or_else(|| StoreError::TabNotFound {
                 wb_id: wb_id.as_str().to_owned(),
                 tab_id: tab_id.as_str().to_owned(),
-            })?
-            .tab_rev;
+            })?;
+        if !matches!(existing.backing, TabBacking::Managed(_)) {
+            return Err(StoreError::InvalidPath(
+                "LinkedRepo tabs are disk-canonical and cannot be edited through calc.db",
+            ));
+        }
+        if existing.sync_state == "disk_diverged" {
+            return Err(StoreError::Backend(
+                "managed mirror is disk_diverged; resolve via accept_disk or keep_db first"
+                    .to_owned(),
+            ));
+        }
+        let existing_rev = existing.tab_rev;
         if existing_rev != expected_tab_rev {
             return Err(StoreError::Conflict {
                 expected: expected_tab_rev,
@@ -538,9 +438,11 @@ impl WorkbookStore for SimWorkbookStore {
             tab.tab_rev = next_tab_rev;
             tab.eval_rev = tab.eval_rev.saturating_add(1);
             tab.last_written_sha256 = sha256;
+            tab.sync_state = "synced".to_owned();
             tab.updated_at_ms = ts;
             tab.clone()
         };
+        self.sim_mirrors.insert(key, new_text.to_owned());
 
         let next_wb_rev = {
             let wb = self
@@ -571,6 +473,135 @@ impl WorkbookStore for SimWorkbookStore {
         })
     }
 
+    fn reconcile_mirrors(&mut self) -> Result<ReconcileReport, StoreError> {
+        let mut report = ReconcileReport::default();
+        for (key, tab) in &mut self.tabs {
+            if !matches!(tab.backing, TabBacking::Managed(_)) {
+                continue;
+            }
+            let db_sha = owo_ctl::sha256_hex(tab.source_text.as_bytes());
+            match self.sim_mirrors.get(key) {
+                None => {
+                    self.sim_mirrors.insert(key.clone(), tab.source_text.clone());
+                    tab.last_written_sha256 = db_sha;
+                    tab.sync_state = "synced".to_owned();
+                    report.rehydrated = report.rehydrated.saturating_add(1);
+                    self.writes = self.writes.saturating_add(1);
+                }
+                Some(disk) => {
+                    let disk_sha = owo_ctl::sha256_hex(disk.as_bytes());
+                    if disk_sha == tab.last_written_sha256 {
+                        if disk_sha != db_sha {
+                            self.sim_mirrors.insert(key.clone(), tab.source_text.clone());
+                            tab.last_written_sha256 = db_sha;
+                            report.rehydrated = report.rehydrated.saturating_add(1);
+                            self.writes = self.writes.saturating_add(1);
+                        } else {
+                            report.already_synced = report.already_synced.saturating_add(1);
+                        }
+                        tab.sync_state = "synced".to_owned();
+                    } else if disk_sha == db_sha {
+                        tab.last_written_sha256 = db_sha;
+                        tab.sync_state = "synced".to_owned();
+                        report.already_synced = report.already_synced.saturating_add(1);
+                    } else {
+                        tab.sync_state = "disk_diverged".to_owned();
+                        report.diverged = report.diverged.saturating_add(1);
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    fn resolve_divergence(
+        &mut self,
+        wb_id: &WorkbookId,
+        tab_id: &TabId,
+        resolution: DivergenceResolution,
+    ) -> Result<TabRecord, StoreError> {
+        let key = (wb_id.as_str().to_owned(), tab_id.as_str().to_owned());
+        let ts = self.tick();
+        match resolution {
+            DivergenceResolution::KeepDb => {
+                let tab = self
+                    .tabs
+                    .get_mut(&key)
+                    .ok_or_else(|| StoreError::TabNotFound {
+                        wb_id: wb_id.as_str().to_owned(),
+                        tab_id: tab_id.as_str().to_owned(),
+                    })?;
+                if !matches!(tab.backing, TabBacking::Managed(_)) {
+                    return Err(StoreError::InvalidPath(
+                        "divergence resolution applies only to Managed tabs",
+                    ));
+                }
+                let db_sha = owo_ctl::sha256_hex(tab.source_text.as_bytes());
+                self.sim_mirrors.insert(key, tab.source_text.clone());
+                tab.last_written_sha256 = db_sha;
+                tab.sync_state = "synced".to_owned();
+                tab.updated_at_ms = ts;
+                self.writes = self.writes.saturating_add(1);
+                Ok(tab.clone())
+            }
+            DivergenceResolution::AcceptDisk => {
+                let disk_text = self
+                    .sim_mirrors
+                    .get(&key)
+                    .cloned()
+                    .ok_or(StoreError::InvalidPath("managed mirror is absent"))?;
+                let _ = validate_tab_source(&disk_text)?;
+                let disk_sha = owo_ctl::sha256_hex(disk_text.as_bytes());
+                if let Some(existing) = self.tabs.get(&key) {
+                    if !matches!(existing.backing, TabBacking::Managed(_)) {
+                        return Err(StoreError::InvalidPath(
+                            "divergence resolution applies only to Managed tabs",
+                        ));
+                    }
+                    if existing.sync_state == "synced" && existing.source_text == disk_text {
+                        return Ok(existing.clone());
+                    }
+                }
+                let (next_rev, out_tab) = {
+                    let tab = self
+                        .tabs
+                        .get_mut(&key)
+                        .ok_or_else(|| StoreError::TabNotFound {
+                            wb_id: wb_id.as_str().to_owned(),
+                            tab_id: tab_id.as_str().to_owned(),
+                        })?;
+                    if !matches!(tab.backing, TabBacking::Managed(_)) {
+                        return Err(StoreError::InvalidPath(
+                            "divergence resolution applies only to Managed tabs",
+                        ));
+                    }
+                    tab.source_text = disk_text.clone();
+                    tab.tab_rev = tab.tab_rev.saturating_add(1);
+                    tab.eval_rev = tab.eval_rev.saturating_add(1);
+                    tab.last_written_sha256 = disk_sha;
+                    tab.sync_state = "synced".to_owned();
+                    tab.updated_at_ms = ts;
+                    (tab.tab_rev, tab.clone())
+                };
+                if let Some(wb) = self.workbooks.get_mut(wb_id.as_str()) {
+                    wb.workbook_rev = wb.workbook_rev.saturating_add(1);
+                    wb.updated_at_ms = ts;
+                }
+                self.revisions.push_back(SimRevision {
+                    wb_id: wb_id.as_str().to_owned(),
+                    tab_id: tab_id.as_str().to_owned(),
+                    rev: next_rev,
+                    source_text: disk_text.clone(),
+                    byte_len: disk_text.len(),
+                    created_at_ms: ts,
+                });
+                self.prune_revisions(wb_id.as_str(), tab_id.as_str());
+                self.writes = self.writes.saturating_add(1);
+                Ok(out_tab)
+            }
+        }
+    }
+
     fn active_workbook_summary(&self) -> Result<Option<(WorkbookRecord, TabRecord)>, StoreError> {
         let Some(ref wb_id) = self.active_wb_id else {
             return Ok(None);
@@ -583,513 +614,6 @@ impl WorkbookStore for SimWorkbookStore {
             .get(&(wb.wb_id.clone(), wb.active_tab_id.clone()))
             .cloned()
         else {
-            return Ok(None);
-        };
-        Ok(Some((wb, tab)))
-    }
-
-    fn write_count(&self) -> u64 {
-        self.writes
-    }
-}
-
-// ---------------------------------------------------------------------------
-// HardenedDb + Write-Through 0600 O_NOFOLLOW .mmd Mirror Store
-// ---------------------------------------------------------------------------
-
-/// Durable SQLite (`HardenedDb`) store with write-through `0600` `O_NOFOLLOW` `.mmd` mirrors.
-pub struct HardenedWorkbookStore {
-    db: HardenedDb,
-    workbooks_dir: PathBuf,
-    active_wb_id: Option<String>,
-    writes: u64,
-}
-
-impl HardenedWorkbookStore {
-    /// Opens `<root_dir>/calc.db` via [`HardenedDb`] and prepares `<root_dir>/workbooks/` at `0700`.
-    pub fn open(root_dir: &Path) -> Result<Self, StoreError> {
-        ensure_dir_0700(root_dir).map_err(map_ctl_store_err)?;
-        let workbooks_dir = root_dir.join("workbooks");
-        ensure_dir_0700(&workbooks_dir).map_err(map_ctl_store_err)?;
-        let db_path = root_dir.join("calc.db");
-        let mut db = HardenedDb::open(&db_path, DbOpenOptions::primary())
-            .map_err(|err| StoreError::Backend(err.to_string()))?;
-        let _outcome = db
-            .apply_migrations(CALC_MIGRATIONS)
-            .map_err(|err| StoreError::Backend(err.to_string()))?;
-
-        let active_wb_id: Option<String> = db
-            .connection()
-            .query_row(
-                "SELECT wb_id FROM workbooks ORDER BY updated_at_ms DESC, wb_id ASC LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|err| StoreError::Backend(err.to_string()))?;
-
-        Ok(Self {
-            db,
-            workbooks_dir,
-            active_wb_id,
-            writes: 0,
-        })
-    }
-
-    /// Path to `<root_dir>/workbooks/`.
-    #[must_use]
-    pub fn workbooks_dir(&self) -> &Path {
-        &self.workbooks_dir
-    }
-
-    /// Returns total retained revision count for `(wb_id, tab_id)`.
-    pub fn tab_revision_count(&self, wb_id: &WorkbookId, tab_id: &TabId) -> Result<usize, StoreError> {
-        let count: i64 = self
-            .db
-            .connection()
-            .query_row(
-                "SELECT COUNT(*) FROM tab_revisions WHERE wb_id = ?1 AND tab_id = ?2",
-                params![wb_id.as_str(), tab_id.as_str()],
-                |row| row.get(0),
-            )
-            .map_err(|err| StoreError::Backend(err.to_string()))?;
-        usize::try_from(count).map_err(|_| StoreError::Backend("negative revision count".to_owned()))
-    }
-
-    /// Returns aggregate bytes retained across all rows in `tab_revisions`.
-    pub fn total_revision_bytes(&self) -> Result<usize, StoreError> {
-        let total: i64 = self
-            .db
-            .connection()
-            .query_row(
-                "SELECT COALESCE(SUM(byte_len), 0) FROM tab_revisions",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|err| StoreError::Backend(err.to_string()))?;
-        usize::try_from(total).map_err(|_| StoreError::Backend("negative revision bytes".to_owned()))
-    }
-}
-
-fn decode_backing(
-    backing_kind: &str,
-    slug: &str,
-    linked_path: Option<&str>,
-) -> Result<TabBacking, StoreError> {
-    match backing_kind {
-        "managed" => Ok(TabBacking::Managed(ManagedSlug::parse(slug)?)),
-        "linked_repo" => {
-            let raw = linked_path.ok_or_else(|| {
-                StoreError::Backend("linked_repo tab missing linked_path".to_owned())
-            })?;
-            Ok(TabBacking::LinkedRepo(ValidatedRepoPath::parse(Path::new(
-                raw,
-            ))?))
-        }
-        other => Err(StoreError::Backend(format!(
-            "unknown backing_kind '{other}'"
-        ))),
-    }
-}
-
-fn query_workbook_row(
-    conn: &rusqlite::Connection,
-    wb_id: &str,
-) -> Result<Option<WorkbookRecord>, StoreError> {
-    let wb_opt: Option<(String, String, i64, String, i64)> = conn
-        .query_row(
-            "SELECT wb_id, title, workbook_rev, active_tab_id, updated_at_ms
-             FROM workbooks WHERE wb_id = ?1",
-            params![wb_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-        )
-        .optional()
-        .map_err(|err| StoreError::Backend(err.to_string()))?;
-    let Some((id, title, wb_rev, active_tab_id, updated_at_ms)) = wb_opt else {
-        return Ok(None);
-    };
-    // Re-validate persisted IDs at the DB read trust boundary.
-    let valid_wb = WorkbookId::parse(&id)?;
-    let valid_tab = TabId::parse(&active_tab_id)?;
-    let tab_count_i64: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM tabs WHERE wb_id = ?1 AND tombstoned_at_ms IS NULL",
-            params![wb_id],
-            |row| row.get(0),
-        )
-        .map_err(|err| StoreError::Backend(err.to_string()))?;
-    Ok(Some(WorkbookRecord {
-        wb_id: valid_wb.as_str().to_owned(),
-        title,
-        workbook_rev: u64::try_from(wb_rev).unwrap_or(0),
-        active_tab_id: valid_tab.as_str().to_owned(),
-        tab_count: usize::try_from(tab_count_i64).unwrap_or(0),
-        updated_at_ms: u64::try_from(updated_at_ms).unwrap_or(0),
-    }))
-}
-
-fn query_tab_row(
-    conn: &rusqlite::Connection,
-    wb_id: &str,
-    tab_id: &str,
-) -> Result<Option<TabRecord>, StoreError> {
-    let row_opt = conn
-        .query_row(
-            "SELECT wb_id, tab_id, title, slug, backing_kind, linked_path, source_text,
-                    tab_rev, eval_rev, last_written_sha256, sync_state, updated_at_ms
-             FROM tabs
-             WHERE wb_id = ?1 AND tab_id = ?2 AND tombstoned_at_ms IS NULL",
-            params![wb_id, tab_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, i64>(7)?,
-                    row.get::<_, i64>(8)?,
-                    row.get::<_, String>(9)?,
-                    row.get::<_, String>(10)?,
-                    row.get::<_, i64>(11)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(|err| StoreError::Backend(err.to_string()))?;
-
-    let Some((
-        wb,
-        tab,
-        title,
-        slug,
-        backing_kind,
-        linked_path,
-        source_text,
-        tab_rev,
-        eval_rev,
-        last_written_sha256,
-        sync_state,
-        updated_at_ms,
-    )) = row_opt
-    else {
-        return Ok(None);
-    };
-    let valid_wb = WorkbookId::parse(&wb)?;
-    let valid_tab = TabId::parse(&tab)?;
-    let backing = decode_backing(&backing_kind, &slug, linked_path.as_deref())?;
-    Ok(Some(TabRecord {
-        wb_id: valid_wb.as_str().to_owned(),
-        tab_id: valid_tab.as_str().to_owned(),
-        title,
-        backing,
-        source_text,
-        tab_rev: u64::try_from(tab_rev).unwrap_or(0),
-        eval_rev: u64::try_from(eval_rev).unwrap_or(0),
-        last_written_sha256,
-        sync_state,
-        updated_at_ms: u64::try_from(updated_at_ms).unwrap_or(0),
-    }))
-}
-
-fn prune_sql_revisions(
-    tx: &rusqlite::Transaction<'_>,
-    wb_id: &str,
-    tab_id: &str,
-) -> Result<(), StoreError> {
-    let max_per_tab = i64::try_from(MAX_TAB_REVISIONS).unwrap_or(25);
-    tx.execute(
-        "DELETE FROM tab_revisions
-         WHERE wb_id = ?1 AND tab_id = ?2
-           AND rev NOT IN (
-               SELECT rev FROM tab_revisions
-               WHERE wb_id = ?1 AND tab_id = ?2
-               ORDER BY rev DESC
-               LIMIT ?3
-           )",
-        params![wb_id, tab_id, max_per_tab],
-    )
-    .map_err(|err| StoreError::Backend(err.to_string()))?;
-
-    let max_bytes = i64::try_from(MAX_TAB_REVISIONS_BYTES).unwrap_or(4 * 1024 * 1024);
-    // Evict strictly by monotonic SQLite `rowid` (exact insertion order matching SimWorkbookStore,
-    // immune to sub-millisecond collisions or wall-clock steps).
-    loop {
-        let total: i64 = tx
-            .query_row(
-                "SELECT COALESCE(SUM(byte_len), 0) FROM tab_revisions",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|err| StoreError::Backend(err.to_string()))?;
-        if total <= max_bytes {
-            break;
-        }
-        let oldest_rowid: Option<i64> = tx
-            .query_row(
-                "SELECT rowid FROM tab_revisions ORDER BY rowid ASC LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|err| StoreError::Backend(err.to_string()))?;
-        let Some(rowid) = oldest_rowid else {
-            break;
-        };
-        tx.execute(
-            "DELETE FROM tab_revisions WHERE rowid = ?1",
-            params![rowid],
-        )
-        .map_err(|err| StoreError::Backend(err.to_string()))?;
-    }
-    Ok(())
-}
-
-impl WorkbookStore for HardenedWorkbookStore {
-    fn open_or_create_workbook(
-        &mut self,
-        wb_id: &WorkbookId,
-        title: Option<&str>,
-    ) -> Result<WorkbookOpenOutcome, StoreError> {
-        let workbooks_dir = self.workbooks_dir.clone();
-        let tx = self
-            .db
-            .connection_mut()
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StoreError::Backend(err.to_string()))?;
-
-        if let Some(wb) = query_workbook_row(&tx, wb_id.as_str())? {
-            let tab = query_tab_row(&tx, &wb.wb_id, &wb.active_tab_id)?
-                .ok_or_else(|| StoreError::TabNotFound {
-                    wb_id: wb.wb_id.clone(),
-                    tab_id: wb.active_tab_id.clone(),
-                })?;
-            drop(tx);
-            self.active_wb_id = Some(wb.wb_id.clone());
-            return Ok(WorkbookOpenOutcome {
-                workbook: wb,
-                active_tab: tab,
-                created: false,
-            });
-        }
-
-        let wb_title = title
-            .map(sanitize_single_line)
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| wb_id.as_str().to_owned());
-        let ts = now_unix_ms();
-        let ts_i64 = i64::try_from(ts).unwrap_or(i64::MAX);
-        let tab_id = TabId::parse(DEFAULT_TAB_ID)?;
-        let slug = ManagedSlug::parse(DEFAULT_TAB_ID)?;
-        let source_text = default_tab_source(DEFAULT_TAB_TITLE);
-        let sha256 = owo_ctl::sha256_hex(source_text.as_bytes());
-
-        tx.execute(
-            "INSERT INTO workbooks (wb_id, title, workbook_rev, active_tab_id, updated_at_ms)
-             VALUES (?1, ?2, 0, ?3, ?4)",
-            params![wb_id.as_str(), wb_title, tab_id.as_str(), ts_i64],
-        )
-        .map_err(|err| StoreError::Backend(err.to_string()))?;
-
-        tx.execute(
-            "INSERT INTO tabs (
-                wb_id, tab_id, title, slug, sort_order, backing_kind, linked_path,
-                source_text, tab_rev, eval_rev, last_written_sha256, sync_state,
-                tombstoned_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, 0, 'managed', NULL, ?5, 0, 0, ?6, 'synced', NULL, ?7)",
-            params![
-                wb_id.as_str(),
-                tab_id.as_str(),
-                DEFAULT_TAB_TITLE,
-                slug.as_str(),
-                source_text,
-                sha256,
-                ts_i64,
-            ],
-        )
-        .map_err(|err| StoreError::Backend(err.to_string()))?;
-
-        // Write managed mirror BEFORE committing SQLite so symlink/perm faults roll back cleanly.
-        let _mirror =
-            write_managed_mirror(&workbooks_dir, wb_id, &slug, source_text.as_bytes())?;
-
-        tx.commit()
-            .map_err(|err| StoreError::Backend(err.to_string()))?;
-
-        self.active_wb_id = Some(wb_id.as_str().to_owned());
-        self.writes = self.writes.saturating_add(1);
-
-        let workbook = WorkbookRecord {
-            wb_id: wb_id.as_str().to_owned(),
-            title: wb_title,
-            workbook_rev: 0,
-            active_tab_id: tab_id.as_str().to_owned(),
-            tab_count: 1,
-            updated_at_ms: ts,
-        };
-        let active_tab = TabRecord {
-            wb_id: wb_id.as_str().to_owned(),
-            tab_id: tab_id.as_str().to_owned(),
-            title: DEFAULT_TAB_TITLE.to_owned(),
-            backing: TabBacking::Managed(slug),
-            source_text,
-            tab_rev: 0,
-            eval_rev: 0,
-            last_written_sha256: sha256,
-            sync_state: "synced".to_owned(),
-            updated_at_ms: ts,
-        };
-        Ok(WorkbookOpenOutcome {
-            workbook,
-            active_tab,
-            created: true,
-        })
-    }
-
-    fn get_workbook(&self, wb_id: &WorkbookId) -> Result<Option<WorkbookRecord>, StoreError> {
-        query_workbook_row(self.db.connection(), wb_id.as_str())
-    }
-
-    fn get_tab(&self, wb_id: &WorkbookId, tab_id: &TabId) -> Result<Option<TabRecord>, StoreError> {
-        query_tab_row(self.db.connection(), wb_id.as_str(), tab_id.as_str())
-    }
-
-    fn edit_tab_cas(
-        &mut self,
-        wb_id: &WorkbookId,
-        tab_id: &TabId,
-        new_text: &str,
-        expected_tab_rev: u64,
-    ) -> Result<TabEditOutcome, StoreError> {
-        let _ = validate_tab_source(new_text)?;
-        let ts = now_unix_ms();
-        let ts_i64 = i64::try_from(ts).unwrap_or(i64::MAX);
-        let sha256 = owo_ctl::sha256_hex(new_text.as_bytes());
-        let byte_len_i64 = i64::try_from(new_text.len()).unwrap_or(i64::MAX);
-
-        let workbooks_dir = self.workbooks_dir.clone();
-        let tx = self
-            .db
-            .connection_mut()
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StoreError::Backend(err.to_string()))?;
-
-        let current_tab = query_tab_row(&tx, wb_id.as_str(), tab_id.as_str())?.ok_or_else(
-            || StoreError::TabNotFound {
-                wb_id: wb_id.as_str().to_owned(),
-                tab_id: tab_id.as_str().to_owned(),
-            },
-        )?;
-        if current_tab.tab_rev != expected_tab_rev {
-            return Err(StoreError::Conflict {
-                expected: expected_tab_rev,
-                actual: current_tab.tab_rev,
-            });
-        }
-        let current_wb = query_workbook_row(&tx, wb_id.as_str())?
-            .ok_or_else(|| StoreError::WorkbookNotFound(wb_id.as_str().to_owned()))?;
-
-        let next_tab_rev = current_tab.tab_rev.saturating_add(1);
-        let next_eval_rev = current_tab.eval_rev.saturating_add(1);
-        let next_wb_rev = current_wb.workbook_rev.saturating_add(1);
-
-        let next_tab_rev_i64 = i64::try_from(next_tab_rev).unwrap_or(i64::MAX);
-        let next_eval_rev_i64 = i64::try_from(next_eval_rev).unwrap_or(i64::MAX);
-        let next_wb_rev_i64 = i64::try_from(next_wb_rev).unwrap_or(i64::MAX);
-
-        tx.execute(
-            "UPDATE tabs
-             SET source_text = ?1, tab_rev = ?2, eval_rev = ?3,
-                 last_written_sha256 = ?4, sync_state = 'synced', updated_at_ms = ?5
-             WHERE wb_id = ?6 AND tab_id = ?7",
-            params![
-                new_text,
-                next_tab_rev_i64,
-                next_eval_rev_i64,
-                sha256,
-                ts_i64,
-                wb_id.as_str(),
-                tab_id.as_str(),
-            ],
-        )
-        .map_err(|err| StoreError::Backend(err.to_string()))?;
-
-        tx.execute(
-            "UPDATE workbooks
-             SET workbook_rev = ?1, active_tab_id = ?2, updated_at_ms = ?3
-             WHERE wb_id = ?4",
-            params![next_wb_rev_i64, tab_id.as_str(), ts_i64, wb_id.as_str()],
-        )
-        .map_err(|err| StoreError::Backend(err.to_string()))?;
-
-        let managed_slug = if let TabBacking::Managed(ref slug) = current_tab.backing {
-            tx.execute(
-                "INSERT INTO tab_revisions (wb_id, tab_id, rev, source_text, byte_len, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    wb_id.as_str(),
-                    tab_id.as_str(),
-                    next_tab_rev_i64,
-                    new_text,
-                    byte_len_i64,
-                    ts_i64,
-                ],
-            )
-            .map_err(|err| StoreError::Backend(err.to_string()))?;
-            prune_sql_revisions(&tx, wb_id.as_str(), tab_id.as_str())?;
-
-            // Write mirror BEFORE committing SQLite so symlink/permission faults roll back cleanly.
-            let _mirror =
-                write_managed_mirror(&workbooks_dir, wb_id, slug, new_text.as_bytes())?;
-            Some(slug.clone())
-        } else {
-            None
-        };
-
-        if let Err(err) = tx.commit() {
-            // Best-effort restore prior mirror bytes if SQLite commit fails after mirror rename.
-            if let Some(ref slug) = managed_slug {
-                let _ = write_managed_mirror(
-                    &workbooks_dir,
-                    wb_id,
-                    slug,
-                    current_tab.source_text.as_bytes(),
-                );
-            }
-            return Err(StoreError::Backend(err.to_string()));
-        }
-
-        self.active_wb_id = Some(wb_id.as_str().to_owned());
-        self.writes = self.writes.saturating_add(1);
-
-        let updated_tab = TabRecord {
-            wb_id: current_tab.wb_id,
-            tab_id: current_tab.tab_id,
-            title: current_tab.title,
-            backing: current_tab.backing,
-            source_text: new_text.to_owned(),
-            tab_rev: next_tab_rev,
-            eval_rev: next_eval_rev,
-            last_written_sha256: sha256,
-            sync_state: "synced".to_owned(),
-            updated_at_ms: ts,
-        };
-        Ok(TabEditOutcome {
-            tab: updated_tab,
-            workbook_rev: next_wb_rev,
-        })
-    }
-
-    fn active_workbook_summary(&self) -> Result<Option<(WorkbookRecord, TabRecord)>, StoreError> {
-        let Some(ref wb_id) = self.active_wb_id else {
-            return Ok(None);
-        };
-        let Some(wb) = query_workbook_row(self.db.connection(), wb_id)? else {
-            return Ok(None);
-        };
-        let Some(tab) = query_tab_row(self.db.connection(), &wb.wb_id, &wb.active_tab_id)? else {
             return Ok(None);
         };
         Ok(Some((wb, tab)))

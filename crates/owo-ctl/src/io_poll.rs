@@ -2,7 +2,9 @@
 //! `poll(2)` + wake-pipe elsewhere), zero-churn one-shot `poll(2)` [`wait_ready`], and
 //! `EVFILT_VNODE` socket-directory watcher for zero-CPU reconnects.
 
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(target_os = "macos")]
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
@@ -586,8 +588,20 @@ impl Drop for SignalWake {
     }
 }
 
-/// Watches a socket parent directory for changes (`EVFILT_VNODE` on macOS, polling fallback on Linux)
-/// so reconnecting clients wake up immediately when `owod.sock` appears without busy-looping.
+/// Vnode event reported by [`DirWatcher::wait_file_event`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VnodeEvent {
+    /// Watched file was written or extended in place on the same inode.
+    Modified,
+    /// Watched file was replaced (new inode via atomic rename, or recreated after unlink) and the
+    /// watcher has automatically re-armed onto the new file descriptor.
+    Replaced,
+    /// Watched file was deleted; the parent directory remains watched so recreation will re-arm.
+    Deleted,
+}
+
+/// Watches a directory or file + parent directory for changes (`EVFILT_VNODE` on macOS, polling
+/// fallback on Linux) so reconnecting clients and file-backed tabs wake up without busy-looping.
 pub struct DirWatcher {
     #[cfg(target_os = "macos")]
     inner: macos::KqueueDirWatcher,
@@ -612,11 +626,53 @@ impl DirWatcher {
         }
     }
 
+    /// Opens an `EVFILT_VNODE` watcher on regular non-symlink `file_path` AND its parent directory.
+    ///
+    /// Handles in-place writes (`NOTE_WRITE | NOTE_EXTEND`) and automatically re-arms on atomic
+    /// temp-rename replacements (`NOTE_RENAME | NOTE_DELETE`) or unlink+recreate via the parent
+    /// directory descriptor. Refuses symlinks fail-closed (`O_NOFOLLOW`).
+    pub fn watch_file(file_path: &Path) -> Result<Self, CtlError> {
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Self {
+                inner: macos::KqueueDirWatcher::watch_file(file_path)?,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(Self {
+                inner: posix::FallbackDirWatcher::watch_file(file_path)?,
+            })
+        }
+    }
+
     /// Waits up to `timeout` for a directory mutation event.
     ///
     /// Returns `Ok(true)` if the directory changed, or `Ok(false)` on timeout.
     pub fn wait_change(&mut self, timeout: Duration) -> Result<bool, CtlError> {
         self.inner.wait_change(timeout)
+    }
+
+    /// Waits up to `timeout` for a file mutation, atomic replacement (auto-rearmed), or deletion
+    /// on a watcher opened with [`Self::watch_file`].
+    ///
+    /// Filters out unrelated sibling-file mutations in the parent directory and fails closed with
+    /// [`CtlError::SymlinkRefused`] if the target becomes a symlink.
+    pub fn wait_file_event(&mut self, timeout: Duration) -> Result<Option<VnodeEvent>, CtlError> {
+        self.inner.wait_file_event(timeout)
+    }
+
+    /// Re-probes the watched file path and re-arms the file vnode descriptor if its inode changed
+    /// or was previously deleted. Returns `Ok(true)` when armed on a live regular file, `Ok(false)`
+    /// if the file is currently absent, or `Err(CtlError::SymlinkRefused)` on symlink replacement.
+    pub fn rearm(&mut self) -> Result<bool, CtlError> {
+        self.inner.rearm()
+    }
+
+    /// Returns the currently tracked `(dev, ino)` identity of the watched file, if armed.
+    #[must_use]
+    pub fn watched_inode(&self) -> Option<(u64, u64)> {
+        self.inner.watched_inode()
     }
 }
 
@@ -638,13 +694,14 @@ impl AsFd for DirWatcher {
 mod macos {
     use std::collections::HashMap;
     use std::ffi::CString;
+    use std::fs;
     use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use super::{PollEvent, PollInterest};
+    use super::{PollEvent, PollInterest, VnodeEvent};
     use crate::error::CtlError;
     use crate::stream::set_fd_cloexec;
 
@@ -1008,9 +1065,143 @@ mod macos {
         }
     }
 
+    const VNODE_PARENT_TAG: usize = 1;
+    const VNODE_FILE_TAG: usize = 2;
+    const DIR_VNODE_FFLAGS: u32 = libc::NOTE_WRITE
+        | libc::NOTE_RENAME
+        | libc::NOTE_DELETE
+        | libc::NOTE_ATTRIB
+        | libc::NOTE_EXTEND
+        | libc::NOTE_LINK
+        | libc::NOTE_REVOKE;
+    const FILE_VNODE_FFLAGS: u32 = libc::NOTE_WRITE
+        | libc::NOTE_EXTEND
+        | libc::NOTE_ATTRIB
+        | libc::NOTE_RENAME
+        | libc::NOTE_DELETE
+        | libc::NOTE_REVOKE;
+
+    fn open_dir_evtonly(dir: &Path) -> Result<OwnedFd, CtlError> {
+        let clean = crate::capture::strip_trailing_slashes(dir);
+        let c_path =
+            CString::new(clean.as_os_str().as_bytes()).map_err(|_| CtlError::InvalidPath {
+                path: clean.display().to_string(),
+                reason: "directory path contains NUL byte".into(),
+            })?;
+        // SAFETY: `O_EVTONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` opens a non-symlink dir for kqueue only.
+        let dir_raw = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_EVTONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if dir_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::ELOOP) => return Err(CtlError::SymlinkRefused(clean)),
+                // macOS returns ENOTDIR (not ELOOP) when O_DIRECTORY | O_NOFOLLOW hits a symlink.
+                Some(libc::ENOTDIR)
+                    if fs::symlink_metadata(&clean)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false) =>
+                {
+                    return Err(CtlError::SymlinkRefused(clean));
+                }
+                _ => {
+                    return Err(CtlError::io(
+                        format!("open dir for EVFILT_VNODE {}", clean.display()),
+                        err,
+                    ));
+                }
+            }
+        }
+        // SAFETY: `dir_raw` is a valid newly opened descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(dir_raw) })
+    }
+
+    struct OpenedVnode {
+        fd: OwnedFd,
+        inode: (u64, u64),
+    }
+
+    fn open_file_evtonly(path: &Path) -> Result<Option<OpenedVnode>, CtlError> {
+        let clean = crate::capture::strip_trailing_slashes(path);
+        let c_path =
+            CString::new(clean.as_os_str().as_bytes()).map_err(|_| CtlError::InvalidPath {
+                path: clean.display().to_string(),
+                reason: "file path contains NUL byte".into(),
+            })?;
+        // SAFETY: `O_EVTONLY | O_NOFOLLOW | O_CLOEXEC` opens a non-symlink file for kqueue only.
+        let raw = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_EVTONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(CtlError::SymlinkRefused(clean));
+            }
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(CtlError::io(
+                format!("open file for EVFILT_VNODE {}", clean.display()),
+                err,
+            ));
+        }
+        // SAFETY: `raw` is a valid newly opened descriptor owned exclusively here.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `fd` is open and `st` points to writable `libc::stat` storage.
+        let stat_rc = unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) };
+        if stat_rc < 0 {
+            return Err(CtlError::io(
+                format!("fstat watched file {}", path.display()),
+                std::io::Error::last_os_error(),
+            ));
+        }
+        // SAFETY: `fstat` succeeded and initialized `st`.
+        let st = unsafe { st.assume_init() };
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(CtlError::InvalidPath {
+                path: path.display().to_string(),
+                reason: "watched target is not a regular file".into(),
+            });
+        }
+        let dev = u64::try_from(st.st_dev).unwrap_or(0);
+        let ino = st.st_ino;
+        Ok(Some(OpenedVnode {
+            fd,
+            inode: (dev, ino),
+        }))
+    }
+
+    fn register_vnode_filter(
+        kq_fd: RawFd,
+        vnode_fd: RawFd,
+        fflags: u32,
+        tag: usize,
+    ) -> Result<(), CtlError> {
+        let change = libc::kevent {
+            ident: vnode_fd as usize,
+            filter: libc::EVFILT_VNODE,
+            flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR | libc::EV_RECEIPT,
+            fflags,
+            data: 0,
+            udata: tag as *mut libc::c_void,
+        };
+        apply_changes(kq_fd, &[change], false)
+    }
+
     pub(super) struct KqueueDirWatcher {
         kq: OwnedFd,
-        _dir_fd: OwnedFd,
+        dir_path: PathBuf,
+        dir_fd: OwnedFd,
+        target_path: Option<PathBuf>,
+        file_fd: Option<OwnedFd>,
+        tracked_inode: Option<(u64, u64)>,
     }
 
     impl KqueueDirWatcher {
@@ -1023,31 +1214,8 @@ mod macos {
         }
 
         pub(super) fn new(dir: &Path) -> Result<Self, CtlError> {
-            let c_path =
-                CString::new(dir.as_os_str().as_bytes()).map_err(|_| CtlError::InvalidPath {
-                    path: dir.display().to_string(),
-                    reason: "directory path contains NUL byte".into(),
-                })?;
-
-            // SAFETY: `O_EVTONLY | O_NOFOLLOW | O_DIRECTORY` opens a non-symlink dir for kqueue only.
-            let dir_raw = unsafe {
-                libc::open(
-                    c_path.as_ptr(),
-                    libc::O_EVTONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
-                )
-            };
-            if dir_raw < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::ELOOP) {
-                    return Err(CtlError::SymlinkRefused(dir.to_path_buf()));
-                }
-                return Err(CtlError::io(
-                    format!("open dir for EVFILT_VNODE {}", dir.display()),
-                    err,
-                ));
-            }
-            // SAFETY: `dir_raw` is a valid newly opened descriptor.
-            let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_raw) };
+            let clean_dir = crate::capture::strip_trailing_slashes(dir);
+            let dir_fd = open_dir_evtonly(&clean_dir)?;
 
             // SAFETY: `kqueue()` returns a new fd or -1.
             let kq_raw = unsafe { libc::kqueue() };
@@ -1058,39 +1226,112 @@ mod macos {
             let kq = unsafe { OwnedFd::from_raw_fd(kq_raw) };
             set_fd_cloexec(kq.as_raw_fd())?;
 
-            let change = libc::kevent {
-                ident: dir_fd.as_raw_fd() as usize,
-                filter: libc::EVFILT_VNODE,
-                flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
-                fflags: libc::NOTE_WRITE
-                    | libc::NOTE_RENAME
-                    | libc::NOTE_DELETE
-                    | libc::NOTE_ATTRIB,
-                data: 0,
-                udata: std::ptr::null_mut(),
-            };
-            // SAFETY: registers the vnode filter on `kq`.
-            let rc = unsafe {
-                libc::kevent(
-                    kq.as_raw_fd(),
-                    &change,
-                    1,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                )
-            };
-            if rc < 0 {
-                return Err(CtlError::io(
-                    "kevent(EVFILT_VNODE)",
-                    std::io::Error::last_os_error(),
-                ));
-            }
+            register_vnode_filter(
+                kq.as_raw_fd(),
+                dir_fd.as_raw_fd(),
+                DIR_VNODE_FFLAGS,
+                VNODE_PARENT_TAG,
+            )?;
 
             Ok(Self {
                 kq,
-                _dir_fd: dir_fd,
+                dir_path: clean_dir,
+                dir_fd,
+                target_path: None,
+                file_fd: None,
+                tracked_inode: None,
             })
+        }
+
+        pub(super) fn watch_file(file_path: &Path) -> Result<Self, CtlError> {
+            let parent = file_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .ok_or_else(|| CtlError::InvalidPath {
+                    path: file_path.display().to_string(),
+                    reason: "watched file has no parent directory".into(),
+                })?;
+            let mut watcher = Self::new(parent)?;
+            let Some(OpenedVnode {
+                fd: file_fd,
+                inode,
+            }) = open_file_evtonly(file_path)?
+            else {
+                return Err(CtlError::io(
+                    format!("watch file {}", file_path.display()),
+                    std::io::Error::from_raw_os_error(libc::ENOENT),
+                ));
+            };
+            register_vnode_filter(
+                watcher.kq.as_raw_fd(),
+                file_fd.as_raw_fd(),
+                FILE_VNODE_FFLAGS,
+                VNODE_FILE_TAG,
+            )?;
+            watcher.target_path = Some(file_path.to_path_buf());
+            watcher.file_fd = Some(file_fd);
+            watcher.tracked_inode = Some(inode);
+            Ok(watcher)
+        }
+
+        pub(super) fn watched_inode(&self) -> Option<(u64, u64)> {
+            self.tracked_inode
+        }
+
+        pub(super) fn rearm(&mut self) -> Result<bool, CtlError> {
+            let Some(ref target) = self.target_path else {
+                return Ok(false);
+            };
+            let target = target.clone();
+            // Re-verify parent directory is still a real non-symlink directory before opening leaf.
+            match open_dir_evtonly(&self.dir_path) {
+                Ok(new_dir_fd) => {
+                    register_vnode_filter(
+                        self.kq.as_raw_fd(),
+                        new_dir_fd.as_raw_fd(),
+                        DIR_VNODE_FFLAGS,
+                        VNODE_PARENT_TAG,
+                    )?;
+                    self.dir_fd = new_dir_fd;
+                }
+                Err(err) => {
+                    self.file_fd = None;
+                    self.tracked_inode = None;
+                    return Err(err);
+                }
+            }
+            match open_file_evtonly(&target) {
+                Ok(Some(OpenedVnode {
+                    fd: new_fd,
+                    inode: new_inode,
+                })) => {
+                    if self.file_fd.is_some() && self.tracked_inode == Some(new_inode) {
+                        return Ok(true);
+                    }
+                    // Close old descriptor and clear tracked inode first so failure never leaves stale state.
+                    self.file_fd = None;
+                    self.tracked_inode = None;
+                    register_vnode_filter(
+                        self.kq.as_raw_fd(),
+                        new_fd.as_raw_fd(),
+                        FILE_VNODE_FFLAGS,
+                        VNODE_FILE_TAG,
+                    )?;
+                    self.file_fd = Some(new_fd);
+                    self.tracked_inode = Some(new_inode);
+                    Ok(true)
+                }
+                Ok(None) => {
+                    self.file_fd = None;
+                    self.tracked_inode = None;
+                    Ok(false)
+                }
+                Err(err) => {
+                    self.file_fd = None;
+                    self.tracked_inode = None;
+                    Err(err)
+                }
+            }
         }
 
         pub(super) fn wait_change(&mut self, timeout: Duration) -> Result<bool, CtlError> {
@@ -1108,6 +1349,163 @@ mod macos {
             }
             Ok(n > 0)
         }
+
+        pub(super) fn wait_file_event(
+            &mut self,
+            timeout: Duration,
+        ) -> Result<Option<VnodeEvent>, CtlError> {
+            let Some(target) = self.target_path.clone() else {
+                return Err(CtlError::InvalidParams(
+                    "wait_file_event requires a watcher created with DirWatcher::watch_file".into(),
+                ));
+            };
+            let deadline = Instant::now().checked_add(timeout);
+            let mut raw_events = [empty_kevent(); 8];
+
+            loop {
+                let remaining = match deadline {
+                    Some(dl) => dl.saturating_duration_since(Instant::now()),
+                    None => timeout,
+                };
+                let ts = to_timespec(remaining);
+                // SAFETY: `raw_events` and `ts` are valid stack buffers.
+                let n = unsafe {
+                    libc::kevent(
+                        self.kq.as_raw_fd(),
+                        std::ptr::null(),
+                        0,
+                        raw_events.as_mut_ptr(),
+                        raw_events.len() as libc::c_int,
+                        &ts,
+                    )
+                };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    return Err(CtlError::io("kevent wait_file_event", err));
+                }
+                if n == 0 {
+                    return Ok(None);
+                }
+
+                let mut file_replaced = false;
+                let mut file_written = false;
+                let mut parent_changed = false;
+                let mut parent_replaced = false;
+                for ev in &raw_events[..(n as usize)] {
+                    let tag = ev.udata as usize;
+                    if tag == VNODE_FILE_TAG {
+                        if (ev.fflags & (libc::NOTE_RENAME | libc::NOTE_DELETE | libc::NOTE_REVOKE))
+                            != 0
+                        {
+                            file_replaced = true;
+                        }
+                        if (ev.fflags & (libc::NOTE_WRITE | libc::NOTE_EXTEND | libc::NOTE_ATTRIB))
+                            != 0
+                        {
+                            file_written = true;
+                        }
+                    } else if tag == VNODE_PARENT_TAG {
+                        if (ev.fflags & (libc::NOTE_RENAME | libc::NOTE_DELETE | libc::NOTE_REVOKE))
+                            != 0
+                        {
+                            parent_replaced = true;
+                        }
+                        if (ev.fflags
+                            & (libc::NOTE_WRITE
+                                | libc::NOTE_EXTEND
+                                | libc::NOTE_LINK
+                                | libc::NOTE_ATTRIB))
+                            != 0
+                        {
+                            parent_changed = true;
+                        }
+                    }
+                }
+
+                if parent_replaced {
+                    match open_dir_evtonly(&self.dir_path) {
+                        Ok(new_dir_fd) => {
+                            register_vnode_filter(
+                                self.kq.as_raw_fd(),
+                                new_dir_fd.as_raw_fd(),
+                                DIR_VNODE_FFLAGS,
+                                VNODE_PARENT_TAG,
+                            )?;
+                            self.dir_fd = new_dir_fd;
+                        }
+                        Err(err @ CtlError::SymlinkRefused(_)) => {
+                            self.file_fd = None;
+                            self.tracked_inode = None;
+                            return Err(err);
+                        }
+                        Err(CtlError::Io { ref source, .. })
+                            if source.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            self.file_fd = None;
+                            self.tracked_inode = None;
+                            return Ok(Some(VnodeEvent::Deleted));
+                        }
+                        Err(err) => {
+                            self.file_fd = None;
+                            self.tracked_inode = None;
+                            return Err(err);
+                        }
+                    }
+                }
+
+                if file_replaced || parent_changed || parent_replaced || self.file_fd.is_none() {
+                    match open_file_evtonly(&target) {
+                        Ok(Some(OpenedVnode {
+                            fd: new_fd,
+                            inode: new_inode,
+                        })) => {
+                            let inode_changed = self.tracked_inode != Some(new_inode);
+                            if inode_changed || file_replaced || self.file_fd.is_none() {
+                                self.file_fd = None;
+                                self.tracked_inode = None;
+                                register_vnode_filter(
+                                    self.kq.as_raw_fd(),
+                                    new_fd.as_raw_fd(),
+                                    FILE_VNODE_FFLAGS,
+                                    VNODE_FILE_TAG,
+                                )?;
+                                self.file_fd = Some(new_fd);
+                                self.tracked_inode = Some(new_inode);
+                                return Ok(Some(VnodeEvent::Replaced));
+                            }
+                            drop(new_fd);
+                            if file_written {
+                                return Ok(Some(VnodeEvent::Modified));
+                            }
+                        }
+                        Ok(None) => {
+                            let was_present = self.tracked_inode.take().is_some();
+                            self.file_fd = None;
+                            if was_present || file_replaced {
+                                return Ok(Some(VnodeEvent::Deleted));
+                            }
+                        }
+                        Err(err) => {
+                            self.file_fd = None;
+                            self.tracked_inode = None;
+                            return Err(err);
+                        }
+                    }
+                } else if file_written {
+                    return Ok(Some(VnodeEvent::Modified));
+                }
+
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Ok(None);
+                }
+            }
+        }
     }
 }
 
@@ -1115,12 +1513,13 @@ mod macos {
 mod posix {
     use std::collections::HashMap;
     use std::fs;
-    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime};
 
-    use super::{PollEvent, PollInterest};
+    use super::{PollEvent, PollInterest, VnodeEvent};
     use crate::error::CtlError;
     use crate::stream::set_fd_cloexec;
 
@@ -1357,22 +1756,130 @@ mod posix {
         }
     }
 
+    type FallbackFileStamp = (i64, i64, i64, i64, u64);
+
+    fn file_stamp(meta: &fs::Metadata) -> FallbackFileStamp {
+        (
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+            meta.len(),
+        )
+    }
+
     pub(super) struct FallbackDirWatcher {
         dir: PathBuf,
         last_modified: Option<SystemTime>,
+        target_path: Option<PathBuf>,
+        tracked_inode: Option<(u64, u64)>,
+        tracked_file_stamp: Option<FallbackFileStamp>,
     }
 
     impl FallbackDirWatcher {
         pub(super) fn new(dir: &Path) -> Result<Self, CtlError> {
-            let meta = fs::symlink_metadata(dir)
-                .map_err(|err| CtlError::io(format!("lstat {}", dir.display()), err))?;
+            let clean = crate::capture::strip_trailing_slashes(dir);
+            let meta = fs::symlink_metadata(&clean)
+                .map_err(|err| CtlError::io(format!("lstat {}", clean.display()), err))?;
             if meta.file_type().is_symlink() {
-                return Err(CtlError::SymlinkRefused(dir.to_path_buf()));
+                return Err(CtlError::SymlinkRefused(clean));
+            }
+            if !meta.is_dir() {
+                return Err(CtlError::InvalidPath {
+                    path: clean.display().to_string(),
+                    reason: "watched path is not a directory".into(),
+                });
             }
             Ok(Self {
-                dir: dir.to_path_buf(),
+                dir: clean,
                 last_modified: meta.modified().ok(),
+                target_path: None,
+                tracked_inode: None,
+                tracked_file_stamp: None,
             })
+        }
+
+        pub(super) fn watch_file(file_path: &Path) -> Result<Self, CtlError> {
+            let clean = crate::capture::strip_trailing_slashes(file_path);
+            let parent = clean
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .ok_or_else(|| CtlError::InvalidPath {
+                    path: clean.display().to_string(),
+                    reason: "watched file has no parent directory".into(),
+                })?;
+            let mut watcher = Self::new(parent)?;
+            let meta = fs::symlink_metadata(&clean)
+                .map_err(|err| CtlError::io(format!("lstat {}", clean.display()), err))?;
+            if meta.file_type().is_symlink() {
+                return Err(CtlError::SymlinkRefused(clean));
+            }
+            if !meta.is_file() {
+                return Err(CtlError::InvalidPath {
+                    path: clean.display().to_string(),
+                    reason: "watched target is not a regular file".into(),
+                });
+            }
+            watcher.target_path = Some(clean);
+            watcher.tracked_inode = Some((meta.dev(), meta.ino()));
+            watcher.tracked_file_stamp = Some(file_stamp(&meta));
+            Ok(watcher)
+        }
+
+        pub(super) fn watched_inode(&self) -> Option<(u64, u64)> {
+            self.tracked_inode
+        }
+
+        fn verify_parent_dir(&self) -> Result<(), CtlError> {
+            let dir_meta = fs::symlink_metadata(&self.dir)
+                .map_err(|err| CtlError::io(format!("lstat {}", self.dir.display()), err))?;
+            if dir_meta.file_type().is_symlink() {
+                return Err(CtlError::SymlinkRefused(self.dir.clone()));
+            }
+            if !dir_meta.is_dir() {
+                return Err(CtlError::InvalidPath {
+                    path: self.dir.display().to_string(),
+                    reason: "watched parent is not a directory".into(),
+                });
+            }
+            Ok(())
+        }
+
+        pub(super) fn rearm(&mut self) -> Result<bool, CtlError> {
+            let Some(ref target) = self.target_path else {
+                return Ok(false);
+            };
+            if let Err(err) = self.verify_parent_dir() {
+                self.tracked_inode = None;
+                self.tracked_file_stamp = None;
+                return Err(err);
+            }
+            match fs::symlink_metadata(target) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        self.tracked_inode = None;
+                        self.tracked_file_stamp = None;
+                        return Err(CtlError::SymlinkRefused(target.clone()));
+                    }
+                    if !meta.is_file() {
+                        self.tracked_inode = None;
+                        self.tracked_file_stamp = None;
+                        return Err(CtlError::InvalidPath {
+                            path: target.display().to_string(),
+                            reason: "watched target is not a regular file".into(),
+                        });
+                    }
+                    self.tracked_inode = Some((meta.dev(), meta.ino()));
+                    self.tracked_file_stamp = Some(file_stamp(&meta));
+                    Ok(true)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    self.tracked_inode = None;
+                    self.tracked_file_stamp = None;
+                    Ok(false)
+                }
+                Err(err) => Err(CtlError::io(format!("lstat {}", target.display()), err)),
+            }
         }
 
         pub(super) fn wait_change(&mut self, timeout: Duration) -> Result<bool, CtlError> {
@@ -1391,6 +1898,72 @@ mod posix {
                         let now = Instant::now();
                         if now >= dl {
                             return Ok(false);
+                        }
+                        dl.saturating_duration_since(now).min(step)
+                    }
+                    None => step,
+                };
+                std::thread::sleep(sleep_for);
+            }
+        }
+
+        pub(super) fn wait_file_event(
+            &mut self,
+            timeout: Duration,
+        ) -> Result<Option<VnodeEvent>, CtlError> {
+            let Some(target) = self.target_path.clone() else {
+                return Err(CtlError::InvalidParams(
+                    "wait_file_event requires a watcher created with DirWatcher::watch_file".into(),
+                ));
+            };
+            let deadline = Instant::now().checked_add(timeout);
+            let step = Duration::from_millis(20);
+            loop {
+                if let Err(err) = self.verify_parent_dir() {
+                    self.tracked_inode = None;
+                    self.tracked_file_stamp = None;
+                    return Err(err);
+                }
+                match fs::symlink_metadata(&target) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            self.tracked_inode = None;
+                            self.tracked_file_stamp = None;
+                            return Err(CtlError::SymlinkRefused(target));
+                        }
+                        if !meta.is_file() {
+                            self.tracked_inode = None;
+                            self.tracked_file_stamp = None;
+                            return Err(CtlError::InvalidPath {
+                                path: target.display().to_string(),
+                                reason: "watched target is not a regular file".into(),
+                            });
+                        }
+                        let cur_inode = (meta.dev(), meta.ino());
+                        let cur_stamp = file_stamp(&meta);
+                        if self.tracked_inode != Some(cur_inode) {
+                            self.tracked_inode = Some(cur_inode);
+                            self.tracked_file_stamp = Some(cur_stamp);
+                            return Ok(Some(VnodeEvent::Replaced));
+                        }
+                        if self.tracked_file_stamp != Some(cur_stamp) {
+                            self.tracked_file_stamp = Some(cur_stamp);
+                            return Ok(Some(VnodeEvent::Modified));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        if self.tracked_inode.take().is_some() {
+                            self.tracked_file_stamp = None;
+                            return Ok(Some(VnodeEvent::Deleted));
+                        }
+                    }
+                    Err(err) => return Err(CtlError::io(format!("lstat {}", target.display()), err)),
+                }
+                let sleep_for = match deadline {
+                    Some(dl) => {
+                        let now = Instant::now();
+                        if now >= dl {
+                            return Ok(None);
                         }
                         dl.saturating_duration_since(now).min(step)
                     }
@@ -1765,6 +2338,121 @@ mod tests {
         poller.deregister(signal_wake.read_fd())?;
         drop(signal_wake);
         assert_eq!(super::SIGNAL_WAKE_WRITE_FD.load(Ordering::Acquire), -1);
+        Ok(())
+    }
+
+    #[test]
+    fn dir_watcher_watch_file_rearms_across_atomic_rename_delete_and_refuses_symlinks()
+    -> TestResult {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "owo-ctl-vnode-watch-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+
+        let target = dir.join("sheet.mmd");
+        fs::write(&target, "a = 1\n")?;
+
+        let mut watcher = super::DirWatcher::watch_file(&target)?;
+        let inode1 = watcher.watched_inode().ok_or("missing initial inode")?;
+
+        // Sibling file write must not spuriously trigger wait_file_event.
+        fs::write(dir.join("unrelated.txt"), "noise")?;
+        assert_eq!(watcher.wait_file_event(Duration::from_millis(35))?, None);
+
+        // In-place write triggers Modified on same inode.
+        fs::write(&target, "a = 2\n")?;
+        assert_eq!(
+            watcher.wait_file_event(Duration::from_secs(1))?,
+            Some(super::VnodeEvent::Modified)
+        );
+        assert_eq!(watcher.watched_inode(), Some(inode1));
+
+        // Atomic temp-rename triggers Replaced and re-arms onto NEW inode.
+        let tmp = dir.join(".sheet.mmd.tmp");
+        fs::write(&tmp, "a = 3\n")?;
+        fs::rename(&tmp, &target)?;
+        assert_eq!(
+            watcher.wait_file_event(Duration::from_secs(1))?,
+            Some(super::VnodeEvent::Replaced)
+        );
+        let inode2 = watcher.watched_inode().ok_or("missing rearmed inode")?;
+        assert_ne!(inode2, inode1);
+
+        // Subsequent in-place write on NEW inode still fires!
+        fs::write(&target, "a = 4\n")?;
+        assert_eq!(
+            watcher.wait_file_event(Duration::from_secs(1))?,
+            Some(super::VnodeEvent::Modified)
+        );
+
+        // Delete followed by recreate fires Deleted then Replaced.
+        fs::remove_file(&target)?;
+        assert_eq!(
+            watcher.wait_file_event(Duration::from_secs(1))?,
+            Some(super::VnodeEvent::Deleted)
+        );
+        assert_eq!(watcher.watched_inode(), None);
+        fs::write(&target, "a = 5\n")?;
+        assert_eq!(
+            watcher.wait_file_event(Duration::from_secs(1))?,
+            Some(super::VnodeEvent::Replaced)
+        );
+        assert!(watcher.watched_inode().is_some());
+
+        // Symlink replacement fails closed with SymlinkRefused.
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "secret")?;
+        fs::remove_file(&target)?;
+        symlink(&victim, &target)?;
+        let sym_err = watcher.wait_file_event(Duration::from_secs(1));
+        assert!(matches!(sym_err, Err(CtlError::SymlinkRefused(_))));
+
+        // Direct watch_file on symlink, directory, and missing file all fail closed.
+        let direct_sym = super::DirWatcher::watch_file(&target);
+        assert!(matches!(direct_sym, Err(CtlError::SymlinkRefused(_))));
+        let watch_dir_err = super::DirWatcher::watch_file(&dir);
+        assert!(matches!(watch_dir_err, Err(CtlError::InvalidPath { .. })));
+        let watch_missing = super::DirWatcher::watch_file(&dir.join("absent.mmd"));
+        assert!(watch_missing.is_err());
+
+        // Dir-only watcher refuses wait_file_event cleanly with InvalidParams.
+        let mut dir_only = super::DirWatcher::new(&dir)?;
+        assert!(matches!(
+            dir_only.wait_file_event(Duration::from_millis(5)),
+            Err(CtlError::InvalidParams(_))
+        ));
+
+        // Parent directory replaced by symlink fails closed on BOTH wait_file_event and rearm.
+        let sub = dir.join("sub");
+        let evil = dir.join("evil");
+        fs::create_dir_all(&sub)?;
+        fs::create_dir_all(&evil)?;
+        let sub_file = sub.join("sheet.mmd");
+        fs::write(&sub_file, "ok = 1\n")?;
+        fs::write(evil.join("sheet.mmd"), "evil = 2\n")?;
+
+        let mut parent_watcher = super::DirWatcher::watch_file(&sub_file)?;
+        assert!(parent_watcher.rearm()?);
+        let moved_sub = dir.join("sub_old");
+        fs::rename(&sub, &moved_sub)?;
+        symlink(&evil, &sub)?;
+        let parent_sym_err = parent_watcher.wait_file_event(Duration::from_secs(1));
+        assert!(
+            matches!(parent_sym_err, Err(CtlError::SymlinkRefused(_))),
+            "parent dir symlink swap must fail closed, got {parent_sym_err:?}"
+        );
+        let rearm_sym_err = parent_watcher.rearm();
+        assert!(
+            matches!(rearm_sym_err, Err(CtlError::SymlinkRefused(_))),
+            "rearm after parent dir symlink swap must fail closed, got {rearm_sym_err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }
