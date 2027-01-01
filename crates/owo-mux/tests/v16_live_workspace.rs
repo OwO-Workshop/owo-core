@@ -6762,9 +6762,58 @@ fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> Te
         }),
     });
 
+    let assert_monitor_live_host_metrics = |scene: &RenderScene, label: &str| {
+        assert!(
+            scene
+                .texts
+                .iter()
+                .any(|t| t.text == "P:12% E:64% | 12 CORES"),
+            "{label}: Cmd+M System Monitor must render live P/E cluster CPU header"
+        );
+        assert_eq!(
+            scene
+                .quads
+                .iter()
+                .filter(|q| q.id.starts_with("monitor_modal_core_fill_"))
+                .count(),
+            12,
+            "{label}: Cmd+M System Monitor must render all 12 per-core CPU bars"
+        );
+        assert!(
+            scene
+                .texts
+                .iter()
+                .any(|t| t.id == "monitor_ram_val" && t.text == "16.6 / 32 GB"),
+            "{label}: Cmd+M System Monitor must render live RAM value 16.6 / 32 GB"
+        );
+        for qid in [
+            "monitor_modal_ram_active",
+            "monitor_modal_ram_wired",
+            "monitor_modal_ram_cached",
+        ] {
+            assert!(
+                scene.quads.iter().any(|q| q.id == qid),
+                "{label}: Cmd+M System Monitor must render stacked RAM quad {qid}"
+            );
+        }
+        assert!(
+            scene
+                .texts
+                .iter()
+                .any(|t| t.id == "monitor_ssd_lbl_1" && t.text == "System SSD")
+                && scene
+                    .texts
+                    .iter()
+                    .any(|t| t.id == "monitor_ssd_val_1" && t.text == "410 / 1000 GB")
+                && scene.quads.iter().any(|q| q.id == "monitor_ssd_fill_1"),
+            "{label}: Cmd+M System Monitor must render live System SSD value and fill"
+        );
+    };
+
     // 4. Open `⌘M` System Monitor on active `agy` session and verify both bottom bar AND Monitor!
     runtime.shell_mut().monitor_wire_mut().on_cmd_m(false);
-    let (scene_agy, _) = runtime.build_scene(1_440, 900, 1.0)?;
+    let agy_rows = runtime.shell().terminal().with_vt(|vt| vt.rows());
+    let (scene_agy, rects_agy) = runtime.build_scene(1_440, 900, 1.0)?;
     let bar_labels: Vec<&str> = scene_agy
         .texts
         .iter()
@@ -6808,18 +6857,7 @@ fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> Te
         .texts
         .iter()
         .any(|t| t.id == "monitor_pace_pct_3" && t.text == "+21%"));
-    assert!(
-        scene_agy
-            .texts
-            .iter()
-            .any(|t| t.text == "P:12% E:64% | 12 CORES"),
-        "Cmd+M System Monitor must keep live P/E cluster CPU telemetry"
-    );
-    assert!(
-        scene_agy.texts.iter().any(|t| t.id == "monitor_ram_lbl" && t.text == "RAM")
-            && scene_agy.texts.iter().any(|t| t.id == "monitor_ssd_lbl_0"),
-        "Cmd+M System Monitor must keep live RAM and SSD telemetry"
-    );
+    assert_monitor_live_host_metrics(&scene_agy, "agy session");
 
     // 5. Authoritative `auth:quota` StateTable overrides CLI fallback cleanly.
     let auth_quota_payload = json!({
@@ -6849,10 +6887,28 @@ fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> Te
         .any(|t| t.id == "telemetry_value_pace" && t.text == "+17%"));
 
     // 6. Switching to the plain shell session strictly omits ALL gauges on bottom bar
-    //    (0 agent gauges and 0 host CPU/RAM/SSD) while keeping telemetry_bar frame and
-    //    live host CPU/RAM/SSD in `⌘M` System Monitor.
+    //    (0 agent gauges and 0 host CPU/RAM/SSD) while keeping identical terminal/bar geometry,
+    //    VT row count, and live host CPU/RAM/SSD in `⌘M` System Monitor.
     let _ = runtime.shell_mut().cycle_session(1);
+    let shell_rows = runtime.shell().terminal().with_vt(|vt| vt.rows());
+    assert_eq!(
+        shell_rows, agy_rows,
+        "switching between agent session and plain shell must preserve VT row count"
+    );
     let (scene_shell, rects_shell) = runtime.build_scene(1_440, 900, 1.0)?;
+    let find_rect = |rects: &[owo_ctl::LayoutRect], id: &str| {
+        rects.iter().find(|r| r.id == id).map(|r| (r.x, r.y, r.width, r.height))
+    };
+    assert_eq!(
+        find_rect(&rects_shell, "terminal_viewport"),
+        find_rect(&rects_agy, "terminal_viewport"),
+        "terminal_viewport geometry must remain identical between agent and plain shell"
+    );
+    assert_eq!(
+        find_rect(&rects_shell, "telemetry_bar"),
+        find_rect(&rects_agy, "telemetry_bar"),
+        "telemetry_bar geometry must remain identical between agent and plain shell"
+    );
     let shell_bar_labels: Vec<&str> = scene_shell
         .texts
         .iter()
@@ -6876,15 +6932,7 @@ fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> Te
             .snapshot()
             .has_agent_telemetry
     );
-    assert!(
-        scene_shell
-            .texts
-            .iter()
-            .any(|t| t.text == "P:12% E:64% | 12 CORES")
-            && scene_shell.texts.iter().any(|t| t.id == "monitor_ram_lbl")
-            && scene_shell.texts.iter().any(|t| t.id == "monitor_ssd_lbl_0"),
-        "Cmd+M System Monitor must continue showing live CPU/RAM/SSD on plain shell sessions"
-    );
+    assert_monitor_live_host_metrics(&scene_shell, "plain shell session");
 
     let _ = fs::remove_dir_all(&tmp);
     Ok(())

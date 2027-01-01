@@ -1044,6 +1044,62 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
                     }),
                 });
             }
+            let assert_live_host_monitor = |scene: &owo_mux::render_target::RenderScene,
+                                            stage: &str| {
+                assert!(
+                    scene
+                        .texts
+                        .iter()
+                        .any(|t| t.text == "P:12% E:64% | 12 CORES"),
+                    "{label} ({stage}): Monitor must render live P/E cluster CPU header"
+                );
+                assert_eq!(
+                    scene
+                        .quads
+                        .iter()
+                        .filter(|q| q.id.starts_with("monitor_modal_core_fill_"))
+                        .count(),
+                    12,
+                    "{label} ({stage}): Monitor must render all 12 per-core CPU bars"
+                );
+                assert!(
+                    scene
+                        .texts
+                        .iter()
+                        .any(|t| t.id == "monitor_ram_val" && t.text == "16.6 / 32 GB"),
+                    "{label} ({stage}): Monitor must render live RAM value 16.6 / 32 GB"
+                );
+                for qid in [
+                    "monitor_modal_ram_active",
+                    "monitor_modal_ram_wired",
+                    "monitor_modal_ram_cached",
+                ] {
+                    assert!(
+                        scene.quads.iter().any(|q| q.id == qid),
+                        "{label} ({stage}): Monitor must render stacked RAM quad {qid}"
+                    );
+                }
+                assert!(
+                    scene
+                        .texts
+                        .iter()
+                        .any(|t| t.id == "monitor_ssd_lbl_1" && t.text == "System SSD")
+                        && scene
+                            .texts
+                            .iter()
+                            .any(|t| t.id == "monitor_ssd_val_1" && t.text == "410 / 1000 GB")
+                        && scene.quads.iter().any(|q| q.id == "monitor_ssd_fill_1"),
+                    "{label} ({stage}): Monitor must render live System SSD value and fill"
+                );
+            };
+            {
+                let guard = runtime.lock().map_err(|_| "runtime poisoned")?;
+                assert_eq!(
+                    guard.runtime().shell().monitor_wire().mode(),
+                    MonitorOverlay::Closed,
+                    "{label}: Monitor must start Closed before clicking telemetry_bar"
+                );
+            }
             // Open Monitor by clicking `telemetry_bar` through `mux.inject` (CLI/MCP parity),
             // proving the 30px bottom context bar hit rect stays intact and opens Cmd+M.
             let click_bar = json!({
@@ -1058,8 +1114,8 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
                 })?]
             });
             let _ = match entry {
-                ParityEntry::Cli => invoke_cli_on_socket(&socket, "mux", "inject", click_bar)?,
-                ParityEntry::Mcp => invoke_mcp_on_socket(&socket, "mux", "inject", click_bar)?,
+                ParityEntry::Cli => invoke_cli_on_socket(&socket, "mux", "inject", click_bar.clone())?,
+                ParityEntry::Mcp => invoke_mcp_on_socket(&socket, "mux", "inject", click_bar.clone())?,
             };
             let cap_live = fixture.capture(Some(&root.join(format!("t5-{label}-live.png"))), true)?;
             let cap_rects = cap_live["layout_rects"]
@@ -1089,15 +1145,7 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
                     vec!["CTX", "5H", "7D"],
                     "{label}: bottom bar on active agent session must emit only CTX/5H/7D (zero CPU/RAM/SSD)"
                 );
-                assert!(
-                    scene
-                        .texts
-                        .iter()
-                        .any(|t| t.text == "P:12% E:64% | 12 CORES")
-                        && scene.texts.iter().any(|t| t.id == "monitor_ram_lbl")
-                        && scene.texts.iter().any(|t| t.id == "monitor_ssd_lbl_0"),
-                    "{label}: Cmd+M System Monitor opened via telemetry_bar click must display live CPU/RAM/SSD"
-                );
+                assert_live_host_monitor(&scene, "agent click telemetry_bar");
                 let texts: String = scene
                     .texts
                     .iter()
@@ -1127,8 +1175,9 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
                 assert_eq!(sess.status, SessionStatus::NeedsAttention);
             }
 
-            // Clear via CLI or MCP (`clear: true`) and confirm live Mux Monitor clears agent
-            // telemetry while bottom bar becomes clean (0 gauges) and Monitor keeps CPU/RAM/SSD.
+            // Clear via CLI or MCP (`clear: true`), close Monitor, and re-click the 0-gauge
+            // `telemetry_bar` via CLI/MCP `mux.inject` to prove the clean shell bottom bar still
+            // opens `⌘M` System Monitor with live CPU/RAM/SSD while omitting agent gauges.
             let cleared = match entry {
                 ParityEntry::Cli => invoke_cli_on_socket(
                     &socket,
@@ -1151,10 +1200,41 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
                 Ok(!guard.shell().has_explicit_session_telemetry("t5-pi-mux"))
             })?;
 
+            // Close Monitor via Esc, verify Closed, then re-open by clicking the 0-gauge bar.
+            let press_esc = json!({
+                "surface": "mux",
+                "events": [serde_json::to_value(InjectEvent::KeyTap {
+                    key: "Escape".into(),
+                    modifiers: Vec::new(),
+                    count: 1,
+                })?]
+            });
+            let _ = match entry {
+                ParityEntry::Cli => invoke_cli_on_socket(&socket, "mux", "inject", press_esc)?,
+                ParityEntry::Mcp => invoke_mcp_on_socket(&socket, "mux", "inject", press_esc)?,
+            };
+            {
+                let guard = runtime.lock().map_err(|_| "runtime poisoned")?;
+                assert_eq!(
+                    guard.runtime().shell().monitor_wire().mode(),
+                    MonitorOverlay::Closed,
+                    "{label}: Esc must close Monitor before testing 0-gauge telemetry_bar click"
+                );
+            }
+            let _ = match entry {
+                ParityEntry::Cli => invoke_cli_on_socket(&socket, "mux", "inject", click_bar)?,
+                ParityEntry::Mcp => invoke_mcp_on_socket(&socket, "mux", "inject", click_bar)?,
+            };
+
             let _ = fixture.capture(Some(&root.join(format!("t5-{label}-cleared.png"))), true)?;
             {
                 let mut guard = runtime.lock().map_err(|_| "runtime poisoned")?;
                 let guard = guard.runtime_mut();
+                assert_eq!(
+                    guard.shell().monitor_wire().mode(),
+                    MonitorOverlay::Monitor,
+                    "{label}: clicking 0-gauge telemetry_bar must reopen Cmd+M System Monitor"
+                );
                 let (scene, rects) = guard.build_scene(
                     DEFAULT_CAPTURE_WIDTH,
                     DEFAULT_CAPTURE_HEIGHT,
@@ -1180,15 +1260,7 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
                         && rects.iter().any(|r| r.id == "telemetry_bar"),
                     "{label}: bottom bar after clear must keep telemetry_bar frame + hit rect"
                 );
-                assert!(
-                    scene
-                        .texts
-                        .iter()
-                        .any(|t| t.text == "P:12% E:64% | 12 CORES")
-                        && scene.texts.iter().any(|t| t.id == "monitor_ram_lbl")
-                        && scene.texts.iter().any(|t| t.id == "monitor_ssd_lbl_0"),
-                    "{label}: Cmd+M System Monitor must still display live CPU/RAM/SSD after agent clear"
-                );
+                assert_live_host_monitor(&scene, "0-gauge bar click telemetry_bar");
             }
 
             Ok(())

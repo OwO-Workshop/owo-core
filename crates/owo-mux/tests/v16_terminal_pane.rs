@@ -266,7 +266,6 @@ fn flush_main_frame_eight_px_telemetry_gap_and_v16_frame_chrome() -> TestResult 
     );
 
     let mut term = TerminalSession::new("owo-mux", 80, 24)?;
-    term.set_show_agent_gauges(true);
     term.set_telemetry(TelemetryStripData {
         ctx_pct: Some(34),
         five_h_pct: Some(28),
@@ -588,12 +587,12 @@ fn telemetry_strip_agent_only_gauges_clean_shell_and_thresholds() -> TestResult 
         assert!((tr.width - agent_tracks[0].width).abs() < 0.01);
     }
 
-    // 3. Pillar 6 truthful omission + agent thresholds: warn at >=75% (70 stays accent), err at >85%.
-    term.set_show_agent_gauges(false);
+    // 3. Pillar 6 truthful omission + exact adjacent agent thresholds:
+    //    74 stays normal (accent), 75 warns (>=75), 85 still warns, 86 errors (>85).
     term.set_telemetry(TelemetryStripData {
-        ctx_pct: Some(70),
+        ctx_pct: Some(74),
         five_h_pct: Some(75),
-        seven_d_pct: Some(86),
+        seven_d_pct: Some(85),
         pace_delta_pct: None,
         cpu_pct: 71,
         ram_pct: 85,
@@ -628,20 +627,68 @@ fn telemetry_strip_agent_only_gauges_clean_shell_and_thresholds() -> TestResult 
     assert_eq!(p6_labels, vec!["CTX", "5H", "7D"]);
     assert_eq!(
         find_color(&scene_p6, "telemetry_fill_ctx"),
-        Some(boring_theme.tokens.accent)
+        Some(boring_theme.tokens.accent),
+        "74% must stay at base accent tone (<75)"
     );
     assert_eq!(
         find_color(&scene_p6, "telemetry_fill_5h"),
-        Some(boring_theme.tokens.warn)
+        Some(boring_theme.tokens.warn),
+        "75% must enter warn tone (>=75)"
     );
     assert_eq!(
         find_color(&scene_p6, "telemetry_fill_7d"),
-        Some(boring_theme.tokens.err)
+        Some(boring_theme.tokens.warn),
+        "85% must remain warn tone (<=85)"
     );
 
-    // 4. Pillar 6 strict omission even when show_agent_gauges=true: None 5H/7D are NEVER
-    //    fabricated as 0%, >100% values clamp to 100%, and PACE delta renders with sign + color.
-    term.set_show_agent_gauges(true);
+    term.set_telemetry(TelemetryStripData {
+        ctx_pct: Some(86),
+        five_h_pct: None,
+        seven_d_pct: None,
+        pace_delta_pct: Some(0),
+        cpu_pct: 12,
+        ram_pct: 76,
+        ssd_pct: 94,
+        link_offline: false,
+    });
+    let mut scene_err_zero = RenderScene::new(
+        800,
+        600,
+        1.0,
+        boring_theme.tokens.bg,
+        &boring_theme.skin,
+        boring_theme.chrome_style,
+    );
+    let mut hits_err_zero = Vec::new();
+    append_terminal_scene(
+        &term,
+        pane.x,
+        pane.y,
+        pane.width,
+        pane.height,
+        &boring_theme,
+        &mut scene_err_zero,
+        &mut hits_err_zero,
+    );
+    assert_eq!(
+        find_color(&scene_err_zero, "telemetry_fill_ctx"),
+        Some(boring_theme.tokens.err),
+        "86% must enter err tone (>85)"
+    );
+    assert!(
+        scene_err_zero
+            .texts
+            .iter()
+            .any(|t| t.id == "telemetry_value_pace" && t.text == "0%")
+    );
+    assert_eq!(
+        find_color(&scene_err_zero, "telemetry_fill_pace"),
+        Some(boring_theme.tokens.ok),
+        "0% PACE delta must render with ok tone"
+    );
+
+    // 4. Pillar 6 strict omission: None 5H/7D are NEVER fabricated as 0%, >100% values clamp
+    //    to 100%, and PACE delta renders exact sign + color for positive, warn (-8%), and err (-15%).
     term.set_telemetry(TelemetryStripData {
         ctx_pct: Some(150),
         five_h_pct: None,
@@ -703,6 +750,44 @@ fn telemetry_strip_agent_only_gauges_clean_shell_and_thresholds() -> TestResult 
         Some(boring_theme.tokens.ok)
     );
 
+    // Negative PACE warn (-8%) and err (-15%) sign + fill colors.
+    for (delta, expected_text, expected_color) in [
+        (-8_i16, "-8%", boring_theme.tokens.warn),
+        (-15_i16, "-15%", boring_theme.tokens.err),
+    ] {
+        term.set_telemetry(TelemetryStripData {
+            ctx_pct: Some(25),
+            five_h_pct: None,
+            seven_d_pct: None,
+            pace_delta_pct: Some(delta),
+            cpu_pct: 50,
+            ram_pct: 60,
+            ssd_pct: 70,
+            link_offline: false,
+        });
+        let mut s = RenderScene::new(
+            800,
+            600,
+            1.0,
+            boring_theme.tokens.bg,
+            &boring_theme.skin,
+            boring_theme.chrome_style,
+        );
+        let mut h = Vec::new();
+        append_terminal_scene(&term, pane.x, pane.y, pane.width, pane.height, &boring_theme, &mut s, &mut h);
+        assert!(
+            s.texts
+                .iter()
+                .any(|t| t.id == "telemetry_value_pace" && t.text == expected_text),
+            "expected PACE value {expected_text} for delta {delta}"
+        );
+        assert_eq!(
+            find_color(&s, "telemetry_fill_pace"),
+            Some(expected_color),
+            "unexpected PACE color for delta {delta}"
+        );
+    }
+
     // 5. Narrow-viewport PACE drop guard for max-4 agent columns:
     //    col_width_for(4) = (w - 24 - 30) / 4 < 54.0  <=>  w < 270.0.
     term.set_telemetry(TelemetryStripData {
@@ -743,7 +828,8 @@ fn telemetry_strip_agent_only_gauges_clean_shell_and_thresholds() -> TestResult 
         "viewport at exact threshold (col_width_for(4) = 54.0) must keep PACE"
     );
 
-    // With only 3 active items (CTX, 5H, PACE), PACE stays even at w=260.0 because items.len() == 3.
+    // With 3 active items (CTX, 5H, PACE), w=205.0 gives col_width_for(3) = 53.67 < 54.0,
+    // exercising the `items.len() > 3` conjunct so PACE is retained only because len <= 3.
     term.set_telemetry(TelemetryStripData {
         ctx_pct: Some(25),
         five_h_pct: Some(15),
@@ -755,9 +841,9 @@ fn telemetry_strip_agent_only_gauges_clean_shell_and_thresholds() -> TestResult 
         link_offline: false,
     });
     assert_eq!(
-        labels_at_width(&term, 260.0),
+        labels_at_width(&term, 205.0),
         vec!["CTX", "5H", "PACE"],
-        "3-item bar must retain PACE when items.len() <= 3"
+        "3-item bar must retain PACE below 54px/col because items.len() <= 3"
     );
 
     Ok(())
@@ -768,12 +854,27 @@ fn degenerate_and_non_finite_pane_dimensions_never_overflow_bounds() -> TestResu
     let registry = common::registry_with_shipped_biomes();
     let theme = registry.resolve("ancient-temple");
     let mut term = TerminalSession::new("tiny", 80, 24)?;
-    term.set_show_agent_gauges(true);
+    // Populate all 4 agent gauges so degenerate widths/heights genuinely exercise column math,
+    // PACE drop, and `h < 20.0 || col_w < 8.0` guards instead of returning at `items.is_empty()`.
+    term.set_telemetry(TelemetryStripData {
+        ctx_pct: Some(50),
+        five_h_pct: Some(30),
+        seven_d_pct: Some(40),
+        pace_delta_pct: Some(-10),
+        cpu_pct: 25,
+        ram_pct: 55,
+        ssd_pct: 65,
+        link_offline: false,
+    });
 
     let cases = [
         Rect::new(0.0, 0.0, 0.0, 0.0),
         Rect::new(10.0, 10.0, 16.0, 24.0),
         Rect::new(10.0, 10.0, 40.0, 50.0),
+        Rect::new(10.0, 10.0, 67.0, 60.0),
+        Rect::new(10.0, 10.0, 68.0, 60.0),
+        Rect::new(10.0, 10.0, 90.0, 60.0),
+        Rect::new(10.0, 10.0, 400.0, 19.0),
         Rect::new(-5.0, -5.0, -20.0, -30.0),
         Rect::new(f64::NAN, f64::INFINITY, f64::NAN, f64::NEG_INFINITY),
     ];
@@ -788,7 +889,7 @@ fn degenerate_and_non_finite_pane_dimensions_never_overflow_bounds() -> TestResu
         }
 
         let mut scene = RenderScene::new(
-            200,
+            440,
             200,
             1.0,
             theme.tokens.bg,
@@ -806,6 +907,22 @@ fn degenerate_and_non_finite_pane_dimensions_never_overflow_bounds() -> TestResu
             &mut scene,
             &mut hits,
         );
+        let gauge_count = scene
+            .texts
+            .iter()
+            .filter(|t| t.id.starts_with("telemetry_label_"))
+            .count();
+        if (pane.width - 67.0).abs() < 0.01 && (pane.height - 60.0).abs() < 0.01 {
+            assert_eq!(gauge_count, 0, "post-PACE-drop col_w=7.67 < 8.0 must emit 0 gauges");
+        } else if (pane.width - 68.0).abs() < 0.01 && (pane.height - 60.0).abs() < 0.01 {
+            assert_eq!(gauge_count, 3, "post-PACE-drop col_w=8.0 must emit 3 gauges");
+        } else if (pane.width - 400.0).abs() < 0.01 && (pane.height - 19.0).abs() < 0.01 {
+            assert!(
+                scene.quads.iter().any(|q| q.id == "telemetry_bar"),
+                "h=19.0 must keep telemetry_bar frame"
+            );
+            assert_eq!(gauge_count, 0, "h=19.0 < 20.0 must emit 0 gauges");
+        }
         for q in &scene.quads {
             assert!(
                 q.x.is_finite() && q.y.is_finite() && q.width.is_finite() && q.height.is_finite()

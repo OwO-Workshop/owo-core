@@ -56,16 +56,25 @@ const MAX_TERMINAL_TITLE_CHARS: usize = 96;
 /// `30px` terminal bottom context bar (`telemetry_bar`) with Pillar 6 truthful omission (`None` is
 /// never fabricated as `0%`). Host `cpu_pct`, `ram_pct`, and `ssd_pct` stay populated for `⌘M`
 /// System Monitor, the Biome #1 left-rail `SYSTEM METRICS` card, and Buddy Helper `/status`, and
-/// are intentionally omitted from the terminal bottom context bar.
+/// are intentionally omitted from the terminal bottom context bar. `link_offline` toggles the
+/// terminal viewport's disconnected banner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TelemetryStripData {
+    /// Active coding-agent context window usage percentage (`0..=100`); `None` omits `CTX`.
     pub ctx_pct: Option<u8>,
+    /// Active coding-agent 5-hour quota usage percentage (`0..=100`); `None` omits `5H`.
     pub five_h_pct: Option<u8>,
+    /// Active coding-agent 7-day quota usage percentage (`0..=100`); `None` omits `7D`.
     pub seven_d_pct: Option<u8>,
+    /// Active coding-agent signed pace delta percentage (`-100..=100`); `None` omits `PACE`.
     pub pace_delta_pct: Option<i16>,
+    /// Latest host CPU utilization percentage (`0..=100`), read by `⌘M`, Biome #1, and `/status`.
     pub cpu_pct: u8,
+    /// Latest host RAM utilization percentage (`0..=100`), read by `⌘M`, Biome #1, and `/status`.
     pub ram_pct: u8,
+    /// Latest host system SSD utilization percentage (`0..=100`), read by `⌘M`, Biome #1, and `/status`.
     pub ssd_pct: u8,
+    /// Whether this terminal session's PTY link is offline, showing the reconnect banner.
     pub link_offline: bool,
 }
 
@@ -872,8 +881,10 @@ impl TerminalSession {
     pub fn set_telemetry(&mut self, snapshot: TelemetryStripData) {
         self.telemetry = snapshot;
     }
-    /// Compatibility no-op retained for callers outside `terminal_workspace.rs`; bottom-bar agent
-    /// gauges render strictly from present `Option` fields on [`TelemetryStripData`] (Pillar 6).
+    /// Compatibility no-op retained while `crates/owo-mux/src/shell.rs:1866` is owned by `#711`;
+    /// bottom-bar agent gauges render strictly from present `Option` fields on
+    /// [`TelemetryStripData`] (Pillar 6).
+    // shortcut: compatibility no-op kept while shell.rs:1866 is owned by #711, delete both after #711 merges.
     pub fn set_show_agent_gauges(&mut self, _show: bool) {}
     /// Writes clipboard/pasted text to the attached PTY, framing with `\x1b[200~...\x1b[201~`
     /// (with embedded markers stripped) when bracketed paste mode (`?2004h`) is enabled.
