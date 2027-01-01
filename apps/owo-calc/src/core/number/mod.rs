@@ -1,396 +1,56 @@
-//! Seed exact base-10 decimal arithmetic (`CALC-INV-02`, `CALC-INV-04`).
-//!
-//! Wave 2 (`#712`) extends this module with full `U256` wide mul/div, `FiniteF64`, and `Int128`
-//! programmer radix/bitwise operations without changing the module path.
+//! Pure numeric tower for `owo-calcd`: exact [`Dec128`] (backed by [`U256`]), finite
+//! [`FiniteF64`] (`PROG-102`), exact `i128` programmer radix/bitwise operations, and unified
+//! [`Scalar`] deterministic promotion rules (`CALC-INV-02`, `CALC-INV-04`, `PROG-099`).
 
-use std::cmp::Ordering;
+pub mod dec128;
+pub mod finite_f64;
+pub mod radix;
+pub mod u256;
+
 use std::fmt;
 
 use thiserror::Error;
 
-/// Maximum fractional digits supported by [`Dec128`].
-pub const MAX_SCALE: u8 = 28;
-
-/// Precomputed powers of 10 that fit in `i128` (`10^0..=10^38`).
-const POW10_I128: [i128; 39] = {
-    let mut table = [1i128; 39];
-    let mut i = 1usize;
-    while i < 39 {
-        table[i] = table[i - 1] * 10;
-        i += 1;
-    }
-    table
+pub use dec128::{Dec128, MAX_SCALE};
+pub use finite_f64::FiniteF64;
+pub use radix::{
+    bit_and, bit_not, bit_or, bit_xor, checked_int_add, checked_int_div, checked_int_mul,
+    checked_int_neg, checked_int_pow, checked_int_rem, checked_int_sub, checked_shl, checked_shr,
+    format_int_radix, parse_int_radix, RadixHint,
 };
+pub use u256::U256;
 
-/// Typed errors returned by exact decimal operations (`CALC-INV-04`).
+/// Typed errors returned by exact decimal, integer, radix, and finite-float operations
+/// (`CALC-INV-04`, `PROG-069`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum NumberError {
-    #[error("decimal arithmetic overflow")]
+    /// Result exceeded representable integer/decimal bounds or [`MAX_SCALE`].
+    #[error("numeric arithmetic overflow")]
     Overflow,
 
+    /// Attempted division or remainder by zero, or zero raised to a negative power.
     #[error("division by zero")]
     DivisionByZero,
 
-    #[error("invalid decimal literal")]
+    /// Floating-point computation produced `NaN`, `+Inf`, or `-Inf` (`PROG-102`).
+    #[error("non-finite floating-point result")]
+    NonFiniteResult,
+
+    /// Bitwise shift count was negative or `>= 128`.
+    #[error("invalid bit shift count (must be in 0..128)")]
+    InvalidShift,
+
+    /// Input string was not a valid decimal, integer, radix, or float literal.
+    #[error("invalid numeric literal")]
     InvalidLiteral,
+
+    /// Input fell outside the valid domain of a mathematical or integer-only operation.
+    #[error("value outside function domain")]
+    DomainError,
 }
 
-/// Exact base-10 decimal (`mantissa * 10^-scale`, always normalized).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Dec128 {
-    mantissa: i128,
-    scale: u8,
-}
-
-impl Dec128 {
-    /// Canonical exact zero (`0`).
-    #[must_use]
-    pub const fn zero() -> Self {
-        Self {
-            mantissa: 0,
-            scale: 0,
-        }
-    }
-
-    /// Constructs a normalized [`Dec128`] from `(mantissa, scale)`.
-    pub fn from_parts(mantissa: i128, scale: u8) -> Result<Self, NumberError> {
-        if scale > MAX_SCALE {
-            return Err(NumberError::Overflow);
-        }
-        Ok(Self::normalize(mantissa, scale))
-    }
-
-    #[must_use]
-    const fn normalize(mut mantissa: i128, mut scale: u8) -> Self {
-        if mantissa == 0 {
-            return Self {
-                mantissa: 0,
-                scale: 0,
-            };
-        }
-        while scale > 0 && mantissa % 10 == 0 {
-            mantissa /= 10;
-            scale -= 1;
-        }
-        Self { mantissa, scale }
-    }
-
-    /// Raw normalized base-10 mantissa.
-    #[must_use]
-    pub const fn mantissa(self) -> i128 {
-        self.mantissa
-    }
-
-    /// Number of fractional decimal digits (`0..=28`).
-    #[must_use]
-    pub const fn scale(self) -> u8 {
-        self.scale
-    }
-
-    /// Parses a base-10 decimal literal (optional leading sign, optional `_` separators).
-    pub fn parse(raw: &str) -> Result<Self, NumberError> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(NumberError::InvalidLiteral);
-        }
-        let (negative, rest) = if let Some(r) = trimmed.strip_prefix('-') {
-            (true, r)
-        } else if let Some(r) = trimmed.strip_prefix('+') {
-            (false, r)
-        } else {
-            (false, trimmed)
-        };
-        if rest.is_empty() {
-            return Err(NumberError::InvalidLiteral);
-        }
-
-        let (int_part, frac_part) = match rest.split_once('.') {
-            Some((int_s, frac_s)) => {
-                if frac_s.contains('.') {
-                    return Err(NumberError::InvalidLiteral);
-                }
-                (int_s, Some(frac_s))
-            }
-            None => (rest, None),
-        };
-
-        let mut seen_digit = false;
-        let mut mag: u128 = 0;
-
-        for ch in int_part.chars() {
-            match ch {
-                '0'..='9' => {
-                    seen_digit = true;
-                    let digit = u128::from((ch as u8) - b'0');
-                    mag = mag
-                        .checked_mul(10)
-                        .and_then(|v| v.checked_add(digit))
-                        .ok_or(NumberError::Overflow)?;
-                }
-                '_' => {}
-                _ => return Err(NumberError::InvalidLiteral),
-            }
-        }
-
-        let mut frac_digits: u32 = 0;
-        if let Some(frac_s) = frac_part {
-            // Validate all fractional chars first, then trim trailing fractional zeros before
-            // scaling `mag` so e.g. `1.000...0` (50 zeros) never overflows `u128`.
-            for ch in frac_s.chars() {
-                match ch {
-                    '0'..='9' => seen_digit = true,
-                    '_' => {}
-                    _ => return Err(NumberError::InvalidLiteral),
-                }
-            }
-            let effective_frac = frac_s.trim_end_matches(['0', '_']);
-            for ch in effective_frac.chars() {
-                if let '0'..='9' = ch {
-                    let digit = u128::from((ch as u8) - b'0');
-                    mag = mag
-                        .checked_mul(10)
-                        .and_then(|v| v.checked_add(digit))
-                        .ok_or(NumberError::Overflow)?;
-                    frac_digits = frac_digits.checked_add(1).ok_or(NumberError::Overflow)?;
-                }
-            }
-        }
-
-        if !seen_digit {
-            return Err(NumberError::InvalidLiteral);
-        }
-        if frac_digits > u32::from(MAX_SCALE) {
-            return Err(NumberError::Overflow);
-        }
-        let signed = unsigned_to_signed(mag, negative)?;
-        Ok(Self::normalize(signed, frac_digits as u8))
-    }
-
-    /// Checked negation.
-    pub fn checked_neg(self) -> Result<Self, NumberError> {
-        let m = self.mantissa.checked_neg().ok_or(NumberError::Overflow)?;
-        Ok(Self::normalize(m, self.scale))
-    }
-
-    /// Checked exact addition (`0.1 + 0.2 == 0.3`).
-    pub fn checked_add(self, rhs: Self) -> Result<Self, NumberError> {
-        let (a, b, scale) = align_scales(self, rhs)?;
-        let sum = a.checked_add(b).ok_or(NumberError::Overflow)?;
-        Ok(Self::normalize(sum, scale))
-    }
-
-    /// Checked exact subtraction.
-    pub fn checked_sub(self, rhs: Self) -> Result<Self, NumberError> {
-        let (a, b, scale) = align_scales(self, rhs)?;
-        let diff = a.checked_sub(b).ok_or(NumberError::Overflow)?;
-        Ok(Self::normalize(diff, scale))
-    }
-
-    /// Checked exact multiplication using widening `u128 × u128` product and half-to-even rounding
-    /// so `π * π` and `(1 / 3) * (1 / 3)` never overflow `u128` prematurely.
-    pub fn checked_mul(self, rhs: Self) -> Result<Self, NumberError> {
-        if self.mantissa == 0 || rhs.mantissa == 0 {
-            return Ok(Self::zero());
-        }
-        let negative = (self.mantissa < 0) ^ (rhs.mantissa < 0);
-        let (hi, lo) = mul_u128_wide(self.mantissa.unsigned_abs(), rhs.mantissa.unsigned_abs());
-        let mut limbs = [
-            lo as u64,
-            (lo >> 64) as u64,
-            hi as u64,
-            (hi >> 64) as u64,
-        ];
-        let mut scale = u16::from(self.scale) + u16::from(rhs.scale);
-        let max_mag = max_signed_magnitude(negative);
-
-        let mut last_dropped: u64 = 0;
-        let mut sticky_nonzero = false;
-
-        // First reduce scale down to MAX_SCALE, then reduce further only if wide limbs still
-        // exceed `i128` bounds while fractional scale remains.
-        while scale > u16::from(MAX_SCALE) || (scale > 0 && limbs_exceed_u128(&limbs, max_mag)) {
-            if last_dropped != 0 {
-                sticky_nonzero = true;
-            }
-            last_dropped = div_limbs_by_10(&mut limbs);
-            scale -= 1;
-        }
-
-        if limbs_exceed_u128(&limbs, max_mag) {
-            return Err(NumberError::Overflow);
-        }
-
-        let mut q = u128_from_lo_limbs(&limbs);
-        let round_up = match last_dropped.cmp(&5) {
-            Ordering::Greater => true,
-            Ordering::Less => false,
-            Ordering::Equal => sticky_nonzero || (q & 1) == 1,
-        };
-        if round_up {
-            q = carry_and_fit(q, max_mag, &mut scale)?;
-        }
-
-        let signed = unsigned_to_signed(q, negative)?;
-        Ok(Self::normalize(signed, scale as u8))
-    }
-
-    /// Checked exact division with banker's (half-to-even) rounding at `MAX_SCALE` (`28`).
-    pub fn checked_div(self, rhs: Self) -> Result<Self, NumberError> {
-        if rhs.mantissa == 0 {
-            return Err(NumberError::DivisionByZero);
-        }
-        if self.mantissa == 0 {
-            return Ok(Self::zero());
-        }
-        let negative = (self.mantissa < 0) ^ (rhs.mantissa < 0);
-        let num = self.mantissa.unsigned_abs();
-        let den = rhs.mantissa.unsigned_abs();
-
-        let mut q = num / den;
-        let mut rem = num % den;
-        let mut scale: i32 = i32::from(self.scale) - i32::from(rhs.scale);
-
-        // Shift integer digits into `q` until scale reaches >= 0.
-        while scale < 0 {
-            let (digit, next_rem) = mul10_div_rem(rem, den);
-            q = q
-                .checked_mul(10)
-                .and_then(|v| v.checked_add(digit))
-                .ok_or(NumberError::Overflow)?;
-            rem = next_rem;
-            scale += 1;
-        }
-
-        let max_mag = max_signed_magnitude(negative);
-        // Expand fractional digits up to MAX_SCALE without overflowing i128 bounds.
-        while rem != 0 && scale < i32::from(MAX_SCALE) {
-            let (digit, next_rem) = mul10_div_rem(rem, den);
-            let Some(next_q) = q.checked_mul(10).and_then(|v| v.checked_add(digit)) else {
-                break;
-            };
-            if next_q > max_mag {
-                break;
-            }
-            q = next_q;
-            rem = next_rem;
-            scale += 1;
-        }
-
-        let mut scale_u16 = u16::try_from(scale).map_err(|_| NumberError::Overflow)?;
-        if rem != 0 && should_round_half_even(q, rem, den) {
-            q = carry_and_fit(q, max_mag, &mut scale_u16)?;
-        }
-
-        let signed = unsigned_to_signed(q, negative)?;
-        Ok(Self::normalize(signed, scale_u16 as u8))
-    }
-}
-
-impl Ord for Dec128 {
-    fn cmp(&self, other: &Self) -> Ordering {
-        let neg_a = self.mantissa < 0;
-        let neg_b = other.mantissa < 0;
-        match (neg_a, neg_b) {
-            (true, false) => return Ordering::Less,
-            (false, true) => return Ordering::Greater,
-            _ => {}
-        }
-        let mag_ord = compare_magnitudes(
-            self.mantissa.unsigned_abs(),
-            self.scale,
-            other.mantissa.unsigned_abs(),
-            other.scale,
-        );
-        if neg_a {
-            mag_ord.reverse()
-        } else {
-            mag_ord
-        }
-    }
-}
-
-impl PartialOrd for Dec128 {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl fmt::Display for Dec128 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.scale == 0 {
-            return write!(f, "{}", self.mantissa);
-        }
-        if self.mantissa < 0 {
-            f.write_str("-")?;
-        }
-        let digits = self.mantissa.unsigned_abs().to_string();
-        let scale = usize::from(self.scale);
-        if digits.len() <= scale {
-            f.write_str("0.")?;
-            for _ in 0..(scale - digits.len()) {
-                f.write_str("0")?;
-            }
-            f.write_str(&digits)
-        } else {
-            let split = digits.len() - scale;
-            write!(f, "{}.{}", &digits[..split], &digits[split..])
-        }
-    }
-}
-
-fn pow10_i128(exp: u8) -> Result<i128, NumberError> {
-    POW10_I128
-        .get(usize::from(exp))
-        .copied()
-        .ok_or(NumberError::Overflow)
-}
-
-fn align_scales(a: Dec128, b: Dec128) -> Result<(i128, i128, u8), NumberError> {
-    if a.scale == b.scale {
-        return Ok((a.mantissa, b.mantissa, a.scale));
-    }
-    if a.scale < b.scale {
-        let factor = pow10_i128(b.scale - a.scale)?;
-        let scaled = a.mantissa.checked_mul(factor).ok_or(NumberError::Overflow)?;
-        Ok((scaled, b.mantissa, b.scale))
-    } else {
-        let factor = pow10_i128(a.scale - b.scale)?;
-        let scaled = b.mantissa.checked_mul(factor).ok_or(NumberError::Overflow)?;
-        Ok((a.mantissa, scaled, a.scale))
-    }
-}
-
-const fn max_signed_magnitude(negative: bool) -> u128 {
-    if negative {
-        (i128::MAX as u128) + 1
-    } else {
-        i128::MAX as u128
-    }
-}
-
-/// Applies `+1` rounding carry to `q`, scaling down by one decimal place when `q == max_mag` and
-/// `scale > 0` so valid fractional results never report a spurious overflow.
-fn carry_and_fit(q: u128, max_mag: u128, scale: &mut u16) -> Result<u128, NumberError> {
-    if let Some(inc) = q.checked_add(1) {
-        if inc <= max_mag {
-            return Ok(inc);
-        }
-        if *scale > 0 {
-            let rem = inc % 10;
-            let mut shrunk = inc / 10;
-            if should_round_half_even(shrunk, rem, 10) {
-                shrunk = shrunk.checked_add(1).ok_or(NumberError::Overflow)?;
-            }
-            *scale -= 1;
-            if shrunk <= max_mag {
-                return Ok(shrunk);
-            }
-        }
-    }
-    Err(NumberError::Overflow)
-}
-
-fn unsigned_to_signed(mag: u128, negative: bool) -> Result<i128, NumberError> {
+/// Converts an unsigned magnitude and sign flag into signed `i128`, handling `i128::MIN` (`2^127`).
+pub(super) fn unsigned_to_signed(mag: u128, negative: bool) -> Result<i128, NumberError> {
     if mag == 0 {
         return Ok(0);
     }
@@ -405,91 +65,351 @@ fn unsigned_to_signed(mag: u128, negative: bool) -> Result<i128, NumberError> {
     }
 }
 
-/// Exact widening `u128 × u128 -> (hi, lo)` without `unsafe`.
-const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
-    const MASK64: u128 = 0xFFFF_FFFF_FFFF_FFFF;
-    let a_lo = a & MASK64;
-    let a_hi = a >> 64;
-    let b_lo = b & MASK64;
-    let b_hi = b >> 64;
-
-    let ll = a_lo * b_lo;
-    let lh = a_lo * b_hi;
-    let hl = a_hi * b_lo;
-    let hh = a_hi * b_hi;
-
-    let mid = (ll >> 64) + (lh & MASK64) + (hl & MASK64);
-    let lo = (ll & MASK64) | ((mid & MASK64) << 64);
-    let hi = hh + (lh >> 64) + (hl >> 64) + (mid >> 64);
-    (hi, lo)
+/// Unified numeric scalar uniting exact decimal, programmer integer, and finite float values.
+///
+/// Promotion rules:
+/// - Exact [`Dec128`] and `Int` remain exact through `+`, `-`, `*`, `/`, `%`, and integer `pow`.
+/// - `Int` mixed with `Dec` promotes losslessly to `Dec` across all binary arithmetic and `pow`.
+/// - `Int / Int` preserves `Int` when evenly divisible and promotes to exact `Dec` otherwise.
+/// - `Int ^ Int` preserves `Int` for non-negative exponents and promotes to exact `Dec` for
+///   negative exponents.
+/// - Promotion to [`FiniteF64`] occurs only on transcendental operations, non-integer exponents,
+///   or when an operand is already [`Scalar::Float`].
+/// - Binary integer/bitwise ops merge [`RadixHint`] left-biased (keep `lhs` when non-`Dec`, else `rhs`).
+/// - Derived `PartialEq`/`Eq`/`Hash` are structural (variant and `RadixHint`-sensitive), not
+///   cross-variant numeric equality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Scalar {
+    /// Exact base-10 fixed-scale-bounded decimal.
+    Dec(Dec128),
+    /// Exact 128-bit signed integer with programmer-radix formatting hint.
+    Int(i128, RadixHint),
+    /// Type-enforced finite IEEE-754 `f64` (`PROG-102`).
+    Float(FiniteF64),
 }
 
-const fn u128_from_lo_limbs(limbs: &[u64; 4]) -> u128 {
-    (limbs[0] as u128) | ((limbs[1] as u128) << 64)
-}
-
-const fn limbs_exceed_u128(limbs: &[u64; 4], max_mag: u128) -> bool {
-    limbs[2] != 0 || limbs[3] != 0 || u128_from_lo_limbs(limbs) > max_mag
-}
-
-/// Divides little-endian `[u64; 4]` by `10` in place, returning the remainder digit (`0..=9`).
-fn div_limbs_by_10(limbs: &mut [u64; 4]) -> u64 {
-    let mut rem: u128 = 0;
-    for limb in limbs.iter_mut().rev() {
-        let cur = (rem << 64) | u128::from(*limb);
-        *limb = (cur / 10) as u64;
-        rem = cur % 10;
-    }
-    rem as u64
-}
-
-/// Overflow-safe `(carry, (a + b) % den)` for `a < den` and `b < den`.
-const fn add_div_rem(a: u128, b: u128, den: u128) -> (u128, u128) {
-    let gap = den - a;
-    if b >= gap {
-        (1, b - gap)
-    } else {
-        (0, a + b)
-    }
-}
-
-/// Overflow-safe exact `(floor(10 * rem / den), (10 * rem) % den)` for any `rem < den`.
-const fn mul10_div_rem(rem: u128, den: u128) -> (u128, u128) {
-    let (c2, r2) = add_div_rem(rem, rem, den);
-    let (c4, r4) = add_div_rem(r2, r2, den);
-    let (c8, r8) = add_div_rem(r4, r4, den);
-    let (c10, r10) = add_div_rem(r8, r2, den);
-    (c2 * 5 + c4 * 2 + c8 + c10, r10)
-}
-
-/// Overflow-safe half-to-even (banker's) rounding decision for `rem < den`.
-const fn should_round_half_even(q: u128, rem: u128, den: u128) -> bool {
-    let complement = den - rem;
-    if rem > complement {
-        true
-    } else if rem < complement {
-        false
-    } else {
-        (q & 1) == 1
-    }
-}
-
-fn compare_magnitudes(mag_a: u128, scale_a: u8, mag_b: u128, scale_b: u8) -> Ordering {
-    let div_a = POW10_I128[usize::from(scale_a)] as u128;
-    let div_b = POW10_I128[usize::from(scale_b)] as u128;
-    let int_a = mag_a / div_a;
-    let int_b = mag_b / div_b;
-    match int_a.cmp(&int_b) {
-        Ordering::Equal => {
-            let mut rem_a = mag_a % div_a;
-            let mut rem_b = mag_b % div_b;
-            if scale_a < scale_b {
-                rem_a *= POW10_I128[usize::from(scale_b - scale_a)] as u128;
-            } else if scale_b < scale_a {
-                rem_b *= POW10_I128[usize::from(scale_a - scale_b)] as u128;
-            }
-            rem_a.cmp(&rem_b)
+impl Scalar {
+    /// Converts exact variants (`Dec` or `Int`) losslessly to [`Dec128`].
+    ///
+    /// Returns [`NumberError::DomainError`] for [`Scalar::Float`] rather than fabricating exactness.
+    pub fn to_dec128(self) -> Result<Dec128, NumberError> {
+        match self {
+            Self::Dec(d) => Ok(d),
+            Self::Int(v, _) => Ok(Dec128::from_i128(v)),
+            Self::Float(_) => Err(NumberError::DomainError),
         }
-        other => other,
+    }
+
+    /// Converts any scalar to [`FiniteF64`] at transcendental or floating-point boundaries.
+    ///
+    /// Returns [`NumberError::NonFiniteResult`] if conversion cannot produce a finite `f64`.
+    pub fn to_finite_f64(self) -> Result<FiniteF64, NumberError> {
+        match self {
+            Self::Dec(d) => d.to_finite_f64(),
+            Self::Int(v, _) => Ok(FiniteF64::from_i128(v)),
+            Self::Float(f) => Ok(f),
+        }
+    }
+
+    /// Extracts an exact `i128` from `Int` or integer-valued `Dec`.
+    ///
+    /// Returns [`NumberError::DomainError`] for fractional `Dec` or any `Float`.
+    pub fn to_i128_exact(self) -> Result<i128, NumberError> {
+        match self {
+            Self::Int(v, _) => Ok(v),
+            Self::Dec(d) => d.to_i128_exact().ok_or(NumberError::DomainError),
+            Self::Float(_) => Err(NumberError::DomainError),
+        }
+    }
+
+    /// Checked unary negation preserving variant and [`RadixHint`].
+    ///
+    /// Returns [`NumberError::Overflow`] on integer `i128::MIN`.
+    pub fn checked_neg(self) -> Result<Self, NumberError> {
+        match self {
+            Self::Dec(d) => Ok(Self::Dec(d.checked_neg()?)),
+            Self::Int(v, hint) => Ok(Self::Int(checked_int_neg(v)?, hint)),
+            Self::Float(f) => Ok(Self::Float(f.checked_neg())),
+        }
+    }
+
+    /// Checked addition following [`Scalar`] promotion rules (left-biased [`RadixHint`] on `Int`).
+    ///
+    /// Returns [`NumberError::Overflow`] (exact) or [`NumberError::NonFiniteResult`] (`Float`).
+    pub fn checked_add(self, rhs: Self) -> Result<Self, NumberError> {
+        match (self, rhs) {
+            (Self::Int(a, ha), Self::Int(b, hb)) => {
+                Ok(Self::Int(checked_int_add(a, b)?, merge_radix(ha, hb)))
+            }
+            (Self::Float(a), other) => Ok(Self::Float(a.checked_add(other.to_finite_f64()?)?)),
+            (other, Self::Float(b)) => Ok(Self::Float(other.to_finite_f64()?.checked_add(b)?)),
+            (a, b) => Ok(Self::Dec(a.to_dec128()?.checked_add(b.to_dec128()?)?)),
+        }
+    }
+
+    /// Checked subtraction following [`Scalar`] promotion rules (left-biased [`RadixHint`] on `Int`).
+    ///
+    /// Returns [`NumberError::Overflow`] (exact) or [`NumberError::NonFiniteResult`] (`Float`).
+    pub fn checked_sub(self, rhs: Self) -> Result<Self, NumberError> {
+        match (self, rhs) {
+            (Self::Int(a, ha), Self::Int(b, hb)) => {
+                Ok(Self::Int(checked_int_sub(a, b)?, merge_radix(ha, hb)))
+            }
+            (Self::Float(a), other) => Ok(Self::Float(a.checked_sub(other.to_finite_f64()?)?)),
+            (other, Self::Float(b)) => Ok(Self::Float(other.to_finite_f64()?.checked_sub(b)?)),
+            (a, b) => Ok(Self::Dec(a.to_dec128()?.checked_sub(b.to_dec128()?)?)),
+        }
+    }
+
+    /// Checked multiplication following [`Scalar`] promotion rules (left-biased [`RadixHint`] on `Int`).
+    ///
+    /// Returns [`NumberError::Overflow`] (exact) or [`NumberError::NonFiniteResult`] (`Float`).
+    pub fn checked_mul(self, rhs: Self) -> Result<Self, NumberError> {
+        match (self, rhs) {
+            (Self::Int(a, ha), Self::Int(b, hb)) => {
+                Ok(Self::Int(checked_int_mul(a, b)?, merge_radix(ha, hb)))
+            }
+            (Self::Float(a), other) => Ok(Self::Float(a.checked_mul(other.to_finite_f64()?)?)),
+            (other, Self::Float(b)) => Ok(Self::Float(other.to_finite_f64()?.checked_mul(b)?)),
+            (a, b) => Ok(Self::Dec(a.to_dec128()?.checked_mul(b.to_dec128()?)?)),
+        }
+    }
+
+    /// Checked division following [`Scalar`] promotion rules.
+    ///
+    /// Exact `Int / Int` divisions (`a % b == 0`) remain `Int` (left-biased [`RadixHint`]);
+    /// non-divisible integer pairs promote to exact [`Dec128`] rather than truncating silently.
+    /// Returns [`NumberError::DivisionByZero`], [`NumberError::Overflow`], or
+    /// [`NumberError::NonFiniteResult`] (`0.0 / 0.0` or float overflow).
+    pub fn checked_div(self, rhs: Self) -> Result<Self, NumberError> {
+        match (self, rhs) {
+            (Self::Int(a, ha), Self::Int(b, hb)) => {
+                if checked_int_rem(a, b)? == 0 {
+                    Ok(Self::Int(checked_int_div(a, b)?, merge_radix(ha, hb)))
+                } else {
+                    Ok(Self::Dec(
+                        Dec128::from_i128(a).checked_div(Dec128::from_i128(b))?,
+                    ))
+                }
+            }
+            (Self::Float(a), other) => Ok(Self::Float(a.checked_div(other.to_finite_f64()?)?)),
+            (other, Self::Float(b)) => Ok(Self::Float(other.to_finite_f64()?.checked_div(b)?)),
+            (a, b) => Ok(Self::Dec(a.to_dec128()?.checked_div(b.to_dec128()?)?)),
+        }
+    }
+
+    /// Checked remainder toward zero following [`Scalar`] promotion rules (left-biased
+    /// [`RadixHint`] on `Int`).
+    ///
+    /// Returns [`NumberError::DivisionByZero`] when `rhs == 0` or [`NumberError::NonFiniteResult`]
+    /// on non-finite float results.
+    pub fn checked_rem(self, rhs: Self) -> Result<Self, NumberError> {
+        match (self, rhs) {
+            (Self::Int(a, ha), Self::Int(b, hb)) => {
+                Ok(Self::Int(checked_int_rem(a, b)?, merge_radix(ha, hb)))
+            }
+            (Self::Float(a), other) => Ok(Self::Float(a.checked_rem(other.to_finite_f64()?)?)),
+            (other, Self::Float(b)) => Ok(Self::Float(other.to_finite_f64()?.checked_rem(b)?)),
+            (a, b) => Ok(Self::Dec(a.to_dec128()?.checked_rem(b.to_dec128()?)?)),
+        }
+    }
+
+    /// Checked exponentiation following [`Scalar`] promotion rules: `(Int, Int)` with non-negative
+    /// exponent preserves `Int` and base [`RadixHint`]; exact `(Dec, Int)`, `(Int, Dec)`, and
+    /// `(Dec, Dec)` with integer exponent stay exact `Dec`; non-integer exponents or `Float`
+    /// operands promote to [`FiniteF64`].
+    ///
+    /// Returns [`NumberError::DivisionByZero`] on `0^neg`, [`NumberError::Overflow`] on exact
+    /// overflow, [`NumberError::DomainError`] on negative base with non-integer exponent, or
+    /// [`NumberError::NonFiniteResult`] on float overflow.
+    pub fn checked_pow(self, exp: Self) -> Result<Self, NumberError> {
+        match (self, exp) {
+            (Self::Float(_), _) | (_, Self::Float(_)) => Ok(Self::Float(
+                self.to_finite_f64()?.powf(exp.to_finite_f64()?)?,
+            )),
+            (Self::Int(base, hint), Self::Int(e, _)) if e >= 0 => {
+                if let Ok(exp_u32) = u32::try_from(e) {
+                    Ok(Self::Int(checked_int_pow(base, exp_u32)?, hint))
+                } else {
+                    let dec = Dec128::from_i128(base).checked_pow_i128(e)?;
+                    let exact_int = dec.to_i128_exact().ok_or(NumberError::Overflow)?;
+                    Ok(Self::Int(exact_int, hint))
+                }
+            }
+            (Self::Int(base, _), Self::Int(e, _)) => {
+                Ok(Self::Dec(Dec128::from_i128(base).checked_pow_i128(e)?))
+            }
+            (base, Self::Int(e, _)) => Ok(Self::Dec(base.to_dec128()?.checked_pow_i128(e)?)),
+            (base, Self::Dec(exp_dec)) => match exp_dec.to_i128_exact() {
+                Some(e) => Ok(Self::Dec(base.to_dec128()?.checked_pow_i128(e)?)),
+                None => Ok(Self::Float(
+                    base.to_finite_f64()?.powf(exp_dec.to_finite_f64()?)?,
+                )),
+            },
+        }
+    }
+
+    /// Checked bitwise AND preserving left-biased [`RadixHint`].
+    ///
+    /// Returns [`NumberError::DomainError`] if either operand is fractional `Dec` or `Float`.
+    pub fn bit_and(self, rhs: Self) -> Result<Self, NumberError> {
+        let hint = merge_radix(self.radix_hint(), rhs.radix_hint());
+        Ok(Self::Int(
+            bit_and(self.to_i128_exact()?, rhs.to_i128_exact()?),
+            hint,
+        ))
+    }
+
+    /// Checked bitwise OR preserving left-biased [`RadixHint`].
+    ///
+    /// Returns [`NumberError::DomainError`] if either operand is fractional `Dec` or `Float`.
+    pub fn bit_or(self, rhs: Self) -> Result<Self, NumberError> {
+        let hint = merge_radix(self.radix_hint(), rhs.radix_hint());
+        Ok(Self::Int(
+            bit_or(self.to_i128_exact()?, rhs.to_i128_exact()?),
+            hint,
+        ))
+    }
+
+    /// Checked bitwise XOR preserving left-biased [`RadixHint`].
+    ///
+    /// Returns [`NumberError::DomainError`] if either operand is fractional `Dec` or `Float`.
+    pub fn bit_xor(self, rhs: Self) -> Result<Self, NumberError> {
+        let hint = merge_radix(self.radix_hint(), rhs.radix_hint());
+        Ok(Self::Int(
+            bit_xor(self.to_i128_exact()?, rhs.to_i128_exact()?),
+            hint,
+        ))
+    }
+
+    /// Checked bitwise NOT preserving [`RadixHint`].
+    ///
+    /// Returns [`NumberError::DomainError`] if `self` is fractional `Dec` or `Float`.
+    pub fn bit_not(self) -> Result<Self, NumberError> {
+        Ok(Self::Int(bit_not(self.to_i128_exact()?), self.radix_hint()))
+    }
+
+    /// Checked 128-bit left shift preserving `self`'s [`RadixHint`].
+    ///
+    /// Returns [`NumberError::DomainError`] on non-integer operands and
+    /// [`NumberError::InvalidShift`] when `shift` is outside `0..128`.
+    pub fn checked_shl(self, shift: Self) -> Result<Self, NumberError> {
+        let val = self.to_i128_exact()?;
+        let amt = shift.to_i128_exact()?;
+        Ok(Self::Int(checked_shl(val, amt)?, self.radix_hint()))
+    }
+
+    /// Checked 128-bit logical/unsigned right shift preserving `self`'s [`RadixHint`].
+    ///
+    /// Returns [`NumberError::DomainError`] on non-integer operands and
+    /// [`NumberError::InvalidShift`] when `shift` is outside `0..128`.
+    pub fn checked_shr(self, shift: Self) -> Result<Self, NumberError> {
+        let val = self.to_i128_exact()?;
+        let amt = shift.to_i128_exact()?;
+        Ok(Self::Int(checked_shr(val, amt)?, self.radix_hint()))
+    }
+
+    /// Promotes to [`FiniteF64`] and computes sine (radians); fails with
+    /// [`NumberError::NonFiniteResult`] if non-finite.
+    pub fn sin(self) -> Result<Self, NumberError> {
+        Ok(Self::Float(self.to_finite_f64()?.sin()?))
+    }
+
+    /// Promotes to [`FiniteF64`] and computes cosine (radians); fails with
+    /// [`NumberError::NonFiniteResult`] if non-finite.
+    pub fn cos(self) -> Result<Self, NumberError> {
+        Ok(Self::Float(self.to_finite_f64()?.cos()?))
+    }
+
+    /// Promotes to [`FiniteF64`] and computes tangent (radians); fails with
+    /// [`NumberError::NonFiniteResult`] if non-finite.
+    pub fn tan(self) -> Result<Self, NumberError> {
+        Ok(Self::Float(self.to_finite_f64()?.tan()?))
+    }
+
+    /// Promotes to [`FiniteF64`] and computes arcsine; fails with [`NumberError::DomainError`]
+    /// outside `[-1, 1]`.
+    pub fn asin(self) -> Result<Self, NumberError> {
+        Ok(Self::Float(self.to_finite_f64()?.asin()?))
+    }
+
+    /// Promotes to [`FiniteF64`] and computes arccosine; fails with [`NumberError::DomainError`]
+    /// outside `[-1, 1]`.
+    pub fn acos(self) -> Result<Self, NumberError> {
+        Ok(Self::Float(self.to_finite_f64()?.acos()?))
+    }
+
+    /// Promotes to [`FiniteF64`] and computes arctangent (radians); fails with
+    /// [`NumberError::NonFiniteResult`] if non-finite.
+    pub fn atan(self) -> Result<Self, NumberError> {
+        Ok(Self::Float(self.to_finite_f64()?.atan()?))
+    }
+
+    /// Promotes both operands to [`FiniteF64`] and computes `atan2(self, x)` (radians); fails with
+    /// [`NumberError::NonFiniteResult`] if non-finite.
+    pub fn atan2(self, x: Self) -> Result<Self, NumberError> {
+        Ok(Self::Float(
+            self.to_finite_f64()?.atan2(x.to_finite_f64()?)?,
+        ))
+    }
+
+    /// Promotes to [`FiniteF64`] and computes `e^self`; fails with [`NumberError::NonFiniteResult`]
+    /// on overflow.
+    pub fn exp(self) -> Result<Self, NumberError> {
+        Ok(Self::Float(self.to_finite_f64()?.exp()?))
+    }
+
+    /// Promotes to [`FiniteF64`] and computes natural logarithm; fails with
+    /// [`NumberError::DomainError`] when `self <= 0`.
+    pub fn ln(self) -> Result<Self, NumberError> {
+        Ok(Self::Float(self.to_finite_f64()?.ln()?))
+    }
+
+    /// Promotes to [`FiniteF64`] and computes base-10 logarithm; fails with
+    /// [`NumberError::DomainError`] when `self <= 0`.
+    pub fn log10(self) -> Result<Self, NumberError> {
+        Ok(Self::Float(self.to_finite_f64()?.log10()?))
+    }
+
+    /// Promotes to [`FiniteF64`] and computes base-2 logarithm; fails with
+    /// [`NumberError::DomainError`] when `self <= 0`.
+    pub fn log2(self) -> Result<Self, NumberError> {
+        Ok(Self::Float(self.to_finite_f64()?.log2()?))
+    }
+
+    /// Promotes to [`FiniteF64`] and computes square root; fails with [`NumberError::DomainError`]
+    /// when `self < 0`.
+    pub fn sqrt(self) -> Result<Self, NumberError> {
+        Ok(Self::Float(self.to_finite_f64()?.sqrt()?))
+    }
+
+    /// Promotes to [`FiniteF64`] and computes `Γ(self)`; fails with [`NumberError::DomainError`]
+    /// at non-positive integer poles and [`NumberError::NonFiniteResult`] on overflow.
+    pub fn gamma(self) -> Result<Self, NumberError> {
+        Ok(Self::Float(self.to_finite_f64()?.gamma()?))
+    }
+
+    const fn radix_hint(self) -> RadixHint {
+        match self {
+            Self::Int(_, hint) => hint,
+            Self::Dec(_) | Self::Float(_) => RadixHint::Dec,
+        }
+    }
+}
+
+const fn merge_radix(lhs: RadixHint, rhs: RadixHint) -> RadixHint {
+    match lhs {
+        RadixHint::Dec => rhs,
+        non_dec => non_dec,
+    }
+}
+
+impl fmt::Display for Scalar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dec(d) => d.fmt(f),
+            Self::Int(v, hint) => f.write_str(&format_int_radix(*v, *hint)),
+            Self::Float(x) => x.fmt(f),
+        }
     }
 }
