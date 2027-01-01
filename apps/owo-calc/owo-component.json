@@ -1,0 +1,70 @@
+{
+  "schema_version": 2,
+  "service_id": "calc",
+  "version": "2.0.0",
+  "name": "OwO Calc",
+  "description": "Zone B1 offline exact-decimal notebook calculator daemon and mathmd/1 engine over owod.",
+  "transport": "owod",
+  "executable_rel": "libexec/owo-calcd",
+  "launch": {
+    "bin_rel": "libexec/owo-calcd",
+    "label": "dev.owo.calcd",
+    "args": [
+      "--socket",
+      "${OWO_HOME}/global/run/owod.sock"
+    ],
+    "keep_alive": {
+      "SuccessfulExit": false
+    },
+    "run_at_load": false,
+    "on_demand": true,
+    "associated_bundle_identifiers": [
+      "dev.owo.mux"
+    ]
+  },
+  "storage": {
+    "data_dir_rel": "products/calc",
+    "sqlite_dbs": [
+      {
+        "name": "calc.db",
+        "rel_path": "calc.db",
+        "schema_version": 1,
+        "backup": true,
+        "rollback": true
+      }
+    ]
+  },
+  "kernel": {
+    "commands": {
+      "tab_edit": {
+        "journal_policy": "default",
+        "redact_args": [
+          "text"
+        ]
+      },
+      "eval": {
+        "journal_policy": "skip",
+        "redact_args": [
+          "text",
+          "expr"
+        ]
+      }
+    }
+  },
+  "doctor": {
+    "checks": [
+      {
+        "id": "owod-socket-dial",
+        "kind": "socket_dial",
+        "fix_hint": "Start owod via launchctl or owo doctor --fix so ~/.owo/global/run/owod.sock is listening."
+      },
+      {
+        "id": "calc-db-header",
+        "kind": "sqlite_header",
+        "target_rel": "calc.db",
+        "fix_hint": "Run owo doctor --fix to verify calc.db header and permissions."
+      }
+    ]
+  },
+  "host_id": "local"
+}

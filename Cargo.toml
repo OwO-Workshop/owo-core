@@ -17,6 +17,7 @@ members = [
     "crates/owo-ssh-bridge",
     "apps/owo-print",
     "apps/owo-osrs",
+    "apps/owo-calc",
 ]
 
 [workspace.package]

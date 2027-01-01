@@ -183,6 +183,24 @@ if grep -rnE '\b(java\.net\.(Socket|ServerSocket|DatagramSocket|HttpURLConnectio
   echo "ERROR: apps/owo-osrs/runelite-plugin/src/main MUST NOT open network sockets/HTTP or invoke Runtime.exec" >&2
   exit 1
 fi
+# Zone B1 app boundary: owo-calcd (strictly offline, zero network/HTTP, zero regex, zero std::net::, zero Command::new).
+CALC_TREE="$(cargo tree -p owo-calcd --locked --all-features --prefix none)"
+if printf '%s\n' "$CALC_TREE" | grep -Eq '^(reqwest|hyper|ureq|surf|isahc|awc|regex)\b'; then
+  echo "ERROR: Zone B1 app 'owo-calcd' MUST NOT depend on HTTP/network crates or regex" >&2
+  exit 1
+fi
+if [ ! -d "apps/owo-calc/src" ]; then
+  echo "ERROR: expected source directory apps/owo-calc/src not found" >&2
+  exit 1
+fi
+if grep -rnE '\bstd::net::' apps/owo-calc/src; then
+  echo "ERROR: Zone B1 app 'owo-calcd' MUST NOT use std::net:: in apps/owo-calc/src" >&2
+  exit 1
+fi
+if grep -rnE '\bCommand::new\b' apps/owo-calc/src; then
+  echo "ERROR: Zone B1 app 'owo-calcd' MUST NOT spawn subprocesses via Command::new in apps/owo-calc/src" >&2
+  exit 1
+fi
 
 echo "==> [8/8] ADR-0002 check: zero personal/machine paths in tracked files"
 # Build regex segments dynamically so this script itself never contains forbidden path literals.

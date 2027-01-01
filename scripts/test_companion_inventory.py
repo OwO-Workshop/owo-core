@@ -95,6 +95,13 @@ class CompanionAudit(unittest.TestCase):
             "macros": ["macros.status"],
             "print": ["print.get_status"],
             "osrs": ["osrs.launch", "osrs.status"],
+            "calc": [
+                "calc.eval",
+                "calc.status",
+                "calc.tab_edit",
+                "calc.tab_get",
+                "calc.workbook_open",
+            ],
             "frame": ["frame.status", "frame.snap"],
         }
         services = [
@@ -113,6 +120,7 @@ class CompanionAudit(unittest.TestCase):
             self.assertIn("speak swift/owo-speak 1 declared-only", out_text)
             self.assertIn("frame swift/owo-frame 2 declared-only", out_text)
             self.assertIn("print apps/owo-print 1 declared-only", out_text)
+            self.assertIn("calc apps/owo-calc 5 declared-only", out_text)
 
             drifted = [dict(s) for s in services]
             drifted[-1] = {
@@ -187,7 +195,8 @@ class CompanionAudit(unittest.TestCase):
         found = {path.relative_to(spec.REPO_ROOT).as_posix() for path in spec.discover_component_manifests()}
         self.assertIn("swift/owo-frame/owo-component.json", found)
         self.assertIn("apps/owo-print/owo-component.json", found)
-        self.assertGreaterEqual(len(found), 12)
+        self.assertIn("apps/owo-calc/owo-component.json", found)
+        self.assertGreaterEqual(len(found), 13)
 
     def test_spec_artifact_digest_drift_fails_closed(self):
         spec.check_spec_artifact()

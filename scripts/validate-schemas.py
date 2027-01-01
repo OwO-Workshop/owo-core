@@ -691,6 +691,7 @@ def validate_repo(repo_root: Path) -> dict[str, Any]:
         "crates/owo-updater/owo-component.json",
         "apps/owo-print/owo-component.json",
         "apps/owo-osrs/owo-component.json",
+        "apps/owo-calc/owo-component.json",
         "swift/owo-macros/owo-component.json",
         "swift/owo-speak/owo-component.json",
         "swift/owo-frame/owo-component.json",
