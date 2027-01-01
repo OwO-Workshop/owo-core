@@ -11,7 +11,7 @@
 //! shared by headless (`mux.capture`) and live AppKit (`OwoMuxView`) surfaces with 100% pixel
 //! parity and strict §3.4 layout invariance.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -870,6 +870,9 @@ pub struct PersistedMuxWorkspace {
     pub habitat_hat: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub habitat_accessory: Option<String>,
+    /// Sorted printer `device_id`s suppressed from automatic left-rail upserts until reopened.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dismissed_print_devices: Vec<String>,
 }
 
 const fn default_right_panel_open() -> bool {
@@ -1753,6 +1756,9 @@ pub struct BoringShell {
     last_shell_now_ms: u64,
     last_prop_click: Option<(HabitatPropSide, u64)>,
     session_selection_initialized: bool,
+    persisted_workspace_applied: bool,
+    local_print_dismissal_overrides: BTreeMap<String, bool>,
+    local_print_dismissal_gen: u64,
     pub(crate) session_control: SessionControl,
     live_ptyd_folders: Option<Vec<LivePtyFolderMeta>>,
     terminal_status: TerminalBootstrapStatus,
@@ -1981,6 +1987,9 @@ impl BoringShell {
             last_shell_now_ms: 0,
             last_prop_click: None,
             session_selection_initialized: false,
+            persisted_workspace_applied: false,
+            local_print_dismissal_overrides: BTreeMap::new(),
+            local_print_dismissal_gen: 0,
             session_control: SessionControl::Fixture,
             live_ptyd_folders: None,
             terminal_status: TerminalBootstrapStatus::default(),
@@ -2125,6 +2134,9 @@ impl BoringShell {
             last_shell_now_ms: 0,
             last_prop_click: None,
             session_selection_initialized: false,
+            persisted_workspace_applied: false,
+            local_print_dismissal_overrides: BTreeMap::new(),
+            local_print_dismissal_gen: 0,
             session_control: SessionControl::Fixture,
             live_ptyd_folders: None,
             terminal_status: TerminalBootstrapStatus::default(),
@@ -4405,12 +4417,93 @@ impl BoringShell {
         self.lock_outbox().external_activate_pid.take()
     }
 
-    fn queue_close_session_action(&mut self, sid: &str, external_svc: Option<String>) {
-        if let Some(service_id) = external_svc {
+    fn record_local_print_override(&mut self, device_id: &str, dismissed: bool) {
+        let Some(id) = crate::surface_registry::normalize_print_device_id(device_id) else {
+            return;
+        };
+        if !self.local_print_dismissal_overrides.contains_key(id)
+            && self.local_print_dismissal_overrides.len() >= crate::print_view::MAX_PRINT_VIEWS
+        {
+            let evict = self
+                .local_print_dismissal_overrides
+                .keys()
+                .find(|k| !self.surfaces.print_views().contains_key(k.as_str()))
+                .or_else(|| self.local_print_dismissal_overrides.keys().next())
+                .cloned();
+            if let Some(key) = evict {
+                self.local_print_dismissal_overrides.remove(&key);
+            }
+        }
+        self.local_print_dismissal_overrides
+            .insert(id.to_owned(), dismissed);
+        self.local_print_dismissal_gen = self.local_print_dismissal_gen.wrapping_add(1);
+    }
+
+    fn dismiss_print_device_locally(&mut self, device_id: &str) {
+        let Some(id) = crate::surface_registry::normalize_print_device_id(device_id) else {
+            return;
+        };
+        if self.surfaces.dismiss_print_device(id) || self.surfaces.is_print_device_dismissed(id) {
+            self.record_local_print_override(id, true);
+        }
+    }
+
+    fn record_print_device_reopened(&mut self, device_id: &str) {
+        let Some(id) = crate::surface_registry::normalize_print_device_id(device_id) else {
+            return;
+        };
+        let was_dismissed = self.surfaces.undismiss_print_device(id);
+        let had_local_dismiss = self.local_print_dismissal_overrides.remove(id) == Some(true);
+        if was_dismissed || had_local_dismiss || !self.persisted_workspace_applied {
+            self.record_local_print_override(id, false);
+        }
+    }
+
+    pub(crate) fn has_unsynced_print_dismissals(&self) -> bool {
+        !self.local_print_dismissal_overrides.is_empty()
+    }
+
+    pub(crate) const fn print_dismissal_gen(&self) -> u64 {
+        self.local_print_dismissal_gen
+    }
+
+    pub(crate) const fn persisted_workspace_applied(&self) -> bool {
+        self.persisted_workspace_applied
+    }
+
+    pub(crate) fn ack_print_dismissal_overrides(&mut self, acked_gen: u64) {
+        if self.local_print_dismissal_gen == acked_gen {
+            self.local_print_dismissal_overrides.clear();
+        }
+    }
+
+    pub(crate) fn clear_local_print_dismissal_overrides(&mut self) {
+        self.local_print_dismissal_overrides.clear();
+    }
+
+    pub(crate) fn mark_startup_workspace_absent(&mut self) {
+        self.persisted_workspace_applied = true;
+        self.local_print_dismissal_overrides
+            .retain(|_, &mut dismissed| dismissed);
+    }
+
+    fn queue_close_session_action(&mut self, sid: &str, kind: Option<&SessionKind>) {
+        if let Some(service_id) = kind.and_then(SessionKind::external_app_service_id) {
             self.surfaces.external_views_mut().remove(sid);
             self.lock_outbox()
                 .pty_actions
-                .push(PtyShellAction::CloseExternalApp { service_id });
+                .push(PtyShellAction::CloseExternalApp {
+                    service_id: service_id.to_owned(),
+                });
+        } else if matches!(kind, Some(SessionKind::Print))
+            || sid.starts_with(crate::print_view::PRINT_SESSION_ID_PREFIX)
+        {
+            if let Some(dev_id) = sid
+                .strip_prefix(crate::print_view::PRINT_SESSION_ID_PREFIX)
+                .filter(|d| !d.is_empty())
+            {
+                self.dismiss_print_device_locally(dev_id);
+            }
         } else {
             self.lock_outbox()
                 .pty_actions
@@ -4424,12 +4517,12 @@ impl BoringShell {
         if !self.can_close_session(sid) {
             return false;
         }
-        let external_svc = self
+        let session_kind = self
             .left_rail
             .sessions()
             .iter()
             .find(|s| s.id == sid)
-            .and_then(|s| s.kind.external_app_service_id().map(ToOwned::to_owned));
+            .map(|s| s.kind.clone());
         let was_active = self.left_rail.active_session_id() == sid;
         if self.left_rail.delete_session(sid) {
             self.hold_delete_triggered = true;
@@ -4438,7 +4531,7 @@ impl BoringShell {
             if was_active {
                 self.terminal_mut().detach_stream();
             }
-            self.queue_close_session_action(sid, external_svc);
+            self.queue_close_session_action(sid, session_kind.as_ref());
             self.enqueue_dissolved_folder_deletes();
             self.sync_terminal_session();
             let now_ms = self.last_shell_now_ms;
@@ -7543,14 +7636,8 @@ impl BoringShell {
 
     fn focus_print_picker_entry(&mut self, device_id: &str) -> String {
         let sid = format!("{}{device_id}", crate::print_view::PRINT_SESSION_ID_PREFIX);
-        let mut exists = self.left_rail.sessions().iter().any(|s| s.id == sid);
-        if !exists {
-            if let Some(pv) = self.surfaces.print_views().get(device_id) {
-                self.left_rail
-                    .upsert_surface_tile(crate::surface_registry::print_tile_projection(pv));
-                exists = true;
-            }
-        }
+        let exists = self.left_rail.sessions().iter().any(|s| s.id == sid)
+            || self.surfaces.print_views().contains_key(device_id);
         if !exists {
             return format!("session_picker:unknown:live-print-{device_id}");
         }
@@ -8175,13 +8262,19 @@ impl BoringShell {
             habitat_hat: (habitat.hat != BuddyHat::Auto).then(|| habitat.hat.id().to_owned()),
             habitat_accessory: (habitat.accessory != BuddyAccessory::None)
                 .then(|| habitat.accessory.id().to_owned()),
+            dismissed_print_devices: self
+                .surfaces
+                .dismissed_print_devices()
+                .iter()
+                .cloned()
+                .collect(),
         }
     }
 
     /// Applies a persisted `"mux.workspace"` snapshot restored from `owod` global settings:
     /// immediately restores right-panel & habitat state and queues session/folder metadata to
     /// merge with live `ptyd.session_list` without resurrecting closed sessions.
-    pub fn apply_persisted_workspace(&mut self, ws: PersistedMuxWorkspace) {
+    pub fn apply_persisted_workspace(&mut self, mut ws: PersistedMuxWorkspace) {
         let prev_right_open = self.right_panel.is_open;
         self.right_panel.is_open = ws.right_panel_open;
         if let Some(tab) = RightPanelTab::from_slug(&ws.right_panel_tab) {
@@ -8230,6 +8323,73 @@ impl BoringShell {
                 .replace_sessions(folders, sessions, active_opt);
         }
 
+        self.persisted_workspace_applied = true;
+        let mut persisted_dismissed: BTreeSet<String> = BTreeSet::new();
+        for raw in &ws.dismissed_print_devices {
+            if persisted_dismissed.len() >= crate::print_view::MAX_PRINT_VIEWS {
+                break;
+            }
+            if let Some(id) = crate::surface_registry::normalize_print_device_id(raw) {
+                persisted_dismissed.insert(id.to_owned());
+            }
+        }
+        self.local_print_dismissal_overrides
+            .retain(|id, &mut dismissed| persisted_dismissed.contains(id) != dismissed);
+
+        // Prioritize local unsynced dismissals and live printers ahead of stale offline IDs
+        // so MAX_PRINT_VIEWS truncation can never drop an active dismissal.
+        let mut prioritized: Vec<String> = self
+            .local_print_dismissal_overrides
+            .iter()
+            .filter(|(_, &dismissed)| dismissed)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &persisted_dismissed {
+            if self.local_print_dismissal_overrides.get(id) != Some(&false)
+                && self.surfaces.print_views().contains_key(id.as_str())
+            {
+                prioritized.push(id.clone());
+            }
+        }
+        for id in &persisted_dismissed {
+            if self.local_print_dismissal_overrides.get(id) != Some(&false)
+                && !self.surfaces.print_views().contains_key(id.as_str())
+            {
+                prioritized.push(id.clone());
+            }
+        }
+        self.surfaces.set_dismissed_print_devices(&prioritized);
+
+        let prune_print_ids: Vec<String> = self
+            .left_rail
+            .sessions()
+            .iter()
+            .filter(|s| s.kind == SessionKind::Print)
+            .filter(|s| {
+                s.id.strip_prefix(crate::print_view::PRINT_SESSION_ID_PREFIX)
+                    .is_some_and(|dev_id| self.surfaces.is_print_device_dismissed(dev_id))
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        let mut pruned_any = false;
+        let mut pruned_active = false;
+        for sid in prune_print_ids {
+            let was_active = self.left_rail.active_session_id() == sid;
+            if self.left_rail.delete_session(&sid) {
+                self.cleanup_removed_session_state(&sid);
+                pruned_any = true;
+                pruned_active |= was_active;
+            }
+        }
+        if pruned_any {
+            let _ = self.left_rail.take_dissolved_folder_ids();
+            self.anim_dirty = true;
+        }
+        if pruned_active {
+            self.sync_terminal_session();
+        }
+
+        ws.dismissed_print_devices.clear();
         self.lock_outbox().workspace_restore = Some(ws);
     }
 
@@ -9521,15 +9681,15 @@ impl BoringShell {
 
         let mut closed = 0usize;
         for sid in session_ids {
-            let external_svc = self
+            let session_kind = self
                 .left_rail
                 .sessions()
                 .iter()
                 .find(|s| s.id == sid)
-                .and_then(|s| s.kind.external_app_service_id().map(ToOwned::to_owned));
+                .map(|s| s.kind.clone());
             if self.left_rail.delete_session(&sid) {
                 self.cleanup_removed_session_state(&sid);
-                self.queue_close_session_action(&sid, external_svc);
+                self.queue_close_session_action(&sid, session_kind.as_ref());
                 closed += 1;
             }
         }
@@ -16881,8 +17041,33 @@ impl BoringShell {
     }
 
     pub(crate) fn select_session(&mut self, id: &str) -> bool {
+        let mut reopened_print_dev: Option<String> = None;
+        if let Some(device_id) = id
+            .strip_prefix(crate::print_view::PRINT_SESSION_ID_PREFIX)
+            .and_then(crate::surface_registry::normalize_print_device_id)
+        {
+            match self.left_rail.sessions().iter().find(|s| s.id == id) {
+                Some(existing) if existing.kind == SessionKind::Print => {
+                    reopened_print_dev = Some(device_id.to_owned());
+                }
+                Some(_) => {}
+                None => {
+                    let Some(projection) = self.surfaces.tile_projection_for_print(device_id)
+                    else {
+                        return false;
+                    };
+                    if !self.left_rail.upsert_surface_tile(projection) {
+                        return false;
+                    }
+                    reopened_print_dev = Some(device_id.to_owned());
+                }
+            }
+        }
         if !self.left_rail.select_session(id) {
             return false;
+        }
+        if let Some(dev_id) = reopened_print_dev {
+            self.record_print_device_reopened(&dev_id);
         }
         self.finish_selection();
         true
@@ -17521,6 +17706,17 @@ impl BoringShell {
                         let target_dev = self
                             .active_print_view()
                             .map(|v| v.device_id.clone())
+                            .or_else(|| {
+                                self.left_rail
+                                    .sessions()
+                                    .iter()
+                                    .find(|s| s.kind == SessionKind::Print)
+                                    .and_then(|s| {
+                                        s.id.strip_prefix(crate::print_view::PRINT_SESSION_ID_PREFIX)
+                                            .filter(|d| !d.is_empty())
+                                            .map(ToOwned::to_owned)
+                                    })
+                            })
                             .or_else(|| {
                                 self.live_print_picker_entries()
                                     .first()
@@ -19934,7 +20130,14 @@ impl BoringShell {
         self.left_rail.clear_multi_select();
         self.broadcast_input.clear();
         for session_id in targets {
-            if !self.delete_session_and_sync(&session_id) {
+            let is_non_pty = session_id
+                .starts_with(crate::print_view::PRINT_SESSION_ID_PREFIX)
+                || self
+                    .left_rail
+                    .sessions()
+                    .iter()
+                    .any(|s| s.id == session_id && s.kind.is_non_pty());
+            if !self.delete_session_and_sync(&session_id) && !is_non_pty {
                 self.lock_outbox()
                     .pty_actions
                     .push(PtyShellAction::CloseSession { session_id });
@@ -25694,6 +25897,313 @@ mod helper_intent_tests {
             shell.terminal().surface().ime_preedit(),
             Some("東京"),
             "clear_ctx_agent_focus must only clear RightPanelContext IME, never Primary"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_708_persisted_workspace_roundtrip_legacy_compat_startup_race_and_close_paths(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Legacy JSON without `dismissed_print_devices` deserializes to empty Vec and omits on re-encode.
+        let legacy_json = json!({
+            "version": 1,
+            "active_session_id": "local-1",
+            "right_panel_open": true,
+            "right_panel_tab": "tickets"
+        });
+        let legacy: PersistedMuxWorkspace = serde_json::from_value(legacy_json)?;
+        assert!(legacy.dismissed_print_devices.is_empty());
+        let reencoded = serde_json::to_value(&legacy)?;
+        assert!(
+            reencoded.get("dismissed_print_devices").is_none(),
+            "empty dismissed_print_devices must be skipped during serialization"
+        );
+
+        // 2. Round-trip preserves deterministic sorted dismissed_print_devices.
+        let mut shell = BoringShell::with_v16_live_workspace(None, Some("mbp".into()));
+        for (dev, name) in [("x1c-lab", "Bambu X1C"), ("a1-mini", "Bambu A1 Mini")] {
+            let payload = json!({
+                "device_id": dev,
+                "device_name": name,
+                "state": "printing"
+            });
+            let eff = shell.surfaces_mut().apply_state_delta(
+                Some("print"),
+                &format!("print.status.{dev}"),
+                false,
+                payload.as_object(),
+            );
+            for tile in eff.upsert_tiles {
+                let _ = shell.left_rail_mut().upsert_surface_tile(tile);
+            }
+        }
+        assert!(shell.delete_session_and_sync("print:x1c-lab"));
+        assert!(shell.surfaces().is_print_device_dismissed("x1c-lab"));
+        assert!(
+            !shell
+                .take_pty_actions()
+                .iter()
+                .any(|a| matches!(a, PtyShellAction::CloseSession { .. })),
+            "closing a print tile must never emit PtyShellAction::CloseSession"
+        );
+        let snap = shell.persisted_workspace_state();
+        assert_eq!(snap.dismissed_print_devices, vec!["x1c-lab".to_owned()]);
+        let wire = serde_json::to_string(&snap)?;
+        let decoded: PersistedMuxWorkspace = serde_json::from_str(&wire)?;
+        assert_eq!(decoded, snap);
+
+        // 3. Startup race A: state.delta auto-upserts tiles BEFORE config.get arrives (no user action).
+        //    apply_persisted_workspace must prune dismissed print:x1c-lab, preserve print_views,
+        //    keep sibling print:a1-mini, and move active focus cleanly off the pruned tile.
+        let mut fresh_a = BoringShell::with_v16_live_workspace(None, Some("mbp".into()));
+        for (dev, name) in [("x1c-lab", "Bambu X1C"), ("a1-mini", "Bambu A1 Mini")] {
+            let payload = json!({
+                "device_id": dev,
+                "device_name": name,
+                "state": "printing"
+            });
+            let eff = fresh_a.surfaces_mut().apply_state_delta(
+                Some("print"),
+                &format!("print.status.{dev}"),
+                false,
+                payload.as_object(),
+            );
+            for tile in eff.upsert_tiles {
+                let _ = fresh_a.left_rail_mut().upsert_surface_tile(tile);
+            }
+        }
+        // Simulate auto-selection of x1c-lab without explicit user selection.
+        assert!(fresh_a.left_rail_mut().select_session("print:x1c-lab"));
+        fresh_a.apply_persisted_workspace(decoded.clone());
+        assert!(
+            !fresh_a
+                .left_rail()
+                .sessions()
+                .iter()
+                .any(|s| s.id == "print:x1c-lab"),
+            "startup race apply_persisted_workspace must prune auto-upserted dismissed print tile"
+        );
+        assert!(
+            fresh_a
+                .left_rail()
+                .sessions()
+                .iter()
+                .any(|s| s.id == "print:a1-mini"),
+            "startup race pruning must preserve non-dismissed sibling printer"
+        );
+        assert!(
+            fresh_a.surfaces().print_view("x1c-lab").is_some(),
+            "startup race pruning must keep print_views live for Cmd+P picker and Buddy"
+        );
+        assert_ne!(fresh_a.left_rail().active_session_id(), "print:x1c-lab");
+        assert!(!fresh_a.has_unsynced_print_dismissals());
+
+        // 4. Startup race B: user explicitly selected print:x1c-lab BEFORE config.get arrived.
+        //    Stale PersistedMuxWorkspace must NOT prune or re-dismiss it and must mark unsynced.
+        let mut fresh_b = BoringShell::with_v16_live_workspace(None, Some("mbp".into()));
+        let x1c_payload = json!({
+            "device_id": "x1c-lab",
+            "device_name": "Bambu X1C",
+            "state": "printing"
+        });
+        let eff = fresh_b.surfaces_mut().apply_state_delta(
+            Some("print"),
+            "print.status.x1c-lab",
+            false,
+            x1c_payload.as_object(),
+        );
+        for tile in eff.upsert_tiles {
+            let _ = fresh_b.left_rail_mut().upsert_surface_tile(tile);
+        }
+        assert!(fresh_b.select_session("print:x1c-lab"));
+        fresh_b.apply_persisted_workspace(decoded);
+        assert!(
+            fresh_b
+                .left_rail()
+                .sessions()
+                .iter()
+                .any(|s| s.id == "print:x1c-lab"),
+            "explicit user selection before config.get must survive stale dismissed_print_devices"
+        );
+        assert!(!fresh_b.surfaces().is_print_device_dismissed("x1c-lab"));
+        assert!(fresh_b.has_unsynced_print_dismissals());
+
+        // 5. Last-tile guard, close_selected_sessions, context menu, Escape-hold, live-plugin-print,
+        //    and 32-stale-entry cap priority against local dismissal.
+        let mut sole = BoringShell::with_v16_live_workspace(None, Some("mbp".into()));
+        sole.left_rail_mut().replace_sessions(Vec::new(), Vec::new(), None);
+        let eff = sole.surfaces_mut().apply_state_delta(
+            Some("print"),
+            "print.status.x1c-lab",
+            false,
+            x1c_payload.as_object(),
+        );
+        for tile in eff.upsert_tiles {
+            let _ = sole.left_rail_mut().upsert_surface_tile(tile);
+        }
+        assert_eq!(sole.left_rail().sessions().len(), 1);
+        assert!(!sole.can_close_session("print:x1c-lab"));
+        assert!(!sole.delete_session_and_sync("print:x1c-lab"));
+        assert!(!sole.surfaces().is_print_device_dismissed("x1c-lab"));
+
+        // Multi-select broadcast close on sole print tile: delete_session_and_sync returns false,
+        // and close_selected_sessions must NOT fall back to PtyShellAction::CloseSession.
+        sole.left_rail_mut().toggle_multi_select("print:x1c-lab");
+        let _ = sole.take_pty_actions();
+        let _ = sole.close_selected_sessions();
+        assert!(
+            !sole
+                .take_pty_actions()
+                .iter()
+                .any(|a| matches!(a, PtyShellAction::CloseSession { .. })),
+            "close_selected_sessions must never emit PtyShellAction::CloseSession for sole print tile"
+        );
+
+        // Even if helper clear-all removes the sole print tile, it records dismissal and sends 0 CloseSession.
+        sole.execute_helper_clear_all_sessions();
+        assert!(sole.surfaces().is_print_device_dismissed("x1c-lab"));
+        assert!(
+            !sole
+                .take_pty_actions()
+                .iter()
+                .any(|a| matches!(a, PtyShellAction::CloseSession { .. })),
+            "helper clear-all must never emit PtyShellAction::CloseSession for print tiles"
+        );
+
+        // 6. Offline selection control: focus_print_picker_entry must not mutate state behind Control.
+        sole.require_selection_control();
+        let blocked = sole.focus_print_picker_entry("x1c-lab");
+        assert_eq!(blocked, "session_picker:focus_blocked:print:x1c-lab");
+        assert!(sole.surfaces().is_print_device_dismissed("x1c-lab"));
+        assert!(!sole
+            .left_rail()
+            .sessions()
+            .iter()
+            .any(|s| s.id == "print:x1c-lab"));
+
+        // 7. Context menu close, Escape-hold delete, multi-select close with sibling PTY,
+        //    live-plugin-print open-tile preference, and MAX_PRINT_VIEWS cap priority.
+        let mut multi = BoringShell::with_v16_live_workspace(None, Some("mbp".into()));
+        let base_pty = multi.left_rail().active_session_id().to_owned();
+        for (dev, name) in [("a1-mini", "Bambu A1 Mini"), ("x1c-lab", "Bambu X1C")] {
+            let payload = json!({
+                "device_id": dev,
+                "device_name": name,
+                "state": "printing"
+            });
+            let eff = multi.surfaces_mut().apply_state_delta(
+                Some("print"),
+                &format!("print.status.{dev}"),
+                false,
+                payload.as_object(),
+            );
+            for tile in eff.upsert_tiles {
+                let _ = multi.left_rail_mut().upsert_surface_tile(tile);
+            }
+        }
+        // Context-menu CloseSession on print:a1-mini dismisses without PtyShellAction::CloseSession.
+        let _ = multi.take_pty_actions();
+        let ctx_res = multi.execute_left_rail_context_action(
+            ContextMenuAction::CloseSession("print:a1-mini".into()),
+            4_000,
+        );
+        assert_eq!(ctx_res, "ctx_menu:close_session:print:a1-mini");
+        assert!(multi.surfaces().is_print_device_dismissed("a1-mini"));
+        assert!(!multi
+            .take_pty_actions()
+            .iter()
+            .any(|a| matches!(a, PtyShellAction::CloseSession { .. })));
+
+        // Clicking live-plugin-print when a1-mini is dismissed and x1c-lab is open must focus
+        // already-open print:x1c-lab instead of un-dismissing alphabetically earlier a1-mini.
+        assert!(multi.select_session(&base_pty));
+        multi.set_live_plugin_slots(vec![LivePluginSlot {
+            service_id: "print".into(),
+            display_name: "OwO Print".into(),
+            description: "3D printer monitor".into(),
+            launch_action: None,
+            running: true,
+            icon_key: Some("print".into()),
+            surface_kind: Some("print".into()),
+            start_without_launch_action: true,
+        }]);
+        assert_eq!(
+            multi.open_core_v2_session("live-plugin-print", 4_100),
+            "session_picker:focus:print:x1c-lab"
+        );
+        assert!(multi.surfaces().is_print_device_dismissed("a1-mini"));
+        assert_eq!(multi.left_rail().active_session_id(), "print:x1c-lab");
+
+        // Escape-hold delete on active print:x1c-lab closes, dismisses, and sends 0 CloseSession.
+        multi.active_hold_delete = Some(ActiveHoldDelete {
+            session_id: "print:x1c-lab".into(),
+            started_ms: 4_200,
+            trigger: HoldDeleteTrigger::EscapeKey,
+        });
+        assert!(!multi.poll_active_hold_delete(4_200 + HOLD_DELETE_DURATION_MS));
+        assert!(multi.surfaces().is_print_device_dismissed("x1c-lab"));
+        assert!(!multi
+            .take_pty_actions()
+            .iter()
+            .any(|a| matches!(a, PtyShellAction::CloseSession { .. })));
+
+        // Now all printers are dismissed -> live-plugin-print falls back to reopening a1-mini.
+        assert_eq!(
+            multi.open_core_v2_session("live-plugin-print", 6_000),
+            "session_picker:focus:print:a1-mini"
+        );
+        assert!(!multi.surfaces().is_print_device_dismissed("a1-mini"));
+
+        // Multi-select close of active print:a1-mini alongside base_pty (toggle_multi_select
+        // seeds selection with active session + clicked target) dismisses print:a1-mini without
+        // queuing PtyShellAction::CloseSession for print:a1-mini while still closing base_pty.
+        multi.left_rail_mut().toggle_multi_select(&base_pty);
+        let _ = multi.take_pty_actions();
+        let _ = multi.close_selected_sessions();
+        let multi_actions = multi.take_pty_actions();
+        assert!(multi.surfaces().is_print_device_dismissed("a1-mini"));
+        assert!(!multi_actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::CloseSession { session_id } if session_id == "print:a1-mini"
+        )));
+        assert!(multi_actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::CloseSession { session_id } if session_id == &base_pty
+        )));
+
+        // Cap priority: 32 stale offline persisted IDs ("a-00"..="a-31") arriving in stale
+        // apply_persisted_workspace must NOT starve live locally-dismissed "z-printer".
+        let z_payload = json!({
+            "device_id": "z-printer",
+            "device_name": "Z Printer",
+            "state": "idle"
+        });
+        let z_eff = multi.surfaces_mut().apply_state_delta(
+            Some("print"),
+            "print.status.z-printer",
+            false,
+            z_payload.as_object(),
+        );
+        for tile in z_eff.upsert_tiles {
+            let _ = multi.left_rail_mut().upsert_surface_tile(tile);
+        }
+        assert!(multi.delete_session_and_sync("print:z-printer"));
+        let mut stale_32 = multi.persisted_workspace_state();
+        stale_32.dismissed_print_devices = (0..crate::print_view::MAX_PRINT_VIEWS)
+            .map(|i| format!("a-{i:02}"))
+            .collect();
+        multi.apply_persisted_workspace(stale_32);
+        assert!(
+            multi.surfaces().is_print_device_dismissed("z-printer"),
+            "32 lexicographically-earlier stale persisted IDs must never starve local live dismissal"
+        );
+        assert!(
+            multi
+                .lock_outbox()
+                .workspace_restore
+                .as_ref()
+                .is_some_and(|w| w.dismissed_print_devices.is_empty()),
+            "workspace_restore must strip raw dismissed_print_devices after apply"
         );
         Ok(())
     }

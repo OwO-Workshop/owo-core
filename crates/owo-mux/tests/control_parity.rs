@@ -679,6 +679,11 @@ fn mixed_surface_session_parity() -> Result {
 }
 
 #[test]
+fn print_dismiss_and_reopen_parity() -> Result {
+    mixed_surfaces::print_dismiss_and_reopen_replay()
+}
+
+#[test]
 fn biome1_color_scheme_and_wcag_parity() -> Result {
     biome1_596::biome1_color_scheme_and_wcag_parity()
 }

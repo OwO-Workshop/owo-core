@@ -1205,6 +1205,7 @@ pub(crate) struct MuxControlSession<T: MuxControlTransport> {
     mux_pid: u32,
     last_published_stage: Option<crate::external_view::MuxStageSnapshot>,
     startup_default_preset: Option<String>,
+    startup_remote_workspace: Option<Value>,
     pub(crate) config_sync: ConfigSyncState,
     config_writer: ConfigWriterWorker,
     pub(crate) buffered_envelopes: VecDeque<Envelope>,
@@ -1260,6 +1261,7 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
             mux_pid: pid,
             last_published_stage: None,
             startup_default_preset: None,
+            startup_remote_workspace: None,
             config_sync,
             config_writer,
             buffered_envelopes: VecDeque::new(),
@@ -1806,6 +1808,7 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
             remote_host_by_session,
             display_snapshot,
             workspace_snapshot,
+            print_dismissal_gen,
             presets_snapshot,
             settings_snapshot,
         } = turn;
@@ -1886,12 +1889,17 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
             },
             artifact_opens,
         )?;
-        self.flush_config_sync_and_undo(
+        if let Some(acked_gen) = self.flush_config_sync_and_undo(
             display_snapshot,
             workspace_snapshot,
+            print_dismissal_gen,
             presets_snapshot,
             settings_snapshot,
-        );
+        ) {
+            let _ = Self::with_controller_lock(controller, deltas, |guard| {
+                guard.ack_print_dismissal_overrides(acked_gen);
+            });
+        }
         let preset_edit_pending = self.reconcile_presets_and_agents(
             deltas,
             force_owod_refresh,
@@ -2236,6 +2244,9 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
         for action in snap.final_pty_actions {
             match action {
                 PtyShellAction::CloseSession { session_id } => {
+                    if session_id.starts_with(crate::print_view::PRINT_SESSION_ID_PREFIX) {
+                        continue;
+                    }
                     let target_pty = snap
                         .pty_map
                         .get(&session_id)
@@ -2954,9 +2965,10 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
         &mut self,
         display_snapshot: crate::runtime_bridge::PersistedDisplayState,
         workspace_snapshot: Option<crate::shell::PersistedMuxWorkspace>,
+        print_dismissal_gen: u64,
         presets_snapshot: crate::runtime_bridge::PersistedSessionPresetsState,
         settings_snapshot: std::collections::BTreeMap<String, Value>,
-    ) {
+    ) -> Option<u64> {
         let now_cfg = self.clock_now_ms;
         if self
             .config_writer
@@ -2966,6 +2978,7 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
                 eprintln!("owo-mux post-undo config.get failed: {err}");
             }
         }
+        let acked_gen = self.config_sync.take_acked_print_dismissal_gen();
         let mut undo_consumed = false;
         while let Some(undo_act) = self.pending_undo_queue.front() {
             if self
@@ -2990,10 +3003,13 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
         } else {
             self.config_sync
                 .observe(display_snapshot, workspace_snapshot, now_cfg);
+            self.config_sync
+                .note_pending_print_dismissal_gen(print_dismissal_gen);
             self.config_sync.observe_presets(presets_snapshot, now_cfg);
             self.config_sync
                 .observe_settings(settings_snapshot, now_cfg);
         }
+        acked_gen
     }
 
     fn on_config_get_ok<R: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
@@ -3015,11 +3031,21 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
                     reset_omitted,
                     &self.config_sync,
                 );
+                let local_ws = guard.persisted_workspace_state();
                 self.config_sync.on_remote_config_applied(
                     &live,
                     guard.persisted_display_state(),
-                    guard.persisted_workspace_state(),
+                    local_ws.clone(),
                 );
+                if !reset_omitted && guard.has_unsynced_print_dismissals() {
+                    self.config_sync
+                        .reconcile_unsynced_workspace_after_remote_apply(
+                            cfg_map.get("mux.workspace"),
+                            &local_ws,
+                            guard.print_dismissal_gen(),
+                            self.clock_now_ms,
+                        );
+                }
                 self.config_sync
                     .on_remote_presets_applied(guard.persisted_session_presets_state());
                 self.config_sync
@@ -5730,6 +5756,11 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
                 }
             }
             PtyShellAction::CloseSession { session_id } => {
+                if session_id.starts_with(crate::print_view::PRINT_SESSION_ID_PREFIX)
+                    || non_pty_session_ids.contains(&session_id)
+                {
+                    return;
+                }
                 self.preset_sync.deferred_creates.retain(|deferred| {
                     !matches!(
                         deferred,
@@ -5881,7 +5912,13 @@ impl<T: MuxControlTransport> MuxControlSession<T> {
                 return;
             };
             if let Some(ws) = ws_baseline {
-                self.config_sync.arm_workspace_baseline(ws);
+                self.config_sync.arm_workspace_baseline_and_seed(
+                    ws,
+                    guard.has_unsynced_print_dismissals(),
+                    self.startup_remote_workspace.as_ref(),
+                    guard.print_dismissal_gen(),
+                    self.clock_now_ms,
+                );
             }
             (had_live, attach)
         } else {
@@ -6743,6 +6780,9 @@ impl MuxControlSession<UnixControlTransport> {
                     eprintln!("owo-mux startup config apply warning: {err}");
                 }
             }
+            if startup_cfg.is_some() && !guard.persisted_workspace_applied() {
+                guard.mark_startup_workspace_absent();
+            }
             let (display_snap, ws_snap, presets_snap, settings_snap) =
                 guard.snapshot_persisted_config(ptyd_seen, false);
             config_sync.arm_display_baseline_and_seed(
@@ -6752,7 +6792,13 @@ impl MuxControlSession<UnixControlTransport> {
                 guard.now_ms(),
             );
             if let Some(ws) = ws_snap {
-                config_sync.arm_workspace_baseline(ws);
+                config_sync.arm_workspace_baseline_and_seed(
+                    ws,
+                    guard.has_unsynced_print_dismissals(),
+                    startup_cfg.as_ref().and_then(|c| c.get("mux.workspace")),
+                    guard.print_dismissal_gen(),
+                    guard.now_ms(),
+                );
             }
             config_sync.arm_presets_baseline(presets_snap);
             config_sync.arm_settings_baseline(settings_snap);
@@ -6762,6 +6808,11 @@ impl MuxControlSession<UnixControlTransport> {
         // Flush startup display seed before registering so later Control writes do not race the debounce.
         startup_clock.catch_up_live();
         config_writer.flush_pending_blocking(&mut config_sync, startup_clock.as_ref());
+        if let Some(acked_gen) = config_sync.take_acked_print_dismissal_gen() {
+            if let Ok(mut ctrl) = controller.lock() {
+                ctrl.runtime_mut().ack_print_dismissal_overrides(acked_gen);
+            }
+        }
 
         let reg = RegisterParams {
             service_id: MUX_SERVICE_ID.to_owned(),
@@ -6838,6 +6889,9 @@ impl MuxControlSession<UnixControlTransport> {
             .and_then(|cfg| cfg.get("mux.default_session_preset"))
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
+        control_session.startup_remote_workspace = startup_cfg
+            .as_ref()
+            .and_then(|cfg| cfg.get("mux.workspace").cloned());
         control_session.buffered_envelopes = buffered_envelopes;
         control_session.buddy_seen = buddy_seen;
         control_session.buddy_online = buddy_seen;
@@ -9762,6 +9816,183 @@ mod tests {
                         && params.get("reason") == Some(&json!("mux_shutdown"))
             )),
             "ShutdownSignal exit must run shutdown_flush and close open SHM stream"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_708_closing_active_print_tile_detaches_print_shm_and_never_calls_ptyd_session_close(
+    ) -> TestResult {
+        let clock = ManualClock::new(10_000);
+        let rt = live_controller(clock.clone())?;
+        let mut session = in_memory_session();
+        session.clock_now_ms = 10_000;
+        session.print_online = true;
+        let dir = ShmTestDir::new("owo-708-shm")?;
+        let (_writer, shm_fd) = owo_ctl::ShmRegion::create_unlinked(&dir.0, 4_096)?;
+        {
+            let mut ctrl = rt.lock().map_err(|_| "lock")?;
+            let guard = ctrl.runtime_mut();
+            let x1c = json!({
+                "device_id": "x1c-lab",
+                "device_name": "Bambu X1C",
+                "state": "printing"
+            });
+            guard.apply_state_delta(Some("print"), "print.status.x1c-lab", false, x1c.as_object());
+            assert!(guard.shell_mut().select_session("print:x1c-lab"));
+            assert!(
+                guard.shell().right_panel().ctx_agent.is_some(),
+                "active print tile must mount contextual agent before close"
+            );
+            let _ = guard.shell_mut().take_pty_actions();
+            let _ = guard.shell_mut().build_scene(1_200, 800, 1.0, 10_100)?;
+            session
+                .config_sync
+                .arm_display_baseline(guard.persisted_display_state());
+            session
+                .config_sync
+                .arm_workspace_baseline(guard.persisted_workspace_state());
+        }
+        // Poll once so reconcile_print_shm requests print_camera SHM, then complete attachment
+        // with a real unlinked ShmRegion FD so detach_print_shm + stream.close are genuinely exercised.
+        let turn1 = session.poll_session_turn(&rt)?;
+        session.dispatch_outbound(&rt, turn1)?;
+        let sent_open = session.transport.take_sent();
+        let open_req_id = sent_open
+            .iter()
+            .find_map(|e| match e {
+                Envelope::Req { id, method, params }
+                    if method == "stream.open"
+                        && params.get("purpose") == Some(&json!("print_camera")) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .ok_or("active print tile must request print_camera SHM")?;
+        session
+            .transport
+            .push_os_stream_fd(StreamFdKind::Shm, 77, shm_fd);
+        let mut cursor = SyncCursor::new();
+        let _ = session.handle_inbound_envelope(
+            &rt,
+            &mut cursor,
+            Envelope::ResOk {
+                id: open_req_id,
+                result: json!({"stream_id": 77, "transport": "shm", "fd_kind": "shm"})
+                    .as_object()
+                    .cloned()
+                    .ok_or("obj")?,
+            },
+        )?;
+        assert!(
+            rt.lock()
+                .map_err(|_| "lock")?
+                .runtime()
+                .is_print_shm_attached(),
+            "precondition: print camera SHM must be attached before closing print tile"
+        );
+        let _ = session.transport.take_sent();
+
+        // Defense-in-depth: even if a CloseSession for print:x1c-lab or any non-PTY session reaches
+        // dispatch_pty_action, it must NEVER emit ptyd.session_close.
+        let mut deltas = Vec::new();
+        let empty_map = HashMap::new();
+        let empty_set = std::collections::HashSet::new();
+        session.dispatch_pty_action(
+            &mut deltas,
+            crate::shell::PtyShellAction::CloseSession {
+                session_id: "print:x1c-lab".into(),
+            },
+            &PtyDispatchContext {
+                is_live_ws: true,
+                active_cwd: "/tmp",
+                cols: 80,
+                rows: 24,
+                terminal_cell_metrics: crate::raster::TerminalCellMetrics::default(),
+                force_owod_refresh: false,
+                live_pty_id: None,
+                pty_map_snapshot: &empty_map,
+                non_pty_session_ids: &empty_set,
+                contextual_session_ids: &empty_set,
+                remote_host_by_session: &empty_map,
+                preset_edit_pending: false,
+                preset_edit_failed: false,
+            },
+        );
+        assert!(
+            session.transport.take_sent().is_empty(),
+            "CloseSession for print:* must never dispatch ptyd.session_close"
+        );
+
+        // Hold-close the active print tile and verify:
+        // 1. zero ptyd.session_close RPC
+        // 2. print_shm detached + stream.close(stream_id=77, reason="print_inactive") emitted
+        // 3. right_panel.ctx_agent cleared
+        // 4. mux.workspace queued with dismissed_print_devices=["x1c-lab"]
+        {
+            let mut ctrl = rt.lock().map_err(|_| "lock")?;
+            let guard = ctrl.runtime_mut();
+            let hold = owo_ctl::InjectBatchParams {
+                surface: Some("mux".into()),
+                events: vec![owo_ctl::InjectEvent::PointerHold {
+                    x: 0.0,
+                    y: 0.0,
+                    duration_ms: crate::shell::HOLD_DELETE_DURATION_MS,
+                    button: Some("left".into()),
+                    target_id: Some("session_close_print:x1c-lab".into()),
+                }],
+                extra: Map::new(),
+            };
+            let _ = guard.shell_mut().inject_batch(&hold, &clock)?;
+        }
+        session.clock_now_ms = 10_300;
+        let turn2 = session.poll_session_turn(&rt)?;
+        session.dispatch_outbound(&rt, turn2)?;
+        let sent_after_close = session.transport.take_sent();
+        assert!(
+            !sent_after_close.iter().any(|e| matches!(
+                e,
+                Envelope::Req { method, params, .. }
+                    if method == "service.call"
+                        && params.get("service_id") == Some(&json!("ptyd"))
+                        && params.get("action") == Some(&json!("session_close"))
+            )),
+            "closing active print tile must never emit ptyd.session_close: {sent_after_close:?}"
+        );
+        assert!(
+            sent_after_close.iter().any(|e| matches!(
+                e,
+                Envelope::Notify { method, params, .. }
+                    if method == METHOD_STREAM_CLOSE
+                        && params.get("stream_id") == Some(&json!(77))
+                        && params.get("reason") == Some(&json!("print_inactive"))
+            )),
+            "closing active print tile must emit stream.close(77, print_inactive): {sent_after_close:?}"
+        );
+        {
+            let ctrl = rt.lock().map_err(|_| "lock")?;
+            assert!(
+                !ctrl.runtime().is_print_shm_attached(),
+                "closing active print tile must detach print camera SHM"
+            );
+            assert!(
+                ctrl.runtime().shell().right_panel().ctx_agent.is_none(),
+                "closing active print tile must clear right_panel.ctx_agent"
+            );
+        }
+        assert_eq!(
+            session.last_want_print_device, None,
+            "closing active print tile must clear reconcile_print_shm target"
+        );
+        assert_eq!(
+            session
+                .config_sync
+                .pending_entries
+                .get("mux.workspace")
+                .and_then(|v| v.get("dismissed_print_devices")),
+            Some(&json!(["x1c-lab"])),
+            "closing active print tile must queue mux.workspace persistence"
         );
         Ok(())
     }

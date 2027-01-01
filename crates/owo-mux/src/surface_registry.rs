@@ -3,7 +3,7 @@
 //! Owns `Terminal`, `ShmCamera`, and `DockedStage` lifecycles so a new surface
 //! registers here instead of branching across shell, rail, ledger, and runtime.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use owo_ctl::{LayoutRect, MAX_STATE_PAYLOAD_BYTES};
 use serde_json::{Map, Value};
@@ -152,6 +152,7 @@ pub struct SurfaceRegistry {
     external_views: BTreeMap<String, ExternalAppViewState>,
     print_state_key_devices: BTreeMap<String, String>,
     external_state_key_sessions: BTreeMap<String, String>,
+    dismissed_print_devices: BTreeSet<String>,
     registered: Vec<RegisteredAdapterState>,
 }
 
@@ -227,6 +228,69 @@ impl SurfaceRegistry {
     #[must_use]
     pub fn print_view_count(&self) -> usize {
         self.print_views.len()
+    }
+
+    /// Marks `device_id` dismissed so periodic `print.*` deltas keep `print_views` live
+    /// without re-upserting a closed left-rail tile. Returns `true` when newly recorded;
+    /// rejects empty, control-char, or oversized IDs and enforces the `MAX_PRINT_VIEWS` cap.
+    pub fn dismiss_print_device(&mut self, device_id: &str) -> bool {
+        let Some(trimmed) = normalize_print_device_id(device_id) else {
+            return false;
+        };
+        if self.dismissed_print_devices.contains(trimmed) {
+            return false;
+        }
+        if self.dismissed_print_devices.len() >= MAX_PRINT_VIEWS {
+            let Some(evict) = self
+                .dismissed_print_devices
+                .iter()
+                .find(|id| !self.print_views.contains_key(id.as_str()))
+                .cloned()
+            else {
+                return false;
+            };
+            self.dismissed_print_devices.remove(&evict);
+        }
+        self.dismissed_print_devices.insert(trimmed.to_owned())
+    }
+
+    /// Clears dismissal for `device_id` (e.g. on explicit picker or Control reopen).
+    /// Returns `true` when `device_id` was previously dismissed.
+    pub fn undismiss_print_device(&mut self, device_id: &str) -> bool {
+        normalize_print_device_id(device_id)
+            .is_some_and(|id| self.dismissed_print_devices.remove(id))
+    }
+
+    /// Returns `true` when `device_id` is suppressed from automatic left-rail upserts.
+    #[must_use]
+    pub fn is_print_device_dismissed(&self, device_id: &str) -> bool {
+        normalize_print_device_id(device_id)
+            .is_some_and(|id| self.dismissed_print_devices.contains(id))
+    }
+
+    /// Returns all currently dismissed printer device IDs in deterministic sorted order.
+    #[must_use]
+    pub fn dismissed_print_devices(&self) -> &BTreeSet<String> {
+        &self.dismissed_print_devices
+    }
+
+    /// Replaces the dismissed printer set from persisted workspace state, ignoring invalid
+    /// entries and capping cardinality at `MAX_PRINT_VIEWS`.
+    pub fn set_dismissed_print_devices<I, S>(&mut self, devices: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.dismissed_print_devices.clear();
+        for raw in devices {
+            if self.dismissed_print_devices.len() >= MAX_PRINT_VIEWS {
+                break;
+            }
+            let Some(id) = normalize_print_device_id(raw.as_ref()) else {
+                continue;
+            };
+            self.dismissed_print_devices.insert(id.to_owned());
+        }
     }
 
     #[must_use]
@@ -614,6 +678,8 @@ impl SurfaceRegistry {
             ..SurfaceDeltaEffect::default()
         };
         if removed {
+            // Keep dismissed_print_devices across owo-printd restarts and hub disconnects
+            // (owod emits removed=true on service exit/TTL sweep).
             let mapped = self.print_state_key_devices.remove(key);
             let payload_dev = payload.and_then(|p| extract_print_device_id("", Some(p)));
             if let Some(ref mapped_id) = mapped {
@@ -661,8 +727,11 @@ impl SurfaceRegistry {
         if !within_budget {
             return effect;
         }
-        let device_id =
+        let raw_device_id =
             extract_print_device_id(key, Some(obj)).unwrap_or_else(|| "default".to_owned());
+        let Some(device_id) = normalize_print_device_id(&raw_device_id).map(str::to_owned) else {
+            return effect;
+        };
         let can_insert =
             self.print_views.contains_key(&device_id) || self.print_views.len() < MAX_PRINT_VIEWS;
         if !can_insert {
@@ -678,6 +747,7 @@ impl SurfaceRegistry {
         view.apply_payload(obj);
         view.device_id = device_id.clone();
         let projection = print_tile_projection(view);
+        let dismissed = self.is_print_device_dismissed(&device_id);
         if let Some(prev_id) = self
             .print_state_key_devices
             .insert(key.to_owned(), device_id)
@@ -687,7 +757,9 @@ impl SurfaceRegistry {
                 effect.remove_print_devices.push(prev_id);
             }
         }
-        effect.upsert_tiles.push(projection);
+        if !dismissed {
+            effect.upsert_tiles.push(projection);
+        }
         effect
     }
 
@@ -1101,6 +1173,26 @@ fn append_registered_center_scene(
     ));
 }
 
+pub(crate) fn normalize_print_device_id(device_id: &str) -> Option<&str> {
+    let trimmed = device_id.trim();
+    (!trimmed.is_empty()
+        && trimmed.len() <= 128
+        && !trimmed.chars().any(|ch| {
+            ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        }))
+    .then_some(trimmed)
+}
+
 fn is_print_state_key(service_id: Option<&str>, key: &str) -> bool {
     let trimmed = key.trim();
     if trimmed == "applied_config" || trimmed.ends_with(".applied_config") {
@@ -1472,5 +1564,111 @@ mod tests {
         assert!(!effect.handled);
         assert!(effect.upsert_tiles.is_empty());
         assert!(registry.print_views().is_empty());
+    }
+
+    #[test]
+    fn dismiss_print_device_suppresses_upsert_keeps_view_live_and_survives_removals(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut registry = SurfaceRegistry::new();
+        let x1c = print_payload("x1c-lab", "X1C Lab", "printing")?;
+        let a1 = print_payload("a1-mini", "A1 Mini", "idle")?;
+        let eff_x1c =
+            registry.apply_state_delta(Some("print"), "print.status.x1c-lab", false, Some(&x1c));
+        let eff_a1 =
+            registry.apply_state_delta(Some("print"), "print.status.a1-mini", false, Some(&a1));
+        assert_eq!(eff_x1c.upsert_tiles.len(), 1);
+        assert_eq!(eff_a1.upsert_tiles.len(), 1);
+
+        // Validation: reject empty, control/ANSI, BiDi, and oversized IDs on BOTH ingest and dismiss.
+        assert!(!registry.dismiss_print_device(""));
+        assert!(!registry.dismiss_print_device("   "));
+        assert!(!registry.dismiss_print_device("bad\nid"));
+        assert!(!registry.dismiss_print_device("bad\u{202E}id"));
+        assert!(!registry.dismiss_print_device(&"a".repeat(129)));
+        assert!(registry.dismissed_print_devices().is_empty());
+        for bad_id in ["bad\x1b[31m", "bad\u{202E}bidi", &"z".repeat(129)] {
+            let bad_payload = print_payload(bad_id, "Bad Printer", "printing")?;
+            let bad_eff = registry.apply_state_delta(
+                Some("print"),
+                "print.status",
+                false,
+                Some(&bad_payload),
+            );
+            assert!(bad_eff.upsert_tiles.is_empty());
+            assert!(registry.print_view(bad_id).is_none());
+        }
+
+        // Dismiss x1c-lab: idempotent insert; periodic delta updates print_views without upserting tile.
+        assert!(registry.dismiss_print_device(" x1c-lab "));
+        assert!(!registry.dismiss_print_device("x1c-lab"));
+        assert!(registry.is_print_device_dismissed("x1c-lab"));
+        assert!(!registry.is_print_device_dismissed("a1-mini"));
+
+        let x1c_v2 = print_payload("x1c-lab", "X1C Lab", "paused")?;
+        let eff_suppressed = registry.apply_state_delta(
+            Some("print"),
+            "print.status.x1c-lab",
+            false,
+            Some(&x1c_v2),
+        );
+        assert!(eff_suppressed.handled);
+        assert!(eff_suppressed.upsert_tiles.is_empty());
+        assert_eq!(
+            registry.print_view("x1c-lab").map(|v| v.state.as_str()),
+            Some("paused"),
+            "dismissed printer must keep updating print_views in background"
+        );
+
+        // Non-dismissed neighbor printer still upserts normally.
+        let a1_v2 = print_payload("a1-mini", "A1 Mini", "heating")?;
+        let eff_neighbor =
+            registry.apply_state_delta(Some("print"), "print.status.a1-mini", false, Some(&a1_v2));
+        assert_eq!(eff_neighbor.upsert_tiles.len(), 1);
+        assert_eq!(eff_neighbor.upsert_tiles[0].id, "print:a1-mini");
+
+        // Removal deltas, bare "print" removal, clear_print_devices, and snapshot reconcile
+        // must all preserve dismissed_print_devices so printd restarts never resurrect closed tiles.
+        let _ = registry.apply_state_delta(Some("print"), "print.status.x1c-lab", true, None);
+        assert!(registry.is_print_device_dismissed("x1c-lab"));
+        let _ = registry.apply_state_delta(Some("print"), "print", true, None);
+        assert!(registry.is_print_device_dismissed("x1c-lab"));
+        registry.clear_print_devices();
+        assert!(registry.is_print_device_dismissed("x1c-lab"));
+        let _ = registry.reconcile_snapshot_keys(&HashSet::new());
+        assert!(registry.is_print_device_dismissed("x1c-lab"));
+
+        // Reconnect delta after printd restart still suppresses tile while repopulating
+        // print_views AND print_state_key_devices (verified via snapshot reconciliation).
+        let eff_reconnect =
+            registry.apply_state_delta(Some("print"), "print.status.x1c-lab", false, Some(&x1c));
+        assert!(eff_reconnect.upsert_tiles.is_empty());
+        assert!(registry.print_view("x1c-lab").is_some());
+        let reconciled = registry.reconcile_snapshot_keys(&HashSet::new());
+        assert_eq!(reconciled.remove_print_devices, vec!["x1c-lab".to_owned()]);
+        assert!(registry.print_view("x1c-lab").is_none());
+        assert!(registry.is_print_device_dismissed("x1c-lab"));
+        let _ =
+            registry.apply_state_delta(Some("print"), "print.status.x1c-lab", false, Some(&x1c));
+
+        // Explicit undismiss restores automatic tile upsert.
+        assert!(registry.undismiss_print_device("x1c-lab"));
+        assert!(!registry.undismiss_print_device("x1c-lab"));
+        let eff_reopened =
+            registry.apply_state_delta(Some("print"), "print.status.x1c-lab", false, Some(&x1c_v2));
+        assert_eq!(eff_reopened.upsert_tiles.len(), 1);
+        assert_eq!(eff_reopened.upsert_tiles[0].id, "print:x1c-lab");
+
+        // set_dismissed_print_devices filters invalid IDs and enforces MAX_PRINT_VIEWS cap.
+        let mut many: Vec<String> = vec!["".into(), "bad\x07id".into(), "x".repeat(129)];
+        for i in 0..(MAX_PRINT_VIEWS + 6) {
+            many.push(format!("stale-{i:02}"));
+        }
+        registry.set_dismissed_print_devices(&many);
+        assert_eq!(registry.dismissed_print_devices().len(), MAX_PRINT_VIEWS);
+        // Dismissing a live printer while full evicts one stale offline dismissed ID.
+        assert!(registry.dismiss_print_device("x1c-lab"));
+        assert_eq!(registry.dismissed_print_devices().len(), MAX_PRINT_VIEWS);
+        assert!(registry.is_print_device_dismissed("x1c-lab"));
+        Ok(())
     }
 }
