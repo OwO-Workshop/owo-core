@@ -137,7 +137,14 @@ When any daemon has commit skew, a core daemon is offline, or a required permiss
 | Select Biome #1 Color Scheme | Top Bar Biome popover swatches or `⌘,` → `display.color_scheme` | `owo config set display.color_scheme=paper-light` | `owo_config_set` |
 | Build Custom Color Scheme | `⌘,` → **Build Your Own Color Scheme** (`display.custom_palette`, WCAG 2.1 AA `>= 4.5:1`) | `owo config set display.color_scheme=custom display.custom_palette='{...}'` | `owo_config_set` |
 | Open System Monitor from Metrics Strip | Click the `268×92` **SYSTEM METRICS** strip in Biome #1 (`habitat_stage`) | `owo mux inject` (`habitat_stage`) | `owo_mux_inject` |
+| Open System Monitor from Bottom Context Bar | Click the `30px` terminal bottom context bar (`telemetry_bar`) | `owo mux inject` (`telemetry_bar`) | `owo_mux_inject` |
 | Toggle OwO Buddy | `⌘,` → **Buddy Actor Enabled** (`buddy.enabled`) | `owo config set buddy.enabled=false` | `owo_config_set` |
+
+## Terminal Bottom Context Bar (`telemetry_bar`)
+
+Each terminal pane reserves a `30px` bottom context bar (`telemetry_bar`, `8px` below `terminal_main_frame`) whose frame geometry stays constant across plain shells, agent sessions, Minimal, and Pixel biomes (preserving VT row count and the Buddy roaming ledge). The bottom context bar renders only truthful optional agent gauges (`CTX`, `5H`, `7D`, `PACE`) when present (Pillar 6 omission — plain shells render the clean `30px` frame with `0` gauges, and narrow viewports drop `PACE` first when `4` columns would fall below `54px`). Host `CPU` (with Apple Silicon P/E clusters and per-core bars), `RAM`, and `SSD` telemetry live in `⌘M` System Monitor (opened by pressing `⌘M` or clicking `telemetry_bar`) and the Biome #1 left-rail `SYSTEM METRICS` card.
+
+Replay bottom context bar rendering, plain-shell omission, narrow-width `PACE` drop, and isolated `telemetry_bar` click-to-`⌘M` parity with `cargo test --locked -p owo-mux --test v16_terminal_pane --test v16_live_workspace --test control_parity_telemetry -- --nocapture`.
 
 ## Unified Biomes, Biome #1 Color Schemes & Live System Metrics Strip
 

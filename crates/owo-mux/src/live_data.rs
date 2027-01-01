@@ -413,44 +413,6 @@ pub(crate) fn format_ttl_remaining(expires_at_unix_ms: Option<u64>, now_unix_ms:
     }
 }
 
-/// Lock-free cache of the most recent Apple Silicon `(overall, p_pct, e_pct)` sample so
-/// `terminal_pane.rs` renders `P:X% E:Y%` without altering `TelemetryStripData` layout.
-static LATEST_CPU_CLUSTER_PACKED: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
-
-fn store_latest_cpu_cluster(overall: u8, p_pct: Option<u8>, e_pct: Option<u8>) {
-    use std::sync::atomic::Ordering;
-    match (p_pct, e_pct) {
-        (Some(p), Some(e)) => {
-            let packed = 0x8000_0000_u32
-                | (u32::from(overall.min(100)) << 16)
-                | (u32::from(p.min(100)) << 8)
-                | u32::from(e.min(100));
-            LATEST_CPU_CLUSTER_PACKED.store(packed, Ordering::Release);
-        }
-        _ => {
-            LATEST_CPU_CLUSTER_PACKED.store(0, Ordering::Release);
-        }
-    }
-}
-
-/// Returns the most recently sampled Apple Silicon `(p_core_pct, e_core_pct)` when its overall
-/// CPU% matches `expected_overall_pct`, or `None` on homogeneous / synthetic snapshots.
-#[must_use]
-pub(crate) fn latest_cpu_cluster_pcts(expected_overall_pct: u8) -> Option<(u8, u8)> {
-    let packed = LATEST_CPU_CLUSTER_PACKED.load(std::sync::atomic::Ordering::Acquire);
-    if (packed & 0x8000_0000_u32) == 0 {
-        return None;
-    }
-    let overall = ((packed >> 16) & 0xFF) as u8;
-    if overall != expected_overall_pct.min(100) {
-        return None;
-    }
-    let p_pct = ((packed >> 8) & 0xFF) as u8;
-    let e_pct = (packed & 0xFF) as u8;
-    Some((p_pct, e_pct))
-}
-
 /// Returns the cached host Apple Silicon `(p_core_count, e_core_count)` topology from
 /// `hw.perflevel0.logicalcpu` / `hw.perflevel1.logicalcpu` (`(0, 0)` on homogeneous/non-macOS).
 #[must_use]
@@ -626,9 +588,6 @@ pub(crate) fn sample_cpu_cores_with_probe<P: HostProbePort + ?Sized>(
     let cur = probe.sample_cpu_ticks()?;
     let (p_cores, e_cores) = probe.cpu_cluster_topology();
     let sample = compute_cpu_sample_with_topology(&cur, prev.as_deref(), p_cores, e_cores);
-    if let Some(ref s) = sample {
-        store_latest_cpu_cluster(s.overall_pct, s.p_core_pct, s.e_core_pct);
-    }
     *prev = Some(cur);
     sample
 }

@@ -50,19 +50,31 @@ const MAX_PENDING_PTY_WRITES: usize = 64 * 1024;
 /// Maximum Unicode scalar characters retained for OSC 0/2/133/7501 dynamic activity titles.
 const MAX_TERMINAL_TITLE_CHARS: usize = 96;
 
-/// Telemetry values displayed in the Variant `#16` `#v16Telemetry` strip.
+/// Telemetry snapshot carried on a terminal session.
 ///
-/// Missing `ctx_pct`, `five_h_pct`, `seven_d_pct`, and `pace_delta_pct` are silently omitted
-/// per Pillar 6 (never fabricated as `0%`).
+/// Optional agent gauges (`ctx_pct`, `five_h_pct`, `seven_d_pct`, `pace_delta_pct`) render in the
+/// `30px` terminal bottom context bar (`telemetry_bar`) with Pillar 6 truthful omission (`None` is
+/// never fabricated as `0%`). Host `cpu_pct`, `ram_pct`, and `ssd_pct` stay populated for `⌘M`
+/// System Monitor, the Biome #1 left-rail `SYSTEM METRICS` card, and Buddy Helper `/status`, and
+/// are intentionally omitted from the terminal bottom context bar. `link_offline` toggles the
+/// terminal viewport's disconnected banner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TelemetryStripData {
+    /// Active coding-agent context window usage percentage (`0..=100`); `None` omits `CTX`.
     pub ctx_pct: Option<u8>,
+    /// Active coding-agent 5-hour quota usage percentage (`0..=100`); `None` omits `5H`.
     pub five_h_pct: Option<u8>,
+    /// Active coding-agent 7-day quota usage percentage (`0..=100`); `None` omits `7D`.
     pub seven_d_pct: Option<u8>,
+    /// Active coding-agent signed pace delta percentage (`-100..=100`); `None` omits `PACE`.
     pub pace_delta_pct: Option<i16>,
+    /// Latest host CPU utilization percentage (`0..=100`), read by `⌘M`, Biome #1, and `/status`.
     pub cpu_pct: u8,
+    /// Latest host RAM utilization percentage (`0..=100`), read by `⌘M`, Biome #1, and `/status`.
     pub ram_pct: u8,
+    /// Latest host system SSD utilization percentage (`0..=100`), read by `⌘M`, Biome #1, and `/status`.
     pub ssd_pct: u8,
+    /// Whether this terminal session's PTY link is offline, showing the reconnect banner.
     pub link_offline: bool,
 }
 
@@ -194,8 +206,6 @@ pub struct TerminalSession {
     last_seen_bg_gen: u64,
     last_resize: Option<ResizeRequest>,
     telemetry: TelemetryStripData,
-    cpu_cluster_pcts: Option<(u8, u8)>,
-    show_agent_gauges: bool,
 }
 
 impl TerminalSession {
@@ -216,8 +226,6 @@ impl TerminalSession {
             last_seen_bg_gen: 0,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
-            cpu_cluster_pcts: None,
-            show_agent_gauges: false,
         }
     }
 
@@ -867,20 +875,17 @@ impl TerminalSession {
     pub const fn telemetry(&self) -> &TelemetryStripData {
         &self.telemetry
     }
-    /// Sets explicit Apple Silicon `(p_core_pct, e_core_pct)` cluster percentages for the
-    /// telemetry strip `CPU` gauge (overrides live sampler cache for deterministic tests).
-    pub fn set_cpu_cluster_pcts(&mut self, pcts: Option<(u8, u8)>) {
-        self.cpu_cluster_pcts = pcts;
-    }
-    /// Updates bottom `#v16Telemetry` values (`None` for `CTX`/`5H`/`7D` silently omits the bar
-    /// unless `show_agent_gauges` is enabled).
+    /// Updates session telemetry values (`ctx_pct`/`five_h_pct`/`seven_d_pct`/`pace_delta_pct`
+    /// render in the bottom context bar only when `Some`; host `cpu`/`ram`/`ssd` stay in `⌘M`
+    /// System Monitor and the Biome #1 left-rail card).
     pub fn set_telemetry(&mut self, snapshot: TelemetryStripData) {
         self.telemetry = snapshot;
     }
-    /// Enables or disables 6-gauge agent telemetry mode (plain shell sessions keep 3 gauges).
-    pub fn set_show_agent_gauges(&mut self, show: bool) {
-        self.show_agent_gauges = show;
-    }
+    /// Compatibility no-op retained while `crates/owo-mux/src/shell.rs:1866` is owned by `#711`;
+    /// bottom-bar agent gauges render strictly from present `Option` fields on
+    /// [`TelemetryStripData`] (Pillar 6).
+    // shortcut: compatibility no-op kept while shell.rs:1866 is owned by #711, delete both after #711 merges.
+    pub fn set_show_agent_gauges(&mut self, _show: bool) {}
     /// Writes clipboard/pasted text to the attached PTY, framing with `\x1b[200~...\x1b[201~`
     /// (with embedded markers stripped) when bracketed paste mode (`?2004h`) is enabled.
     pub fn send_paste(&mut self, text: &str) -> Result<usize, TerminalError> {
@@ -1154,8 +1159,6 @@ struct TerminalPaneChromeState {
     visible_rows: usize,
     scroll_offset: usize,
     telemetry: TelemetryStripData,
-    cpu_cluster_pcts: Option<(u8, u8)>,
-    show_agent_gauges: bool,
 }
 
 impl TerminalPaneChromeState {
@@ -1176,10 +1179,6 @@ impl TerminalPaneChromeState {
             visible_rows,
             scroll_offset,
             telemetry: term.telemetry,
-            cpu_cluster_pcts: term
-                .cpu_cluster_pcts
-                .or_else(|| crate::live_data::latest_cpu_cluster_pcts(term.telemetry.cpu_pct)),
-            show_agent_gauges: term.show_agent_gauges,
         }
     }
 }
@@ -1296,16 +1295,7 @@ fn append_terminal_pane_chrome(
         }
     }
 
-    append_telemetry_strip(
-        &chrome.telemetry,
-        chrome.cpu_cluster_pcts,
-        chrome.show_agent_gauges,
-        tele_rect,
-        is_pixel,
-        theme,
-        scene,
-        hit_rects,
-    );
+    append_telemetry_strip(&chrome.telemetry, tele_rect, theme, scene, hit_rects);
 }
 
 // Fixed 2px inset keeps `terminal_reconnect` hit rect identical across Boring & Fun (§3.4).
@@ -1494,31 +1484,15 @@ enum TelemetryGaugeItem {
         label: &'static str,
         pct: u8,
         base_tone: TelemetryTone,
-        is_agent: bool,
     },
     PaceDelta {
         delta: i16,
     },
 }
 
-/// Formats the `#v16Telemetry` CPU gauge value text (`P:X% E:Y%` on Apple Silicon clusters,
-/// falling back to `{overall}%` when cluster breakdown is unavailable).
-#[must_use]
-fn format_cpu_cluster_value(overall_pct: u8, cluster_pcts: Option<(u8, u8)>) -> String {
-    match cluster_pcts {
-        Some((p, e)) => format!("P:{}% E:{}%", p.min(100), e.min(100)),
-        None => format!("{}%", overall_pct.min(100)),
-    }
-}
-
-// Why: telemetry strip paint needs gauges, cluster percents, rect, pixel flag, theme, scene, and hit rects together.
-#[allow(clippy::too_many_arguments)]
 fn append_telemetry_strip(
     telemetry: &TelemetryStripData,
-    cpu_cluster_pcts: Option<(u8, u8)>,
-    _show_agent_gauges: bool,
     rect: Rect,
-    is_pixel: bool,
     theme: &ResolvedTheme,
     scene: &mut RenderScene,
     hit_rects: &mut Vec<LayoutRect>,
@@ -1539,18 +1513,18 @@ fn append_telemetry_strip(
     bar_quad.kind = "telemetry_bar".into();
     hit_rects.push(bar_quad.to_layout_rect());
     scene.push_quad(bar_quad);
-    if is_pixel {
+    if theme.is_pixel() {
         crate::biome_art::append_biome_frame_texture(scene, theme.biome_art(), rect, Z_PANEL);
     }
 
     // Pillar 6 truthful omission: NEVER fabricate `0%` for `None` agent gauges.
-    let mut items: Vec<TelemetryGaugeItem> = Vec::with_capacity(7);
+    // Host CPU/RAM/SSD live in `⌘M` System Monitor and the Biome #1 left-rail card.
+    let mut items: Vec<TelemetryGaugeItem> = Vec::with_capacity(4);
     if let Some(v) = telemetry.ctx_pct {
         items.push(TelemetryGaugeItem::Percent {
             label: "CTX",
             pct: v,
             base_tone: TelemetryTone::Accent,
-            is_agent: true,
         });
     }
     if let Some(v) = telemetry.five_h_pct {
@@ -1558,7 +1532,6 @@ fn append_telemetry_strip(
             label: "5H",
             pct: v,
             base_tone: TelemetryTone::Ok,
-            is_agent: true,
         });
     }
     if let Some(v) = telemetry.seven_d_pct {
@@ -1566,39 +1539,23 @@ fn append_telemetry_strip(
             label: "7D",
             pct: v,
             base_tone: TelemetryTone::Ok,
-            is_agent: true,
         });
     }
     if let Some(delta) = telemetry.pace_delta_pct {
         items.push(TelemetryGaugeItem::PaceDelta { delta });
     }
-    items.push(TelemetryGaugeItem::Percent {
-        label: "CPU",
-        pct: telemetry.cpu_pct,
-        base_tone: TelemetryTone::Ok,
-        is_agent: false,
-    });
-    items.push(TelemetryGaugeItem::Percent {
-        label: "RAM",
-        pct: telemetry.ram_pct,
-        base_tone: TelemetryTone::Accent,
-        is_agent: false,
-    });
-    items.push(TelemetryGaugeItem::Percent {
-        label: "SSD",
-        pct: telemetry.ssd_pct,
-        base_tone: TelemetryTone::Accent,
-        is_agent: false,
-    });
+    if items.is_empty() {
+        return;
+    }
 
     let pad_x = 12.0;
     let gap = 10.0;
-    // Narrow viewport guard: drop optional `PACE` first if 7 columns would become unreadable.
+    // Narrow viewport guard: drop optional `PACE` first if 4 columns would become unreadable.
     let col_width_for = |n: usize| -> f64 {
         let nf = n.max(1) as f64;
         (w - pad_x * 2.0 - gap * (nf - 1.0)) / nf
     };
-    if items.len() > 6 && col_width_for(items.len()) < 54.0 {
+    if items.len() > 3 && col_width_for(items.len()) < 54.0 {
         items.retain(|it| !matches!(it, TelemetryGaugeItem::PaceDelta { .. }));
     }
 
@@ -1624,36 +1581,19 @@ fn append_telemetry_strip(
                 label,
                 pct: raw_pct,
                 base_tone,
-                is_agent,
             } => {
                 let pct = raw_pct.min(100);
-                let (display_pct, value_text) = if label == "CPU" {
-                    if let Some((p, e)) = cpu_cluster_pcts {
-                        (
-                            p.min(100).max(e.min(100)),
-                            format_cpu_cluster_value(pct, Some((p, e))),
-                        )
-                    } else {
-                        (pct, format!("{pct}%"))
-                    }
-                } else {
-                    (pct, format!("{pct}%"))
-                };
                 let slug = label.to_ascii_lowercase();
-                let col = if is_agent {
-                    agent_gauge_color(display_pct, base_tone, theme)
-                } else {
-                    telemetry_gauge_color(display_pct, base_tone, theme)
-                };
+                let col = agent_gauge_color(pct, base_tone, theme);
                 (
                     label,
                     slug,
-                    value_text,
+                    format!("{pct}%"),
                     t.text,
-                    if display_pct == 0 {
+                    if pct == 0 {
                         0.0
                     } else {
-                        f64::from(display_pct) / 100.0
+                        f64::from(pct) / 100.0
                     },
                     col,
                 )
@@ -1753,19 +1693,6 @@ fn pace_delta_color(delta: i16, theme: &ResolvedTheme) -> ColorRgba {
         theme.tokens.err
     } else {
         theme.tokens.warn
-    }
-}
-
-fn telemetry_gauge_color(pct: u8, base_tone: TelemetryTone, theme: &ResolvedTheme) -> ColorRgba {
-    if pct > 85 {
-        theme.tokens.err
-    } else if pct > 70 {
-        theme.tokens.warn
-    } else {
-        match base_tone {
-            TelemetryTone::Accent => theme.tokens.accent,
-            TelemetryTone::Ok => theme.tokens.ok,
-        }
     }
 }
 
