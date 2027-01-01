@@ -3,6 +3,8 @@ mod common;
 
 #[path = "control_parity/biome1_596.rs"]
 mod biome1_596;
+#[path = "control_parity/calc.rs"]
+mod calc;
 #[path = "control_parity/display_pack_603.rs"]
 mod display_pack_603;
 #[path = "control_parity/clipboard.rs"]
@@ -342,6 +344,11 @@ const CASES: &[Case] = &[
     ("mux.paste", clipboard::paste),
     ("mux.prompt_jump", osc133::prompt_jump),
     ("mux.select_output", osc133::select_output),
+    ("calc.status", calc::status),
+    ("calc.workbook_open", calc::workbook_open),
+    ("calc.tab_get", calc::tab_get),
+    ("calc.tab_edit", calc::tab_edit),
+    ("calc.eval", calc::eval),
 ];
 
 fn require_case(name: &str) -> Result {
@@ -366,6 +373,11 @@ fn compiled_actions_have_an_inventory_entry() -> Result {
     .flat_map(|m| m.commands)
     .map(|c| c.name)
     .collect::<BTreeSet<_>>();
+    let calc_compiled = owo_calcd::service::calc_ability_manifest()
+        .commands
+        .into_iter()
+        .map(|c| c.name)
+        .collect::<BTreeSet<_>>();
     let inventory: Inventory =
         serde_json::from_str(include_str!("../../../spec/control-parity/inventory.json"))?;
     let mut declared = BTreeSet::new();
@@ -461,6 +473,14 @@ fn compiled_actions_have_an_inventory_entry() -> Result {
         );
     }
     compare_actions(&declared, &compiled)?;
+    let calc_declared = inventory
+        .services
+        .iter()
+        .find(|entry| entry.service == "calc")
+        .map(|entry| entry.actions.iter().cloned().collect::<BTreeSet<_>>())
+        .ok_or("calc service missing from inventory.json")?;
+    compare_actions(&calc_declared, &calc_compiled)?;
+    let all_compiled: BTreeSet<String> = compiled.union(&calc_compiled).cloned().collect();
     let debt = include_str!("../../../spec/control-parity/debt-ed089b7.txt")
         .lines()
         .map(String::from)
@@ -474,17 +494,25 @@ fn compiled_actions_have_an_inventory_entry() -> Result {
         "parity debt overlaps executable CASES: {:?}",
         debt.intersection(&case_names).collect::<Vec<_>>()
     );
-    for name in compiled.difference(&debt) {
+    assert!(
+        debt.is_disjoint(&calc_compiled),
+        "calc.* actions must stay at 0 parity debt: {:?}",
+        debt.intersection(&calc_compiled).collect::<Vec<_>>()
+    );
+    for name in all_compiled.difference(&debt) {
         require_case(name)?;
     }
     for (route, check) in CASES {
-        assert!(compiled.contains(*route), "obsolete replay for {route}");
+        assert!(all_compiled.contains(*route), "obsolete replay for {route}");
         check()?;
     }
     assert!(require_case("mux.unaccounted").is_err());
     let mut extra = compiled.clone();
     extra.insert("mux.unaccounted".into());
     assert!(compare_actions(&declared, &extra).is_err());
+    let mut extra_calc = calc_compiled.clone();
+    extra_calc.insert("calc.unaccounted".into());
+    assert!(compare_actions(&calc_declared, &extra_calc).is_err());
     Ok(())
 }
 
@@ -691,4 +719,9 @@ fn biome1_color_scheme_and_wcag_parity() -> Result {
 #[test]
 fn display_pack_store_biome_and_skin_parity() -> Result {
     display_pack_603::display_pack_store_biome_and_skin_parity()
+}
+
+#[test]
+fn calc_offline_fail_closed_parity() -> Result {
+    calc::offline_fail_closed_replay()
 }

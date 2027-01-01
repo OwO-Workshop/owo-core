@@ -181,12 +181,13 @@ fn builtin_agent_registry() -> &'static AgentRegistry {
 }
 
 /// Open session workload kind mapped to Boring monograms via [`AgentRegistry`]
-/// (`SHE`/`CLA`/`COD`/`AGY`/`GEM`/`OPC`/`AID`/`KIM`/`GRO`/`PRT`/`OSR`, plus custom manifests like `pi`).
+/// (`SHE`/`CLA`/`COD`/`AGY`/`GEM`/`OPC`/`AID`/`KIM`/`GRO`/`PRT`/`CAL`/`OSR`, plus custom manifests like `pi`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SessionKind {
     #[default]
     Shell,
     Print,
+    Calc,
     ExternalApp(String),
     RegisteredSurface(String),
     Agent(String),
@@ -239,12 +240,13 @@ impl SessionKind {
         Self::from_agent_type(slug.as_ref())
     }
 
-    /// Canonical flat wire slug (`"shell"`, `"print"`, external app service ID, or agent slug).
+    /// Canonical flat wire slug (`"shell"`, `"print"`, `"calc"`, external app service ID, or agent slug).
     #[must_use]
     pub fn as_slug(&self) -> &str {
         match self {
             Self::Shell => "shell",
             Self::Print => "print",
+            Self::Calc => "calc",
             Self::ExternalApp(svc) => svc.as_str(),
             Self::RegisteredSurface(id) => id.as_str(),
             Self::Agent(slug) => slug.as_str(),
@@ -256,7 +258,7 @@ impl SessionKind {
     pub const fn is_non_pty(&self) -> bool {
         matches!(
             self,
-            Self::Print | Self::ExternalApp(_) | Self::RegisteredSurface(_)
+            Self::Print | Self::Calc | Self::ExternalApp(_) | Self::RegisteredSurface(_)
         )
     }
 
@@ -304,12 +306,13 @@ impl SessionKind {
         Self::from_agent_type(raw)
     }
 
-    /// Resolves the Boring monogram through `registry` (`SHE`, `PRT`, `OSR`, `OPC`, `KIM`, `GRO`, …).
+    /// Resolves the Boring monogram through `registry` (`SHE`, `PRT`, `CAL`, `OSR`, `OPC`, `KIM`, `GRO`, …).
     #[must_use]
     pub fn monogram_with_registry(&self, registry: &AgentRegistry) -> String {
         match self {
             Self::Shell => "SHE".to_owned(),
             Self::Print => "PRT".to_owned(),
+            Self::Calc => "CAL".to_owned(),
             Self::ExternalApp(svc) => external_app_monogram(svc),
             Self::RegisteredSurface(id) => external_app_monogram(id),
             Self::Agent(slug) => registry.monogram_for(slug),
@@ -331,6 +334,9 @@ impl SessionKind {
         }
         if lower == "print" || lower == "prt" || lower.starts_with("print:") {
             return Self::Print;
+        }
+        if lower == "calc" || lower == "cal" || lower.starts_with("calc:") {
+            return Self::Calc;
         }
         if contains_raw_secret(&lower) {
             return Self::Shell;
@@ -752,6 +758,7 @@ impl SessionItem {
     pub fn monogram_with_registry(&self, registry: &AgentRegistry) -> String {
         match &self.kind {
             SessionKind::Print => "PRT".to_owned(),
+            SessionKind::Calc => "CAL".to_owned(),
             SessionKind::ExternalApp(svc) => external_app_monogram(svc),
             SessionKind::RegisteredSurface(id) => external_app_monogram(id),
             SessionKind::Agent(slug) => registry.monogram_for(slug),

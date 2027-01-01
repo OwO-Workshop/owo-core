@@ -284,8 +284,8 @@
     {
       "service": "calc",
       "source": "apps/owo-calc",
-      "human": "OwO Calc backend seed (Wave 1 CLI/MCP control; OwO Mux native Metal CalcEditorState lands in Wave 2 #711)",
-      "observable": "Bounded calc.status StateTable snapshot, HardenedDb calc.db plus 0600 O_NOFOLLOW .mmd mirrors, CAS tab_rev/eval_rev/workbook_rev transitions, sanitized untrusted_data tab_get payloads, redacted owo-log.db journals, and zero-write ephemeral calc.eval previews",
+      "human": "OwO Mux native Metal CalcEditorState (SessionKind::Calc, CAL left-rail tile, split expression/result gutter), owo calc CLI, and owo_calc_* MCP control",
+      "observable": "Bounded calc.status StateTable snapshot, SessionKind::Calc tile & split-gutter Metal scene (0 center tabs), HardenedDb calc.db plus 0600 O_NOFOLLOW .mmd mirrors, CAS tab_rev/eval_rev/workbook_rev transitions, sanitized untrusted_data tab_get payloads, redacted owo-log.db journals, offline fail-closed read-only banner, and zero-write ephemeral calc.eval previews",
       "actions": [
         "calc.eval",
         "calc.status",
@@ -352,16 +352,16 @@
       "reason": "Hermetic owod/owo/MCP conformance and bridge-stdio fixtures in OwO-Workshop/owo-osrs verify registration, osrs.session StateTable, process-group lifecycle, and DrawManager PNG validation. Live Jagex Account login and live JVM GPU compositing require manual verification."
     },
     {
+      "product": "calc",
+      "human": "Interactive calc.eval UI (⌥-drag scrubbing) and live macOS Metal GPU / AppKit performKeyEquivalent: display",
+      "status": "blocked",
+      "reason": "Hermetic Tier 5 parity verifies calc.workbook_open, calc.status, calc.tab_get, and calc.tab_edit across Simulator UI, CLI, and MCP, and verifies calc.eval across CLI and MCP with zero-write journal_policy=skip; interactive calc.eval UI (⌥-drag scrubbing) lands in Wave 5 #718, and live Metal GPU compositing plus macOS AppKit performKeyEquivalent:/CoreText ligature rendering require host verification beyond headless SceneRasterTarget and mux.inject."
+    },
+    {
       "product": "frame",
       "human": "Live Accessibility TCC approval, ScreenCaptureKit capture, and physical CGEvent delivery",
       "status": "blocked",
       "reason": "Hermetic Frame dumps and inventory registration cover the 11 frame.* Control actions. Live macOS Accessibility approval, ScreenCaptureKit capture, and physical CGEvent delivery remain unverified."
-    },
-    {
-      "product": "calc",
-      "human": "OwO Mux native Metal CalcEditorState surface and 3-surface control_parity.rs CASES",
-      "status": "missing",
-      "reason": "Wave 1 backend seed (#710) verifies owo-calcd over owod, owo CLI, and owo mcp in apps/owo-calc/tests/owod_conformance.rs. OwO Mux SessionKind::Calc UI surface and 3-surface control_parity.rs CASES land in Wave 2 Mux Seed (#711)."
     },
     {
       "product": "owo-hardware",

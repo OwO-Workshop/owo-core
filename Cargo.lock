@@ -1425,6 +1425,7 @@ dependencies = [
  "libc",
  "owo-authd",
  "owo-buddyd",
+ "owo-calcd",
  "owo-cli",
  "owo-ctl",
  "owo-ghostty-vt",
