@@ -1,0 +1,26 @@
+# OwO Calc Numeric Tower (`apps/owo-calc/src/core/number/`)
+
+Pure, zero-I/O, zero-`unsafe`, zero-external-crate numeric tower (`PROG-026`, `PROG-036`, `PROG-099`, `PROG-102`) for `owo-calcd`.
+
+## Module Layout
+
+- `u256.rs` — Hand-rolled `[u64; 4]` unsigned 256-bit arithmetic (`mul_u128`, `div_rem_u256_by_u128`, `div_rem_u256`, checked shifts, powers of 10).
+- `dec128.rs` — Exact base-10 decimal (`i128` mantissa, scale `0..=28`) with [`U256`] wide arithmetic, half-to-even (banker's) rounding, scientific/grouped parsing & formatting, and exact integer powers.
+- `finite_f64.rs` — `PROG-102` sole confined wrapper for `f64` banning `NaN`, `±Inf`, and `-0.0`, with total `Ord`/`Eq`/`Hash` and 14 checked transcendentals (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `ln`, `log10`, `log2`, `sqrt`, `powf`, `gamma`).
+- `radix.rs` — Exact `i128` programmer-radix parsing/formatting (`0x`, `0b`, `0o`, `_`) and checked bitwise/integer operations with unsigned/logical right shift.
+- `mod.rs` — Shared [`NumberError`], unified [`Scalar`] enum (`Dec`, `Int`, `Float`), and deterministic promotion rules.
+
+## Seams
+
+Pure leaf module inside `apps/owo-calc/src/core/`. Takes values in and returns `Result<_, NumberError>` out; no filesystem, clock, network, env, process, `regex`, or `unsafe` dependencies.
+
+## Invariants
+
+- **NUM-INV-01 (Exact `U256` arithmetic):** For all `a, b: u128`, `U256::mul_u128(a, b)` equals the exact 256-bit product; for all `n, d: U256` with `d != 0`, `div_rem_u256` yields `(q, r)` with `q * d + r == n` and `r < d`; `d == 0` returns `Err(NumberError::DivisionByZero)`. Enforced by `u256_wide_mul_div_shifts_and_edge_cases` in `tests/number_oracle.rs`.
+- **NUM-INV-02 (Canonical `Dec128` representation):** Every `Dec128` satisfies `scale <= MAX_SCALE (28)`, `mantissa == 0 => scale == 0`, and `scale > 0 => mantissa % 10 != 0`. Display-then-parse round-trips identically with matching `Eq` and `Hash`. Enforced by `dec128_named_acceptance_and_formatting_invariants` in `tests/number_oracle.rs`.
+- **NUM-INV-03 (Exact base-10 arithmetic & banker's rounding):** `add`, `sub`, `mul`, `div`, `rem`, `round_dp`, `checked_neg`, and `U256`-representable `pow_i32` (`|mantissa|^|exp| < 2^256`, and `scale * |exp| <= 77` for negative exponents) match exact arbitrary-precision decimal math rounded half-to-even (`ROUND_HALF_EVEN`) at the largest representable scale in `0..=28` fitting `i128`, with zero binary-float money drift (`0.1 + 0.2 == 0.3`, `0^0 == 1`). Larger powers exceeding 256-bit intermediates fall back to bounded `O(log |exp|)` fixed-scale-28 binary exponentiation. Enforced against Python `decimal.Decimal` across `>= 10,000` seeded vectors (including explicit tie-count assertions and an always-on `ROUND_HALF_UP` drift calibration test) by `dec128_python_decimal_differential_oracle_10000` and `oracle_catches_half_up_rounding_drift` in `tests/number_oracle.rs`.
+- **NUM-INV-04 (Zero silent overflow or panic):** Overflow, division by zero, non-finite results, out-of-range shifts, malformed literals, and domain violations return typed `Err(NumberError)` variants and never panic (`RULE-025`, `CALC-INV-04`). Syntax errors take precedence over range overflow in both `Dec128::parse` and `parse_int_radix`. Enforced workspace-wide by `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]` and `tests/number_oracle.rs`.
+- **NUM-INV-05 (`FiniteF64` finiteness, total order & confinement — `PROG-102`):** Every `FiniteF64` satisfies `is_finite()`, stores `+0.0` (never `-0.0`), and satisfies reflexivity, antisymmetry, transitivity, and `Eq`/`Hash` consistency. Raw `f64`/`f32` usage inside `src/core/` is confined exclusively to `src/core/number/finite_f64.rs` with a single `PROG-102` marker. Enforced by `finite_f64_finiteness_total_order_and_transcendentals` and `prog_102_raw_f64_confinement_and_number_readme_invariants` in `tests/number_oracle.rs`.
+- **NUM-INV-06 (`i128` radix round-trip & logical shift safety):** `format_int_radix` and `parse_int_radix` round-trip losslessly across `Dec`/`Hex`/`Bin`/`Oct` for all `i128` including `i128::MIN` and `i128::MAX`. `checked_shl` and `checked_shr` accept only shifts in `0..128` (`NumberError::InvalidShift` otherwise), and `checked_shr` performs logical/unsigned right shift (`0xDEADBEEF >> 16 == 0xDEAD`, `i128::MIN >> 127 == 1`). Enforced by `radix_bitwise_and_shift_safety` in `tests/number_oracle.rs`.
+- **NUM-INV-07 (Deterministic `Scalar` promotion):** Exact `Dec`/`Int` stay exact through `+`, `-`, `*`, `/`, `%`, and integer `pow` (`Int` mixed with `Dec` promotes to `Dec`), and promote to `FiniteF64` only on transcendental operations, non-integer exponents, or float operands. `0^neg`, `x / 0`, and `x % 0` yield consistent `NumberError` variants across numeric modes. Enforced by `scalar_deterministic_promotion_rules` in `tests/number_oracle.rs`.
+- **NUM-INV-08 (Pure critical-path isolation — `PROG-099`):** Zero `std::fs`, `std::net`, `std::process`, `std::env`, `std::os`, `SystemTime`, `Instant`, `regex`, `libc`, `rusqlite`, `owo_sqlite`, `owo_ctl`, subprocess spawning, `#[path]`, or `unsafe` anywhere under `src/core/number/`. Enforced by `tests/critical_path_isolation.rs`.
