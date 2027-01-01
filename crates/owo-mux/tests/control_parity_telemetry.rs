@@ -1200,7 +1200,6 @@ fn tier5_isolated_hub_cli_mcp_and_mux_telemetry_parity() -> TestResult {
                 Ok(!guard.shell().has_explicit_session_telemetry("t5-pi-mux"))
             })?;
 
-            // Close Monitor via Esc, verify Closed, then re-open by clicking the 0-gauge bar.
             let press_esc = json!({
                 "surface": "mux",
                 "events": [serde_json::to_value(InjectEvent::KeyTap {

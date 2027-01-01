@@ -541,7 +541,6 @@ fn telemetry_strip_agent_only_gauges_clean_shell_and_thresholds() -> TestResult 
     assert_eq!(agent_labels, vec!["CTX", "5H", "7D"]);
     assert_eq!(agent_values, vec!["34%", "28%", "46%"]);
 
-    // Verify split left muted label + right bold value + 3px bar height + equal column widths
     let ctx_lbl = scene_agent
         .texts
         .iter()
@@ -559,7 +558,6 @@ fn telemetry_strip_agent_only_gauges_clean_shell_and_thresholds() -> TestResult 
     assert_eq!(ctx_val.color, fun_theme.tokens.text);
     assert!(ctx_val.bold);
 
-    // Verify agent gauge tones: CTX = accent, 5H/7D = ok; zero host CPU/RAM/SSD fills
     assert_eq!(
         find_color(&scene_agent, "telemetry_fill_ctx"),
         Some(fun_theme.tokens.accent)
@@ -750,7 +748,6 @@ fn telemetry_strip_agent_only_gauges_clean_shell_and_thresholds() -> TestResult 
         Some(boring_theme.tokens.ok)
     );
 
-    // Negative PACE warn (-8%) and err (-15%) sign + fill colors.
     for (delta, expected_text, expected_color) in [
         (-8_i16, "-8%", boring_theme.tokens.warn),
         (-15_i16, "-15%", boring_theme.tokens.err),
@@ -1557,7 +1554,6 @@ fn telemetry_strip_never_renders_host_cpu_ram_ssd_gauges() -> TestResult {
     let expected_tele = telemetry_frame_rect(pane);
 
     for theme in [&minimal_theme, &pixel_theme] {
-        // Plain shell with populated non-zero host metrics: 0 gauges, frame + hit rect intact.
         let mut shell_term = TerminalSession::new_empty("host-omitted-shell", 80, 24)?;
         shell_term.set_telemetry(TelemetryStripData {
             ctx_pct: None,
@@ -1622,7 +1618,6 @@ fn telemetry_strip_never_renders_host_cpu_ram_ssd_gauges() -> TestResult {
             );
         }
 
-        // Agent session with populated host + agent metrics: only agent gauges, zero host gauges.
         let mut agent_term = TerminalSession::new_empty("host-omitted-agent", 80, 24)?;
         agent_term.set_telemetry(TelemetryStripData {
             ctx_pct: Some(41),
