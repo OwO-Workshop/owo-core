@@ -3,11 +3,11 @@ import Foundation
 /// Configuration for `StreamingSilenceChunker` controlling rolling background audio splits.
 public struct StreamingSilenceChunkerConfig: Sendable, Equatable {
     /// Minimum buffered duration before a silence valley may emit a chunk (prevents splitting short utterances).
-    public static let defaultMinChunkDurationSec: Double = 15.0
+    public static let defaultMinChunkDurationSec: Double = 6.0
     /// Consecutive low-RMS silence required to cut a completed chunk after `minChunkDurationSec`.
     public static let defaultSilenceValleyDurationSec: Double = 0.40
-    /// Hard upper bound for pause-free continuous speech so background ASR never falls behind real time.
-    public static let defaultMaxChunkDurationSec: Double = 35.0
+    /// Hard upper bound (`<= AudioChunker.maxChunkSec = 28.0`) so background ASR never double-chunks or lags real time.
+    public static let defaultMaxChunkDurationSec: Double = 26.0
     /// Trailing search window used to pick the lowest-RMS split point on a hard-cap cut.
     public static let defaultHardSplitSearchWindowSec: Double = 5.0
     /// RMS analysis frame duration used when scanning for a lowest-RMS split point.
@@ -171,7 +171,7 @@ public struct StreamingSilenceChunker: Sendable, Equatable {
     }
 
     /// Returns `true` if any 50 ms micro-window (or the full slice when shorter) reaches `threshold` RMS.
-    /// Avoids diluting brief valid words inside 15–35 s silence-padded chunks.
+    /// Avoids diluting brief valid words inside 6–26 s silence-padded chunks.
     public static func containsSpeech(
         samples: [Float],
         sampleRateHz: Int,

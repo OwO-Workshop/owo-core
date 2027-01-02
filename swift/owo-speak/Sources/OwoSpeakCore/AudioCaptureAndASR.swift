@@ -1,6 +1,7 @@
 import Accelerate
 @preconcurrency import AVFoundation
 import CoreML
+import Darwin
 import Foundation
 @preconcurrency import Speech
 
@@ -97,10 +98,22 @@ public enum VoiceActivityDetector {
     private static let fftLog2N: vDSP_Length = 10
     private static let fftSize: Int = 1_024
     private static let sharedFFTSetup = FFTSetupBox(log2N: fftLog2N)
+    private static let fullHannWindow: (weights: [Float], powerSum: Double) = {
+        let n = fftSize
+        let invDenom = Float(max(1, n - 1))
+        var weights = [Float](repeating: 0.0, count: n)
+        var powerSum = 0.0
+        for i in 0..<n {
+            let w = 0.5 * (1.0 - cos((2.0 * Float.pi * Float(i)) / invDenom))
+            weights[i] = w
+            powerSum += Double(w) * Double(w)
+        }
+        return (weights, powerSum)
+    }()
 
     /// Extracts 8 voice-range perceptual dB (`-60 dB..-14 dB` -> `0..1`, gamma `0.75`) spectral bands
-    /// via full-band Parseval integration on a 1024-point Hann-windowed real FFT (`vDSP_fft_zrip`)
-    /// over the latest 1024 samples without altering the caller's PCM samples.
+    /// via full-band Parseval integration on overlapping 1024-point Hann-windowed real FFTs (`vDSP_fft_zrip`)
+    /// covering the full callback buffer (preserving exact single-window calibration for `<= 1024` samples).
     public static func extractVisualBands8(samples: [Float], sampleRateHz: Int) -> [Float] {
         guard samples.count >= 8, sampleRateHz >= 8_000, let fftSetup = sharedFFTSetup.setup else {
             return [Float](repeating: 0.0, count: 8)
@@ -108,60 +121,95 @@ public enum VoiceActivityDetector {
 
         let n = fftSize
         let halfN = n / 2
-        let windowCount = min(samples.count, n)
-        let startIdx = samples.count - windowCount
-        let invDenom = Float(max(1, windowCount - 1))
-
-        var windowed = [Float](repeating: 0.0, count: n)
-        var windowPowerSum: Double = 0.0
-        for i in 0..<windowCount {
-            let raw = samples[startIdx + i]
-            let s = raw.isFinite ? raw : 0.0
-            let w = 0.5 * (1.0 - cos((2.0 * Float.pi * Float(i)) / invDenom))
-            windowed[i] = s * w
-            windowPowerSum += Double(w) * Double(w)
-        }
-        guard windowPowerSum > 1e-9 else {
-            return [Float](repeating: 0.0, count: 8)
-        }
-
-        var real = [Float](repeating: 0.0, count: halfN)
-        var imag = [Float](repeating: 0.0, count: halfN)
-        for j in 0..<halfN {
-            real[j] = windowed[2 * j]
-            imag[j] = windowed[2 * j + 1]
-        }
-
-        var magSq = [Float](repeating: 0.0, count: halfN)
-        real.withUnsafeMutableBufferPointer { realBuf in
-            imag.withUnsafeMutableBufferPointer { imagBuf in
-                guard let realBase = realBuf.baseAddress, let imagBase = imagBuf.baseAddress else { return }
-                var split = DSPSplitComplex(realp: realBase, imagp: imagBase)
-                vDSP_fft_zrip(fftSetup, &split, 1, fftLog2N, FFTDirection(FFT_FORWARD))
-                vDSP_zvmags(&split, 1, &magSq, 1, vDSP_Length(halfN))
-            }
-        }
-
-        // `vDSP_fft_zrip` scales DFT bins by 2x, so one-sided Parseval RMS-squared per bin k is:
-        // `magSq[k] / (2 * N * sum(w^2))`.
-        let parsevalScale = 1.0 / (2.0 * Double(n) * windowPowerSum)
         let binHz = Double(sampleRateHz) / Double(n)
-        let minDb = -60.0
-        let maxDb = -14.0
-        let dbSpan = maxDb - minDb
-
-        var out = [Float](repeating: 0.0, count: 8)
-        for (bandIdx, range) in voiceBandEdgesHz.enumerated() {
+        let bandBinRanges: [(lo: Int, hi: Int)] = voiceBandEdgesHz.map { range in
             let loBin = max(1, Int(floor(range.low / binHz)))
             let rawHiBin = Int(floor(range.high / binHz))
             let hiBin = min(halfN, max(loBin + 1, rawHiBin))
-            guard loBin < halfN, loBin < hiBin else { continue }
+            return (loBin, hiBin)
+        }
 
-            var bandEnergy = 0.0
-            for bin in loBin..<hiBin {
-                bandEnergy += Double(magSq[bin]) * parsevalScale
+        var windowed = [Float](repeating: 0.0, count: n)
+        var real = [Float](repeating: 0.0, count: halfN)
+        var imag = [Float](repeating: 0.0, count: halfN)
+        var magSq = [Float](repeating: 0.0, count: halfN)
+        var peakBandEnergy = [Double](repeating: 0.0, count: 8)
+
+        func accumulateWindow(startIdx: Int, windowCount: Int, usePrecomputedHann: Bool) {
+            let windowPowerSum: Double
+            if usePrecomputedHann {
+                let weights = fullHannWindow.weights
+                for i in 0..<n {
+                    let raw = samples[startIdx + i]
+                    let s = raw.isFinite ? raw : 0.0
+                    windowed[i] = s * weights[i]
+                }
+                windowPowerSum = fullHannWindow.powerSum
+            } else {
+                let invDenom = Float(max(1, windowCount - 1))
+                var powerSum = 0.0
+                for i in 0..<windowCount {
+                    let raw = samples[startIdx + i]
+                    let s = raw.isFinite ? raw : 0.0
+                    let w = 0.5 * (1.0 - cos((2.0 * Float.pi * Float(i)) / invDenom))
+                    windowed[i] = s * w
+                    powerSum += Double(w) * Double(w)
+                }
+                windowPowerSum = powerSum
             }
-            let bandRMS = sqrt(max(0.0, bandEnergy))
+            guard windowPowerSum > 1e-9 else { return }
+
+            for j in 0..<halfN {
+                real[j] = windowed[2 * j]
+                imag[j] = windowed[2 * j + 1]
+            }
+
+            real.withUnsafeMutableBufferPointer { realBuf in
+                imag.withUnsafeMutableBufferPointer { imagBuf in
+                    guard let realBase = realBuf.baseAddress, let imagBase = imagBuf.baseAddress else { return }
+                    var split = DSPSplitComplex(realp: realBase, imagp: imagBase)
+                    vDSP_fft_zrip(fftSetup, &split, 1, fftLog2N, FFTDirection(FFT_FORWARD))
+                    vDSP_zvmags(&split, 1, &magSq, 1, vDSP_Length(halfN))
+                }
+            }
+
+            // `vDSP_fft_zrip` scales DFT bins by 2x, so one-sided Parseval RMS-squared per bin k is:
+            // `magSq[k] / (2 * N * sum(w^2))`.
+            let parsevalScale = 1.0 / (2.0 * Double(n) * windowPowerSum)
+            for bandIdx in 0..<bandBinRanges.count {
+                let (loBin, hiBin) = bandBinRanges[bandIdx]
+                guard loBin < halfN, loBin < hiBin else { continue }
+                var bandEnergy = 0.0
+                for bin in loBin..<hiBin {
+                    bandEnergy += Double(magSq[bin]) * parsevalScale
+                }
+                if bandEnergy > peakBandEnergy[bandIdx] {
+                    peakBandEnergy[bandIdx] = bandEnergy
+                }
+            }
+        }
+
+        if samples.count <= n {
+            accumulateWindow(startIdx: 0, windowCount: samples.count, usePrecomputedHann: samples.count == n)
+        } else {
+            // Slide 50%-overlapped 1024-sample Hann windows across the full tap buffer (bounded for huge inputs)
+            // and always cover the trailing 1024 samples so short syllables anywhere in the callback animate the meter.
+            let lastStart = samples.count - n
+            let hop = max(n / 2, lastStart / 63)
+            var offset = 0
+            while offset < lastStart {
+                accumulateWindow(startIdx: offset, windowCount: n, usePrecomputedHann: true)
+                offset += hop
+            }
+            accumulateWindow(startIdx: lastStart, windowCount: n, usePrecomputedHann: true)
+        }
+
+        let minDb = -60.0
+        let maxDb = -14.0
+        let dbSpan = maxDb - minDb
+        var out = [Float](repeating: 0.0, count: 8)
+        for bandIdx in 0..<8 {
+            let bandRMS = sqrt(max(0.0, peakBandEnergy[bandIdx]))
             guard bandRMS > 1e-6 else {
                 out[bandIdx] = 0.0
                 continue
@@ -497,37 +545,22 @@ private final class LiveAVAudioEngineDriver: AudioCaptureEngineDriver, @unchecke
 
         // Passing `format: nil` adopts bus 0's native format without risking a format-mismatch ObjC exception on device switch.
         input.installTap(onBus: 0, bufferSize: 1_024, format: nil) { buffer, _ in
-            guard let channelData = buffer.floatChannelData else { return }
-            let count = Int(buffer.frameLength)
-            guard count > 0 else { return }
-            let channelCount = Int(buffer.format.channelCount)
-            let samples: [Float]
-            if buffer.format.isInterleaved && channelCount > 1 {
-                let raw = UnsafeBufferPointer(start: channelData[0], count: count * channelCount)
-                var mono = [Float]()
-                mono.reserveCapacity(count)
-                for idx in 0..<count {
-                    mono.append(raw[idx * channelCount])
-                }
-                samples = mono
-            } else {
-                samples = Array(UnsafeBufferPointer(start: channelData[0], count: count))
-            }
+            let samples = AVAudioEngineCaptureSource.extractMonoSamples(from: buffer)
+            guard !samples.isEmpty else { return }
             let bufferRate = buffer.format.sampleRate > 0 ? Int(buffer.format.sampleRate.rounded()) : sampleRate
             onBuffer(samples, bufferRate)
         }
         isTapInstalled = true
 
-        if !isPrepared {
-            audioEngine.prepare()
-            isPrepared = true
-        }
+        // Always prepare after installing the tap (including warm reuse) so the graph updates its tap connection before start.
+        audioEngine.prepare()
+        isPrepared = true
         try audioEngine.start()
         return sampleRate
     }
 }
 
-/// One-shot generation-guarded idle eviction timer slot (must be mutated only under its owner's lock).
+/// One-shot generation-guarded timer slot (must be mutated only under its owner's lock).
 private struct IdleTimerSlot {
     private var timer: DispatchSourceTimer?
     private(set) var generation: UInt64 = 0
@@ -542,6 +575,7 @@ private struct IdleTimerSlot {
     mutating func schedule(
         delaySeconds: TimeInterval,
         queue: DispatchQueue,
+        maxLeewayMs: Int = 500,
         handler: @escaping @Sendable (_ expectedGeneration: UInt64) -> Void
     ) -> DispatchSourceTimer? {
         let previous = cancel()
@@ -550,7 +584,9 @@ private struct IdleTimerSlot {
         }
         // Clamp finite delay to 24h in Double before Int conversion to prevent Double->Int overflow traps.
         let safeDelay = min(delaySeconds, 86_400.0)
-        let leewayMs = Int(min(500.0, max(10.0, safeDelay * 100.0)))
+        let boundedMaxLeeway = Double(max(1, maxLeewayMs))
+        let minLeeway = min(10.0, boundedMaxLeeway)
+        let leewayMs = Int(min(boundedMaxLeeway, max(minLeeway, safeDelay * 100.0)))
         let expectedGen = generation
         let next = DispatchSource.makeTimerSource(queue: queue)
         next.schedule(
@@ -569,38 +605,56 @@ private struct IdleTimerSlot {
 
 /// Live macOS `AVAudioEngine` microphone capture source (only started in live non-headless capture).
 public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Sendable {
-    // shortcut: fixed 150 ms stop flush blocks caller/engineLock; replace with tap-timestamp drain if sub-50 ms stop latency becomes critical.
-    public static let defaultStopFlushGraceSeconds: TimeInterval = 0.15
+    // shortcut: bounded 50 ms stop flush waking on first trailing tap, replace with tap-timestamp drain if AUHAL trailing syllables ever clip.
+    public static let defaultStopFlushGraceSeconds: TimeInterval = 0.05
     public static let defaultIdleEvictionSeconds: TimeInterval = 60.0
+    /// Coalesce delay before restarting `AVAudioEngine` after a mid-capture configuration change burst.
+    public static let defaultMidCaptureRecoveryDelaySeconds: TimeInterval = 0.05
+    /// Maximum consecutive mid-capture route-change restart attempts before failing closed (reset after sustained healthy audio).
+    public static let defaultMaxMidCaptureRecoveryAttempts: Int = 5
+    private static let healthyFramesToResetRecoveryBudget: Int = 5
 
     private static let deliveryQueueKey = DispatchSpecificKey<UInt8>()
     private let engineLock = NSLock()
     private let lock = NSLock()
     private let deliveryQueue: DispatchQueue
     private let evictionQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.audio-idle-evict", qos: .utility)
+    private let recoveryQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.audio-route-recovery", qos: .userInitiated)
     private let driver: any AudioCaptureEngineDriver
     private let stopFlushGraceSeconds: TimeInterval
     private let idleEvictionSeconds: TimeInterval
+    private let midCaptureRecoveryDelaySeconds: TimeInterval
+    private let maxMidCaptureRecoveryAttempts: Int
     private var capturedSamples: [Float] = []
     private var _lastCapturedSampleRateHz: Int = 16_000
+    private var sessionSampleRateHz: Int = 0
     private var sessionID: UInt64 = 0
     private var isCapturing = false
     private var isPrepared = false
     private var needsReset = false
+    private var activeFrameHandler: (@Sendable (AudioFrame) -> Void)?
+    private var stopFlushWaiter: DispatchSemaphore?
+    private var midCaptureRecoveryAttempts: Int = 0
+    private var healthyFramesSinceRecovery: Int = 0
     private var idleTimer = IdleTimerSlot()
+    private var recoveryTimer = IdleTimerSlot()
 
     public convenience init() {
         self.init(
             driver: LiveAVAudioEngineDriver(),
             stopFlushGraceSeconds: Self.defaultStopFlushGraceSeconds,
-            idleEvictionSeconds: Self.defaultIdleEvictionSeconds
+            idleEvictionSeconds: Self.defaultIdleEvictionSeconds,
+            midCaptureRecoveryDelaySeconds: Self.defaultMidCaptureRecoveryDelaySeconds,
+            maxMidCaptureRecoveryAttempts: Self.defaultMaxMidCaptureRecoveryAttempts
         )
     }
 
     internal init(
         driver: any AudioCaptureEngineDriver,
         stopFlushGraceSeconds: TimeInterval = defaultStopFlushGraceSeconds,
-        idleEvictionSeconds: TimeInterval = defaultIdleEvictionSeconds
+        idleEvictionSeconds: TimeInterval = defaultIdleEvictionSeconds,
+        midCaptureRecoveryDelaySeconds: TimeInterval = defaultMidCaptureRecoveryDelaySeconds,
+        maxMidCaptureRecoveryAttempts: Int = defaultMaxMidCaptureRecoveryAttempts
     ) {
         let queue = DispatchQueue(label: "dev.owo-workshop.owo-speak.audio-delivery")
         queue.setSpecific(key: Self.deliveryQueueKey, value: 1)
@@ -608,17 +662,198 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
         self.driver = driver
         self.stopFlushGraceSeconds = max(0.0, stopFlushGraceSeconds)
         self.idleEvictionSeconds = idleEvictionSeconds.isFinite ? max(0.0, idleEvictionSeconds) : 0.0
+        self.midCaptureRecoveryDelaySeconds = midCaptureRecoveryDelaySeconds.isFinite
+            ? max(0.0, midCaptureRecoveryDelaySeconds)
+            : Self.defaultMidCaptureRecoveryDelaySeconds
+        self.maxMidCaptureRecoveryAttempts = max(0, maxMidCaptureRecoveryAttempts)
         driver.setConfigurationChangeHandler { [weak self] in
             // Mark lazily without touching engineLock or deallocating AVAudioEngine on CoreAudio's notification thread.
-            self?.lock.withLock { self?.needsReset = true }
+            guard let self else { return }
+            let scheduled: (DispatchSourceTimer?, UInt64?) = self.lock.withLock {
+                self.needsReset = true
+                guard self.isCapturing,
+                      self.midCaptureRecoveryAttempts < self.maxMidCaptureRecoveryAttempts
+                else {
+                    return (nil, nil)
+                }
+                return self.scheduleMidCaptureRecoveryLocked(expectedSession: self.sessionID)
+            }
+            self.dispatchScheduledRecovery(scheduled)
         }
     }
 
     deinit {
-        let timer = lock.withLock { idleTimer.cancel() }
+        let (timer, recTimer): (DispatchSourceTimer?, DispatchSourceTimer?) = lock.withLock {
+            (idleTimer.cancel(), recoveryTimer.cancel())
+        }
         timer?.cancel()
+        recTimer?.cancel()
         _ = stopCaptureInternal(flushTrailingAudio: false, scheduleIdleEviction: false)
         driver.reset()
+    }
+
+    /// Linearly resamples mono PCM when a mid-capture route switch changes hardware sample rate
+    /// (e.g., AirPods 48 kHz A2DP -> 16 kHz HFP) so one capture session never mixes mismatched sample rates.
+    internal static func resampleLinear(_ samples: [Float], fromRateHz: Int, toRateHz: Int) -> [Float] {
+        guard !samples.isEmpty,
+              fromRateHz >= 8_000, toRateHz >= 8_000,
+              fromRateHz != toRateHz
+        else {
+            return samples
+        }
+        let ratio = Double(fromRateHz) / Double(toRateHz)
+        let outputCount = max(1, Int((Double(samples.count) * Double(toRateHz) / Double(fromRateHz)).rounded()))
+        guard samples.count > 1 else {
+            return [Float](repeating: samples[0].isFinite ? samples[0] : 0.0, count: outputCount)
+        }
+        let maxIndex = samples.count - 1
+        var out = [Float]()
+        out.reserveCapacity(outputCount)
+        for i in 0..<outputCount {
+            let srcPos = Double(i) * ratio
+            let lo = min(maxIndex, Int(srcPos))
+            let hi = min(maxIndex, lo + 1)
+            let frac = Float(srcPos - Double(lo))
+            let s0 = samples[lo].isFinite ? samples[lo] : 0.0
+            let s1 = samples[hi].isFinite ? samples[hi] : 0.0
+            out.append(s0 + (s1 - s0) * frac)
+        }
+        return out
+    }
+
+    /// Extracts mono Float32 samples from Float32, Int16, or Int32 PCM tap buffers (interleaved or non-interleaved),
+    /// selecting the highest AC-variance channel when `channelCount > 1` so channel 1+ mics work without DC-offset bias.
+    internal static func extractMonoSamples(from buffer: AVAudioPCMBuffer) -> [Float] {
+        let count = Int(buffer.frameLength)
+        guard count > 0 else { return [] }
+        let channelCount = max(1, Int(buffer.format.channelCount))
+        let isInterleaved = buffer.format.isInterleaved
+        let bufferList = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+        guard !bufferList.isEmpty else { return [] }
+
+        if let floatData = buffer.floatChannelData {
+            return extractBestChannel(
+                channelData: floatData,
+                frameCount: count,
+                channelCount: channelCount,
+                isInterleaved: isInterleaved,
+                bufferList: bufferList
+            ) { raw in
+                raw.isFinite ? raw : 0.0
+            }
+        }
+        if let int16Data = buffer.int16ChannelData {
+            let scale: Float = 1.0 / 32_768.0
+            return extractBestChannel(
+                channelData: int16Data,
+                frameCount: count,
+                channelCount: channelCount,
+                isInterleaved: isInterleaved,
+                bufferList: bufferList
+            ) { raw in
+                min(max(Float(raw) * scale, -1.0), 1.0)
+            }
+        }
+        if let int32Data = buffer.int32ChannelData {
+            let scale: Double = 1.0 / 2_147_483_648.0
+            return extractBestChannel(
+                channelData: int32Data,
+                frameCount: count,
+                channelCount: channelCount,
+                isInterleaved: isInterleaved,
+                bufferList: bufferList
+            ) { raw in
+                min(max(Float(Double(raw) * scale), -1.0), 1.0)
+            }
+        }
+        return []
+    }
+
+    private static func extractBestChannel<Sample>(
+        channelData: UnsafePointer<UnsafeMutablePointer<Sample>>,
+        frameCount: Int,
+        channelCount: Int,
+        isInterleaved: Bool,
+        bufferList: UnsafeMutableAudioBufferListPointer,
+        convert: (Sample) -> Float
+    ) -> [Float] {
+        let sampleStride = MemoryLayout<Sample>.stride
+        let invCount = 1.0 / Double(frameCount)
+        if isInterleaved && channelCount > 1 {
+            let (totalSamples, overflow1) = frameCount.multipliedReportingOverflow(by: channelCount)
+            let (requiredBytes, overflow2) = totalSamples.multipliedReportingOverflow(by: sampleStride)
+            guard !overflow1, !overflow2,
+                  bufferList[0].mData != nil,
+                  Int(bufferList[0].mDataByteSize) >= requiredBytes
+            else {
+                return []
+            }
+            let raw = UnsafeBufferPointer(start: channelData[0], count: totalSamples)
+            var sums = [Double](repeating: 0.0, count: channelCount)
+            for idx in 0..<frameCount {
+                let base = idx * channelCount
+                for ch in 0..<channelCount {
+                    sums[ch] += Double(convert(raw[base + ch]))
+                }
+            }
+            let means = sums.map { $0 * invCount }
+            var acEnergies = [Double](repeating: 0.0, count: channelCount)
+            for idx in 0..<frameCount {
+                let base = idx * channelCount
+                for ch in 0..<channelCount {
+                    let centered = Double(convert(raw[base + ch])) - means[ch]
+                    acEnergies[ch] += centered * centered
+                }
+            }
+            var bestChannel = 0
+            for ch in 1..<channelCount where acEnergies[ch] > acEnergies[bestChannel] {
+                bestChannel = ch
+            }
+            var mono = [Float]()
+            mono.reserveCapacity(frameCount)
+            for idx in 0..<frameCount {
+                mono.append(convert(raw[idx * channelCount + bestChannel]))
+            }
+            return mono
+        }
+
+        let availableChannels = min(channelCount, bufferList.count)
+        let (requiredBytes, overflow) = frameCount.multipliedReportingOverflow(by: sampleStride)
+        guard availableChannels >= 1, !overflow else { return [] }
+
+        var bestChannel = -1
+        var bestAcEnergy = -1.0
+        for ch in 0..<availableChannels {
+            guard bufferList[ch].mData != nil, Int(bufferList[ch].mDataByteSize) >= requiredBytes else { continue }
+            if availableChannels == 1 {
+                bestChannel = ch
+                break
+            }
+            let ptr = UnsafeBufferPointer(start: channelData[ch], count: frameCount)
+            var sum = 0.0
+            for idx in 0..<frameCount {
+                sum += Double(convert(ptr[idx]))
+            }
+            let mean = sum * invCount
+            var acEnergy = 0.0
+            for idx in 0..<frameCount {
+                let centered = Double(convert(ptr[idx])) - mean
+                acEnergy += centered * centered
+            }
+            if acEnergy > bestAcEnergy {
+                bestAcEnergy = acEnergy
+                bestChannel = ch
+            }
+        }
+        guard bestChannel >= 0 else { return [] }
+
+        let ptr = UnsafeBufferPointer(start: channelData[bestChannel], count: frameCount)
+        var mono = [Float]()
+        mono.reserveCapacity(frameCount)
+        for idx in 0..<frameCount {
+            mono.append(convert(ptr[idx]))
+        }
+        return mono
     }
 
     public var lastCapturedSampleRateHz: Int {
@@ -665,6 +900,150 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
         }
     }
 
+    private func scheduleMidCaptureRecoveryLocked(expectedSession: UInt64) -> (DispatchSourceTimer?, UInt64?) {
+        guard midCaptureRecoveryDelaySeconds > 0 else {
+            return (recoveryTimer.cancel(), expectedSession)
+        }
+        let prev = recoveryTimer.schedule(
+            delaySeconds: midCaptureRecoveryDelaySeconds,
+            queue: recoveryQueue,
+            maxLeewayMs: 25
+        ) { [weak self] expectedGen in
+            self?.recoverMidCaptureIfNeeded(expectedSession: expectedSession, expectedGeneration: expectedGen)
+        }
+        return (prev, nil)
+    }
+
+    private func dispatchScheduledRecovery(_ scheduled: (prevTimer: DispatchSourceTimer?, immediateSession: UInt64?)) {
+        scheduled.prevTimer?.cancel()
+        if let sid = scheduled.immediateSession {
+            recoveryQueue.async { [weak self] in
+                self?.recoverMidCaptureIfNeeded(expectedSession: sid, expectedGeneration: nil)
+            }
+        }
+    }
+
+    private func makeTapBufferHandler(
+        activeSession: UInt64,
+        onFrame: @escaping @Sendable (AudioFrame) -> Void
+    ) -> @Sendable ([Float], Int) -> Void {
+        { [weak self] samples, bufferRate in
+            guard let self else { return }
+            // Keep CoreAudio real-time thread lock/I/O-free by handing samples to the serial delivery queue.
+            self.deliveryQueue.async {
+                let targetRate: Int? = self.lock.withLock {
+                    guard self.sessionID == activeSession else { return nil }
+                    if self.sessionSampleRateHz == 0 {
+                        self.sessionSampleRateHz = bufferRate >= 8_000 ? bufferRate : self._lastCapturedSampleRateHz
+                    }
+                    if self.midCaptureRecoveryAttempts > 0 {
+                        self.healthyFramesSinceRecovery += 1
+                        if self.healthyFramesSinceRecovery >= Self.healthyFramesToResetRecoveryBudget {
+                            self.midCaptureRecoveryAttempts = 0
+                            self.healthyFramesSinceRecovery = 0
+                        }
+                    }
+                    return self.sessionSampleRateHz
+                }
+                guard let targetRate else { return }
+                let effectiveRate = bufferRate >= 8_000 ? bufferRate : targetRate
+                let normalizedSamples = (effectiveRate != targetRate)
+                    ? Self.resampleLinear(samples, fromRateHz: effectiveRate, toRateHz: targetRate)
+                    : samples
+                let isCurrentSession: Bool = self.lock.withLock {
+                    guard self.sessionID == activeSession else { return false }
+                    self._lastCapturedSampleRateHz = targetRate
+                    self.capturedSamples.append(contentsOf: normalizedSamples)
+                    return true
+                }
+                guard isCurrentSession else { return }
+                let vad = VoiceActivityDetector.analyze(samples: normalizedSamples)
+                // 8-band voice-range perceptual dB spectrum animates the pill expressively without altering PCM sent to ASR.
+                let visualBands8 = VoiceActivityDetector.extractVisualBands8(
+                    samples: normalizedSamples,
+                    sampleRateHz: targetRate
+                )
+                let visualBands32 = VoiceActivityDetector.expandBands8To32(visualBands8)
+                onFrame(AudioFrame(
+                    samples: normalizedSamples,
+                    sampleRateHz: targetRate,
+                    rmsBands: visualBands32,
+                    speechDetected: vad.speechDetected
+                ))
+            }
+            // Wake stopCaptureInternal early if it is waiting for an in-flight trailing tap buffer.
+            let flushWaiter: DispatchSemaphore? = self.lock.withLock {
+                guard self.sessionID == activeSession, let waiter = self.stopFlushWaiter else { return nil }
+                self.stopFlushWaiter = nil
+                return waiter
+            }
+            flushWaiter?.signal()
+        }
+    }
+
+    /// Auto-recovers from mid-capture `.AVAudioEngineConfigurationChange` (e.g. Bluetooth A2DP->HFP route switches)
+    /// while preserving `capturedSamples` and `sessionID`, bounded by `maxMidCaptureRecoveryAttempts`.
+    private func recoverMidCaptureIfNeeded(expectedSession: UInt64, expectedGeneration: UInt64?) {
+        let retryDispatch: (DispatchSourceTimer?, UInt64?) = engineLock.withLock {
+            let snapshot: (onFrame: (@Sendable (AudioFrame) -> Void), attempt: Int)? = lock.withLock {
+                guard isCapturing, sessionID == expectedSession, needsReset else {
+                    return nil
+                }
+                if let expectedGeneration, recoveryTimer.generation != expectedGeneration {
+                    return nil
+                }
+                guard midCaptureRecoveryAttempts < maxMidCaptureRecoveryAttempts,
+                      let handler = activeFrameHandler
+                else {
+                    return nil
+                }
+                midCaptureRecoveryAttempts += 1
+                healthyFramesSinceRecovery = 0
+                needsReset = false
+                isPrepared = false
+                return (handler, midCaptureRecoveryAttempts)
+            }
+            guard let (onFrame, attempt) = snapshot else {
+                return (nil, nil)
+            }
+
+            driver.reset()
+            do {
+                let sampleRate = try driver.start(
+                    onBuffer: makeTapBufferHandler(activeSession: expectedSession, onFrame: onFrame)
+                )
+                return lock.withLock {
+                    guard isCapturing, sessionID == expectedSession else { return (nil, nil) }
+                    if sessionSampleRateHz == 0, sampleRate >= 8_000 {
+                        sessionSampleRateHz = sampleRate
+                        _lastCapturedSampleRateHz = sampleRate
+                    }
+                    isPrepared = true
+                    if needsReset, midCaptureRecoveryAttempts < maxMidCaptureRecoveryAttempts {
+                        return scheduleMidCaptureRecoveryLocked(expectedSession: expectedSession)
+                    }
+                    return (nil, nil)
+                }
+            } catch {
+                driver.reset()
+                let msg = "[owo-speak] WARNING: AVAudioEngine mid-capture route recovery failed (attempt \(attempt)/\(maxMidCaptureRecoveryAttempts)): \(error)\n"
+                FileHandle.standardError.write(Data(msg.utf8))
+                return lock.withLock {
+                    isPrepared = false
+                    needsReset = true
+                    guard isCapturing,
+                          sessionID == expectedSession,
+                          midCaptureRecoveryAttempts < maxMidCaptureRecoveryAttempts
+                    else {
+                        return (nil, nil)
+                    }
+                    return scheduleMidCaptureRecoveryLocked(expectedSession: expectedSession)
+                }
+            }
+        }
+        dispatchScheduledRecovery(retryDispatch)
+    }
+
     /// Pre-warms the underlying `AVAudioEngine` graph without starting microphone capture (safe when mic is already authorized).
     public func prewarm() {
         engineLock.lock()
@@ -705,18 +1084,25 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
         defer { engineLock.unlock() }
 
         // Detach any prior active capture and bump sessionID so queued delivery blocks from old sessions are ignored.
-        let (wasCapturing, shouldReset, activeSession, prevTimer): (Bool, Bool, UInt64, DispatchSourceTimer?) = lock.withLock {
+        let (wasCapturing, shouldReset, activeSession, prevTimer, prevRecTimer): (Bool, Bool, UInt64, DispatchSourceTimer?, DispatchSourceTimer?) = lock.withLock {
             let prevCapturing = isCapturing
             let prevReset = needsReset
             let cancelled = idleTimer.cancel()
+            let cancelledRecovery = recoveryTimer.cancel()
             isCapturing = false
             needsReset = false
+            activeFrameHandler = nil
+            stopFlushWaiter = nil
+            midCaptureRecoveryAttempts = 0
+            healthyFramesSinceRecovery = 0
+            sessionSampleRateHz = 0
             if prevReset { isPrepared = false }
             sessionID &+= 1
             capturedSamples.removeAll(keepingCapacity: true)
-            return (prevCapturing, prevReset, sessionID, cancelled)
+            return (prevCapturing, prevReset, sessionID, cancelled, cancelledRecovery)
         }
         prevTimer?.cancel()
+        prevRecTimer?.cancel()
 
         if shouldReset {
             driver.reset()
@@ -726,46 +1112,35 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
 
         let sampleRate: Int
         do {
-            sampleRate = try driver.start { [weak self] samples, bufferRate in
-                guard let self else { return }
-                // Keep CoreAudio real-time thread lock/I/O-free by handing samples to the serial delivery queue.
-                self.deliveryQueue.async {
-                    let isCurrentSession: Bool = self.lock.withLock {
-                        guard self.sessionID == activeSession else { return false }
-                        self._lastCapturedSampleRateHz = bufferRate
-                        self.capturedSamples.append(contentsOf: samples)
-                        return true
-                    }
-                    guard isCurrentSession else { return }
-                    let vad = VoiceActivityDetector.analyze(samples: samples)
-                    // 8-band voice-range perceptual dB spectrum animates the pill expressively without altering PCM sent to ASR.
-                    let visualBands8 = VoiceActivityDetector.extractVisualBands8(samples: samples, sampleRateHz: bufferRate)
-                    let visualBands32 = VoiceActivityDetector.expandBands8To32(visualBands8)
-                    onFrame(AudioFrame(
-                        samples: samples,
-                        sampleRateHz: bufferRate,
-                        rmsBands: visualBands32,
-                        speechDetected: vad.speechDetected
-                    ))
-                }
-            }
+            sampleRate = try driver.start(
+                onBuffer: makeTapBufferHandler(activeSession: activeSession, onFrame: onFrame)
+            )
         } catch {
             // Reset cleanly on start failure so no stale warm graph lingers without an eviction timer.
             driver.reset()
             lock.withLock {
                 isPrepared = false
                 isCapturing = false
+                activeFrameHandler = nil
             }
             throw error
         }
 
-        lock.withLock {
+        let midStartRecovery: (DispatchSourceTimer?, UInt64?) = lock.withLock {
             if sampleRate >= 8_000 {
+                sessionSampleRateHz = sampleRate
                 _lastCapturedSampleRateHz = sampleRate
             }
             isPrepared = true
             isCapturing = true
+            activeFrameHandler = onFrame
+            // Handle a route switch notification that raced during driver.start().
+            if needsReset, midCaptureRecoveryAttempts < maxMidCaptureRecoveryAttempts {
+                return scheduleMidCaptureRecoveryLocked(expectedSession: activeSession)
+            }
+            return (nil, nil)
         }
+        dispatchScheduledRecovery(midStartRecovery)
     }
 
     public func stopCapture() -> [Float] {
@@ -778,17 +1153,25 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
 
     private func stopCaptureInternal(flushTrailingAudio: Bool, scheduleIdleEviction: Bool) -> [Float] {
         let (stoppedSession, timerToCancel): (UInt64, DispatchSourceTimer?) = engineLock.withLock {
-            let (wasCapturing, sid): (Bool, UInt64) = lock.withLock {
+            let flushWaiter = (flushTrailingAudio && stopFlushGraceSeconds > 0) ? DispatchSemaphore(value: 0) : nil
+            let (wasCapturing, sid, recTimer): (Bool, UInt64, DispatchSourceTimer?) = lock.withLock {
                 let active = isCapturing
                 isCapturing = false
-                return (active, sessionID)
+                activeFrameHandler = nil
+                stopFlushWaiter = active ? flushWaiter : nil
+                let cancelledRecovery = recoveryTimer.cancel()
+                return (active, sessionID, cancelledRecovery)
             }
+            recTimer?.cancel()
 
             var prevTimer: DispatchSourceTimer?
             if wasCapturing {
-                // Allow in-flight CoreAudio tap buffers (~100 ms tap cadence) to land in deliveryQueue before stopping the engine.
-                if flushTrailingAudio, stopFlushGraceSeconds > 0 {
-                    Thread.sleep(forTimeInterval: stopFlushGraceSeconds)
+                // Wait up to stopFlushGraceSeconds for one in-flight tap buffer to land, waking immediately if it arrives.
+                if let flushWaiter {
+                    _ = flushWaiter.wait(timeout: .now() + stopFlushGraceSeconds)
+                    lock.withLock {
+                        stopFlushWaiter = nil
+                    }
                 }
                 let shouldReset: Bool = lock.withLock {
                     let resetFlag = needsReset
@@ -1943,11 +2326,57 @@ public struct AppleTranscriptAccumulator: Sendable, Equatable {
 ///
 /// Never calls `SFSpeechRecognizer.requestAuthorization` so `swift test` and `--headless` never trigger OS TCC.
 public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
+    /// Default lower bound for dynamic per-chunk recognition timeout.
+    public static let defaultMinimumChunkTimeoutSeconds: TimeInterval = 12.0
+    /// Default upper bound for dynamic per-chunk recognition timeout (kept strictly below `SpeakUIActions`'s 30 s RPC timeout).
+    public static let defaultMaximumChunkTimeoutSeconds: TimeInterval = 24.0
+    /// Default stability window after `endAudio()` before completing with the latest non-empty partial when `isFinal` stalls.
+    public static let defaultPostEndAudioQuiescenceSeconds: TimeInterval = 0.65
+    /// Pure-silence / room-floor RMS gate (~-50.5 dBFS) kept well below quiet conversational speech (0.012 RMS).
+    public static let defaultPreASRSilenceRMSThreshold: Float = 0.003
+    private static let maxCachedRecognizers: Int = 8
+
     public let computeUnitsName: String = "appleOnDeviceANE"
     public let timeoutSeconds: TimeInterval
+    /// Stability window after `endAudio()` used to finish stalled `isFinal` chunks cleanly (`0` disables quiescence cutoff).
+    public let postEndAudioQuiescenceSeconds: TimeInterval
 
-    public init(timeoutSeconds: TimeInterval = 15.0) {
-        self.timeoutSeconds = max(1.0, timeoutSeconds)
+    private let cacheLock = NSLock()
+    private var cachedRecognizers: [String: SFSpeechRecognizer] = [:]
+    private let callbackQueue: OperationQueue
+    internal let glossaryCache = CachedGlossaryLoader()
+
+    public init(
+        timeoutSeconds: TimeInterval = AppleOnDeviceASREngine.defaultMinimumChunkTimeoutSeconds,
+        postEndAudioQuiescenceSeconds: TimeInterval = AppleOnDeviceASREngine.defaultPostEndAudioQuiescenceSeconds
+    ) {
+        let safeTimeout = timeoutSeconds.isFinite ? max(1.0, timeoutSeconds) : Self.defaultMinimumChunkTimeoutSeconds
+        let safeQuiescence = (postEndAudioQuiescenceSeconds.isFinite && postEndAudioQuiescenceSeconds >= 0)
+            ? min(postEndAudioQuiescenceSeconds, 10.0)
+            : Self.defaultPostEndAudioQuiescenceSeconds
+        self.timeoutSeconds = safeTimeout
+        self.postEndAudioQuiescenceSeconds = safeQuiescence
+        // Use a dedicated background OperationQueue so Speech callbacks never deadlock OperationQueue.main.
+        let queue = OperationQueue()
+        queue.name = "dev.owo-workshop.owo-speak.speech-asr"
+        queue.maxConcurrentOperationCount = 1
+        self.callbackQueue = queue
+    }
+
+    public func evictIdle() {
+        cacheLock.withLock {
+            cachedRecognizers.removeAll(keepingCapacity: false)
+        }
+        glossaryCache.invalidate()
+    }
+
+    /// Returns `true` if any 50 ms window exceeds the pure-silence room floor (`defaultPreASRSilenceRMSThreshold`).
+    internal static func containsSpeechForASR(samples: [Float], sampleRateHz: Int) -> Bool {
+        StreamingSilenceChunker.containsSpeech(
+            samples: samples,
+            sampleRateHz: sampleRateHz,
+            threshold: defaultPreASRSilenceRMSThreshold
+        )
     }
 
     /// Joins non-empty trimmed chunk/utterance transcripts with single-space separation.
@@ -1976,16 +2405,28 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
         return (first, maxEnd)
     }
 
-    /// Computes dynamic per-chunk recognition timeout `max(15.0, chunkDurationSec * 1.5)` (never flat 12s).
+    /// Computes dynamic per-chunk recognition timeout `max(minTimeout, min(maxTimeout, chunkDurationSec * 1.5))`,
+    /// capped strictly below `SpeakUIActions`'s 30 s RPC timeout by default (`12.0..24.0 s`) while honoring
+    /// explicit caller overrides above `24.0 s` unless `maximumTimeoutSeconds` is explicitly provided.
     public static func perChunkTimeoutSeconds(
         chunkSampleCount: Int,
         sampleRateHz: Int,
-        minimumTimeoutSeconds: TimeInterval = 15.0
+        minimumTimeoutSeconds: TimeInterval = defaultMinimumChunkTimeoutSeconds,
+        maximumTimeoutSeconds: TimeInterval? = nil
     ) -> TimeInterval {
-        let floorSec = max(15.0, minimumTimeoutSeconds)
-        guard sampleRateHz > 0, chunkSampleCount > 0 else { return floorSec }
+        let safeFloor = (minimumTimeoutSeconds.isFinite && minimumTimeoutSeconds > 0)
+            ? minimumTimeoutSeconds
+            : defaultMinimumChunkTimeoutSeconds
+        let safeCap: TimeInterval
+        if let explicitCap = maximumTimeoutSeconds, explicitCap.isFinite, explicitCap > 0 {
+            safeCap = explicitCap
+        } else {
+            safeCap = max(defaultMaximumChunkTimeoutSeconds, safeFloor)
+        }
+        let clampedFloor = min(safeFloor, safeCap)
+        guard sampleRateHz > 0, chunkSampleCount > 0 else { return clampedFloor }
         let chunkDurationSec = Double(chunkSampleCount) / Double(sampleRateHz)
-        return max(floorSec, chunkDurationSec * 1.5)
+        return max(clampedFloor, min(safeCap, chunkDurationSec * 1.5))
     }
 
     /// Converts mono Float32 PCM samples at `sampleRateHz` into an `AVAudioPCMBuffer` (zero OS TCC).
@@ -2024,16 +2465,16 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
         guard !samples.isEmpty else {
             return TranscriptionResult(text: "", language: language, computeUnits: computeUnitsName, confidence: 1.0)
         }
+        // Pre-ASR VAD short-circuit avoids spinning up SFSpeechRecognizer on pure silence / room floor.
+        guard Self.containsSpeechForASR(samples: samples, sampleRateHz: sampleRateHz) else {
+            return TranscriptionResult(text: "", language: language, computeUnits: computeUnitsName, confidence: 1.0)
+        }
         let auth = SFSpeechRecognizer.authorizationStatus()
         guard auth == .authorized else {
             throw AppleASRError.notAuthorized(Self.authorizationStatusName(auth))
         }
         let recognizer = try resolveOnDeviceRecognizer(language: language)
-        // Use a dedicated background OperationQueue so Speech callbacks never deadlock OperationQueue.main.
-        let callbackQueue = OperationQueue()
-        callbackQueue.name = "dev.owo-workshop.owo-speak.speech-asr"
-        callbackQueue.maxConcurrentOperationCount = 1
-        recognizer.queue = callbackQueue
+        let contextualStrings = glossaryCache.load(from: SpeakGlossary.defaultGlossaryURL())
 
         let chunks = AudioChunker.splitAtSilenceValleys(samples: samples, sampleRateHz: Double(sampleRateHz))
         let resolvedLocaleID = recognizer.locale.identifier
@@ -2045,6 +2486,9 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
         var lastEmptyTimeoutSec: TimeInterval?
 
         for (chunkIdx, chunk) in chunks.enumerated() where !chunk.isEmpty {
+            if chunks.count > 1, !Self.containsSpeechForASR(samples: chunk, sampleRateHz: sampleRateHz) {
+                continue
+            }
             let chunkTimeout = Self.perChunkTimeoutSeconds(
                 chunkSampleCount: chunk.count,
                 sampleRateHz: sampleRateHz,
@@ -2056,23 +2500,19 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
                 sliceFrames: sliceFrames,
                 chunkTimeout: chunkTimeout,
                 recognizer: recognizer,
-                callbackQueue: callbackQueue,
-                resolvedLocaleID: resolvedLocaleID,
-                units: units
+                contextualStrings: contextualStrings
             )
 
             switch chunkOutcome {
-            case .completed(let text, let confidence):
+            case .completed(let text, let confidence, _):
                 if !text.isEmpty {
                     chunkTranscripts.append(text)
                     chunkConfidences.append(confidence)
                 }
             case .timedOutEmpty(let waitedSeconds):
                 lastEmptyTimeoutSec = waitedSeconds
-                if VoiceActivityDetector.analyze(samples: chunk).speechDetected {
-                    let msg = "[owo-speak] WARNING: AppleOnDeviceASREngine chunk \(chunkIdx + 1)/\(chunks.count) timed out after \(String(format: "%.1f", waitedSeconds))s with empty transcript on non-silent audio.\n"
-                    FileHandle.standardError.write(Data(msg.utf8))
-                }
+                let msg = "[owo-speak] WARNING: AppleOnDeviceASREngine chunk \(chunkIdx + 1)/\(chunks.count) timed out after \(String(format: "%.1f", waitedSeconds))s with empty transcript on non-silent audio.\n"
+                FileHandle.standardError.write(Data(msg.utf8))
             }
         }
 
@@ -2089,11 +2529,6 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
             computeUnits: units,
             confidence: avgConfidence
         )
-    }
-
-    private enum ChunkRecognitionOutcome {
-        case completed(text: String, confidence: Double)
-        case timedOutEmpty(TimeInterval)
     }
 
     /// Default brief leading silence (~100 ms) prepended to ASR chunks so opening phonemes are not clipped.
@@ -2175,14 +2610,14 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
         sliceFrames: Int,
         chunkTimeout: TimeInterval,
         recognizer: SFSpeechRecognizer,
-        callbackQueue: OperationQueue,
-        resolvedLocaleID: String,
-        units: String
-    ) throws -> ChunkRecognitionOutcome {
-        let request = Self.makeRecognitionRequest()
-
-        let sem = DispatchSemaphore(value: 0)
-        let stateBox = AppleRecognitionStateBox()
+        contextualStrings: [String]
+    ) throws -> AppleChunkRecognitionOutcome {
+        let request = Self.makeRecognitionRequest(contextualStrings: contextualStrings)
+        let chunkDurationSec = sampleRateHz > 0 ? (Double(chunk.count) / Double(sampleRateHz)) : 0.0
+        let waitController = AppleRecognitionWaitController(
+            quiescenceSeconds: postEndAudioQuiescenceSeconds,
+            chunkDurationSec: chunkDurationSec
+        )
 
         let task = recognizer.recognitionTask(with: request) { result, error in
             if let result {
@@ -2196,80 +2631,46 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
                 } else {
                     avgConfidence = segments.reduce(0.0) { $0 + Double($1.confidence) } / Double(segments.count)
                 }
-                stateBox.observe(
+                waitController.observePartial(
                     text: text,
                     firstSegmentTimestamp: timings.firstSegmentTimestamp,
                     maxSegmentEndTime: timings.maxSegmentEndTime,
                     hasMetadata: hasMetadata,
-                    confidence: avgConfidence
+                    confidence: avgConfidence,
+                    isFinal: result.isFinal
                 )
                 if result.isFinal {
-                    let latest = stateBox.latestSnapshot()
-                    if stateBox.finish(.success(TranscriptionResult(
-                        text: latest.text,
-                        language: resolvedLocaleID,
-                        computeUnits: units,
-                        confidence: latest.confidence
-                    ))) {
-                        sem.signal()
-                    }
                     return
                 }
             }
             if let error {
                 let nsErr = error as NSError
-                let desc = error.localizedDescription
-                // Speech.framework emits code 1110 ("No speech detected") for silent audio; return accumulated transcript cleanly.
-                if nsErr.code == 1110 || desc.lowercased().contains("no speech") {
-                    let latest = stateBox.latestSnapshot()
-                    if stateBox.finish(.success(TranscriptionResult(
-                        text: latest.text,
-                        language: resolvedLocaleID,
-                        computeUnits: units,
-                        confidence: latest.confidence
-                    ))) {
-                        sem.signal()
-                    }
-                } else if stateBox.finish(.failure(.recognitionFailed(desc))) {
-                    sem.signal()
-                }
+                waitController.observeError(code: nsErr.code, description: error.localizedDescription)
             }
         }
 
         // Attach the task before feeding silence-padded ~0.25s slices and EOF so early final/error callbacks cannot race.
-        try Self.streamPaddedChunkBuffers(
-            chunk: chunk,
-            sampleRateHz: sampleRateHz,
-            sliceFrames: sliceFrames
-        ) { sliceBuffer in
-            request.append(sliceBuffer)
+        do {
+            try Self.streamPaddedChunkBuffers(
+                chunk: chunk,
+                sampleRateHz: sampleRateHz,
+                sliceFrames: sliceFrames
+            ) { sliceBuffer in
+                request.append(sliceBuffer)
+            }
+        } catch {
+            waitController.cancel()
+            task.cancel()
+            throw error
         }
         request.endAudio()
+        waitController.markEndAudio()
 
-        let waitResult = withExtendedLifetime((recognizer, request, task, callbackQueue)) {
-            sem.wait(timeout: .now() + chunkTimeout)
-        }
-        if waitResult == .timedOut {
-            let latest = stateBox.latestSnapshot()
-            if latest.text.isEmpty {
-                _ = stateBox.finish(.failure(.timeout(chunkTimeout)))
+        return try withExtendedLifetime((recognizer, request, task, callbackQueue)) {
+            try waitController.wait(timeout: chunkTimeout) {
                 task.cancel()
-                return .timedOutEmpty(chunkTimeout)
             }
-            _ = stateBox.finish(.success(TranscriptionResult(
-                text: latest.text,
-                language: resolvedLocaleID,
-                computeUnits: units,
-                confidence: latest.confidence
-            )))
-            task.cancel()
         }
-
-        guard let outcome = stateBox.result else {
-            throw AppleASRError.recognitionFailed("recognition task ended without producing a result")
-        }
-        let res = try outcome.get()
-        return .completed(text: res.text, confidence: res.confidence)
     }
 
     private func resolveOnDeviceRecognizer(language: String) throws -> SFSpeechRecognizer {
@@ -2284,9 +2685,28 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
         candidates.append(Locale.current)
 
         for locale in candidates {
+            let key = Locale.identifier(.icu, from: locale.identifier)
+            // Snapshot under cacheLock and query Speech.framework XPC properties outside the lock so evictIdle never blocks.
+            if let existing = cacheLock.withLock({ cachedRecognizers[key] }) {
+                if existing.supportsOnDeviceRecognition && existing.isAvailable {
+                    return existing
+                }
+                cacheLock.withLock {
+                    if cachedRecognizers[key] === existing {
+                        cachedRecognizers.removeValue(forKey: key)
+                    }
+                }
+            }
             if let recognizer = SFSpeechRecognizer(locale: locale),
                recognizer.supportsOnDeviceRecognition,
                recognizer.isAvailable {
+                recognizer.queue = callbackQueue
+                cacheLock.withLock {
+                    if cachedRecognizers.count >= Self.maxCachedRecognizers {
+                        cachedRecognizers.removeAll(keepingCapacity: false)
+                    }
+                    cachedRecognizers[key] = recognizer
+                }
                 return recognizer
             }
         }
@@ -2304,21 +2724,69 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
     }
 }
 
-private final class AppleRecognitionStateBox: @unchecked Sendable {
+/// Outcome of waiting for one on-device recognition chunk to finish.
+internal enum AppleChunkRecognitionOutcome: Sendable, Equatable {
+    case completed(text: String, confidence: Double, completedByQuiescence: Bool)
+    case timedOutEmpty(TimeInterval)
+}
+
+/// Testable post-`endAudio()` quiescence & timeout state machine for `AppleOnDeviceASREngine`.
+///
+/// Arms the quiescence timer ONLY after `markEndAudio()` AND at least one non-empty partial transcript
+/// has arrived, resetting on forward progress (text, segment timing, metadata, or pause-reset) and using
+/// a wider in-progress window while decoded timestamps lag behind a long chunk's duration.
+internal final class AppleRecognitionWaitController: @unchecked Sendable {
+    private static let quiescenceQueue = DispatchQueue(
+        label: "dev.owo-workshop.owo-speak.asr-quiescence",
+        qos: .userInitiated
+    )
+    static let defaultInProgressQuiescenceSeconds: TimeInterval = 2.5
+
     private let lock = NSLock()
-    private var finished = false
+    private let semaphore = DispatchSemaphore(value: 0)
+    private let quiescenceSeconds: TimeInterval
+    private let inProgressQuiescenceSeconds: TimeInterval
+    private let chunkDurationSec: TimeInterval
+
     private var accumulator = AppleTranscriptAccumulator()
     private var latestConfidence: Double = 1.0
-    private var outcome: Result<TranscriptionResult, AppleASRError>?
+    private var lastObservedCombinedText: String = ""
+    private var lastObservedMaxEndTime: TimeInterval = 0.0
+    private var lastObservedHasMetadata = false
+    private var endAudioCalled = false
+    private var shouldCancelTask = false
+    private var outcome: Result<AppleChunkRecognitionOutcome, AppleASRError>?
+    private var quiescenceTimer = IdleTimerSlot()
 
-    func observe(
+    init(
+        quiescenceSeconds: TimeInterval = AppleOnDeviceASREngine.defaultPostEndAudioQuiescenceSeconds,
+        chunkDurationSec: TimeInterval = 0.0,
+        inProgressQuiescenceSeconds: TimeInterval = defaultInProgressQuiescenceSeconds
+    ) {
+        self.quiescenceSeconds = (quiescenceSeconds.isFinite && quiescenceSeconds > 0)
+            ? min(quiescenceSeconds, 10.0)
+            : 0.0
+        self.chunkDurationSec = (chunkDurationSec.isFinite && chunkDurationSec > 0) ? chunkDurationSec : 0.0
+        self.inProgressQuiescenceSeconds = (inProgressQuiescenceSeconds.isFinite && inProgressQuiescenceSeconds > 0)
+            ? min(inProgressQuiescenceSeconds, 10.0)
+            : Self.defaultInProgressQuiescenceSeconds
+    }
+
+    deinit {
+        let timer = lock.withLock { quiescenceTimer.cancel() }
+        timer?.cancel()
+    }
+
+    func observePartial(
         text: String,
         firstSegmentTimestamp: TimeInterval?,
         maxSegmentEndTime: TimeInterval?,
         hasMetadata: Bool,
-        confidence: Double
+        confidence: Double,
+        isFinal: Bool
     ) {
-        lock.withLock {
+        let (timerToCancel, shouldSignal): (DispatchSourceTimer?, Bool) = lock.withLock {
+            guard outcome == nil else { return (nil, false) }
             accumulator.observe(
                 text: text,
                 firstSegmentTimestamp: firstSegmentTimestamp,
@@ -2328,23 +2796,282 @@ private final class AppleRecognitionStateBox: @unchecked Sendable {
             if !text.isEmpty {
                 latestConfidence = confidence
             }
+            let combined = accumulator.combinedTranscript()
+            if isFinal {
+                return finishLocked(
+                    .success(.completed(text: combined, confidence: latestConfidence, completedByQuiescence: false)),
+                    cancelTask: false
+                )
+            }
+            let textChanged = !combined.isEmpty && combined != lastObservedCombinedText
+            let timingAdvanced = (maxSegmentEndTime ?? 0.0) > lastObservedMaxEndTime + 0.05
+            let metadataFlipped = hasMetadata && !lastObservedHasMetadata
+            let pauseResetObserved = text.isEmpty && !lastObservedCombinedText.isEmpty
+            if textChanged { lastObservedCombinedText = combined }
+            if let maxEnd = maxSegmentEndTime, maxEnd.isFinite, maxEnd > lastObservedMaxEndTime {
+                lastObservedMaxEndTime = maxEnd
+            }
+            if hasMetadata { lastObservedHasMetadata = true }
+            if endAudioCalled,
+               quiescenceSeconds > 0,
+               !combined.isEmpty,
+               (textChanged || timingAdvanced || metadataFlipped || pauseResetObserved)
+            {
+                return (scheduleQuiescenceTimerLocked(), false)
+            }
+            return (nil, false)
+        }
+        timerToCancel?.cancel()
+        if shouldSignal {
+            semaphore.signal()
         }
     }
 
-    func latestSnapshot() -> (text: String, confidence: Double) {
-        lock.withLock { (accumulator.combinedTranscript(), latestConfidence) }
+    func observeError(code: Int, description: String) {
+        let (timerToCancel, shouldSignal): (DispatchSourceTimer?, Bool) = lock.withLock {
+            guard outcome == nil else { return (nil, false) }
+            // Speech.framework emits code 1110 ("No speech detected") for silent audio; return accumulated transcript cleanly.
+            if code == 1110 || description.lowercased().contains("no speech") {
+                return finishLocked(
+                    .success(.completed(
+                        text: accumulator.combinedTranscript(),
+                        confidence: latestConfidence,
+                        completedByQuiescence: false
+                    )),
+                    cancelTask: false
+                )
+            }
+            return finishLocked(.failure(.recognitionFailed(description)), cancelTask: false)
+        }
+        timerToCancel?.cancel()
+        if shouldSignal {
+            semaphore.signal()
+        }
     }
 
-    func finish(_ value: Result<TranscriptionResult, AppleASRError>) -> Bool {
+    func markEndAudio() {
+        let timerToCancel: DispatchSourceTimer? = lock.withLock {
+            guard outcome == nil else { return nil }
+            endAudioCalled = true
+            let combined = accumulator.combinedTranscript()
+            if !combined.isEmpty {
+                lastObservedCombinedText = combined
+                if quiescenceSeconds > 0 {
+                    return scheduleQuiescenceTimerLocked()
+                }
+            }
+            return nil
+        }
+        timerToCancel?.cancel()
+    }
+
+    func cancel() {
+        let (timerToCancel, shouldSignal): (DispatchSourceTimer?, Bool) = lock.withLock {
+            finishLocked(.failure(.recognitionFailed("recognition cancelled")), cancelTask: true)
+        }
+        timerToCancel?.cancel()
+        if shouldSignal {
+            semaphore.signal()
+        }
+    }
+
+    func wait(timeout: TimeInterval, onCancel: () -> Void) throws -> AppleChunkRecognitionOutcome {
+        let safeTimeout = (timeout.isFinite && timeout > 0) ? min(timeout, 3_600.0) : 0.0
+        let waitResult = semaphore.wait(timeout: .now() + safeTimeout)
+        let (timerToCancel, needsCancel, finalOutcome): (
+            DispatchSourceTimer?,
+            Bool,
+            Result<AppleChunkRecognitionOutcome, AppleASRError>?
+        ) = lock.withLock {
+            if waitResult == .timedOut, outcome == nil {
+                let latestText = accumulator.combinedTranscript()
+                let resolved: AppleChunkRecognitionOutcome = latestText.isEmpty
+                    ? .timedOutEmpty(safeTimeout)
+                    : .completed(text: latestText, confidence: latestConfidence, completedByQuiescence: false)
+                let (prev, _) = finishLocked(.success(resolved), cancelTask: true)
+                return (prev, true, outcome)
+            }
+            return (quiescenceTimer.cancel(), shouldCancelTask, outcome)
+        }
+        timerToCancel?.cancel()
+        if needsCancel {
+            onCancel()
+        }
+        guard let finalOutcome else {
+            throw AppleASRError.recognitionFailed("recognition task ended without producing a result")
+        }
+        return try finalOutcome.get()
+    }
+
+    private func finishLocked(
+        _ value: Result<AppleChunkRecognitionOutcome, AppleASRError>,
+        cancelTask: Bool
+    ) -> (DispatchSourceTimer?, Bool) {
+        let prev = quiescenceTimer.cancel()
+        guard outcome == nil else { return (prev, false) }
+        outcome = value
+        shouldCancelTask = cancelTask
+        return (prev, true)
+    }
+
+    private func effectiveQuiescenceDelayLocked() -> TimeInterval {
+        // When Apple reports real segment timings that still trail far behind a long chunk's duration,
+        // use a wider progress-stall window so mid-chunk pauses or ANE batches do not silently truncate audio.
+        if chunkDurationSec > 3.0,
+           lastObservedMaxEndTime > 0.0,
+           lastObservedMaxEndTime < chunkDurationSec - 1.5
+        {
+            return max(quiescenceSeconds, inProgressQuiescenceSeconds)
+        }
+        return quiescenceSeconds
+    }
+
+    private func scheduleQuiescenceTimerLocked() -> DispatchSourceTimer? {
+        let delay = effectiveQuiescenceDelayLocked()
+        return quiescenceTimer.schedule(
+            delaySeconds: delay,
+            queue: Self.quiescenceQueue,
+            maxLeewayMs: 25
+        ) { [weak self] expectedGen in
+            self?.handleQuiescenceFired(expectedGeneration: expectedGen)
+        }
+    }
+
+    private func handleQuiescenceFired(expectedGeneration: UInt64) {
+        let (timerToCancel, shouldSignal): (DispatchSourceTimer?, Bool) = lock.withLock {
+            guard outcome == nil, quiescenceTimer.generation == expectedGeneration, endAudioCalled else {
+                return (nil, false)
+            }
+            let combined = accumulator.combinedTranscript()
+            guard !combined.isEmpty else {
+                return (nil, false)
+            }
+            return finishLocked(
+                .success(.completed(text: combined, confidence: latestConfidence, completedByQuiescence: true)),
+                cancelTask: true
+            )
+        }
+        timerToCancel?.cancel()
+        if shouldSignal {
+            semaphore.signal()
+        }
+    }
+}
+
+/// Thread-safe stat- & ancestor-symlink-validated cache for `SpeakGlossary.loadContextualStrings(from:)`.
+/// Avoids redundant reads/parsing per ASR chunk while preserving full `SafePathPolicy` fail-closed guarantees.
+internal final class CachedGlossaryLoader: @unchecked Sendable {
+    private struct FileSignature: Equatable {
+        let path: String
+        let exists: Bool
+        let dirDev: dev_t
+        let dirIno: UInt64
+        let dirMode: mode_t
+        let dirUid: uid_t
+        let fileDev: dev_t
+        let fileIno: UInt64
+        let fileSize: off_t
+        let fileMtimeSec: Int
+        let fileMtimeNsec: Int
+        let fileCtimeSec: Int
+        let fileCtimeNsec: Int
+        let fileMode: mode_t
+        let fileUid: uid_t
+    }
+
+    private let lock = NSLock()
+    private let loader: @Sendable (URL) -> [String]
+    private var cachedSignature: FileSignature?
+    private var cachedStrings: [String]?
+
+    init(loader: @escaping @Sendable (URL) -> [String] = { SpeakGlossary.loadContextualStrings(from: $0) }) {
+        self.loader = loader
+    }
+
+    func invalidate() {
         lock.withLock {
-            guard !finished else { return false }
-            finished = true
-            outcome = value
-            return true
+            cachedSignature = nil
+            cachedStrings = nil
         }
     }
 
-    var result: Result<TranscriptionResult, AppleASRError>? {
-        lock.withLock { outcome }
+    func load(from url: URL) -> [String] {
+        guard let preSignature = Self.statSignature(for: url) else {
+            invalidate()
+            return loader(url)
+        }
+        if let hit = lock.withLock({ cachedSignature == preSignature ? cachedStrings : nil }) {
+            return hit
+        }
+        let fresh = loader(url)
+        // Re-stat after loader(url) so mid-read mutations or symlink swaps never poison the cache (TOCTOU guard).
+        if let postSignature = Self.statSignature(for: url), postSignature == preSignature {
+            lock.withLock {
+                cachedSignature = postSignature
+                cachedStrings = fresh
+            }
+        } else {
+            invalidate()
+        }
+        return fresh
+    }
+
+    private static func statSignature(for url: URL) -> FileSignature? {
+        let standardizedPath = url.standardizedFileURL.path
+        guard (try? SafePathPolicy.validateSafePath(standardizedPath)) != nil,
+              (try? SafePathPolicy.refuseSymlinksOnAncestors(standardizedPath, allowRootAliasesOnTerminal: false)) != nil
+        else {
+            return nil
+        }
+        let parentPath = url.standardizedFileURL.deletingLastPathComponent().path
+        var dirSt = Darwin.stat()
+        let dirRes = Darwin.lstat(parentPath, &dirSt)
+        if dirRes == 0 {
+            guard (dirSt.st_mode & S_IFMT) == S_IFDIR else { return nil }
+        } else if errno != ENOENT && errno != ENOTDIR {
+            return nil
+        }
+
+        var fileSt = Darwin.stat()
+        let fileRes = Darwin.lstat(standardizedPath, &fileSt)
+        if fileRes != 0 {
+            guard errno == ENOENT || errno == ENOTDIR else { return nil }
+            return FileSignature(
+                path: standardizedPath,
+                exists: false,
+                dirDev: dirRes == 0 ? dirSt.st_dev : 0,
+                dirIno: dirRes == 0 ? dirSt.st_ino : 0,
+                dirMode: dirRes == 0 ? dirSt.st_mode : 0,
+                dirUid: dirRes == 0 ? dirSt.st_uid : 0,
+                fileDev: 0,
+                fileIno: 0,
+                fileSize: 0,
+                fileMtimeSec: 0,
+                fileMtimeNsec: 0,
+                fileCtimeSec: 0,
+                fileCtimeNsec: 0,
+                fileMode: 0,
+                fileUid: 0
+            )
+        }
+
+        guard dirRes == 0, (fileSt.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return FileSignature(
+            path: standardizedPath,
+            exists: true,
+            dirDev: dirSt.st_dev,
+            dirIno: dirSt.st_ino,
+            dirMode: dirSt.st_mode,
+            dirUid: dirSt.st_uid,
+            fileDev: fileSt.st_dev,
+            fileIno: fileSt.st_ino,
+            fileSize: fileSt.st_size,
+            fileMtimeSec: fileSt.st_mtimespec.tv_sec,
+            fileMtimeNsec: fileSt.st_mtimespec.tv_nsec,
+            fileCtimeSec: fileSt.st_ctimespec.tv_sec,
+            fileCtimeNsec: fileSt.st_ctimespec.tv_nsec,
+            fileMode: fileSt.st_mode,
+            fileUid: fileSt.st_uid
+        )
     }
 }
