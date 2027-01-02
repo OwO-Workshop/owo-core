@@ -28,3 +28,7 @@ libc.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "calc_eval_bench"
+harness = false
