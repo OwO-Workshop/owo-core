@@ -590,9 +590,10 @@ final class OwodProductLinkTests: XCTestCase {
                     while stopping.get() == 0 {
                         let client: StreamBox
                         do {
-                            client = StreamBox(try server.acceptVerified(timeoutMs: 50))
-                        } catch OwoCtlError.timeout {
-                            continue
+                            guard let accepted = try Self.acceptNextMockConnection(from: server) else {
+                                continue
+                            }
+                            client = StreamBox(accepted)
                         } catch {
                             break
                         }
@@ -610,6 +611,7 @@ final class OwodProductLinkTests: XCTestCase {
                                 }
                                 try Self.writeEnvelope(.resOk(id: helloID, result: Self.helloResultPayload()), to: client.stream)
                                 while stopping.get() == 0 {
+                                    guard try client.stream.pollReadable(timeoutMs: 50) else { continue }
                                     let env = try Self.readEnvelope(from: client.stream)
                                     switch env {
                                     case .req(let id, "service.call", let params) where params["service_id"]?.stringValue == "hw":
@@ -1569,6 +1571,7 @@ final class OwodProductLinkTests: XCTestCase {
     func testLiveListeningAudioFramesAndTicksWithOnlineHwDoNotFreezeRmsOrDelayDictationStop() throws {
         let tmp = try makeTempDir("owo-live-hw")
         defer { try? FileManager.default.removeItem(at: tmp) }
+        let fdsBefore = Self.countOpenFDs()
         let sockPath = tmp.appendingPathComponent("owod.sock").path
         let server = try UnixSocketListener.bind(path: sockPath)
         defer { server.close() }
@@ -1577,8 +1580,8 @@ final class OwodProductLinkTests: XCTestCase {
         let (serverShmSlot, serverShmFD) = try RmsShmSlot.createUnlinked(in: shmDir)
         defer { serverShmFD.close() }
 
-        let fdsBefore = Self.countOpenFDs()
         let stopping = LockedUInt64()
+        defer { stopping.set(1) }
         let productHelloCount = LockedUInt64()
         let hwDrawCount = LockedUInt64()
         let hwLeaseCount = LockedUInt64()
@@ -1597,9 +1600,10 @@ final class OwodProductLinkTests: XCTestCase {
             while stopping.get() == 0 {
                 let conn: StreamBox
                 do {
-                    conn = StreamBox(try server.acceptVerified(timeoutMs: 50))
-                } catch OwoCtlError.timeout {
-                    continue
+                    guard let accepted = try Self.acceptNextMockConnection(from: server) else {
+                        continue
+                    }
+                    conn = StreamBox(accepted)
                 } catch {
                     break
                 }
@@ -1636,9 +1640,15 @@ final class OwodProductLinkTests: XCTestCase {
                                 default:
                                     reply = ["registered": .bool(true), "service_id": .string("speak"), "registry_rev": .int(1)]
                                 }
-                                try Self.writeEnvelope(.resOk(id: id, result: reply), to: conn.stream)
+                                if expected == "service.register" {
+                                    productRouter.setProduct(conn)
+                                    try productRouter.writeToProduct { stream in
+                                        try Self.writeEnvelope(.resOk(id: id, result: reply), to: stream)
+                                    }
+                                } else {
+                                    try Self.writeEnvelope(.resOk(id: id, result: reply), to: conn.stream)
+                                }
                             }
-                            productRouter.setProduct(conn)
                             if count == 1 {
                                 try productRouter.writeToProduct { stream in
                                     try Self.writeEnvelope(.notify(
@@ -1656,6 +1666,7 @@ final class OwodProductLinkTests: XCTestCase {
                                 shmAttached.fulfill()
                             }
                             while stopping.get() == 0 {
+                                guard try conn.stream.pollReadable(timeoutMs: 50) else { continue }
                                 let env = try Self.readEnvelope(from: conn.stream)
                                 switch env {
                                 case .resOk(let id, let result):
@@ -1678,6 +1689,7 @@ final class OwodProductLinkTests: XCTestCase {
                             }
                         } else {
                             while stopping.get() == 0 {
+                                guard try conn.stream.pollReadable(timeoutMs: 50) else { continue }
                                 let env = try Self.readEnvelope(from: conn.stream)
                                 switch env {
                                 case .req(let id, "service.call", let params):
@@ -1719,6 +1731,7 @@ final class OwodProductLinkTests: XCTestCase {
         let authErr = LockedStringBox()
         let authGroup = DispatchGroup()
         let runDone = expectation(description: "link.run exited cleanly")
+        weak var weakLink: OwodProductLink?
         do {
             let link = try OwodProductLink.assemble(
                 options: try SpeakCLIOptions.parse(["owo-speak", "--headless", "--fixture-audio"]),
@@ -1728,6 +1741,7 @@ final class OwodProductLinkTests: XCTestCase {
                 keyStore: InMemoryKeyStore(),
                 environment: ["OWO_HOME": tmp.path]
             )
+            weakLink = link
             defer { link.close() }
             link.onConnectionChanged = { connected in
                 if !connected && stopping.get() == 0 {
@@ -1809,9 +1823,15 @@ final class OwodProductLinkTests: XCTestCase {
             wait(for: [runDone], timeout: 5.0)
         }
 
+        let deinitDeadline = Date().addingTimeInterval(1.0)
+        while weakLink != nil && Date() < deinitDeadline {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        XCTAssertNil(weakLink, "OwodProductLink must deallocate cleanly so lifecycle WakePipe FDs close")
         server.close()
         wait(for: [acceptDone], timeout: 5.0)
         XCTAssertEqual(connGroup.wait(timeout: .now() + 5.0), .success)
+        serverShmFD.close()
         XCTAssertNil(serverErr.get(), serverErr.get() ?? "")
         XCTAssertEqual(Self.countOpenFDs(), fdsBefore, "live listening hw test must leak zero kernel FDs")
     }
@@ -1819,12 +1839,13 @@ final class OwodProductLinkTests: XCTestCase {
     func testStudioControlBackendIsolatesStudioSlotAndConcurrentQueueFromUIAndConfigSlots() async throws {
         let tmp = try makeTempDir("owo-studio-slots")
         defer { try? FileManager.default.removeItem(at: tmp) }
+        let fdsBefore = Self.countOpenFDs()
         let sockPath = tmp.appendingPathComponent("owod.sock").path
         let server = try UnixSocketListener.bind(path: sockPath)
         defer { server.close() }
 
-        let fdsBefore = Self.countOpenFDs()
         let stopping = LockedUInt64()
+        defer { stopping.set(1) }
         let serverErr = LockedStringBox()
         let seenInstances = LockedStringList()
         let studioListEntered = DispatchSemaphore(value: 0)
@@ -1839,9 +1860,10 @@ final class OwodProductLinkTests: XCTestCase {
             while stopping.get() == 0 {
                 let conn: StreamBox
                 do {
-                    conn = StreamBox(try server.acceptVerified(timeoutMs: 50))
-                } catch OwoCtlError.timeout {
-                    continue
+                    guard let accepted = try Self.acceptNextMockConnection(from: server) else {
+                        continue
+                    }
+                    conn = StreamBox(accepted)
                 } catch {
                     break
                 }
@@ -1870,10 +1892,17 @@ final class OwodProductLinkTests: XCTestCase {
                                 case "events.subscribe": ["subscribed": .array([.string("config.changed")])]
                                 default: ["registered": .bool(true), "service_id": .string("speak"), "registry_rev": .int(1)]
                                 }
-                                try Self.writeEnvelope(.resOk(id: id, result: reply), to: conn.stream)
+                                if expected == "service.register" {
+                                    router.setProduct(conn)
+                                    try router.writeToProduct { stream in
+                                        try Self.writeEnvelope(.resOk(id: id, result: reply), to: stream)
+                                    }
+                                } else {
+                                    try Self.writeEnvelope(.resOk(id: id, result: reply), to: conn.stream)
+                                }
                             }
-                            router.setProduct(conn)
                             while stopping.get() == 0 {
+                                guard try conn.stream.pollReadable(timeoutMs: 50) else { continue }
                                 let env = try Self.readEnvelope(from: conn.stream)
                                 switch env {
                                 case .resOk(let id, let result):
@@ -1894,6 +1923,7 @@ final class OwodProductLinkTests: XCTestCase {
                             }
                         } else {
                             while stopping.get() == 0 {
+                                guard try conn.stream.pollReadable(timeoutMs: 50) else { continue }
                                 let env = try Self.readEnvelope(from: conn.stream)
                                 switch env {
                                 case .req(let id, "service.call", let params):
@@ -1931,6 +1961,7 @@ final class OwodProductLinkTests: XCTestCase {
             }
         }
 
+        weak var weakLink: OwodProductLink?
         do {
             let link = try OwodProductLink.assemble(
                 options: try SpeakCLIOptions.parse(["owo-speak", "--headless", "--fixture-audio"]),
@@ -1940,6 +1971,7 @@ final class OwodProductLinkTests: XCTestCase {
                 keyStore: InMemoryKeyStore(),
                 environment: ["OWO_HOME": tmp.path]
             )
+            weakLink = link
             defer { link.close() }
 
             SpeakDetachedDispatch.async(on: DispatchQueue.global(qos: .userInitiated)) {
@@ -1986,11 +2018,31 @@ final class OwodProductLinkTests: XCTestCase {
             await fulfillment(of: [runDone], timeout: 5.0)
         }
 
+        let deinitDeadline = Date().addingTimeInterval(1.0)
+        while weakLink != nil && Date() < deinitDeadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertNil(weakLink, "OwodProductLink must deallocate cleanly so lifecycle WakePipe FDs close")
         server.close()
         await fulfillment(of: [acceptDone], timeout: 5.0)
         XCTAssertEqual(connGroup.wait(timeout: .now() + 5.0), .success)
         XCTAssertNil(serverErr.get(), serverErr.get() ?? "")
         XCTAssertEqual(Self.countOpenFDs(), fdsBefore, "studio slot isolation test must leak zero kernel FDs")
+    }
+
+    private static func acceptNextMockConnection(
+        from server: UnixSocketListener,
+        acceptPollMs: UInt64 = 50,
+        streamTimeoutMs: UInt64 = 10_000
+    ) throws -> UnixSocketStream? {
+        let stream: UnixSocketStream
+        do {
+            stream = try server.acceptVerified(timeoutMs: acceptPollMs)
+        } catch OwoCtlError.timeout {
+            return nil
+        }
+        try stream.setTimeout(ms: streamTimeoutMs)
+        return stream
     }
 
     private static func handleMockControlServiceCall(
