@@ -605,6 +605,270 @@ final class OwoDaemonHostTests: XCTestCase {
         host.close()
     }
 
+    func testConcurrentBackgroundCallWhileWaitForEventBlocksDoesNotStallOrTimeout() throws {
+        let baselineFDs = Self.countOpenFDs()
+        do {
+            var fds: [Int32] = [-1, -1]
+            XCTAssertEqual(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+            let clientFD = fds[0]
+            let serverFD = fds[1]
+            defer { _ = Darwin.close(serverFD) }
+
+            var tv = timeval(tv_sec: 2, tv_usec: 0)
+            XCTAssertEqual(
+                Darwin.setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size)),
+                0
+            )
+            XCTAssertEqual(
+                Darwin.setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size)),
+                0
+            )
+
+            let host = try Self.makeHost(clientFD: clientFD)
+            let wakePipe = try WakePipe()
+            defer {
+                wakePipe.close()
+                host.close()
+            }
+
+            let stopping = LockedFlag()
+            let serverErr = LockedString()
+            let serveErr = LockedString()
+            let inboundReceived = expectation(description: "inbound dictation_stop delivered promptly")
+            let serverDone = expectation(description: "mock server exited cleanly")
+            let serveDone = expectation(description: "waitForEvent loop exited cleanly")
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { serverDone.fulfill() }
+                do {
+                    var replied = 0
+                    while !stopping.get() {
+                        var pfd = pollfd(fd: serverFD, events: Int16(POLLIN), revents: 0)
+                        let rc = Darwin.poll(&pfd, 1, 20)
+                        if rc == 0 { continue }
+                        if rc < 0 {
+                            if errno == EINTR { continue }
+                            break
+                        }
+                        if (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 && (pfd.revents & Int16(POLLIN)) == 0 {
+                            break
+                        }
+                        let frame = try Self.readFrame(fd: serverFD)
+                        if case .control(.req(let id, _, _)) = frame {
+                            replied += 1
+                            if replied == 15 {
+                                // Interleave inbound dictation_stop on the final call so zero subsequent socket
+                                // bytes can mask a missing activeWakePipe signal.
+                                try Self.writeFrame(fd: serverFD, envelope: .req(
+                                    id: 500,
+                                    method: "service.call",
+                                    params: [
+                                        "service_id": .string("speak"),
+                                        "action": .string("dictation_stop"),
+                                        "arguments": .object([:]),
+                                    ]
+                                ))
+                            }
+                            try Self.writeFrame(fd: serverFD, envelope: .resOk(id: id, result: ["ok": .bool(true), "n": .int(Int64(replied))]))
+                        }
+                    }
+                } catch {
+                    if !stopping.get() {
+                        serverErr.set("\(error)")
+                    }
+                }
+            }
+
+            let serveStarted = DispatchSemaphore(value: 0)
+            let stopReceivedAt = LockedDateBox()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { serveDone.fulfill() }
+                serveStarted.signal()
+                while !stopping.get() {
+                    do {
+                        if let event = try host.waitForEvent(timeoutMs: -1, wakePipe: wakePipe) {
+                            if case .request(let id, "service.call", let params) = event,
+                               id == 500,
+                               params["action"]?.stringValue == "dictation_stop"
+                            {
+                                stopReceivedAt.set(Date())
+                                inboundReceived.fulfill()
+                            } else if case .exit = event {
+                                break
+                            }
+                        }
+                    } catch {
+                        if !stopping.get() {
+                            serveErr.set("\(error)")
+                        }
+                        break
+                    }
+                }
+            }
+
+            XCTAssertEqual(serveStarted.wait(timeout: .now() + 2.0), .success)
+            Thread.sleep(forTimeInterval: 0.02)
+
+            let started = Date()
+            var maxSingleCallElapsed: TimeInterval = 0
+            var finalCallSentAt = Date()
+            for i in 1...15 {
+                let callT0 = Date()
+                if i == 15 { finalCallSentAt = callT0 }
+                let res = try host.call(method: "service.call", params: ["n": .int(Int64(i))])
+                maxSingleCallElapsed = max(maxSingleCallElapsed, Date().timeIntervalSince(callT0))
+                XCTAssertEqual(res["ok"]?.boolValue, true)
+                if i < 15 {
+                    Thread.sleep(forTimeInterval: 0.005)
+                }
+            }
+            let callsElapsed = Date().timeIntervalSince(started)
+
+            wait(for: [inboundReceived], timeout: 1.0)
+            XCTAssertNil(serveErr.get(), "waitForEvent must not throw timeout or IO error on concurrent host.call: \(serveErr.get() ?? "")")
+            XCTAssertLessThan(maxSingleCallElapsed, 0.050, "each concurrent host.call must complete in < 50ms (max=\(maxSingleCallElapsed)s)")
+            XCTAssertLessThan(callsElapsed, 1.0, "15 concurrent background host.call RPCs must not stall on 2000ms ioLock freeze (took \(callsElapsed)s)")
+            if let receivedAt = stopReceivedAt.get() {
+                let deliveryLatency = receivedAt.timeIntervalSince(finalCallSentAt)
+                XCTAssertLessThan(deliveryLatency, 0.250, "inbound dictation_stop must deliver in < 250ms (took \(deliveryLatency)s)")
+            }
+
+            stopping.set(true)
+            wakePipe.signal()
+            host.shutdownTransport()
+            wait(for: [serveDone, serverDone], timeout: 2.0)
+            XCTAssertNil(serverErr.get(), serverErr.get() ?? "")
+        }
+        XCTAssertEqual(Self.countOpenFDs(), baselineFDs, "concurrent host.call test must leak zero FDs")
+    }
+
+    func testConcurrentCallThrowingRemoteErrorOrPoisonStillWakesBlockedWaitForEventWithZeroFDLeak() throws {
+        let baselineFDs = Self.countOpenFDs()
+
+        // A. Interleaved inbound req ahead of .resErr(UNAVAILABLE) must still drain & wake waitForEvent(timeoutMs: -1).
+        do {
+            var fds: [Int32] = [-1, -1]
+            XCTAssertEqual(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+            let serverFD = fds[1]
+            defer { _ = Darwin.close(serverFD) }
+            let host = try Self.makeHost(clientFD: fds[0])
+            let wakePipe = try WakePipe()
+            defer {
+                wakePipe.close()
+                host.close()
+            }
+
+            let serverDone = expectation(description: "resErr server done")
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { serverDone.fulfill() }
+                guard let frame = try? Self.readFrame(fd: serverFD),
+                      case .control(.req(let id, _, _)) = frame
+                else { return }
+                _ = try? Self.writeFrame(fd: serverFD, envelope: .req(
+                    id: 501,
+                    method: "service.call",
+                    params: ["service_id": .string("speak"), "action": .string("dictation_stop"), "arguments": .object([:])]
+                ))
+                _ = try? Self.writeFrame(fd: serverFD, envelope: .resErr(
+                    id: id,
+                    error: ErrorObject(code: .unavailable, message: "service offline", retryable: true)
+                ))
+            }
+
+            let received = expectation(description: "interleaved req woken after remoteError")
+            let serveDone = expectation(description: "serve loop exited")
+            let serveStarted = DispatchSemaphore(value: 0)
+            let deliveredAt = LockedDateBox()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { serveDone.fulfill() }
+                serveStarted.signal()
+                while true {
+                    guard let event = try? host.waitForEvent(timeoutMs: -1, wakePipe: wakePipe) else { continue }
+                    if case .request(let id, "service.call", _) = event, id == 501 {
+                        deliveredAt.set(Date())
+                        received.fulfill()
+                        break
+                    }
+                    if case .exit = event { break }
+                }
+            }
+
+            XCTAssertEqual(serveStarted.wait(timeout: .now() + 2.0), .success)
+            Thread.sleep(forTimeInterval: 0.02)
+            let callSentAt = Date()
+            XCTAssertThrowsError(try host.call(method: "service.call", params: [:])) { err in
+                guard case OwoCtlError.remoteError(let obj) = err else {
+                    return XCTFail("expected remoteError, got \(err)")
+                }
+                XCTAssertEqual(obj.code, .unavailable)
+            }
+            wait(for: [received], timeout: 0.5)
+            if let ts = deliveredAt.get() {
+                XCTAssertLessThan(ts.timeIntervalSince(callSentAt), 0.250)
+            }
+            host.close()
+            wait(for: [serveDone, serverDone], timeout: 2.0)
+        }
+
+        // B. Concurrent poisonAndClose() wakes blocked waitForEvent(timeoutMs: -1) promptly with EBADF and zero FD leak.
+        do {
+            var fds: [Int32] = [-1, -1]
+            XCTAssertEqual(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+            let serverFD = fds[1]
+            defer { _ = Darwin.close(serverFD) }
+            let host = try Self.makeHost(clientFD: fds[0])
+            let wakePipe = try WakePipe()
+            defer {
+                wakePipe.close()
+                host.close()
+            }
+
+            let serverDone = expectation(description: "poison server done")
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { serverDone.fulfill() }
+                guard let frame = try? Self.readFrame(fd: serverFD),
+                      case .control(.req) = frame
+                else { return }
+                _ = try? Self.writeFrame(fd: serverFD, envelope: .resOk(id: 999, result: [:]))
+            }
+
+            let serveDone = expectation(description: "poisoned waitForEvent woke")
+            let serveStarted = DispatchSemaphore(value: 0)
+            let serveErr = LockedString()
+            let wokeAt = LockedDateBox()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { serveDone.fulfill() }
+                serveStarted.signal()
+                while true {
+                    do {
+                        if let event = try host.waitForEvent(timeoutMs: -1, wakePipe: wakePipe),
+                           case .exit = event
+                        {
+                            break
+                        }
+                    } catch {
+                        wokeAt.set(Date())
+                        serveErr.set("\(error)")
+                        break
+                    }
+                }
+            }
+
+            XCTAssertEqual(serveStarted.wait(timeout: .now() + 2.0), .success)
+            Thread.sleep(forTimeInterval: 0.02)
+            let poisonAt = Date()
+            XCTAssertThrowsError(try host.call(method: "state.get", params: [:]))
+            XCTAssertTrue(host.isPoisoned)
+            wait(for: [serveDone, serverDone], timeout: 1.0)
+            XCTAssertNotNil(serveErr.get(), "poisoned host must wake waitForEvent with transport error")
+            if let ts = wokeAt.get() {
+                XCTAssertLessThan(ts.timeIntervalSince(poisonAt), 0.250)
+            }
+        }
+
+        XCTAssertEqual(Self.countOpenFDs(), baselineFDs, "remoteError and poison wakeup tests must leak zero FDs")
+    }
+
     private static func countOpenFDs() -> Int {
         var count = 0
         for fd in Int32(0)..<Int32(256) where Darwin.fcntl(fd, F_GETFD) >= 0 {
@@ -660,6 +924,20 @@ final class OwoDaemonHostTests: XCTestCase {
         private var value: String?
         func set(_ s: String) { lock.withLock { value = s } }
         func get() -> String? { lock.withLock { value } }
+    }
+
+    private final class LockedFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        func set(_ next: Bool) { lock.withLock { value = next } }
+        func get() -> Bool { lock.withLock { value } }
+    }
+
+    private final class LockedDateBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Date?
+        func set(_ next: Date) { lock.withLock { value = next } }
+        func get() -> Date? { lock.withLock { value } }
     }
 
     private static func makeHost(clientFD: Int32) throws -> OwoDaemonHost {

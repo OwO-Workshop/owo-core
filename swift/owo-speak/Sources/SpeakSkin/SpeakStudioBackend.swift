@@ -250,6 +250,25 @@ public final class SpeakStudioControlBackend: SpeakStudioBackend {
             vaultDisplayPath: SpeakStudioDaemonSnapshot.formatDisplayPath(vaultURL.path)
         )
 
+        let rpcQueue = DispatchQueue(
+            label: "dev.owo-workshop.owo-speak.studio-rpc",
+            qos: .userInitiated,
+            attributes: .concurrent
+        )
+        func runOnRPCQueue<T: Sendable>(
+            _ work: @escaping @Sendable () throws -> T
+        ) async throws -> T {
+            try await withCheckedThrowingContinuation { continuation in
+                rpcQueue.async {
+                    do {
+                        continuation.resume(returning: try work())
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        }
+
         let dispatchConnectedRPC: @Sendable (OwodProductLink?, String, [String: JSONValue]) throws -> [String: JSONValue] = {
             link, action, arguments in
             guard let link, !link.isStandalone else {
@@ -262,7 +281,7 @@ public final class SpeakStudioControlBackend: SpeakStudioBackend {
                 timeoutMs: 30_000,
                 idempotencyKey: UUID().uuidString.lowercased()
             )
-            return try link.callAsUIClient(request)
+            return try link.callAsStudioClient(request)
         }
 
         let dispatchStandaloneRPC: @Sendable (OwodProductLink?, String, [String: JSONValue]) throws -> [String: JSONValue] = {
@@ -296,21 +315,21 @@ public final class SpeakStudioControlBackend: SpeakStudioBackend {
                 guard let stack else {
                     throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod link unavailable")
                 }
-                return try await Task.detached(priority: .userInitiated) {
+                return try await runOnRPCQueue {
                     try stack.setConfigAsUIClient(entries: entries, expectedRev: expectedRev)
-                }.value
+                }
             },
             serviceCall: { [weak stack] action, arguments in
                 let captured = stack
-                return try await Task.detached(priority: .userInitiated) {
+                return try await runOnRPCQueue {
                     try dispatchConnectedRPC(captured, action, arguments)
-                }.value
+                }
             },
             standaloneServiceCall: { [weak stack] action, arguments in
                 let captured = stack
-                return try await Task.detached(priority: .userInitiated) {
+                return try await runOnRPCQueue {
                     try dispatchStandaloneRPC(captured, action, arguments)
-                }.value
+                }
             },
             liveConnectedProvider: { [weak stack] in
                 guard let stack else { return false }
@@ -318,7 +337,7 @@ public final class SpeakStudioControlBackend: SpeakStudioBackend {
             },
             standaloneUpdateSetting: { [weak stack] key, value in
                 let captured = stack
-                return try await Task.detached(priority: .userInitiated) {
+                return try await runOnRPCQueue {
                     guard let link = captured else {
                         throw OwoCtlError.remoteError(ErrorObject(code: .unavailable, message: "standalone dispatcher unavailable"))
                     }
@@ -336,11 +355,11 @@ public final class SpeakStudioControlBackend: SpeakStudioBackend {
                         appliedTheme: SpeakStudioThemeState(from: link.skinRegistry.currentSkin),
                         appliedNativeMinimalOnlyEnforced: link.skinRegistry.isNativeMinimalOnlyEnforced
                     )
-                }.value
+                }
             },
             standaloneUpdateDisplayBiome: { [weak stack] biome in
                 let captured = stack
-                return try await Task.detached(priority: .userInitiated) {
+                return try await runOnRPCQueue {
                     guard let link = captured else {
                         throw OwoCtlError.remoteError(ErrorObject(code: .unavailable, message: "standalone dispatcher unavailable"))
                     }
@@ -358,7 +377,7 @@ public final class SpeakStudioControlBackend: SpeakStudioBackend {
                         appliedTheme: SpeakStudioThemeState(from: link.skinRegistry.currentSkin),
                         appliedNativeMinimalOnlyEnforced: link.skinRegistry.isNativeMinimalOnlyEnforced
                     )
-                }.value
+                }
             },
             setCameraOverlay: { [weak stack, weak coordinator] enabled, isConnected in
                 if enabled, let permissions, permissions.snapshot().permissions.cameraGranted == false {
@@ -381,12 +400,12 @@ public final class SpeakStudioControlBackend: SpeakStudioBackend {
                     return
                 }
                 let captured = stack
-                _ = try await Task.detached(priority: .userInitiated) {
+                _ = try await runOnRPCQueue {
                     if isConnected {
                         return try dispatchConnectedRPC(captured, "camera_overlay_set", ["enabled": .bool(enabled)])
                     }
                     return try dispatchStandaloneRPC(captured, "camera_overlay_set", ["enabled": .bool(enabled)])
-                }.value
+                }
             },
             onUIEvent: { [weak coordinator] event in
                 _ = coordinator?.handle(event)

@@ -5,7 +5,7 @@ import Foundation
 import OwoCtlSwift
 import OwoKit
 import OwoSpeakCore
-import SpeakSkin
+@testable import SpeakSkin
 import XCTest
 
 final class SpeakStudioAndMenuBarTests: XCTestCase {
@@ -1005,6 +1005,164 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertEqual(toggleHost.currentController?.isVisible, true)
         toggleHost.reset()
         XCTAssertFalse(toggleHost.isInstantiated)
+    }
+
+    @MainActor
+    func testListeningRmsTicksSkipStudioReprojectionAndStatusGlyphRerender() throws {
+        let dictations = (0..<50).map { i in
+            SpeakRecord(
+                id: "dict-\(i)",
+                kind: .dictation,
+                text: "Saved dictation number \(i)",
+                createdAtMs: 1_700_000_000_000 + UInt64(i) * 1_000,
+                durationMs: 1_200
+            )
+        }
+        let backend = SpeakStudioControlBackend(
+            initialSnapshot: SpeakStudioDaemonSnapshot(dictations: dictations)
+        )
+        var catalogLoadCount = 0
+        var renderChangeCount = 0
+        let store = SpeakStudioStore(
+            backend: backend,
+            catalogProvider: {
+                catalogLoadCount += 1
+                return .shared
+            },
+            copiedFeedbackDurationNs: nil
+        )
+        store.onRenderStateChanged = { _ in renderChangeCount += 1 }
+        XCTAssertEqual(catalogLoadCount, 1)
+
+        store.apply(
+            state: .listening(rmsBands: [0.1, 0.2], elapsedMs: 100, activeTarget: "Editor"),
+            activeMeeting: nil
+        )
+        XCTAssertTrue(store.renderState.chrome.isDictating)
+        XCTAssertEqual(catalogLoadCount, 2)
+        XCTAssertEqual(renderChangeCount, 1)
+
+        for tick in 1...100 {
+            let level = Float(tick % 10) * 0.1
+            store.apply(
+                state: .listening(rmsBands: [level, level * 0.5], elapsedMs: 100 + UInt64(tick) * 15, activeTarget: "Editor"),
+                activeMeeting: nil
+            )
+        }
+        XCTAssertEqual(catalogLoadCount, 2, "dictation RMS ticks must never re-load BiomeCatalog or reproject records")
+        XCTAssertEqual(renderChangeCount, 1, "dictation RMS ticks must not emit redundant render state changes")
+
+        let mtg = MeetingSession(id: "mtg-perf", title: "Standup", startedAtMs: 1_700_000_100_000)
+        store.apply(
+            state: .listening(rmsBands: [0.2], elapsedMs: 1_000, activeTarget: "meeting:Standup"),
+            activeMeeting: mtg
+        )
+        XCTAssertEqual(store.renderState.meetingsTab.recordingBannerText, "Recording 00:01")
+        let loadsAfterMtgStart = catalogLoadCount
+        let changesAfterMtgStart = renderChangeCount
+        for tick in 1...30 {
+            store.apply(
+                state: .listening(rmsBands: [Float(tick) * 0.02], elapsedMs: 1_000 + UInt64(tick) * 30, activeTarget: "meeting:Standup"),
+                activeMeeting: mtg
+            )
+        }
+        XCTAssertEqual(catalogLoadCount, loadsAfterMtgStart, "sub-second meeting RMS ticks must not reproject")
+        XCTAssertEqual(renderChangeCount, changesAfterMtgStart)
+
+        store.apply(
+            state: .listening(rmsBands: [0.5], elapsedMs: 2_010, activeTarget: "meeting:Standup"),
+            activeMeeting: mtg
+        )
+        XCTAssertEqual(store.renderState.meetingsTab.recordingBannerText, "Recording 00:02")
+        XCTAssertEqual(catalogLoadCount, loadsAfterMtgStart + 1)
+
+        let statusItem = SpeakStatusItemController(skin: NativeMinimalSkin(), installStatusItem: false)
+        statusItem.apply(
+            state: .listening(rmsBands: [0.2], elapsedMs: 100, activeTarget: "Editor"),
+            activeMeeting: nil
+        )
+        let listeningGlyph = statusItem.currentGlyphImage
+        for tick in 1...50 {
+            statusItem.apply(
+                state: .listening(rmsBands: [Float(tick % 8) * 0.1], elapsedMs: 100 + UInt64(tick) * 15, activeTarget: "Editor"),
+                activeMeeting: nil
+            )
+        }
+        XCTAssertTrue(
+            statusItem.currentGlyphImage === listeningGlyph,
+            "unchanged status bar presentation across RMS ticks must not re-render NSImage"
+        )
+
+        let panelHost = SpeakPanelHost(skin: NativeMinimalSkin())
+        panelHost.show()
+        defer { panelHost.hide() }
+        panelHost.apply(
+            state: .listening(rmsBands: [0.2, 0.3], elapsedMs: 100, activeTarget: "Editor"),
+            isMeetingActive: false
+        )
+        panelHost.advanceMorph(toUptimeMs: panelHost.lastMorphTimestampMs + 1_000)
+        let alphaRunsAfterStart = panelHost.alphaAnimationRunCount
+        let vibrancyMutationsAfterSettle = panelHost.vibrancyGeometryMutationCount
+        XCTAssertEqual(alphaRunsAfterStart, 1, "entering .listening from .idle should start one alpha fade")
+
+        for tick in 1...50 {
+            let level = Float(tick % 8) * 0.12
+            panelHost.apply(
+                state: .listening(rmsBands: [level, level * 0.5], elapsedMs: 100 + UInt64(tick) * 15, activeTarget: "Editor"),
+                isMeetingActive: false
+            )
+        }
+        XCTAssertEqual(
+            panelHost.alphaAnimationRunCount,
+            alphaRunsAfterStart,
+            "steady .listening RMS ticks must not restart NSAnimationContext alpha animations"
+        )
+        XCTAssertEqual(
+            panelHost.vibrancyGeometryMutationCount,
+            vibrancyMutationsAfterSettle,
+            "settled .listening RMS ticks must not mutate vibrancyView.frame"
+        )
+    }
+
+    @MainActor
+    func testSpeakMainActorCoalescerCoalescesBurstsAndRearmsMidExecution() async {
+        final class LockedIntBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func set(_ v: Int) { lock.withLock { value = v } }
+            func get() -> Int { lock.withLock { value } }
+        }
+
+        let latestValue = LockedIntBox()
+        var observedValues: [Int] = []
+        var runCount = 0
+        var rearmedOnce = false
+        var coalescerRef: SpeakMainActorCoalescer?
+
+        let done = expectation(description: "coalescer delivered trailing update after re-arm")
+        let coalescer = SpeakMainActorCoalescer {
+            runCount += 1
+            let current = latestValue.get()
+            observedValues.append(current)
+            if current == 100 && !rearmedOnce {
+                rearmedOnce = true
+                latestValue.set(101)
+                coalescerRef?.schedule()
+            } else if current == 101 {
+                done.fulfill()
+            }
+        }
+        coalescerRef = coalescer
+
+        // Enqueue 100 rapid schedules while holding @MainActor; all 100 must coalesce into 1 run observing 100,
+        // followed by 1 re-armed run observing 101.
+        for i in 1...100 {
+            latestValue.set(i)
+            coalescer.schedule()
+        }
+        await fulfillment(of: [done], timeout: 2.0)
+        XCTAssertEqual(runCount, 2, "100 queued schedules + 1 mid-execution re-arm must execute exactly twice")
+        XCTAssertEqual(observedValues, [100, 101])
     }
 }
 

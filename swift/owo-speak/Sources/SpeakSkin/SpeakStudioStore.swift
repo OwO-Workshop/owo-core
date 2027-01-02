@@ -947,15 +947,50 @@ public final class SpeakStudioStore {
 
     /// Ingests an authoritative `SpeakState` and active meeting transition, refreshing the vault upon entering `.done`.
     public func apply(state: SpeakState, activeMeeting: MeetingSession?) {
-        let previousKind = snapshot.speakState.kindName
+        let previousState = snapshot.speakState
+        let previousMeeting = snapshot.activeMeeting
         snapshot.speakState = state
         snapshot.activeMeeting = activeMeeting
         backend.syncSnapshot(snapshot)
+        // Skip BiomeCatalog/DateFormatter reprojection on high-frequency `.listening` RMS ticks
+        // whose Studio render output cannot change (dictation RMS ticks or sub-second meeting ticks).
+        if ui.stateErrorMessage == nil,
+           Self.isListeningRenderEquivalent(
+               previousState: previousState,
+               previousMeeting: previousMeeting,
+               nextState: state,
+               nextMeeting: activeMeeting
+           )
+        {
+            return
+        }
         applyStateErrorLifecycle(for: state)
-        if case .done = state, previousKind != "done" {
+        if case .done = state, previousState.kindName != "done" {
             requestVaultRefresh()
         }
         reprojectAndNotify()
+    }
+
+    private static func isListeningRenderEquivalent(
+        previousState: SpeakState,
+        previousMeeting: MeetingSession?,
+        nextState: SpeakState,
+        nextMeeting: MeetingSession?
+    ) -> Bool {
+        guard case .listening(_, let prevElapsedMs, _) = previousState,
+              case .listening(_, let nextElapsedMs, _) = nextState
+        else {
+            return false
+        }
+        let prevMeetingActive = (previousMeeting != nil)
+        let nextMeetingActive = (nextMeeting != nil)
+        guard prevMeetingActive == nextMeetingActive else {
+            return false
+        }
+        if nextMeetingActive {
+            return (prevElapsedMs / 1_000) == (nextElapsedMs / 1_000)
+        }
+        return true
     }
 
     /// Ingests an authoritative `SpeakSkin` update into pure `SpeakStudioThemeState`.

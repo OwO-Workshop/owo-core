@@ -89,6 +89,7 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
     private var _configTracker = ConfigApplyTracker()
     private var pending: [OwoDaemonHostEvent] = []
     private var closed = false
+    private weak var activeWakePipe: WakePipe?
 
     public var wakeups: UInt64 {
         ioLock.withLock { _wakeups }
@@ -108,6 +109,11 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
 
     public var isClosed: Bool {
         ioLock.withLock { closed }
+    }
+
+    /// Returns `true` when framing or correlation failed closed and the underlying client is poisoned.
+    public var isPoisoned: Bool {
+        ioLock.withLock { client.isPoisoned }
     }
 
     /// Returns `true` when inbound frames are already buffered in either `pending` or `client.pendingIncoming`.
@@ -186,6 +192,7 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
         ioLock.withLock {
             closed = true
             client.close()
+            activeWakePipe?.signal()
         }
     }
 
@@ -209,8 +216,8 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
     @discardableResult
     public func register(_ params: RegisterParams) throws -> RegisterResult {
         try ioLock.withLock {
+            defer { drainClientBuffersLocked() }
             let result = try client.register(params)
-            drainClientBuffersLocked()
             registration = result
             return result
         }
@@ -238,9 +245,8 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
     @discardableResult
     public func call(method: String, params: [String: JSONValue]) throws -> [String: JSONValue] {
         try ioLock.withLock {
-            let result = try client.sendRequest(method: method, params: params)
-            drainClientBuffersLocked()
-            return result
+            defer { drainClientBuffersLocked() }
+            return try client.sendRequest(method: method, params: params)
         }
     }
 
@@ -275,18 +281,16 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
     @discardableResult
     public func publishState(_ params: StatePublishParams) throws -> [String: JSONValue] {
         try ioLock.withLock {
-            let result = try client.publishState(params)
-            drainClientBuffersLocked()
-            return result
+            defer { drainClientBuffersLocked() }
+            return try client.publishState(params)
         }
     }
 
     /// Reads configuration entries from `owod` via `config.get`.
     public func getConfig(_ params: ConfigGetParams = ConfigGetParams()) throws -> [String: JSONValue] {
         try ioLock.withLock {
-            let result = try client.getConfig(params)
-            drainClientBuffersLocked()
-            return result
+            defer { drainClientBuffersLocked() }
+            return try client.getConfig(params)
         }
     }
 
@@ -294,9 +298,8 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
     @discardableResult
     public func setConfig(_ params: ConfigSetParams) throws -> [String: JSONValue] {
         try ioLock.withLock {
-            let result = try client.setConfig(params)
-            drainClientBuffersLocked()
-            return result
+            defer { drainClientBuffersLocked() }
+            return try client.setConfig(params)
         }
     }
 
@@ -524,9 +527,8 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
     @discardableResult
     public func callService(_ params: ServiceCallParams) throws -> [String: JSONValue] {
         try ioLock.withLock {
-            let result = try client.callService(params)
-            drainClientBuffersLocked()
-            return result
+            defer { drainClientBuffersLocked() }
+            return try client.callService(params)
         }
     }
 
@@ -544,18 +546,16 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
         _ params: ServiceDiscoverParams = ServiceDiscoverParams()
     ) throws -> ServiceDiscoverResult {
         try ioLock.withLock {
-            let result = try client.discoverServices(params)
-            drainClientBuffersLocked()
-            return result
+            defer { drainClientBuffersLocked() }
+            return try client.discoverServices(params)
         }
     }
 
     @discardableResult
     public func subscribeEvents(_ params: EventSubscribeParams) throws -> EventSubscribeResult {
         try ioLock.withLock {
-            let result = try client.subscribeEvents(params)
-            drainClientBuffersLocked()
-            return result
+            defer { drainClientBuffersLocked() }
+            return try client.subscribeEvents(params)
         }
     }
 
@@ -564,6 +564,7 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
     @discardableResult
     public func subscribeEventsWithCursor(topics: [String]) throws -> EventSubscribeSyncOutcome {
         try ioLock.withLock {
+            defer { drainClientBuffersLocked() }
             let activeEpoch = _cursor.hubEpoch ?? hello.hubEpoch
             let sinceSeq = _cursor.sinceSeqForEpoch(activeEpoch)
             let params = EventSubscribeParams(
@@ -574,7 +575,6 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
             try params.validate()
             let rawParams = try encodeToJSONObject(params)
             let raw = try client.sendRequest(method: "events.subscribe", params: rawParams)
-            drainClientBuffersLocked()
             let resyncRequired = raw["resync_required"]?.boolValue ?? false
             let parsed = try decodeFromJSONObject(EventSubscribeResult.self, from: raw)
             if resyncRequired {
@@ -603,9 +603,8 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
 
     public func watchState(_ params: StateWatchParams) throws -> StateWatchResult {
         try ioLock.withLock {
-            let result = try client.watchState(params)
-            drainClientBuffersLocked()
-            return result
+            defer { drainClientBuffersLocked() }
+            return try client.watchState(params)
         }
     }
 
@@ -618,6 +617,7 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
         hostId: String? = nil
     ) throws -> StateWatchSyncOutcome {
         try ioLock.withLock {
+            defer { drainClientBuffersLocked() }
             let activeEpoch = _cursor.hubEpoch ?? hello.hubEpoch
             let sinceSeq = _cursor.sinceSeqForEpoch(activeEpoch)
             let watch = StateWatchParams(
@@ -629,7 +629,6 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
             )
             let rawParams = try encodeToJSONObject(watch)
             let raw = try client.sendRequest(method: "state.watch", params: rawParams)
-            drainClientBuffersLocked()
             let resyncRequired = raw["resync_required"]?.boolValue ?? false
             let parsed = try decodeFromJSONObject(StateWatchResult.self, from: raw)
 
@@ -645,7 +644,6 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
                     method: "state.watch",
                     params: try encodeToJSONObject(fullWatch)
                 )
-                drainClientBuffersLocked()
                 let fullParsed = try decodeFromJSONObject(StateWatchResult.self, from: fullRaw)
                 _cursor.observeSnapshot(
                     hubEpoch: fullParsed.hubEpoch ?? activeEpoch,
@@ -674,6 +672,7 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
         watchFilters: [(serviceId: String?, key: String?)] = []
     ) throws -> ResyncSnapshot {
         try ioLock.withLock {
+            defer { drainClientBuffersLocked() }
             let activeEpoch = _cursor.hubEpoch ?? hello.hubEpoch
             var entries: [StateEntry] = []
             var latestEpoch = activeEpoch
@@ -691,7 +690,6 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
                     method: "state.watch",
                     params: try encodeToJSONObject(watch)
                 )
-                drainClientBuffersLocked()
                 let parsed = try decodeFromJSONObject(StateWatchResult.self, from: raw)
                 if let ep = parsed.hubEpoch, ep > 0 {
                     if latestEpoch != ep {
@@ -706,7 +704,6 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
             }
 
             let cfgRes = try client.sendRequest(method: "config.get", params: [:])
-            drainClientBuffersLocked()
             let configRev = cfgRes["config_rev"]?.uintValue ?? cfgRes["generation"]?.uintValue
             let configObj = cfgRes["config"]?.objectValue
 
@@ -722,15 +719,32 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
     /// Waits for the next inbound event. `timeoutMs < 0` blocks indefinitely (0 Hz idle).
     /// Multiplexes an optional FD-pinned [`WakePipe`] through [`pollSocketOrWakeInternal`],
     /// preserving simultaneous wake signals whenever a socket frame arrives in the same wakeup.
+    ///
+    /// Registers `wakePipe` under `ioLock` so concurrent off-thread RPCs that buffer interleaved
+    /// inbound frames (or close/poison the transport) wake the blocked poll immediately, and
+    /// returns `nil` without blocking `SO_RCVTIMEO` if a concurrent RPC already drained the socket.
     public func waitForEvent(timeoutMs: Int32, wakePipe: WakePipe? = nil) throws -> OwoDaemonHostEvent? {
-        if let buffered = try takePendingOrBufferedLocked() {
+        let prep = try prepareWaitLocked(registeringWakePipe: wakePipe)
+        if let buffered = prep.event {
             return buffered
+        }
+        defer {
+            if let dupFD = prep.pinnedPollFD {
+                _ = Darwin.close(dupFD)
+            }
+            if let wakePipe {
+                ioLock.withLock {
+                    if activeWakePipe === wakePipe {
+                        activeWakePipe = nil
+                    }
+                }
+            }
         }
 
         let outcome: WakePollOutcome
-        if let fdTransport = client.rawTransport as? any StreamFDSocketTransport {
+        if let pollFD = prep.pinnedPollFD {
             outcome = try pollSocketOrWakeInternal(
-                socketFD: fdTransport.fd,
+                socketFD: pollFD,
                 wakePipe: wakePipe,
                 closeFD: nil,
                 timeoutMs: timeoutMs,
@@ -750,7 +764,7 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
         case .woken:
             wakePipe?.drain()
             ioLock.withLock { _wakeups &+= 1 }
-            return nil
+            return try takePendingOrBufferedLocked()
         case .socketReadable, .socketReadableAndWoken:
             ioLock.withLock { _wakeups &+= 1 }
             return try readNextClassifiedLocked()
@@ -760,14 +774,28 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
     /// Waits for the next inbound event using a raw POSIX wake pipe descriptor (`-1` if unused).
     /// Delegates to the shared `WakePipe.swift` `Darwin.poll(2)` core with zero duplicated poll loops.
     public func waitForEvent(timeoutMs: Int32, wakeFd: Int32) throws -> OwoDaemonHostEvent? {
-        if let buffered = try takePendingOrBufferedLocked() {
+        if wakeFd >= 0 && Darwin.fcntl(wakeFd, F_GETFD) < 0 {
+            throw OwoCtlError.ioError(
+                context: "poll(wakePipe)",
+                code: EBADF,
+                message: "wake file descriptor closed or invalid"
+            )
+        }
+        let minDupFD: Int32 = (wakeFd >= 0 && wakeFd < Int32.max) ? (wakeFd + 1) : 0
+        let prep = try prepareWaitLocked(registeringWakePipe: nil, minDupFD: minDupFD)
+        if let buffered = prep.event {
             return buffered
+        }
+        defer {
+            if let dupFD = prep.pinnedPollFD {
+                _ = Darwin.close(dupFD)
+            }
         }
 
         let outcome: WakePollOutcome
-        if let fdTransport = client.rawTransport as? any StreamFDSocketTransport {
+        if let pollFD = prep.pinnedPollFD {
             outcome = try pollRawSocketOrWakeFD(
-                socketFD: fdTransport.fd,
+                socketFD: pollFD,
                 wakeFd: wakeFd,
                 timeoutMs: timeoutMs
             )
@@ -793,10 +821,60 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
                 }
             }
             ioLock.withLock { _wakeups &+= 1 }
-            return nil
+            return try takePendingOrBufferedLocked()
         case .socketReadable, .socketReadableAndWoken:
             ioLock.withLock { _wakeups &+= 1 }
             return try readNextClassifiedLocked()
+        }
+    }
+
+    private func prepareWaitLocked(
+        registeringWakePipe wakePipe: WakePipe?,
+        minDupFD: Int32 = 0
+    ) throws -> (event: OwoDaemonHostEvent?, pinnedPollFD: Int32?) {
+        try ioLock.withLock {
+            if let queued = takePendingLocked() {
+                return (queued, nil)
+            }
+            if closed {
+                return (.exit(reason: "closed"), nil)
+            }
+            if client.isPoisoned {
+                _ = try client.nextWireFrame()
+            }
+            while client.hasBufferedIncoming {
+                if closed {
+                    return (.exit(reason: "closed"), nil)
+                }
+                let frame = try client.nextWireFrame()
+                if let event = classifyLocked(frame) {
+                    return (event, nil)
+                }
+            }
+            let pinnedFD: Int32?
+            if let fdTransport = client.rawTransport as? any StreamFDSocketTransport {
+                let rawFD = fdTransport.fd
+                guard rawFD >= 0 else {
+                    throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
+                }
+                // Duplicate under ioLock so a concurrent poisonAndClose() cannot recycle the FD under poll(2).
+                let dupFD = Darwin.fcntl(rawFD, F_DUPFD_CLOEXEC, minDupFD)
+                if dupFD < 0 {
+                    let code = errno
+                    throw OwoCtlError.ioError(
+                        context: "fcntl(F_DUPFD_CLOEXEC)",
+                        code: code,
+                        message: String(cString: Darwin.strerror(code))
+                    )
+                }
+                pinnedFD = dupFD
+            } else {
+                pinnedFD = nil
+            }
+            if let wakePipe {
+                activeWakePipe = wakePipe
+            }
+            return (nil, pinnedFD)
         }
     }
 
@@ -804,6 +882,12 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
         try ioLock.withLock {
             if let queued = takePendingLocked() {
                 return queued
+            }
+            if closed {
+                return .exit(reason: "closed")
+            }
+            if client.isPoisoned {
+                _ = try client.nextWireFrame()
             }
             while client.hasBufferedIncoming {
                 if closed {
@@ -826,6 +910,13 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
             if closed {
                 return .exit(reason: "closed")
             }
+            // Re-verify readability under ioLock: a concurrent off-thread host.call() may have already
+            // drained the reply that woke Darwin.poll(2), so avoid blocking SO_RCVTIMEO in Darwin.read(2).
+            if !client.isPoisoned && !client.hasBufferedIncoming {
+                guard try client.rawTransport.pollReadable(timeoutMs: 0) else {
+                    return nil
+                }
+            }
             let frame = try client.nextWireFrame()
             return classifyLocked(frame)
         }
@@ -837,10 +928,15 @@ public final class OwoDaemonHostSession<Transport: OwoCtlTransport>: @unchecked 
     }
 
     private func drainClientBuffersLocked() {
+        var added = false
         for frame in client.drainPendingIncoming() {
             if let event = classifyLocked(frame) {
                 pending.append(event)
+                added = true
             }
+        }
+        if added || client.isPoisoned || closed {
+            activeWakePipe?.signal()
         }
     }
 

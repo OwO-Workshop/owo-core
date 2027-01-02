@@ -256,6 +256,7 @@ public final class SpeakStatusItemController: NSObject {
             activeMeeting: activeMeeting,
             skin: currentSkin
         )
+        guard next != currentPresentation else { return }
         currentPresentation = next
         syncPulseTimer()
         renderStatusButton()
