@@ -4,6 +4,35 @@ import Darwin
 import Foundation
 import OwoSpeakCore
 
+/// Coalesces high-frequency background notifications onto `@MainActor` so at most one pending block
+/// occupies the main runloop while clearing the scheduled flag before invoking `work` so trailing updates never drop.
+public final class SpeakMainActorCoalescer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var scheduled = false
+    private let work: @MainActor @Sendable () -> Void
+
+    /// Creates a coalescer that invokes `work` on `@MainActor` at most once per queued burst.
+    public init(_ work: @escaping @MainActor @Sendable () -> Void) {
+        self.work = work
+    }
+
+    /// Schedules `work` on `@MainActor` if no invocation is already queued.
+    public func schedule() {
+        let shouldDispatch: Bool = lock.withLock {
+            if scheduled { return false }
+            scheduled = true
+            return true
+        }
+        guard shouldDispatch else { return }
+        DispatchQueue.main.async { [self] in
+            self.lock.withLock { self.scheduled = false }
+            MainActor.assumeIsolated {
+                self.work()
+            }
+        }
+    }
+}
+
 /// Smooth exponential attack/release envelope for live 8-band microphone waveform bars.
 public struct WaveformBandSmoother: Sendable, Equatable {
     public let attack: Float
@@ -94,12 +123,15 @@ public final class SpeakPanelHost {
     private var hoverExitGeneration: UInt64 = 0
     private var cancelPendingHoverExit: (@MainActor () -> Void)?
     private var appliedLiftOffsetY: CGFloat = 0.0
+    private var appliedTargetAlpha: CGFloat
     private var restingOriginY: CGFloat
     private var stateChangedAtNs: UInt64 = Darwin.clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
     private var animationTimer: MainAnimationTimerBox?
     private var waveformSmoother = WaveformBandSmoother()
     private var targetListeningBands: [Float] = [Float](repeating: 0.0, count: 8)
     private var shadowNeedsInvalidationOnSettle = false
+    internal private(set) var alphaAnimationRunCount: Int = 0
+    internal private(set) var vibrancyGeometryMutationCount: Int = 0
 
     public var onUIEvent: (@MainActor (SpeakInteractionEvent) -> Void)?
     public var onCancelTap: @MainActor () -> Void
@@ -310,7 +342,9 @@ public final class SpeakPanelHost {
         panel.hasShadow = true
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.alphaValue = Self.targetPanelAlpha(state: .idle, isHovered: false, isMeetingActive: false)
+        let initialAlpha = Self.targetPanelAlpha(state: .idle, isHovered: false, isMeetingActive: false)
+        panel.alphaValue = initialAlpha
+        self.appliedTargetAlpha = initialAlpha
 
         let pill = layout.morphPillRect(for: initialMorph)
         let pillFrame = Self.appKitRect(forCanvasRect: pill, inEnvelopeHeight: envelopeBounds.height)
@@ -757,10 +791,18 @@ public final class SpeakPanelHost {
         let envelopeH = panel.contentView?.bounds.height ?? Self.envelopeHeight
         let appKitFrame = Self.appKitRect(forCanvasRect: drawnRect, inEnvelopeHeight: envelopeH)
         let clampedRadius = CGFloat(min(morph.cornerRadius, drawnRect.height / 2.0))
-        vibrancyView.frame = appKitFrame
-        vibrancyView.layer?.cornerRadius = clampedRadius
+        if vibrancyView.frame != appKitFrame {
+            vibrancyView.frame = appKitFrame
+            vibrancyGeometryMutationCount += 1
+        }
+        if vibrancyView.layer?.cornerRadius != clampedRadius {
+            vibrancyView.layer?.cornerRadius = clampedRadius
+        }
         // Hide macOS vibrancy during settled deep-obsidian `.minimized` bar so light wallpapers cannot bleed through.
-        vibrancyView.isHidden = !currentSkin.prefersVibrancy || (morph.isSettled && morph.mode == .minimized)
+        let shouldHide = !currentSkin.prefersVibrancy || (morph.isSettled && morph.mode == .minimized)
+        if vibrancyView.isHidden != shouldHide {
+            vibrancyView.isHidden = shouldHide
+        }
     }
 
     private func syncLiftOffset(from previous: SpeakState, to next: SpeakState, animated: Bool) {
@@ -788,9 +830,15 @@ public final class SpeakPanelHost {
             isMeetingActive: currentMeetingActive
         )
         if !animated || currentSkin.reduceMotion || !isVisible {
-            panel.alphaValue = target
+            appliedTargetAlpha = target
+            if abs(panel.alphaValue - target) > 0.001 {
+                panel.alphaValue = target
+            }
             return
         }
+        guard abs(appliedTargetAlpha - target) > 0.001 else { return }
+        appliedTargetAlpha = target
+        alphaAnimationRunCount += 1
         let duration = Self.alphaTransitionDuration(from: previous, to: next, isHovered: isPointerHovered)
         NSAnimationContext.runAnimationGroup { context in
             context.duration = duration

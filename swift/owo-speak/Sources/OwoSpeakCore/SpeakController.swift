@@ -21,6 +21,7 @@ public final class SpeakController: @unchecked Sendable {
     private let lifecycleLock = NSLock()
     private let stateLock = NSLock()
     private let startupQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.capture-startup")
+    private let oledDrawer: OledOverlayDrawer
     public let vault: SpeakVault
     public let hardMute: HardMuteCoordinator
     public let audioSource: any AudioCaptureSource
@@ -55,6 +56,7 @@ public final class SpeakController: @unchecked Sendable {
     private var didReceiveFrameSampleRate: Bool = false
     private var activeStreamingSession: StreamingASRSession?
     private var lastOledDrawMs: UInt64 = 0
+    private var activeOledGeneration: UInt64 = 0
     private var activeMeeting: MeetingSession?
     private var cameraOverlayEnabled: Bool = false
     private var postProcessorConfig: TranscriptPostProcessorConfig = TranscriptPostProcessorConfig()
@@ -76,6 +78,7 @@ public final class SpeakController: @unchecked Sendable {
     ) {
         self.vault = vault
         self.hardMute = hardMute
+        self.oledDrawer = OledOverlayDrawer(hardMute: hardMute)
         self.audioSource = audioSource
         self.asrEngine = asrEngine
         self.clock = clock
@@ -112,6 +115,12 @@ public final class SpeakController: @unchecked Sendable {
         }
     }
 
+    /// Fences queued OLED overlay draws and waits for any in-flight background `hw.draw` to finish.
+    public func drainPendingOverlayDraws() {
+        oledDrawer.fence()
+        oledDrawer.drain()
+    }
+
     public var attachedRmsStreamCount: Int {
         stateLock.withLock { attachedRmsStreams.count }
     }
@@ -129,6 +138,7 @@ public final class SpeakController: @unchecked Sendable {
     }
 
     deinit {
+        oledDrawer.fence()
         let session: StreamingASRSession? = stateLock.withLock {
             let active = activeStreamingSession
             activeStreamingSession = nil
@@ -649,6 +659,7 @@ public final class SpeakController: @unchecked Sendable {
     public func cancelDictation() {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
+        oledDrawer.fence()
         let session: StreamingASRSession? = stateLock.withLock {
             let active = activeStreamingSession
             activeStreamingSession = nil
@@ -777,6 +788,7 @@ public final class SpeakController: @unchecked Sendable {
         do {
             _ = try hardMute.renewIfNeeded(context: context)
         } catch {
+            oledDrawer.fence()
             let cancelledSession: StreamingASRSession? = stateLock.withLock {
                 let active = activeStreamingSession
                 activeStreamingSession = nil
@@ -806,7 +818,7 @@ public final class SpeakController: @unchecked Sendable {
             throw error
         }
 
-        let updated = stateLock.withLock { () -> (SpeakState, (@Sendable (SpeakState) -> Void)?)? in
+        let updated = stateLock.withLock { () -> (SpeakState, UInt64, (@Sendable (SpeakState) -> Void)?)? in
             guard case .listening(let bands, _, let target) = state, let start = listeningStartedAtMs else {
                 return nil
             }
@@ -815,12 +827,12 @@ public final class SpeakController: @unchecked Sendable {
             let next = SpeakState.listening(rmsBands: bands, elapsedMs: elapsed, activeTarget: target)
             state = next
             stateSequence &+= 1
-            return (next, _onStateChange)
+            return (next, activeOledGeneration, _onStateChange)
         }
         if let updated {
-            // Keep StateTable free of periodic tick JSON churn; notify local UI & OLED only.
-            updated.1?(updated.0)
-            maybeDrawActiveOverlay(state: updated.0, force: false)
+            // Keep StateTable free of periodic tick JSON churn; notify local UI & coalesced OLED drawer only.
+            updated.2?(updated.0)
+            maybeDrawActiveOverlay(state: updated.0, force: false, generation: updated.1)
         }
     }
 
@@ -1108,17 +1120,19 @@ public final class SpeakController: @unchecked Sendable {
                 guard let activeLease = hardMute.snapshot.activeLease else {
                     throw HardMuteError.leaseAcquisitionFailed("no active overlay lease during dictation promotion")
                 }
+                let drawGen = oledDrawer.beginSession()
                 let promotedState: SpeakState = stateLock.withLock {
                     activeMeeting = meeting
                     listeningTarget = activeTarget
                     listeningLanguage = language
+                    activeOledGeneration = drawGen
                     if case .listening(let bands, let elapsedMs, _) = state {
                         return .listening(rmsBands: bands, elapsedMs: elapsedMs, activeTarget: activeTarget)
                     }
                     return .listening(rmsBands: [Float](repeating: 0.0, count: 8), elapsedMs: 0, activeTarget: activeTarget)
                 }
                 transition(to: promotedState)
-                maybeDrawActiveOverlay(state: promotedState, force: true)
+                maybeDrawActiveOverlay(state: promotedState, force: true, generation: drawGen)
                 return activeLease
             }
             if existingMeeting != nil {
@@ -1201,6 +1215,7 @@ public final class SpeakController: @unchecked Sendable {
         }
 
         let initialRate = audioSource.lastCapturedSampleRateHz
+        let drawGen = oledDrawer.beginSession()
         stateLock.withLock {
             listeningStartedAtMs = startMs
             listeningTarget = activeTarget
@@ -1209,10 +1224,11 @@ public final class SpeakController: @unchecked Sendable {
             didReceiveFrameSampleRate = false
             activeMeeting = meeting
             lastOledDrawMs = 0
+            activeOledGeneration = drawGen
         }
         let listeningState = SpeakState.listening(rmsBands: [Float](repeating: 0.0, count: 8), elapsedMs: 0, activeTarget: activeTarget)
         transition(to: listeningState)
-        maybeDrawActiveOverlay(state: listeningState, force: true)
+        maybeDrawActiveOverlay(state: listeningState, force: true, generation: drawGen)
         return lease
     }
 
@@ -1225,14 +1241,25 @@ public final class SpeakController: @unchecked Sendable {
         overrideText: String?,
         inserted: Bool
     ) throws -> SpeakRecord {
+        // Fence OLED draws and switch local state to `.transcribing` immediately so the floating pill
+        // responds before `stopCapture()` flush grace and synchronous `hw.lease_release` IPC run.
+        oledDrawer.fence()
+        let transcribingState = SpeakState.transcribing(progressHint: 0.5)
+        let localStateChange = stateLock.withLock { () -> (@Sendable (SpeakState) -> Void)? in
+            state = transcribingState
+            stateSequence &+= 1
+            if kind == .meeting { activeMeeting = nil }
+            return _onStateChange
+        }
+        localStateChange?(transcribingState)
+
         let samples = audioSource.stopCapture()
         let captureStoppedMonoMs = clock.nowMs()
         let sourceSampleRate = audioSource.lastCapturedSampleRateHz
         publishRmsSilence()
-        maybeDrawActiveOverlay(state: .transcribing(progressHint: 0.5), force: true)
         hardMute.exitListening(reason: exitReason)
 
-        let (startMs, target, lang, sampleRate, streamingSession) = stateLock.withLock { () -> (UInt64, String?, String, Int, StreamingASRSession?) in
+        let (startMs, target, lang, sampleRate, streamingSession, meetingID) = stateLock.withLock { () -> (UInt64, String?, String, Int, StreamingASRSession?, String?) in
             let s = listeningStartedAtMs ?? captureStoppedMonoMs
             let t = explicitTarget ?? listeningTarget
             let l = listeningLanguage
@@ -1242,8 +1269,7 @@ public final class SpeakController: @unchecked Sendable {
             let session = activeStreamingSession
             activeStreamingSession = nil
             listeningStartedAtMs = nil
-            if kind == .meeting { activeMeeting = nil }
-            return (s, t, l, resolvedRate, session)
+            return (s, t, l, resolvedRate, session, activeMeeting?.id)
         }
 
         // Capture accurate recording duration immediately upon stopCapture(), excluding ASR latency.
@@ -1251,7 +1277,7 @@ public final class SpeakController: @unchecked Sendable {
         let createdAtMs = wallClockMs()
         let recordID = explicitID ?? "\(recordIDPrefix)-\(createdAtMs)-\(UUID().uuidString.prefix(8).lowercased())"
 
-        transition(to: .transcribing(progressHint: 0.5))
+        publishStateProjection(transcribingState, meetingID: meetingID)
 
         let rawTranscriptText: String
         let resolvedLang: String
@@ -1411,16 +1437,16 @@ public final class SpeakController: @unchecked Sendable {
         // remains sample-exact with `audioSource.stopCapture()`.
         session.ingest(frame: frame)
 
-        // Atomically check and update only while still in `.listening` (prevents TOCTOU overwrite of `.done`/`.idle`).
-        let updated = stateLock.withLock { () -> (SpeakState, [RmsShmSlot], (@Sendable (SpeakState) -> Void)?)? in
+        // Atomically check and update only while still in `.listening` (prevents TOCTOU overwrite of `.transcribing`/`.done`/`.idle`).
+        let updated = stateLock.withLock { () -> (SpeakState, UInt64, [RmsShmSlot], (@Sendable (SpeakState) -> Void)?)? in
+            if frame.sampleRateHz >= 8_000, activeStreamingSession === session {
+                capturedSampleRateHz = frame.sampleRateHz
+                didReceiveFrameSampleRate = true
+            }
             guard case .listening(_, _, let target) = state else { return nil }
             let start = listeningStartedAtMs ?? clock.nowMs()
             let now = clock.nowMs()
             let elapsed = now >= start ? (now - start) : 0
-            if frame.sampleRateHz >= 8_000 {
-                capturedSampleRateHz = frame.sampleRateHz
-                didReceiveFrameSampleRate = true
-            }
             let next = SpeakState.listening(
                 rmsBands: SpeakState.normalizedBands(frame.rmsBands),
                 elapsedMs: elapsed,
@@ -1431,16 +1457,16 @@ public final class SpeakController: @unchecked Sendable {
             var slots: [RmsShmSlot] = []
             if let primary = rmsShmSlot { slots.append(primary) }
             if !attachedRmsStreams.isEmpty { slots.append(contentsOf: attachedRmsStreams.values) }
-            return (next, slots, _onStateChange)
+            return (next, activeOledGeneration, slots, _onStateChange)
         }
         if let updated {
             // Publish 32-band Float RMS strictly via `rms.f32x32.v1` shm seqlock (zero per-frame JSON StateTable RPCs).
             let flags: UInt32 = frame.speechDetected ? RmsShmSlot.speechDetectedFlag : 0
-            for slot in updated.1 where slot.writable {
+            for slot in updated.2 where slot.writable {
                 _ = try? slot.writeBands(frame.rmsBands, flags: flags)
             }
-            updated.2?(updated.0)
-            maybeDrawActiveOverlay(state: updated.0, force: false)
+            updated.3?(updated.0)
+            maybeDrawActiveOverlay(state: updated.0, force: false, generation: updated.1)
         }
     }
 
@@ -1456,9 +1482,10 @@ public final class SpeakController: @unchecked Sendable {
         }
     }
 
-    private func maybeDrawActiveOverlay(state nextState: SpeakState, force: Bool) {
+    private func maybeDrawActiveOverlay(state nextState: SpeakState, force: Bool, generation: UInt64) {
         let now = clock.nowMs()
         let shouldDraw: Bool = stateLock.withLock {
+            guard activeOledGeneration == generation else { return false }
             if force || lastOledDrawMs == 0 || now < lastOledDrawMs || (now - lastOledDrawMs) >= 33 {
                 lastOledDrawMs = now
                 return true
@@ -1466,7 +1493,7 @@ public final class SpeakController: @unchecked Sendable {
             return false
         }
         if shouldDraw {
-            hardMute.drawOverlay(for: nextState)
+            oledDrawer.enqueue(nextState, generation: generation)
         }
     }
 
@@ -1520,5 +1547,70 @@ private final class LockedResultBox<Value>: @unchecked Sendable {
 
     func get() -> Result<Value, Error>? {
         lock.withLock { result }
+    }
+}
+
+/// Latest-state-wins coalescing background drawer for `hw.draw` OLED telemetry.
+///
+/// Keeps a single pending slot so superseded frames drop cleanly and stop/cancel fencing
+/// skips stale frames without ever blocking `deliveryQueue` or `SpeakController.lifecycleLock`.
+private final class OledOverlayDrawer: @unchecked Sendable {
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "dev.owo-workshop.owo-speak.oled-draw", qos: .utility)
+    private let hardMute: HardMuteCoordinator
+    private var generation: UInt64 = 0
+    private var pendingState: SpeakState?
+    private var isScheduled = false
+
+    init(hardMute: HardMuteCoordinator) {
+        self.hardMute = hardMute
+    }
+
+    func beginSession() -> UInt64 {
+        lock.withLock {
+            generation &+= 1
+            pendingState = nil
+            return generation
+        }
+    }
+
+    func fence() {
+        lock.withLock {
+            generation &+= 1
+            pendingState = nil
+        }
+    }
+
+    func enqueue(_ state: SpeakState, generation expectedGen: UInt64) {
+        let shouldSchedule: Bool = lock.withLock {
+            guard generation == expectedGen else { return false }
+            pendingState = state
+            if isScheduled { return false }
+            isScheduled = true
+            return true
+        }
+        guard shouldSchedule else { return }
+        queue.async { [weak self] in
+            self?.drainLoop()
+        }
+    }
+
+    func drain() {
+        queue.sync {}
+    }
+
+    private func drainLoop() {
+        while true {
+            let next: SpeakState? = lock.withLock {
+                guard let state = pendingState else {
+                    isScheduled = false
+                    return nil
+                }
+                pendingState = nil
+                return state
+            }
+            guard let state = next else { return }
+            hardMute.drawOverlay(for: state)
+        }
     }
 }

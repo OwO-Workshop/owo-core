@@ -92,14 +92,18 @@ public protocol SpeakControlPlanePort: AnyObject, Sendable {
     func reportAuthPermissions(_ arguments: [String: JSONValue]) throws
 }
 
-/// RPC adapter so hardware overlay leases share the product `OwoDaemonHost`.
+/// RPC adapter routing `state.publish` through the product `SpeakPublishQueue` (`role=product`)
+/// and outbound `service.call` RPCs (`hw.*`, etc.) through dedicated `role=client` pool slots so
+/// background hardware RPCs never contend with `serveThread`'s `inboundSession` `ioLock`.
 final class DaemonHostRPCTransport: OwoSpeakRPCTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var host: OwoDaemonHost?
     private let publisher: SpeakPublishQueue
+    private let roleClientPool: OwoRoleClientPool
 
-    init(publisher: SpeakPublishQueue) {
+    init(publisher: SpeakPublishQueue, roleClientPool: OwoRoleClientPool) {
         self.publisher = publisher
+        self.roleClientPool = roleClientPool
     }
 
     func bind(_ host: OwoDaemonHost?) {
@@ -114,6 +118,41 @@ final class DaemonHostRPCTransport: OwoSpeakRPCTransport, @unchecked Sendable {
         }
         guard let host = lock.withLock({ self.host }) else {
             throw OwoCtlError.ioError(context: method, code: ENOTCONN, message: "owod session disconnected")
+        }
+        if method == "service.call" {
+            let decoded = try decodeFromJSONObject(ServiceCallParams.self, from: params)
+            let seededStack = decoded.callStack.contains(SpeakConstants.serviceID)
+                ? decoded.callStack
+                : (decoded.callStack + [SpeakConstants.serviceID])
+            let call = ServiceCallParams(
+                serviceId: decoded.serviceId,
+                action: decoded.action,
+                arguments: decoded.arguments,
+                timeoutMs: decoded.timeoutMs,
+                callStack: seededStack,
+                deadlineUnixMs: decoded.deadlineUnixMs,
+                idempotencyKey: decoded.idempotencyKey,
+                targetHost: decoded.targetHost,
+                approvalToken: decoded.approvalToken
+            )
+            let slot: String
+            if call.serviceId == "hw" {
+                slot = (call.action == "draw") ? "hw-draw" : "hw"
+            } else {
+                slot = "rpc"
+            }
+            let effectiveTimeout = OwodProductLink.effectiveSocketTimeoutMs(forRPCTimeoutMs: call.timeoutMs)
+            defer {
+                if lock.withLock({ self.host == nil }) {
+                    roleClientPool.invalidate(slot: slot, shutdownInFlight: false)
+                }
+            }
+            return try roleClientPool.callService(
+                slot: slot,
+                call,
+                idempotencyPrefix: nil,
+                timeoutMs: effectiveTimeout
+            )
         }
         return try host.call(method: method, params: params)
     }
@@ -251,7 +290,47 @@ final class SpeakPublishQueue: @unchecked Sendable {
 /// Deep Speak `owod` link backed by shared [`OwoDaemonLifecycle`], [`OwoDaemonHost`], and
 /// [`OwoRoleClientPool`] for reconnect, `hub.draining`, sleep-wake, config sync, publish, and UI RPCs.
 public final class OwodProductLink: @unchecked Sendable {
+    /// Minimum `SO_RCVTIMEO`/`SO_SNDTIMEO` floor (`10_000 ms`) for product and pooled outbound sockets,
+    /// kept strictly above `OwoCtlHardwareOverlayBroker.hardwareRPCTimeoutMs` (`3_000 ms`).
     public static let outboundSocketTimeoutMs: UInt64 = 10_000
+
+    /// Default server-side `service.call` timeout (`30_000 ms`, matching `owod` `DEFAULT_SERVICE_CALL_TIMEOUT_MS`).
+    internal static let defaultServiceCallTimeoutMs: UInt64 = 30_000
+
+    /// Computes a saturating socket timeout strictly exceeding `owod`'s per-call deadline so structured
+    /// `resErr(TIMEOUT)` replies arrive before local `SO_RCVTIMEO` tears down a pooled socket.
+    internal static func effectiveSocketTimeoutMs(forRPCTimeoutMs rpcTimeoutMs: UInt64?) -> UInt64 {
+        let base = rpcTimeoutMs ?? defaultServiceCallTimeoutMs
+        let (withGrace, overflow) = base.addingReportingOverflow(2_000)
+        return max(outboundSocketTimeoutMs, overflow ? UInt64.max : withGrace)
+    }
+
+    internal enum ServeErrorAction: Equatable {
+        case continueLoop
+        case disconnect
+        case rethrow
+    }
+
+    /// Classifies `waitForEvent` errors in `serve()`: clean frame-boundary timeouts on healthy sessions
+    /// continue without tearing down SHM streams, while poisoned/closed/EOF/socket errors disconnect or rethrow.
+    internal static func classifyServeWaitError(
+        _ error: Error,
+        isPoisoned: Bool,
+        isClosed: Bool,
+        stopRequested: Bool
+    ) -> ServeErrorAction {
+        switch error {
+        case OwoCtlError.timeout:
+            return (!isPoisoned && !isClosed) ? .continueLoop : .disconnect
+        case OwoCtlError.ioError(_, let code, _)
+            where code == ECONNRESET || code == EPIPE || code == EBADF || code == ENOTCONN:
+            return .disconnect
+        case OwoCtlError.invalidFrame(let msg) where msg.contains("unexpected EOF"):
+            return .disconnect
+        default:
+            return stopRequested ? .disconnect : .rethrow
+        }
+    }
 
     private let lock = NSLock()
     private let lifecycle: UnixOwoDaemonLifecycle
@@ -373,6 +452,8 @@ public final class OwodProductLink: @unchecked Sendable {
             registerResult = nil
             return wasConnected ? _onConnectionChanged : nil
         }
+        // `hw.draw` is idempotent UI telemetry; abort any slow in-flight draw immediately on teardown.
+        roleClientPool.invalidate(slot: "hw-draw", shutdownInFlight: true)
         roleClientPool.invalidateAll(
             preservingSlots: preserveUIClient ? ["ui"] : [],
             shutdownInFlight: false
@@ -400,14 +481,37 @@ public final class OwodProductLink: @unchecked Sendable {
         signalStop()
         coordinator.stop()
         detachSessions()
+        controller.drainPendingOverlayDraws()
     }
 
+    /// Sends one `service.call` RPC over the dedicated `"ui"` `role=client` pool slot (used by hotkeys,
+    /// floating pill, and menu bar). Auto-generates a `"speak-ui"` `idempotency_key` when omitted, applies
+    /// a socket timeout strictly above `request.timeoutMs` (floor `outboundSocketTimeoutMs`, default `32_000 ms`),
+    /// and throws `OwoCtlError` on failure—invalidating the slot on transport/timeout errors with zero auto-retry.
     public func callAsUIClient(_ request: ServiceCallParams) throws -> [String: JSONValue] {
-        try roleClientPool.callService(
-            slot: "ui",
+        try callRoleClient(slot: "ui", idempotencyPrefix: "speak-ui", request: request)
+    }
+
+    /// Sends one `service.call` RPC over the dedicated `"studio"` `role=client` pool slot (used by Studio
+    /// vault lists, snippet/record CRUD, camera overlay, and setup actions) so Studio traffic never contends
+    /// with hotkey/pill `"ui"` commands. Auto-generates a `"speak-studio"` `idempotency_key` when omitted,
+    /// applies a socket timeout strictly above `request.timeoutMs` (floor `outboundSocketTimeoutMs`, default
+    /// `32_000 ms`), and throws `OwoCtlError` on failure with zero silent auto-retry on transport/timeout errors.
+    public func callAsStudioClient(_ request: ServiceCallParams) throws -> [String: JSONValue] {
+        try callRoleClient(slot: "studio", idempotencyPrefix: "speak-studio", request: request)
+    }
+
+    private func callRoleClient(
+        slot: String,
+        idempotencyPrefix: String,
+        request: ServiceCallParams
+    ) throws -> [String: JSONValue] {
+        let effectiveTimeout = Self.effectiveSocketTimeoutMs(forRPCTimeoutMs: request.timeoutMs)
+        return try roleClientPool.callService(
+            slot: slot,
             request,
-            idempotencyPrefix: "speak-ui",
-            timeoutMs: request.timeoutMs ?? 5_000
+            idempotencyPrefix: idempotencyPrefix,
+            timeoutMs: effectiveTimeout
         )
     }
 
@@ -476,15 +580,16 @@ public final class OwodProductLink: @unchecked Sendable {
                     timeoutMs: timeout,
                     wakePipe: lifecycle.wakePipe
                 )
-            } catch OwoCtlError.ioError(_, let code, _)
-                where code == ECONNRESET || code == EPIPE || code == EBADF || code == ENOTCONN
-            {
-                break
-            } catch OwoCtlError.invalidFrame(let msg) where msg.contains("unexpected EOF") {
-                break
             } catch {
-                if lifecycle.isStopRequested { break }
-                throw error
+                let action = Self.classifyServeWaitError(
+                    error,
+                    isPoisoned: host.isPoisoned,
+                    isClosed: host.isClosed,
+                    stopRequested: lifecycle.isStopRequested
+                )
+                if action == .continueLoop { continue }
+                if action == .rethrow { throw error }
+                break
             }
             publishQueue.drain()
             guard let event else { continue }
@@ -803,7 +908,7 @@ public final class OwodProductLink: @unchecked Sendable {
 
         let publishQueue = SpeakPublishQueue(wakePipe: lifecycle.wakePipe, hostProvider: { nil })
         publishQueue.onError = onStatePublishError
-        let rpcTransport = DaemonHostRPCTransport(publisher: publishQueue)
+        let rpcTransport = DaemonHostRPCTransport(publisher: publishQueue, roleClientPool: roleClientPool)
         rpcTransport.bind(connected?.host)
         let liveBroker = connected.map { _ in
             OwoCtlHardwareOverlayBroker(
@@ -987,6 +1092,7 @@ public final class OwodProductLink: @unchecked Sendable {
             path: socketPath,
             hello: .speakDefault(),
             register: nil,
+            timeoutMs: OwodProductLink.outboundSocketTimeoutMs,
             cursor: cursor,
             idempotency: idempotency
         )
@@ -1226,7 +1332,7 @@ extension OwodProductLink: SpeakControlPlanePort {
     }
 
     public func reportAuthPermissions(_ arguments: [String: JSONValue]) throws {
-        guard let host = inboundSession else {
+        guard inboundSession != nil else {
             throw OwoCtlError.ioError(context: "auth.perm_report", code: ENOTCONN, message: "owod disconnected")
         }
         let params = ServiceCallParams(
@@ -1236,6 +1342,16 @@ extension OwodProductLink: SpeakControlPlanePort {
             timeoutMs: 2_000,
             callStack: [SpeakConstants.serviceID]
         )
-        _ = try host.callServiceWithIdempotency(params, keyPrefix: "speak-perm")
+        defer {
+            if inboundSession == nil {
+                roleClientPool.invalidate(slot: "auth", shutdownInFlight: false)
+            }
+        }
+        _ = try roleClientPool.callService(
+            slot: "auth",
+            params,
+            idempotencyPrefix: "speak-perm",
+            timeoutMs: Self.effectiveSocketTimeoutMs(forRPCTimeoutMs: params.timeoutMs)
+        )
     }
 }

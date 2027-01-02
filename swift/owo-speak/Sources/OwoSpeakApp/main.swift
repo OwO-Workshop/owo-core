@@ -475,18 +475,31 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             }
         }
 
-        let uiStateUpdate = SpeakDetachedDispatch.bridgeToMainActor { [weak controller, weak panelHost, weak statusItemController, weak studioHost] in
+        var lastCameraStateKey: (Bool, Bool, UInt64)?
+        let uiStateCoalescer = SpeakMainActorCoalescer { [weak controller, weak panelHost, weak statusItemController, weak studioHost] in
             guard let controller else { return }
             let latest = controller.currentState
             let meeting = controller.currentMeeting
             panelHost?.apply(state: latest, isMeetingActive: meeting != nil)
             statusItemController?.apply(state: latest, activeMeeting: meeting)
             studioHost?.apply(state: latest, activeMeeting: meeting)
-            pushCameraOverlayState()
+            let recording = latest.isListening
+            let isMeeting = recording && (meeting != nil)
+            let elapsedSec: UInt64
+            if case .listening(_, let elapsedMs, _) = latest {
+                elapsedSec = elapsedMs / 1_000
+            } else {
+                elapsedSec = 0
+            }
+            let nextKey = (recording, isMeeting, elapsedSec)
+            if lastCameraStateKey.map({ $0 != nextKey }) ?? true {
+                lastCameraStateKey = nextKey
+                pushCameraOverlayState()
+            }
         }
         controller.onStateChange = { [weak coordinator] _ in
             coordinator?.syncFromController()
-            uiStateUpdate()
+            uiStateCoalescer.schedule()
         }
         dispatcher.onSkinChange = SpeakDetachedDispatch.bridgeToMainActor { [weak panelHost, weak statusItemController, weak studioHost] in
             let latestSkin = stack.skinRegistry.currentSkin

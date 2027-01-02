@@ -37,6 +37,10 @@ final class HardMuteAndVaultTests: XCTestCase {
         XCTAssertTrue(broker.state.muxMuted)
         XCTAssertTrue(broker.state.hwMuted)
         XCTAssertEqual(broker.state.activeLeaseID, lease.leaseId)
+        let drawDeadline = Date().addingTimeInterval(1.0)
+        while broker.state.drawCallCount < 1 && Date() < drawDeadline {
+            Thread.sleep(forTimeInterval: 0.002)
+        }
         XCTAssertGreaterThanOrEqual(broker.state.drawCallCount, 1)
         XCTAssertTrue(audio.isCapturing)
 
@@ -526,13 +530,24 @@ final class HardMuteAndVaultTests: XCTestCase {
         // speak.dictation_toggle starts when idle and stops+transcribes when listening, and is advertised in manifest.
         let manifest = SpeakController.buildAbilityManifest()
         XCTAssertTrue(manifest.commands.contains { $0.name == "speak.dictation_toggle" })
+        let drawsBeforeToggle = broker.state.drawCallCount
         let toggledStart = try controller.handleServiceCall(command: "speak.dictation_toggle", arguments: ["active_target": .string("hw:k1")])
         XCTAssertEqual(toggledStart["toggled_to"]?.stringValue, "listening")
         XCTAssertEqual(toggledStart["audio_policy"]?.stringValue, "mute")
+        let startDrawDeadline = Date().addingTimeInterval(1.0)
+        while broker.state.drawCallCount < drawsBeforeToggle + 1 && Date() < startDrawDeadline {
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+        let drawsAfterStart = broker.state.drawCallCount
+        XCTAssertGreaterThanOrEqual(drawsAfterStart, drawsBeforeToggle + 1)
         audio.feed(frame: AudioFrame(samples: pcm, sampleRateHz: 16_000))
         clock.advance(byMs: 50)
         try controller.tick()
-        XCTAssertGreaterThanOrEqual(broker.state.drawCallCount, 2)
+        let tickDrawDeadline = Date().addingTimeInterval(1.0)
+        while broker.state.drawCallCount < drawsAfterStart + 1 && Date() < tickDrawDeadline {
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+        XCTAssertGreaterThanOrEqual(broker.state.drawCallCount, drawsAfterStart + 1)
         let toggledStop = try controller.handleServiceCall(command: "speak.dictation_toggle", arguments: ["override_text": .string("k1 live dictation")])
         XCTAssertEqual(toggledStop["toggled_to"]?.stringValue, "done")
         XCTAssertEqual(toggledStop["text"]?.stringValue, "k1 live dictation.")
@@ -1000,6 +1015,74 @@ final class HardMuteAndVaultTests: XCTestCase {
         XCTAssertEqual(finalStatus["dictation_count"]?.intValue, 1)
     }
 
+    func testSlowHwDrawNeverBlocksAudioDeliveryQueueOrStopDictation() throws {
+        let tmpRoot = makeTempDir("vault-slow-hw-draw")
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let broker = BlockingDrawHardwareOverlayBroker()
+        let coordinator = HardMuteCoordinator(broker: broker, clock: clock, config: try OverlayLeaseConfig())
+        let vault = try SpeakVault(rootDirectory: tmpRoot, encrypt: false, keyStore: InMemoryKeyStore())
+        let audio = DelayedStopFixtureAudioSource(stopDelaySeconds: 0.06)
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: coordinator,
+            audioSource: audio,
+            asrEngine: FixtureASREngine(transcript: "fast finish"),
+            clock: clock
+        )
+
+        let transcribingSeen = DispatchSemaphore(value: 0)
+        let orderEvents = LockedTextList()
+        audio.onStopCaptureEntered = {
+            let stateAtStopStart = controller.currentState
+            orderEvents.append("stopCapture:\(stateAtStopStart.kindName)")
+        }
+        broker.onReleaseCalled = {
+            orderEvents.append("leaseRelease:\(controller.currentState.kindName)")
+        }
+        controller.onStateChange = { state in
+            if case .transcribing = state {
+                orderEvents.append("onStateChange:transcribing")
+                transcribingSeen.signal()
+            }
+        }
+
+        let startT0 = Date()
+        _ = try controller.startDictation(activeTarget: "Editor")
+        let startElapsed = Date().timeIntervalSince(startT0)
+        XCTAssertLessThan(startElapsed, 0.100, "startDictation must not block on slow hw.draw")
+        // Synchronize on draw #1 blocking in-flight so subsequent frames exercise real coalescing + stop fencing.
+        XCTAssertEqual(broker.waitForDrawEntered(timeout: 1.0), .success, "initial hw.draw must enter background drawer")
+
+        let speech = (0..<1_600).map { Float(sin(Double($0) * 0.15) * 0.4) }
+        let deliveryT0 = Date()
+        for i in 0..<20 {
+            clock.advance(byMs: 40)
+            audio.feed(frame: AudioFrame(samples: speech, sampleRateHz: 16_000))
+            if i % 4 == 0 {
+                try controller.tick()
+            }
+        }
+        let deliveryElapsed = Date().timeIntervalSince(deliveryT0)
+        XCTAssertLessThan(deliveryElapsed, 0.150, "20 audio frames + tick() must never block behind slow hw.draw (took \(deliveryElapsed)s)")
+
+        let stopT0 = Date()
+        let record = try controller.stopDictation(overrideText: "instant stop")
+        let stopElapsed = Date().timeIntervalSince(stopT0)
+        XCTAssertEqual(record.text, "instant stop.")
+        XCTAssertEqual(transcribingSeen.wait(timeout: .now() + 0.5), .success)
+        XCTAssertLessThan(stopElapsed, 0.500, "stopDictation must not block behind in-flight hw.draw (took \(stopElapsed)s)")
+
+        let events = orderEvents.items
+        XCTAssertEqual(events.first, "onStateChange:transcribing", "pill must receive .transcribing before stopCapture/leaseRelease: \(events)")
+        XCTAssertTrue(events.contains("stopCapture:transcribing"), "controller state must already be .transcribing when stopCapture runs: \(events)")
+        XCTAssertTrue(events.contains("leaseRelease:transcribing"), "controller state must already be .transcribing when lease_release runs: \(events)")
+
+        broker.unblockDraws()
+        controller.drainPendingOverlayDraws()
+        XCTAssertEqual(broker.drawAttempts, 1, "coalescing + stop fence must drop all 20 queued frames while draw #1 blocked")
+    }
+
     private func makeMinimalTranscriptMLModelProto(predictedText: String) -> Data {
         func varint(_ v: UInt64) -> Data {
             var val = v
@@ -1267,5 +1350,117 @@ private final class ConfigurableHwRPCTransport: OwoSpeakRPCTransport, @unchecked
             return ["ok": .bool(true)]
         }
         return ["ok": .bool(true)]
+    }
+}
+
+private final class BlockingDrawHardwareOverlayBroker: HardwareOverlayBroker, @unchecked Sendable {
+    private let lock = NSLock()
+    private let drawEntered = DispatchSemaphore(value: 0)
+    private let gate = DispatchSemaphore(value: 0)
+    private var unblocked = false
+    private var _drawAttempts = 0
+    var onReleaseCalled: (@Sendable () -> Void)?
+
+    var drawAttempts: Int { lock.withLock { _drawAttempts } }
+
+    func waitForDrawEntered(timeout: TimeInterval) -> DispatchTimeoutResult {
+        drawEntered.wait(timeout: .now() + timeout)
+    }
+
+    func unblockDraws() {
+        lock.withLock { unblocked = true }
+        for _ in 0..<32 { gate.signal() }
+    }
+
+    func acquireOverlayLease(
+        config: OverlayLeaseConfig,
+        title: String,
+        activeTarget: String?,
+        nowMs: UInt64,
+        context: CallContext?
+    ) throws -> ActiveOverlayLease {
+        ActiveOverlayLease(
+            leaseId: "blocking-draw-lease",
+            tier: config.tier,
+            layer: config.layer,
+            audioPolicy: config.audioPolicy,
+            acquiredAtMs: nowMs,
+            ttlMs: config.ttlMs
+        )
+    }
+
+    func renewOverlayLease(
+        leaseId: String,
+        config: OverlayLeaseConfig,
+        nowMs: UInt64,
+        context: CallContext?
+    ) throws -> ActiveOverlayLease {
+        ActiveOverlayLease(
+            leaseId: leaseId,
+            tier: config.tier,
+            layer: config.layer,
+            audioPolicy: config.audioPolicy,
+            acquiredAtMs: nowMs,
+            ttlMs: config.ttlMs
+        )
+    }
+
+    func releaseOverlayLease(leaseId: String, owner: String) throws {
+        onReleaseCalled?()
+    }
+
+    func drawOverlay(leaseId: String, commands: [[String: JSONValue]]) throws {
+        let shouldWait = lock.withLock { () -> Bool in
+            _drawAttempts += 1
+            return !unblocked
+        }
+        drawEntered.signal()
+        if shouldWait {
+            _ = gate.wait(timeout: .now() + 2.0)
+        }
+    }
+
+    func setMuxHardMute(muted: Bool, reason: String, context: CallContext?) throws {}
+    func setHardwareHardMute(muted: Bool, reason: String, context: CallContext?) throws {}
+    func publishAudioMuteState(muted: Bool, reason: String, leaseId: String?) throws {}
+}
+
+private final class DelayedStopFixtureAudioSource: AudioCaptureSource, @unchecked Sendable {
+    private let lock = NSLock()
+    private let stopDelaySeconds: TimeInterval
+    private var callback: (@Sendable (AudioFrame) -> Void)?
+    private var samples: [Float] = []
+    private var sampleRateHz: Int = 16_000
+    var onStopCaptureEntered: (@Sendable () -> Void)?
+
+    init(stopDelaySeconds: TimeInterval) {
+        self.stopDelaySeconds = stopDelaySeconds
+    }
+
+    var lastCapturedSampleRateHz: Int { lock.withLock { sampleRateHz } }
+
+    func startCapture(onFrame: @escaping @Sendable (AudioFrame) -> Void) throws {
+        lock.withLock {
+            samples.removeAll(keepingCapacity: true)
+            callback = onFrame
+        }
+    }
+
+    func feed(frame: AudioFrame) {
+        let cb = lock.withLock { () -> (@Sendable (AudioFrame) -> Void)? in
+            samples.append(contentsOf: frame.samples)
+            sampleRateHz = frame.sampleRateHz
+            return callback
+        }
+        cb?(frame)
+    }
+
+    func stopCapture() -> [Float] {
+        onStopCaptureEntered?()
+        Thread.sleep(forTimeInterval: stopDelaySeconds)
+        return lock.withLock {
+            callback = nil
+            return samples
+        }
     }
 }
